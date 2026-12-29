@@ -5,6 +5,7 @@ from fractions import Fraction
 import json
 import signal
 import subprocess
+import sys
 
 import av
 import cv2
@@ -26,6 +27,23 @@ def calibration_file(tmp_path):
         'distortion_coefficients': {'data': [-0.2, 0.03, 0.001, -0.002, 0.01]},
     }))
     return path
+
+
+def test_cpu_worker_uses_the_same_modules_as_the_supervisor(tmp_path, monkeypatch):
+    """Exercise the lazy CPU import without probing hardware or opening a stream."""
+    from video_service import ground_media, ground_relay, relay_cpu, relay_config
+
+    cameras = []
+    monkeypatch.setattr(relay_cpu, "run_cpu", lambda args, camera: cameras.append(camera))
+    monkeypatch.setattr(sys, "argv", [
+        "ground_relay.py", "--worker-cpu", "--intrinsics", str(calibration_file(tmp_path)),
+        "--input", str(tmp_path / "dummy.mp4"), "--output", str(tmp_path / "out.mp4"),
+    ])
+    assert ground_relay.main() == 0
+    camera, = cameras
+    assert isinstance(camera, Calibration)
+    assert ground_relay.status_path is ground_media.status_path
+    assert ground_relay.render_devices is relay_config.render_devices
 
 
 def test_calibration_matches_opencv_and_rejects_nan(tmp_path):

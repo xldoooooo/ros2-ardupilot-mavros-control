@@ -96,7 +96,7 @@ def _videos(media):
 
 def _queue_snapshot(media):
     """Exercise the actual callback and worker queue while keeping ROS offline."""
-    from onboard_video_node import OnboardVideoNode, VideoCapture
+    from video_service.onboard_video_node import OnboardVideoNode, VideoCapture
 
     node = Mock(_controller=media.controller, _media=media, _capture_queue=queue.Queue(maxsize=256),
                 _seen_capture_keys=set(), _seen_capture_order=deque(maxlen=1024))
@@ -112,7 +112,7 @@ def _queue_snapshot(media):
 @pytest.mark.parametrize('active_at_enqueue', [True, False])
 def test_queued_snapshot_cannot_move_to_next_recording(media, tmp_path, active_at_enqueue):
     """Restart before dequeue must reject a stale command without taking a new photo."""
-    from onboard_video_node import OnboardVideoNode
+    from video_service.onboard_video_node import OnboardVideoNode
 
     camera = media.controller
     media.update_mission('first', 18)
@@ -175,7 +175,7 @@ def test_snapshot_rechecks_recording_while_waiting_and_reading(media, tmp_path, 
 @pytest.mark.parametrize('restart_before_return', [False, True])
 def test_late_snapshot_stays_with_its_recording(media, tmp_path, restart_before_return):
     """Stopping or restarting after writing a JPG cannot open or change another session."""
-    from onboard_video_node import OnboardVideoNode
+    from video_service.onboard_video_node import OnboardVideoNode
 
     camera = media.controller
     old = media.session['session_id']

@@ -1,6 +1,8 @@
 <!-- 第二轮老链路专项证据。与项目级重构路线按编号交叉引用。 -->
 # 旧链路第二轮核验与回归场景
 
+> 历史审查保留原版证据。当前只维护 V5，后续范围和复验结果见[专项进度](legacy-progress.md)。旧窗路径 `legacy/` 可用 `git show legacy-cleanup-baseline-20261229:ground_station_core/qt_ui/legacy/main_window.py` 等命令查看。
+
 本页保留审查时的观察与行号。后续复现、修复和合并状态以[专项进度](legacy-progress.md)为准。
 
 配套[项目级重构路线](legacy-refactoring.md)和[首轮 P0–P5 清单](legacy-cleanup-plan.md)。基线 `76bb7cc`，2026-12-29，产品代码同 `8d4eed5`。本轮沿任务受理、控制权转移、校准提交、媒体归档和程序加载深入查证。**先把下面的触发序列变成测试，再按影响分期改。** 编号用于定位场景，条目中含不同取舍和待查条件，不能当作独立已确认缺陷数。
@@ -61,7 +63,7 @@
 
 ## 地面任务和通信
 
-以下均为**局部复现**。用[旧主窗](../ground_station_core/qt_ui/legacy/main_window.py)、[通信服务](../ground_station_core/upstream/service.py)、[结果投影](../ground_station_core/upstream/status_projector.py)、[ROS 客户端](../ground_station_core/ros_controller.py)配合假窗口、离屏 Qt、内存队列或发布器替身。确认交错通过替身插入，记录到客户端为止。均不代表机载已经受理。纯显示提示可以先做，改变谁能执行、何时发送、如何结束放 P3。
+以下均为**局部复现**。用旧主窗 `legacy/main_window.py`、[通信服务](../ground_station_core/upstream/service.py)、[结果投影](../ground_station_core/upstream/status_projector.py)、[ROS 客户端](../ground_station_core/ros_controller.py)配合假窗口、离屏 Qt、内存队列或发布器替身。确认交错通过替身插入，记录到客户端为止。均不代表机载已经受理。纯显示提示可以先做，改变谁能执行、何时发送、如何结束放 P3。
 
 | 编号与位置 | 触发和实得结果 | 最小改法与验收 |
 | --- | --- | --- |

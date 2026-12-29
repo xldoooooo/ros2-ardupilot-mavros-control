@@ -213,8 +213,6 @@ class RouteWorkspace(QWidget):
         self._active_source = 0
         self._fit_execution = False
         self.panel.set_source("本地")
-        if self._sent is not None:
-            self.panel.reset_progress()
         self._sent = None
         self._progress = (0, -1, "")
         self._refresh_route()
