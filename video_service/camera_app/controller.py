@@ -282,11 +282,13 @@ class CameraController:
             return self.status()
 
     def request_snapshot(
-        self, *, kind: str = "manual", photo_no: str = ""
+        self, *, kind: str = "manual", photo_no: str = "", recording_id: int | None = None
     ) -> dict[str, Any]:
         """逐条从本机 RTSP 保存带时间、来源及可选 photoNo 的 JPG。"""
         with self._snapshot_lock:
             with self._state_lock:
+                if recording_id is not None and recording_id != self._recording_id:
+                    raise CameraServiceError("录像已切换，无法执行原抓拍")
                 if self._state != "running" or not self._ffmpeg_running():
                     raise CameraServiceError("摄像头未运行，无法保存图片")
                 config = self._config
@@ -316,6 +318,9 @@ class CameraController:
                 raise CameraServiceError(f"保存JPG失败：{detail}")
             os.replace(temporary, destination)
             with self._state_lock:
+                # RTSP 地址跨轮复用。取图期间换流则保留原件，但不能交给任一任务。
+                if recording_id is not None and recording_id != self._recording_id:
+                    raise CameraServiceError(f"抓拍期间录像已切换，图片未关联任务：{destination}")
                 self._last_snapshot = destination
             return {
                 "path": str(destination),
