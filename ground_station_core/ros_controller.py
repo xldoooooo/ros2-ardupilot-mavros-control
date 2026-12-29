@@ -13,9 +13,9 @@ import uuid
 from collections import deque
 from dataclasses import replace
 
+from . import command_codec
 from .config import (
     AVOIDANCE_BACKEND_SWITCH_TIMEOUT_SECONDS,
-    COMMAND_TTL_MS,
     HARDWARE_DISCOVERY_RANGE,
     HARDWARE_DOMAIN_ID,
     HEARTBEAT_PERIOD_SECONDS,
@@ -2004,6 +2004,11 @@ class GroundStationRosController:
 
         node = ros_entities["node"]
         clients = ros_entities["clients"]
+
+        def send_stamp():
+            """沿用消息装配时的发送戳，排队和等待 Tag 均不提前取戳。"""
+            return node.get_clock().now().to_msg()
+
         try:
             if command.name in {"takeoff", "waypoints"} and isinstance(command.argument, dict):
                 strategy = int(command.argument.get("strategy", 0))
@@ -2013,17 +2018,9 @@ class GroundStationRosController:
                 ):
                     raise RuntimeError("巡线需要机载飞行命令和航点服务均已就绪")
             if command.name == "motion":
-                message = ros_entities["MotionIntent"]()
-                message.header.stamp = node.get_clock().now().to_msg()
-                message.source_id = self._source_id
-                message.sequence = command.ticket
-                message.ttl_ms = COMMAND_TTL_MS
-                (
-                    message.velocity_delta.x,
-                    message.velocity_delta.y,
-                    message.velocity_delta.z,
-                    message.yaw_rate_delta,
-                ) = (float(value) for value in command.argument)
+                message = command_codec.motion_intent(
+                    ros_entities["MotionIntent"], command, self._source_id, send_stamp,
+                )
                 ros_entities["motion_publisher"].publish(message)
                 self._emit_result(
                     command.ticket,
@@ -2047,135 +2044,48 @@ class GroundStationRosController:
                 client = clients.get("avoidance_backend")
                 if client is None or not client.service_is_ready():
                     raise RuntimeError("可选后端切换服务不可用")
-                request = ros_entities["SetBool"].Request()
-                request.data = command.argument == "fpga"
-                future = client.call_async(request)
+                request = command_codec.backend_request(ros_entities["SetBool"].Request, command)
             elif command.name == "navigation_mode":
                 client = clients["navigation_mode"]
                 if not client.service_is_ready():
                     raise RuntimeError("机载导航切换服务不可用")
-                request = ros_entities["SetNavigationMode"].Request()
-                request.stamp = node.get_clock().now().to_msg()
-                request.source_id = self._source_id
-                request.sequence = command.ticket
-                request.ttl_ms = COMMAND_TTL_MS
-                request.mode = str(command.argument)
-                future = client.call_async(request)
+                request = command_codec.navigation_request(
+                    ros_entities["SetNavigationMode"].Request, command, self._source_id, send_stamp,
+                )
             elif command.name == "waypoints":
                 client = clients["waypoints"]
                 if not client.service_is_ready():
                     raise RuntimeError("机载航点服务不可用")
-                # 兼容旧内部调用默认到完整基线；生产 GUI 总是显式传三项选择。
                 payload = command.argument
                 search_enabled = isinstance(payload, dict) and payload.get("tag_search", False)
                 if search_enabled and (reason := snapshot.tag_search_error()):
                     raise ValueError(reason)
-                if isinstance(payload, dict):
-                    if payload.get("route_tags") and not tags_verified:
-                        ros_entities["tag_upload"] = RouteTagUpload(node, command, self._tag_source)
-                        return
-                    waypoint_values = payload.get("waypoints", ())
-                    strategy_value = int(payload.get("strategy", 0))
-                    generator_value = int(payload.get("reference_generator", 0))
-                    tracking_value = int(payload.get("tracking_controller", 0))
-                    photo_no_values = tuple(payload.get("photo_nos", ()))
-                else:
-                    waypoint_values = payload
-                    strategy_value = 0
-                    generator_value = 0
-                    tracking_value = 0
-                    photo_no_values = ()
-                request = ros_entities["ExecuteWaypoints"].Request()
-                if search_enabled:
-                    request.tag_search_protocol = TAG_SEARCH_PROTOCOL
-                request.stamp = node.get_clock().now().to_msg()
-                request.source_id = self._source_id
-                request.sequence = command.ticket
-                request.ttl_ms = COMMAND_TTL_MS
-                request.flight_strategy = strategy_value
-                if strategy_value == WaypointFlightStrategy.LINE_FOLLOW:
-                    request.line_follow_protocol = LINE_FOLLOW_PROTOCOL
-                request.reference_generator = generator_value
-                request.tracking_controller = tracking_value
-                request.coordinate_frame = (
-                    str(payload.get("coordinate_frame", "")) if isinstance(payload, dict) else ""
+                if isinstance(payload, dict) and payload.get("route_tags") and not tags_verified:
+                    ros_entities["tag_upload"] = RouteTagUpload(node, command, self._tag_source)
+                    return
+                request = command_codec.waypoint_request(
+                    ros_entities["ExecuteWaypoints"].Request, ros_entities["Waypoint"],
+                    command, self._source_id, send_stamp, search_enabled=search_enabled,
                 )
-                request.local_coordinates = (
-                    bool(payload.get("local_coordinates", False)) if isinstance(payload, dict) else False
-                )
-                for position, values in enumerate(waypoint_values):
-                    point = normalize_waypoint(values)
-                    waypoint = ros_entities["Waypoint"]()
-                    waypoint.position.x = point.x
-                    waypoint.position.y = point.y
-                    waypoint.position.z = point.z
-                    waypoint.yaw = point.yaw
-                    waypoint.has_photo_no = position < len(photo_no_values)
-                    waypoint.photo_no = (
-                        str(photo_no_values[position])
-                        if waypoint.has_photo_no
-                        else ""
-                    )
-                    # 旧四项记录也显式写普通点默认值，不继承消息构造器的行为。
-                    waypoint.is_inspection = point.is_inspection
-                    waypoint.is_calibration = point.is_calibration
-                    waypoint.calibration_tag_id = point.calibration_tag_id
-                    waypoint.continue_window = point.continue_window
-                    request.waypoints.append(waypoint)
+                # 组装期间也可能收到 LAND 或断开，必须在实际发送前复查。
                 if tags_verified and (not self._command_queue.empty() or not self._control_enabled.is_set()):
                     raise RuntimeError("Tag 已保存，收到接管或断开请求，航点未发送")
-                future = client.call_async(request)
             elif command.name == "set_gp_origin":
                 client = clients["origin"]
                 if not client.service_is_ready():
                     raise RuntimeError("机载 GPS 原点服务不可用")
-                request = ros_entities["SetGpsOrigin"].Request()
-                request.stamp = node.get_clock().now().to_msg()
-                request.source_id = self._source_id
-                request.sequence = command.ticket
-                request.ttl_ms = COMMAND_TTL_MS
-                (
-                    request.origin.latitude,
-                    request.origin.longitude,
-                    request.origin.altitude,
-                ) = (float(value) for value in command.argument)
-                future = client.call_async(request)
+                request = command_codec.origin_request(
+                    ros_entities["SetGpsOrigin"].Request, command, self._source_id, send_stamp,
+                )
             else:
                 client = clients["flight"]
                 if not client.service_is_ready():
                     raise RuntimeError("机载飞行命令服务不可用")
-                command_codes = {
-                    "reboot_fcu": ros_entities["FlightCommand"].Request.COMMAND_REBOOT_FCU,
-                    "takeoff": ros_entities["FlightCommand"].Request.COMMAND_TAKEOFF,
-                    "land": ros_entities["FlightCommand"].Request.COMMAND_LAND,
-                    "hover": ros_entities["FlightCommand"].Request.COMMAND_HOVER,
-                    "cancel": ros_entities["FlightCommand"].Request.COMMAND_CANCEL,
-                    "set_rates": (
-                        ros_entities["FlightCommand"].Request.COMMAND_CONFIGURE_RATES
-                    ),
-                    "clear_abnormal": (
-                        ros_entities["FlightCommand"].Request.COMMAND_CLEAR_ABNORMAL
-                    ),
-                }
-                if command.name not in command_codes:
-                    raise RuntimeError(f"未知命令: {command.name}")
-                request = ros_entities["FlightCommand"].Request()
-                request.stamp = node.get_clock().now().to_msg()
-                request.source_id = self._source_id
-                request.sequence = command.ticket
-                request.ttl_ms = COMMAND_TTL_MS
-                request.command = command_codes[command.name]
-                if command.name == "takeoff" and isinstance(command.argument, dict):
-                    request.value = float(command.argument["altitude"])
-                    request.flight_strategy = int(command.argument["strategy"])
-                    if request.flight_strategy == WaypointFlightStrategy.LINE_FOLLOW:
-                        request.line_follow_protocol = LINE_FOLLOW_PROTOCOL
-                    request.reference_generator = int(command.argument["reference_generator"])
-                    request.tracking_controller = int(command.argument["tracking_controller"])
-                else:
-                    request.value = float(command.argument or 0.0)
-                future = client.call_async(request)
+                request = command_codec.flight_request(
+                    ros_entities["FlightCommand"].Request, command, self._source_id, send_stamp,
+                )
 
+            future = client.call_async(request)
             pending_services[command.ticket] = (
                 future,
                 command,
