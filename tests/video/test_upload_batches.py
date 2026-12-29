@@ -4,6 +4,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime
 from http.server import ThreadingHTTPServer
 import json
+import sqlite3
 import threading
 import time
 from unittest.mock import Mock, patch
@@ -14,6 +15,7 @@ import pytest
 
 from tests.video.support import calibration_file
 from video_service.ground_media import GroundMedia, MediaHandler
+from video_service.media_store import file_hash
 from video_service.media_transfer import UploadQueue
 from video_service.onboard_media import OnboardMedia
 
@@ -485,6 +487,61 @@ def test_restart_uses_latest_recoverable_session(tmp_path, witness):
         expected = 'later' if witness else 'local'
         assert media.sessions['uav002']['session_id'] == expected
         assert {'local', 'later'} <= service._session_ids
+
+
+@pytest.mark.parametrize('damaged', ['event', 'witness', 'after-restart', None])
+def test_landing_after_recovery_cannot_grant_ownership_to_a_damaged_round(tmp_path, damaged):
+    """An inferred landing must not turn an unverifiable event into proof for a legacy file."""
+    cache = tmp_path / 'air'
+    path = tmp_path / 'legacy.mp4'
+    path.write_bytes(b'legacy video')
+    with closing(UploadQueue(cache, 'uav002', 'unused', '/offline')) as old:
+        key = old.enqueue(path, 'video', 'old', held=True)
+        original, = old.records()
+        original.pop('aircraft_id')
+        original.pop('source_identity')
+        old._save(dict(original, sha256=file_hash(path)))
+        metadata = dict(source_id='gui', started_at=1, ended_at=2, mission_sequence=9)
+        witness = old.enqueue_event('session_end', 'old', metadata)
+        if damaged == 'witness':
+            event = old.records()[-1]
+            event.pop('aircraft_id')
+            old._save(event)
+            old.unavailable_video('old')
+            extra = old.records()[-1]
+            old._save(dict(extra, error='untrusted row'))
+            witness = extra['id']
+        if damaged in {'event', 'witness'}:
+            with old.db:
+                old.db.execute("UPDATE uploads SET id='mismatched' WHERE id=?", (witness,))
+
+    with sender(tmp_path, 'unused') as service:
+        queue = service.queue
+        queue.retain_seconds = 0
+        assert queue.delivery_sessions() == ([] if damaged in {'event', 'witness'} else ['old'])
+        if damaged == 'after-restart':
+            assert service._last_session['session_id'] == 'old'
+            with closing(sqlite3.connect(cache / 'uploads.sqlite3')) as writer, writer:
+                writer.execute("UPDATE uploads SET id='mismatched' WHERE id=?", (witness,))
+        baseline = dict(queue.db.execute('SELECT id, data FROM uploads'))
+        service.mark_landed()
+        queue.set_delivery('old', 'ready')
+        queue._cleanup()
+        if not damaged:
+            assert not path.exists()
+            assert service._last_session['landed_at']
+            assert any(row.get('event') == 'session_landed' for row in queue.records())
+            return
+        assert path.is_file() and path.read_bytes() == b'legacy video'
+        assert service._last_session is None and '归属' in service.error
+        assert not queue.db.execute('SELECT * FROM delivery').fetchall()
+        assert dict(queue.db.execute('SELECT id, data FROM uploads')) == baseline
+        assert not sync_history(service, Mock())
+        assert 'untrusted row' not in service.error
+        with patch.object(service, '_post') as posted:
+            service._notify('update', {'session_id': 'current'})
+        # The valid unlabelled summary remains visible; the malformed witness does not.
+        assert [row['id'] for row in json.loads(posted.call_args.args[1])['upload_records']] == [key]
 
 
 @pytest.mark.integration
