@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import ClassVar
 
@@ -766,7 +768,8 @@ class WaypointPanel(QWidget):
         if not self._editing_enabled or len(self._waypoints) >= MAX_WAYPOINT_COUNT:
             return
         self._waypoints.append(Waypoint(*waypoint))
-        self._refresh_table(len(self._waypoints) - 1)
+        row = len(self._waypoints) - 1
+        self._refresh_table(row, rows=(row,))
         self._notify_edit(f"已添加航点 #{len(self._waypoints)}")
 
     def _edit_waypoint(self, row: int, column: int, value: float) -> None:
@@ -829,7 +832,7 @@ class WaypointPanel(QWidget):
             return
         self._waypoints.pop(row)
         next_row = min(row, len(self._waypoints) - 1) if self._waypoints else None
-        self._refresh_table(next_row)
+        self._refresh_table(next_row, rows=range(row, len(self._waypoints)))
         self._notify_edit(f"已删除航点 #{row + 1}")
 
     def _move_selected(self, offset: int) -> None:
@@ -842,7 +845,7 @@ class WaypointPanel(QWidget):
             self._waypoints[target],
             self._waypoints[row],
         )
-        self._refresh_table(target)
+        self._refresh_table(target, rows=(row, target))
         self._notify_edit(f"航点 #{row + 1} 已移动至 #{target + 1}")
 
     def clear_waypoints(self) -> None:
@@ -875,11 +878,32 @@ class WaypointPanel(QWidget):
         self.progress.setValue(0)
         self.progress.setFormat("尚未执行")
 
-    def _refresh_table(self, selected_row: int | None = None) -> None:
-        """重建坐标、独立复选框和 Tag ID；阻断刷新信号，保留全部属性。"""
-        with QSignalBlocker(self.table):
+    @contextmanager
+    def _defer_column_resize(self) -> Iterator[None]:
+        """批量写入时暂缓内容列宽计算，避免 Qt 为每个单元格重新测量整列。"""
+        header = self.table.horizontalHeader()
+        columns = [
+            i for i in range(header.count())
+            if header.sectionResizeMode(i) == QHeaderView.ResizeMode.ResizeToContents
+        ]
+        try:
+            for column in columns:
+                header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
+            yield
+        finally:
+            for column in columns:
+                header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+
+    def _refresh_table(
+        self, selected_row: int | None = None, *, rows: Iterable[int] | None = None,
+    ) -> None:
+        """只重建变更行，整体导入时重建全部行；始终从原始航点读取坐标和属性。"""
+        if rows is None:
+            rows = range(len(self._waypoints))
+        with QSignalBlocker(self.table), self._defer_column_resize():
             self.table.setRowCount(len(self._waypoints))
-            for row, waypoint in enumerate(self._waypoints):
+            for row in rows:
+                waypoint = self._waypoints[row]
                 values = (
                     str(row + 1),
                     f"{waypoint.x:+.2f}",
