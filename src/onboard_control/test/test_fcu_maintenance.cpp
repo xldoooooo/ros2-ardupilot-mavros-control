@@ -6,6 +6,7 @@
 #include <limits>
 #include <stdexcept>
 
+#include "onboard_control/fcu_session.hpp"
 #include "onboard_control/message_intervals.hpp"
 #include "onboard_control/origin_confirmation.hpp"
 #include "onboard_control/thrust_parameters.hpp"
@@ -19,6 +20,8 @@ using Admission = MessageIntervals::Admission;
 using Action = MessageIntervals::Action;
 constexpr auto yes = [] {return true;};
 constexpr auto no = [] {return false;};
+// Startup outside reboot recovery requires cache values only.
+constexpr auto no_events = [](std::string_view) {return false;};
 const auto start = MessageIntervals::Time{} + 10s;
 const CommandIdentity rates{"pilot", 7, "set_rates"};
 struct Clock
@@ -105,33 +108,33 @@ TEST(MessageIntervals, OnlyRejectedAutomaticSetupNeedsRetryDelayAndResetDropsOld
 TEST(ThrustParameters, StartupRequestsOnlyMissingNamesAndCountsOnlyDispatchedPulls)
 {
   Parameters params;
-  EXPECT_FALSE(params.priority(start, false, yes));
+  EXPECT_FALSE(params.priority(start, no_events, yes));
   params.connected(start);
-  EXPECT_FALSE(params.priority(start, false, no));
-  auto round = params.priority(start, false, yes);
+  EXPECT_FALSE(params.priority(start, no_events, no));
+  auto round = params.priority(start, no_events, yes);
   ASSERT_TRUE(round);
   EXPECT_EQ(round->number, 1U);
   EXPECT_STREQ(round->names[0], "GUID_OPTIONS");
   EXPECT_STREQ(round->names[1], "MOT_THST_HOVER");
   EXPECT_EQ(params.event("GUID_OPTIONS", std::int64_t{8}, observe, set_hover), Update::kNone);
-  EXPECT_FALSE(params.priority(start + 1s - 1ns, false, yes));
+  EXPECT_FALSE(params.priority(start + 1s - 1ns, no_events, yes));
   for (unsigned int i = 1; i <= 3; ++i) {
-    round = params.priority(start + i * 1s, false, yes);
+    round = params.priority(start + i * 1s, no_events, yes);
     ASSERT_TRUE(round);
     EXPECT_EQ(round->number, i + 1);
     EXPECT_EQ(round->names[0], nullptr);
     EXPECT_STREQ(round->names[1], "MOT_THST_HOVER");
   }
-  EXPECT_FALSE(params.priority(start + 4s, false, yes));
+  EXPECT_FALSE(params.priority(start + 4s, no_events, yes));
   EXPECT_FALSE(params.pull(no));
   EXPECT_THROW(params.pull([]() -> bool {throw std::runtime_error("send");}), std::runtime_error);
   EXPECT_TRUE(params.pull(yes));
   EXPECT_FALSE(params.pull(yes));
   params.reset(start);
   EXPECT_TRUE(params.pull(yes));
-  EXPECT_TRUE(params.priority(start + 10s, false, yes));
+  EXPECT_TRUE(params.priority(start + 10s, no_events, yes));
   params.reset(start);
-  EXPECT_FALSE(params.priority(start + 10s + 1ns, false, yes));
+  EXPECT_FALSE(params.priority(start + 10s + 1ns, no_events, yes));
 }
 
 /** A cache read must not spend recovery rounds without asking for the missing ParamEvents. */
@@ -143,11 +146,21 @@ TEST(ThrustParameters, VerifiedCacheDoesNotReplaceBootEvents)
   const auto revision = params.start_check(Clock::time, 2.0, yes);
   ASSERT_TRUE(revision);
   ASSERT_EQ(params.complete_check(*revision, true, yes, decode, set_hover), Update::kVerified);
-  auto round = params.priority(Clock::time, true, yes);
+  FcuSession<Point, Clock> session;
+  session.observe_clock(100000000000ULL);
+  ASSERT_TRUE(session.observe_clock(500000000ULL));
+  const auto missing = [&session](std::string_view name) {return session.needs_event(name);};
+  auto round = params.priority(Clock::time, missing, yes);
   ASSERT_TRUE(round);
   EXPECT_STREQ(round->names[0], "GUID_OPTIONS");
   EXPECT_STREQ(round->names[1], "MOT_THST_HOVER");
-  EXPECT_FALSE(params.priority(Clock::time + 1s, false, yes));
+  session.observe_parameter("GUID_OPTIONS");
+  round = params.priority(Clock::time + 1s, missing, yes);
+  ASSERT_TRUE(round);
+  EXPECT_EQ(round->names[0], nullptr);
+  EXPECT_STREQ(round->names[1], "MOT_THST_HOVER");
+  session.observe_parameter("MOT_THST_HOVER");
+  EXPECT_FALSE(params.priority(Clock::time + 2s, missing, yes));
 }
 
 TEST(ThrustParameters, EventTypeErrorsRevokeOneValueAndOnlyTypedEventsProvideRecoveryEvidence)
