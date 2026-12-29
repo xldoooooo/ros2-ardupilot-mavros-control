@@ -2946,17 +2946,6 @@ std::string OnboardControlNode::mode_label(const std::uint8_t mode)
   }
 }
 
-double OnboardControlNode::normalize_angle(double angle)
-{
-  while (angle > kPi) {
-    angle -= 2.0 * kPi;
-  }
-  while (angle < -kPi) {
-    angle += 2.0 * kPi;
-  }
-  return angle;
-}
-
 bool OnboardControlNode::origins_match(
   const geographic_msgs::msg::GeoPoint & expected,
   const geographic_msgs::msg::GeoPoint & observed)

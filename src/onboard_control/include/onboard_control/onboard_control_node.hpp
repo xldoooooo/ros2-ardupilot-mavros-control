@@ -315,7 +315,6 @@ private:
     StatusLogLevel level = StatusLogLevel::kInfo);
 
   static std::string mode_label(std::uint8_t mode);
-  static double normalize_angle(double angle);
   static bool origins_match(
     const geographic_msgs::msg::GeoPoint & expected,
     const geographic_msgs::msg::GeoPoint & observed);
