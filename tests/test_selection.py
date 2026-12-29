@@ -21,14 +21,19 @@ from tests import run
         ("src/correction_native/src/odometry.cpp", {"correction"}),
         ("src/correction_native/include/correction_native/uvc_capture.hpp", {"correction", "waypoints"}),
         ("correction_service/correction_service/config.py", {"correction", "waypoints"}),
-        ("line_follow/worker.py", {"waypoints", "flight", "visual_simulation"}),
+        ("line_follow/worker.py", {"waypoints", "flight", "visual_simulation", "shared-camera"}),
         ("src/onboard_control/src/line_execution.cpp", {"waypoints", "flight", "visual_simulation"}),
         ("src/onboard_control/include/onboard_control/line_reference.hpp", {"waypoints", "flight", "visual_simulation"}),
         ("src/onboard_control/test/test_line_reference.cpp", {"waypoints"}),
+        ("src/onboard_control/src/reference_generator.cpp", {"waypoints", "waypoint-methods"}),
+        ("src/onboard_control/include/onboard_control/reference_generator.hpp", {"waypoints", "waypoint-methods"}),
+        ("src/guided_sim/package.xml", {"waypoints", "runtime", "flight-protocol"}),
         ("tests/support/line_worker.py", {"flight"}),
+        ("tests/support/publish_delay.py", {"flight"}),
+        ("tests/support/correction_node.py", {"correction"}),
         ("src/correction_interfaces/msg/CorrectionStatus.msg", {"correction", "flight", "waypoints"}),
         ("ground_station_core/upstream/protocol.py", {"upstream"}),
-        ("ground_station_core/waypoint_io.py", {"waypoints", "upstream"}),
+        ("ground_station_core/waypoint_io.py", {"waypoints", "upstream", "route-upload"}),
         ("examples/route-with-tags.csv", {"waypoints", "correction"}),
         ("examples/waypoints-example.csv", {"waypoints"}),
         ("ground_station_core/route_tag_upload.py", {"waypoints", "flight", "correction"}),
@@ -92,6 +97,46 @@ def test_selection_unions_groups_and_reports_unmapped_code() -> None:
             "new_module.py",
         ]
     ) == ({"video", "correction"}, ["new_module.py"])
+
+
+@pytest.mark.parametrize("path", [
+    "line_follow/camera.py", "line_follow/worker.py", "tests/support/line_geometry.py",
+])
+def test_line_changes_include_shared_camera_consumers(path):
+    """逐个改动必须覆盖共享采集；只改样本时限于几何、视觉进程、采集和离线回放。"""
+    groups, unknown = run.select_groups([path])
+    assert not unknown
+    targets = run.commands(groups, [])[0][4:]
+    assert "tests/correction/test_shared_camera.py" in targets
+    if path.startswith("tests/"):
+        assert set(targets) == {
+            "tests/waypoints/test_line_geometry.py",
+            "tests/waypoints/test_line_worker.py",
+            "tests/correction/test_shared_camera.py",
+            "tests/visual_simulation/test_line.py::test_replay_confirmed_geometry_and_source_link",
+        }
+
+
+@pytest.mark.parametrize("path,upload,media", [
+    ("ground_station_core/ros_controller.py", True, False),
+    ("ground_station_core/waypoint_io.py", True, False),
+    ("ground_station_core/models.py", True, True),
+    ("ground_station_core/event_log.py", False, True),
+    ("src/guided_interfaces/msg/Waypoint.msg", True, False),
+    ("src/guided_interfaces/srv/ExecuteWaypoints.srv", True, False),
+])
+def test_single_changes_add_only_direct_cross_module_cases(path, upload, media):
+    """分别检查最终 pytest 参数，防止多个文件的并集掩盖漏选。"""
+    groups, unknown = run.select_groups([path])
+    assert not unknown
+    targets = run.commands(groups, [])[0][4:]
+    route_case = "tests/correction/test_correction_node_state.py::test_route_upload_waits_for_real_cache_and_live_status"
+    media_case = "tests/video/test_media_store.py::test_serial_inspections_upload_finalize_and_download_their_single_08_video"
+    assert (route_case in targets) == upload
+    assert (media_case in targets) == media
+    assert "tests/correction" not in targets
+    if path.startswith("ground_station_core/"):
+        assert "tests/video" not in targets
 
 
 def test_tracked_product_sources_have_an_impact_rule() -> None:
@@ -171,6 +216,19 @@ def test_gui_changes_cover_callers_without_native_or_media_pipeline_regression()
     assert "tests/waypoints" not in run.commands(selected, [])[0]
 
 
+def test_legacy_window_selects_shared_actions():
+    """旧窗也必须实际执行巡检中断、重发和倒计时抢占。"""
+    groups, unknown = run.select_groups(["ground_station_core/qt_ui/legacy/main_window.py"])
+    assert not unknown
+    targets = run.commands(groups, [])[0][4:]
+    assert {
+        "tests/upstream/test_inspection_feedback.py",
+        "tests/upstream/test_route_adapter.py",
+        "tests/upstream/test_upstream_gui.py",
+        "tests/upstream/test_upstream_countdown.py",
+    } <= set(targets)
+
+
 def test_changed_test_file_stays_targeted_but_shared_fixture_selects_consumers() -> None:
     """修改用例只执行自身，组内共享夹具和已删除用例仍验证所属闭环。"""
     target = "tests/waypoints/test_waypoints_gui.py"
@@ -178,6 +236,27 @@ def test_changed_test_file_stays_targeted_but_shared_fixture_selects_consumers()
     assert not unknown and run.commands(selected, [])[0][4:] == [target]
     assert run.select_groups(["tests/video/conftest.py"]) == ({"video"}, [])
     assert run.select_groups(["tests/waypoints/test_deleted_case.py"]) == ({"waypoints"}, [])
+
+
+@pytest.mark.parametrize("flag", ["--tests", "--files"])
+def test_explicit_replay_runs_once_alongside_its_group(tmp_path, monkeypatch, flag):
+    """目录和回放同时命中时，两类结果可区分且回放失败令总命令失败。"""
+    replay = "tests/runtime/replay_example.py"
+    (tmp_path / "tests/runtime").mkdir(parents=True)
+    (tmp_path / replay).touch()
+    monkeypatch.setattr(run, "ROOT", tmp_path)
+    companion = "tests/runtime" if flag == "--tests" else "tests/runtime/conftest.py"
+    monkeypatch.setattr(run.sys, "argv", ["run.py", flag, companion, replay, "--", "-x"])
+    calls = []
+
+    def execute(command):
+        calls.append(command[4:])
+        return int(replay in command)
+
+    monkeypatch.setattr(run, "execute", execute)
+    assert run.main() == 1
+    assert calls == [["tests/runtime", "-x"], [replay, "-x"]]
+    assert run.commands({"runtime"}, [])[0][4:] == ["tests/runtime"]
 
 
 def test_specialized_checks_reference_existing_files_and_cases() -> None:

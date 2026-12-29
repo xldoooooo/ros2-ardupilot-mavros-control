@@ -8,12 +8,12 @@ from tests.support.qt import (
     _close_window,
     _operational_snapshot,
     _window,
+    _window_factory,
 )
 import math
 import pytest
 import time
 from concurrent.futures import Future
-from functools import partial
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -432,14 +432,10 @@ def test_unverified_generator_controller_pair_requires_explicit_confirmation() -
 
 def test_legacy_waypoint_preview_button_publishes_snapshot_and_tracks_later_edits(tmp_path) -> None:
     """旧版预览点击只发布可视化，随后编辑/清空会替换 RViz 中的旧快照。"""
-    from ground_station_core.qt_ui.legacy.main_window import (
-        GroundStationWindow as LegacyWindow,
-    )
-
     environment = _FakeEnvironment()
-    legacy = partial(LegacyWindow, startup_preferences_path=tmp_path / "startup.json")
-    with patch("tests.support.qt.GroundStationWindow", legacy):
-        window, ros = _window(_operational_snapshot(armed=False), environment=environment)
+    window, ros = _window(
+        _operational_snapshot(armed=False), environment=environment, factory=_window_factory(tmp_path, legacy=True),
+    )
     try:
         window._environment_active = True
         window._connection_mode = "simulation"
@@ -1304,15 +1300,9 @@ def _inspection_command(number, shift=0):
 @pytest.mark.parametrize("legacy", [False, True])
 def test_tag_search_is_one_shot_and_displays_motion(legacy, tmp_path) -> None:
     """两版人工执行均提醒净空，搜索停车和复核期间不得跳过业务点。"""
-    from ground_station_core.qt_ui.legacy.main_window import GroundStationWindow as LegacyWindow
-
     snapshot = _operational_snapshot(armed=True)
-    if legacy:
-        factory = partial(LegacyWindow, startup_preferences_path=tmp_path / "startup.json")
-        with patch("tests.support.qt.GroundStationWindow", factory):
-            window, ros = _window(snapshot)
-    else:
-        window, ros = _window(snapshot)
+    window, ros = _window(snapshot, factory=_window_factory(tmp_path, legacy=legacy))
+    if not legacy:
         window.resize(911, 512)
     try:
         window._environment_active = True

@@ -99,6 +99,10 @@ def test_mixed_frame_solves_only_target_with_its_configured_size(monkeypatch):
         return solve(tag_id, corners, size_m)
 
     monkeypatch.setattr(detector, "_estimate_pose", record_pose)
+    # 未指定目标时保留解码结果，不擅自选择一个 Tag 做 PnP。
+    unselected = detector.detect(frame, {})
+    assert set(unselected.marker_ids) == {0, 1, 9}
+    assert unselected.detections == () and not solved
     batch = detector.detect(frame, {tag.tag_id: tag})
     assert set(batch.marker_ids) == {0, 1, 9}
     assert [item.tag_id for item in batch.detections] == [tag.tag_id]

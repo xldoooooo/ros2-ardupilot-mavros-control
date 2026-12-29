@@ -1,8 +1,7 @@
 """手动起飞的航点警告只读、一次汇总，保留原有确认与准入。"""
 
 from dataclasses import replace
-from functools import partial
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 from PySide6.QtCore import QTimer
@@ -15,7 +14,7 @@ from ground_station_core.models import (
 from ground_station_core.qt_ui.waypoint_preflight import waypoint_errors
 from ground_station_core.ros_controller import _VehicleStateStore
 from ground_station_core.waypoint_io import Waypoint
-from tests.support.qt import _close_window, _operational_snapshot, _window
+from tests.support.qt import _close_window, _operational_snapshot, _window, _window_factory
 
 _POINT = Waypoint(0., 0., 1., 0.)
 _CAL = _POINT._replace(is_calibration=True, calibration_tag_id=5)
@@ -97,15 +96,8 @@ def test_no_warning_for_empty_valid_or_upstream_takeoff():
 
 @pytest.mark.parametrize("legacy", [False, True])
 def test_click_warns_once_then_respects_confirmation(legacy, tmp_path):
-    from ground_station_core.qt_ui.legacy.main_window import GroundStationWindow as LegacyWindow
-
     snapshot = replace(_operational_snapshot(armed=False), on_ground=True, calibration_config=_CONFIG)
-    if legacy:
-        factory = partial(LegacyWindow, startup_preferences_path=tmp_path / "startup.json")
-        with patch("tests.support.qt.GroundStationWindow", factory):
-            window, ros = _window(snapshot)
-    else:
-        window, ros = _window(snapshot)
+    window, ros = _window(snapshot, factory=_window_factory(tmp_path, legacy=legacy))
     try:
         window._environment_active = True
         window._connection_mode = "hardware"
@@ -155,18 +147,12 @@ def test_long_warning_scrolls_and_does_not_block_simulation():
 @pytest.mark.parametrize("late_config", [False, True])
 def test_inspection_rejects_adapted_route_before_queue(legacy, late_config, tmp_path):
     """原始 02 不含校准点，03 必须检查适配副本及倒计时中新收到的机载配置。"""
-    from ground_station_core.qt_ui.legacy.main_window import GroundStationWindow as LegacyWindow
     from ground_station_core.upstream.mapping import parse_command
 
     snapshot = replace(_operational_snapshot(armed=False), on_ground=True)
     missing_tags = replace(snapshot, calibration_config=_CONFIG)
     initial = snapshot if late_config else missing_tags
-    if legacy:
-        factory = partial(LegacyWindow, startup_preferences_path=tmp_path / "startup.json")
-        with patch("tests.support.qt.GroundStationWindow", factory):
-            window, ros = _window(initial)
-    else:
-        window, ros = _window(initial)
+    window, ros = _window(initial, factory=_window_factory(tmp_path, legacy=legacy))
 
     def countdown(*args, **kwargs):
         ros.current_snapshot = missing_tags

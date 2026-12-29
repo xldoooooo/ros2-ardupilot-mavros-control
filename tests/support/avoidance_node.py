@@ -12,7 +12,7 @@ def avoidance_node(tmp_path, monkeypatch, request):
     """Own only this node/process; fictitious MAVROS names cannot address aircraft topics."""
     monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "LOCALHOST")
     monkeypatch.delenv("ROS_STATIC_PEERS", raising=False)
-    rclpy = pytest.importorskip("rclpy")
+    import rclpy
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.qos import qos_profile_sensor_data
@@ -27,8 +27,8 @@ def avoidance_node(tmp_path, monkeypatch, request):
 
     root = Path(__file__).resolve().parents[2]
     executable = root / "install/onboard_control/lib/onboard_control/onboard_control_node"
-    if not executable.exists():
-        pytest.skip("build onboard_control first")
+    # Direct --tests runs do not get the runner's separate CTest inventory check.
+    assert executable.is_file(), "Run bash tests/build_native.sh --packages onboard_control first"
     domain = 150 + os.getpid() % 10
     context = Context()
     rclpy.init(context=context, domain_id=domain)

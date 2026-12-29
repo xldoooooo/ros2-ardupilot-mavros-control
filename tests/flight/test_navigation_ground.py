@@ -9,7 +9,7 @@ import pytest
 from ground_station_core.models import CommandResult, VehicleSnapshot
 from ground_station_core.ros_controller import GroundStationRosController, task_waypoint_to_local
 from ground_station_core.waypoint_io import Waypoint
-from tests.support.qt import _close_window, _operational_snapshot, _window
+from tests.support.qt import _close_window, _operational_snapshot, _window, _window_factory
 
 
 def test_map_preview_applies_translation_rotation_and_heading() -> None:
@@ -92,13 +92,10 @@ def test_navigation_restart_acceptance_has_a_service_result() -> None:
 
 
 @pytest.mark.parametrize("legacy,frame", [(False, "odom"), (True, "map")])
-def test_restart_onboard_waits_for_reconnection(monkeypatch, legacy, frame):
+def test_restart_onboard_waits_for_reconnection(tmp_path, legacy, frame):
     """Restart in place, never hot-reboot the FCU or accept old status as recovery."""
-    if legacy:
-        from ground_station_core.qt_ui.legacy.main_window import GroundStationWindow
-        monkeypatch.setattr("tests.support.qt.GroundStationWindow", GroundStationWindow)
     idle = replace(_operational_snapshot(armed=False), on_ground=True, navigation_frame=frame)
-    window, ros = _window(idle)
+    window, ros = _window(idle, factory=_window_factory(tmp_path, legacy=legacy))
     ros.request_navigation_mode = lambda mode: ros._record("navigation_mode", mode)
     try:
         button = window.restart_onboard_button

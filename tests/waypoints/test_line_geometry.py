@@ -9,25 +9,11 @@ import pytest
 
 from line_follow.detector import Detection, Detector
 from line_follow.geometry import Estimator
+from tests.support.line_geometry import K, MOUNT, SHAPE, state
 
-# At unit camera height this fixture gives 1 mm/px and a 15 px tape.
-K = np.array(((1000., 0., 500.), (0., 1000., 500.), (0., 0., 1.)))
-MOUNT = np.array(((0., -1., 0., .10), (-1., 0., 0., 0.),
-                  (0., 0., -1., -.015), (0., 0., 0., 1.)))
-SHAPE = (1000, 1000)
+# Synthetic capture clock in nanoseconds.
 T0 = 1_000_000_000
 DT = 80_000_000
-
-
-def state(t, **values):
-    """Use the exact wire representation and a nonzero local origin in all tests."""
-    return {
-        "task": 1, "segment": 2, "generation": 7, "session": "odin-a", "revision": 0,
-        "known": True, "now_ns": t, "raw_ns": t, "raw_arrival_ns": t,
-        "raw": [0., 0., 1.025], "xyzw": [0., 0., 0., 1.],
-        "start": [0., 0.], "goal": [8., 0.], "ground_z": .07, "origin": [.1, .03, .06],
-        "corrected": False, "yaw": 0., "translation": [0., 0.],
-    } | values
 
 
 def observe(estimator, t, *, u=330., slope=0., length=600., width=15., assisted=False, **values):

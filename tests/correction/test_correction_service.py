@@ -36,17 +36,19 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = PROJECT_ROOT / "config" / "aircraft" / "simulation" / "correction"
 
 
-def test_aircraft_correction_configs_are_complete() -> None:
+@pytest.mark.parametrize("aircraft_id", ["simulation", "uav001", "uav002", "uav003"])
+def test_aircraft_correction_configs_are_complete(aircraft_id: str) -> None:
     """Each aircraft owns one directly readable correction configuration."""
     required = {"camera.conf", "intrinsics.yaml", "extrinsics.yaml", "lens.conf",
                 "general_settings.yaml", "tag_pose.csv"}
-    for aircraft_id in ("simulation", "uav001", "uav002"):
-        profile = PROJECT_ROOT / "config" / "aircraft" / aircraft_id / "correction"
-        assert required <= {path.name for path in profile.iterdir()}
-        shared = yaml.safe_load((profile.parent / "odin_extrinsics.yaml").read_text())
-        parameters = shared["/**"]["ros__parameters"]
-        assert np.allclose(load_config(profile).fcu_reference.lever_arm_m,
-                           [parameters[f"odin_{axis}"] for axis in "xyz"])
+    profile = PROJECT_ROOT / "config" / "aircraft" / aircraft_id / "correction"
+    assert required <= {path.name for path in profile.iterdir()}
+    shared = yaml.safe_load((profile.parent / "odin_extrinsics.yaml").read_text())
+    parameters = shared["/**"]["ros__parameters"]
+    config = load_config(profile)
+    assert config.config_dir == profile
+    assert np.allclose(config.fcu_reference.lever_arm_m,
+                       [parameters[f"odin_{axis}"] for axis in "xyz"])
 
 
 def test_shared_odin_geometry_changes_reference_and_fingerprint(tmp_path: Path) -> None:

@@ -59,7 +59,7 @@ def navigation_node(navigation_process_settings, avoidance_node):
     h.arm_accept = False
     h.on_arm = lambda: None
     h.mode_calls, h.arm_calls = [], []
-    status_pub = h.node.create_publisher(
+    h.nav_status_pub = h.node.create_publisher(
         String, "/odin1/navigation_status",
         QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                    durability=DurabilityPolicy.TRANSIENT_LOCAL))
@@ -116,7 +116,7 @@ def navigation_node(navigation_process_settings, avoidance_node):
         """Publish native odom<-map direction and authoritative extnav origin offset."""
         if not h.nav_enabled:
             return
-        status_pub.publish(String(data=json.dumps({
+        h.nav_status_pub.publish(String(data=json.dumps({
             "mode": "map", "map_path": "/synthetic/navigation-map",
             "session_id": h.driver_session, "connected": True,
             "localized": h.localized, "tf_age_seconds": 0.0,

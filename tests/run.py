@@ -24,7 +24,7 @@ def matching_rules(path: str) -> list[tuple[str, tuple[str, ...]]]:
         return [("文档/记录", ())]
     parts = Path(path).parts
     if len(parts) > 2 and parts[0] == "tests" and parts[1] in GROUPS:
-        if Path(path).name.startswith("test_") and path.endswith(".py") and (ROOT / path).is_file():
+        if Path(path).name.startswith(("test_", "replay_")) and path.endswith(".py") and (ROOT / path).is_file():
             return [("本次测试文件", (path,))]
         return [(f"tests/{parts[1]}/*", (parts[1],))]
     return [(pattern, groups) for pattern, groups in RULES.items()
@@ -71,6 +71,18 @@ def python_command(paths: list[str], pytest_args: list[str], level: str) -> list
     return [sys.executable, "-m", "pytest", "-q", *paths, *options]
 
 
+def python_commands(paths: list[str], pytest_args: list[str], level: str) -> list[list[str]]:
+    """独立失败回放只在点名文件时运行，保留它自己的退出结果。"""
+    regular, replays = [], []
+    for path in paths:
+        # 目录默认不收集 replay_*，不能据此去重。混放给 pytest 又会重复收集该文件。
+        if Path(path.split("::", 1)[0]).name.startswith("replay_"):
+            replays.append(path)
+        else:
+            regular.append(path)
+    return [python_command(batch, pytest_args, level) for batch in (regular, replays) if batch]
+
+
 def commands(groups: set[str], pytest_args: list[str], level: str = "all") -> list[list[str]]:
     """每次 pytest 只收集所选目录；C++ 测试沿用现有 CTest 注册。"""
     paths = [f"tests/{group}" for group in GROUPS if group in groups]
@@ -80,7 +92,7 @@ def commands(groups: set[str], pytest_args: list[str], level: str = "all") -> li
         if check in groups:
             paths.extend(targets)
     paths.extend(sorted(target for target in groups if target.startswith("tests/")))
-    result = [python_command(paths, pytest_args, level)] if paths else []
+    result = python_commands(paths, pytest_args, level)
     cpp = [
         name for group, names in CPP_TESTS.items() if group in groups for name in names
     ]
@@ -179,7 +191,7 @@ def main() -> int:
         for path in changed:
             for pattern, targets in matching_rules(path):
                 print(f"  {path} -> {pattern} -> {', '.join(targets) or '不触发产品组'}")
-    plan = ([python_command(args.tests, pytest_args, args.level)] if args.tests
+    plan = (python_commands(args.tests, pytest_args, args.level) if args.tests
             else commands(groups, pytest_args, args.level))
     self_checks = set(SELF_TESTS) if args.all else set()
     if any(path in changed for path in

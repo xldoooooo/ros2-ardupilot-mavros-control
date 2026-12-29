@@ -11,7 +11,7 @@ from ground_station_core.event_log import EventLog
 from ground_station_core.models import CommandResult, FlightMode
 from ground_station_core.upstream.mapping import parse_command
 from ground_station_core.upstream.service import UpstreamCommunicationService
-from tests.support.qt import _window, _close_window, _operational_snapshot
+from tests.support.qt import _close_window, _operational_snapshot
 
 
 def _command(number):
@@ -33,8 +33,8 @@ def _terminals(service):
 
 
 @pytest.fixture
-def ground(tmp_path):
-    window, ros = _window(_operational_snapshot(armed=False))
+def ground(tmp_path, make_window):
+    window, ros = make_window(_operational_snapshot(armed=False))
     window._environment_active = True
     window._connection_mode = "hardware"
     window._confirm_action = lambda *args, **kw: True

@@ -18,6 +18,7 @@ def calibration_node(avoidance_node, monkeypatch):
 
     h = avoidance_node
     h.policy = "clear"
+    h.claim_calibration, h.owner_requests = None, []
     h.starts, h.clears, h.stops, h.land_calls, h.captures = [], [], [], [], []
     h.calibration = CorrectionStatus(
         interface_version="2.0", service_available=True, service_instance_id="calibration-instance",
@@ -49,6 +50,9 @@ def calibration_node(avoidance_node, monkeypatch):
 
     def owner(req, res):
         """Model an exclusive lease with release stopping any active service job."""
+        h.owner_requests.append(req)
+        if req.acquire and h.claim_calibration is not None:
+            return h.claim_calibration(req, res)
         res.accepted = True
         h.calibration.automatic_owner = req.source_id if req.acquire else ""
         if not req.acquire:

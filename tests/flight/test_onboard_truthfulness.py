@@ -17,7 +17,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 def test_onboard_reports_telemetry_and_confirms_origin_and_land() -> None:
     """保留三轴姿态/电池/模式，原点与降落等待遥测证据。"""
-    rclpy = pytest.importorskip("rclpy")
+    import rclpy
     from geographic_msgs.msg import GeoPointStamped
     from geometry_msgs.msg import PoseStamped, TwistStamped
     from mavros_msgs.msg import State
@@ -38,8 +38,7 @@ def test_onboard_reports_telemetry_and_confirms_origin_and_land() -> None:
         / "onboard_control"
         / "onboard_control_node"
     )
-    if not executable.is_file():
-        pytest.skip("onboard_control 尚未构建")
+    assert executable.is_file(), "请先执行 bash tests/build_native.sh --packages onboard_control"
 
     domain_id = str(170 + os.getpid() % 20)
     process_environment = os.environ.copy()
@@ -238,6 +237,8 @@ def test_onboard_reports_telemetry_and_confirms_origin_and_land() -> None:
             time.sleep(0.04)
         measured = statuses[-1]
         assert measured.interface_version == "3.8"
+        assert measured.line_follow_protocol == 1
+        assert measured.tag_search_protocol == 0  # 本夹具没有校准服务，不能宣告寻码可用。
         assert measured.waypoint_arrival_failure_count == 0
         assert not measured.vehicle_abnormal
         assert measured.vehicle_abnormal_reason == ""
