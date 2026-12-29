@@ -10,20 +10,16 @@ import time
 import uuid
 
 from . import command_results
-from .command_transport import CommandEndpoints, CommandTransport, ServiceEndpoint, check_line_protocol
+from .command_transport import CommandEndpoints, CommandTransport, check_line_protocol
 from .config import (
     HARDWARE_DOMAIN_ID,
-    INTERFACE_PREFIX,
     INTERFACE_VERSION,
-    LINE_FOLLOW_PROTOCOL,
     MAX_WAYPOINT_COUNT,
-    TAG_SEARCH_PROTOCOL,
 )
-from .control_lease import ControlLease, LeaseEndpoints
+from .control_lease import ControlLease
 from .event_log import EventLog
 from .models import (
     AvoidanceBackendSnapshot,
-    CalibrationConfig,
     CommandRequest,
     CommandResult,
     FlightMode,
@@ -35,42 +31,16 @@ from .models import (
     WaypointTrackingController,
 )
 from .route_tag_upload import route_tag_payload
+from .ros_connection import RosConnection, _line_interfaces_compatible, _tag_search_interfaces_compatible
 from .ros_session import RosSession
 from .service_telemetry import BackendTelemetry, VideoTelemetry
 from .vehicle_telemetry import StatusMonitor, VehicleTelemetry as _VehicleStateStore
 from .waypoint_io import RouteTag, WaypointCollection, normalize_waypoint
+# RViz 配置与仿真仍通过此入口引用预览话题、坐标系和变换。
 from .waypoint_preview import (
     MAP_PREVIEW_FRAME_ID, PREVIEW_FRAME_ID, VEHICLE_POSE_TOPIC, WAYPOINT_MARKERS_TOPIC,
     WAYPOINT_PATH_TOPIC, WaypointPreview, task_waypoint_to_local,
 )
-
-
-def _line_interfaces_compatible(status_type, flight_type, waypoints_type) -> bool:
-    """核对实际加载的 ROS 生成类，排除同值私有枚举、旧消息或混用的服务。"""
-    for message_type in (status_type, flight_type.Request, waypoints_type.Request):
-        fields = getattr(message_type, "get_fields_and_field_types", dict)()
-        if (
-            getattr(message_type, "STRATEGY_LINE_FOLLOW", None) != WaypointFlightStrategy.LINE_FOLLOW
-            or getattr(message_type, "LINE_FOLLOW_PROTOCOL", None) != LINE_FOLLOW_PROTOCOL
-            or fields.get("flight_strategy") != "uint8"
-            or fields.get("line_follow_protocol") != "uint8"
-        ):
-            return False
-    return status_type.get_fields_and_field_types().get("line_follow_detail") == "string"
-
-
-def _tag_search_interfaces_compatible(status_type, waypoints_type) -> bool:
-    """检查本地生成类，拒绝只带同名开关、无法回读运动状态的旧接口。"""
-    for message_type in (status_type, waypoints_type.Request):
-        fields = getattr(message_type, "get_fields_and_field_types", dict)()
-        if (getattr(message_type, "TAG_SEARCH_PROTOCOL", None) != TAG_SEARCH_PROTOCOL
-                or fields.get("tag_search_protocol") != "uint8"):
-            return False
-    required = {
-        "tag_search_id": "int32", "tag_search_seen": "boolean", "tag_search_phase": "string",
-        "tag_search_offset_m": "double", "tag_search_limit_m": "double", "tag_search_detail": "string",
-    }
-    return required.items() <= status_type.get_fields_and_field_types().items()
 
 
 def validate_tag_search(snapshot: VehicleSnapshot, points: WaypointCollection, requested: bool) -> bool:
@@ -108,9 +78,6 @@ def validate_waypoint_task(
         raise ValueError("校准点仅支持 odom 绝对坐标＋直线/遇障悬停/巡线，不支持 map、自主避障或 local_coordinates")
     return tuple(points)
 
-
-_BACKEND_STATUS_TOPIC = "/avoidance/backend/status"
-_BACKEND_SELECT_SERVICE = "/avoidance/backend/select"
 
 class GroundStationRosController:
     """发送高层意图并提供只读预览，不创建任何 MAVROS setpoint 发布器。"""
@@ -412,189 +379,36 @@ class GroundStationRosController:
 
     def _spin(self, domain_id: int) -> None:
         """在独立 ROS context 中处理租约、服务 future 和状态订阅。"""
-        context = None
-        node = None
-        executor = None
+        link = RosConnection(self._events)
         transport = None
+        hardware = domain_id == HARDWARE_DOMAIN_ID
+        preview = self._preview
+        ready = self._session.preview_ready
+        # 预览发布者在本连接内懒创建，纯通讯检测不发布任何可视化消息。
+        publishers = None
+
+        def observe(snapshot, message):
+            preview.observe(snapshot, message, publishers, hardware=hardware, ready=ready)
+
         try:
-            import rclpy
-            from guided_interfaces.msg import (
-                CommandResult as RemoteCommandResult,
-                ControlHeartbeat,
-                ControlStatus,
-                MotionIntent,
-                VideoCaptureResult,
-                VideoStatus,
-                Waypoint,
+            commands, lease = link.open(
+                domain_id, hardware=hardware, source_id=self._source_id,
+                telemetry=self._state, video=self._video, backend=self._backend,
+                results=self._command_results, after_status=observe,
             )
-            from guided_interfaces.srv import (
-                AcquireControl,
-                ExecuteWaypoints,
-                FlightCommand,
-                SetGpsOrigin,
-                SetNavigationMode,
-            )
-            from rcl_interfaces.msg import Log as RosLog
-            from rclpy.executors import SingleThreadedExecutor
-
-            context = rclpy.Context()
-            rclpy.init(
-                args=["--ros-args", "--log-level", "warn"],
-                context=context,
-                domain_id=domain_id,
-                signal_handler_options=rclpy.SignalHandlerOptions.NO,
-            )
-            node = rclpy.create_node(
-                "ground_station_client", context=context
-            )
-            executor = SingleThreadedExecutor(context=context)
-            executor.add_node(node)
-
-            # 心跳只取最新值，避免可靠传输等待缺包时阻塞续租。
-            heartbeat_publisher = node.create_publisher(
-                ControlHeartbeat, f"{INTERFACE_PREFIX}/heartbeat",
-                rclpy.qos.QoSProfile(
-                    depth=1,
-                    reliability=rclpy.qos.ReliabilityPolicy.BEST_EFFORT,
-                ),
-            )
-            motion_publisher = node.create_publisher(
-                MotionIntent, f"{INTERFACE_PREFIX}/motion_intent", 20
-            )
-            # 预览发布者按首次点击懒创建；纯 Wi-Fi 通讯检测保持零可视化数据发送。
-            preview_publishers = None
-            clients = {
-                "navigation_mode": node.create_client(
-                    SetNavigationMode, f"{INTERFACE_PREFIX}/set_navigation_mode"
-                ),
-                "lease": node.create_client(
-                    AcquireControl, f"{INTERFACE_PREFIX}/acquire_control"
-                ),
-                "flight": node.create_client(
-                    FlightCommand, f"{INTERFACE_PREFIX}/flight_command"
-                ),
-                "waypoints": node.create_client(
-                    ExecuteWaypoints, f"{INTERFACE_PREFIX}/execute_waypoints"
-                ),
-                "origin": node.create_client(
-                    SetGpsOrigin, f"{INTERFACE_PREFIX}/set_gps_origin"
-                ),
-            }
-            backend_entities = self._create_avoidance_backend_entities(node, rclpy)
-            if backend_entities:
-                clients["avoidance_backend"] = backend_entities["client"]
-
-            line_interfaces_valid = _line_interfaces_compatible(ControlStatus, FlightCommand, ExecuteWaypoints)
-            tag_search_valid = _tag_search_interfaces_compatible(ControlStatus, ExecuteWaypoints)
-
-            def status_callback(message: ControlStatus) -> None:
-                self._state.update(message, line_interfaces_valid=line_interfaces_valid,
-                                   tag_search_valid=tag_search_valid)
-                self._preview.observe(
-                    self.snapshot(), message, preview_publishers,
-                    hardware=self.domain_id == HARDWARE_DOMAIN_ID, ready=self._session.preview_ready,
-                )
-
-            def result_callback(message: RemoteCommandResult) -> None:
-                if message.source_id != self._source_id:
-                    return
-                successful = message.status in (
-                    RemoteCommandResult.STATUS_RUNNING,
-                    RemoteCommandResult.STATUS_SUCCEEDED,
-                )
-                self._command_results.ingest(message, successful)
-
-            def rosout_callback(message: RosLog) -> None:
-                self._session.ingest_remote_rosout(message)
-
-            status_qos = rclpy.qos.QoSProfile(
-                depth=1,
-                reliability=rclpy.qos.ReliabilityPolicy.BEST_EFFORT,
-            )
-            rosout_qos = rclpy.qos.QoSProfile(
-                depth=1000,
-                reliability=rclpy.qos.ReliabilityPolicy.RELIABLE,
-                durability=rclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL,
-            )
-            status_topic = f"{INTERFACE_PREFIX}/status"
-            subscriptions = (
-                node.create_subscription(
-                    ControlStatus,
-                    status_topic,
-                    status_callback,
-                    status_qos,
-                ),
-                node.create_subscription(
-                    RemoteCommandResult,
-                    f"{INTERFACE_PREFIX}/command_result",
-                    result_callback,
-                    50,
-                ),
-                node.create_subscription(
-                    VideoStatus,
-                    "/video_service/status",
-                    self._video.update,
-                    rclpy.qos.QoSProfile(
-                        depth=1,
-                        reliability=rclpy.qos.ReliabilityPolicy.RELIABLE,
-                        durability=rclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL,
-                    ),
-                ),
-                node.create_subscription(
-                    VideoCaptureResult,
-                    "/video_service/capture_result",
-                    self._video.add_capture,
-                    rclpy.qos.QoSProfile(
-                        depth=256,
-                        reliability=rclpy.qos.ReliabilityPolicy.RELIABLE,
-                    ),
-                ),
-            )
-            rosout_subscription = None
-            if self._session.domain_id == HARDWARE_DOMAIN_ID:
-                self._subscribe_calibration_config(node, status_qos)
-
-            transport = self._command_transport(CommandEndpoints(
-                node=node,
-                flight=ServiceEndpoint(clients["flight"], FlightCommand.Request),
-                waypoints=ServiceEndpoint(clients["waypoints"], ExecuteWaypoints.Request),
-                origin=ServiceEndpoint(clients["origin"], SetGpsOrigin.Request),
-                navigation=ServiceEndpoint(clients["navigation_mode"], SetNavigationMode.Request),
-                backend=(ServiceEndpoint(backend_entities["client"], backend_entities["SetBool"].Request)
-                         if backend_entities else None),
-                motion_publisher=motion_publisher, motion_type=MotionIntent, waypoint_type=Waypoint,
-            ))
-            update_lease = self._lease.bind(
-                LeaseEndpoints(node, clients["lease"], AcquireControl, ControlHeartbeat, heartbeat_publisher),
-                self._state.snapshot,
-            )
+            transport = self._command_transport(commands)
+            update_lease = self._lease.bind(lease, self._state.snapshot)
             self._session.mark_ready()
             monitor = StatusMonitor(self._state, self._events)
-
-            while self._session.running and context.ok():
-                # 仅实机会话/通讯检测创建 rosout 订阅；TRANSIENT_LOCAL 会补发远端
-                # 节点启动日志，仿真会话则完全不订阅以避免本地 tee 日志重复。
-                if self._session.remote_logs_enabled and rosout_subscription is None:
-                    rosout_subscription = node.create_subscription(
-                        RosLog,
-                        "/rosout",
-                        rosout_callback,
-                        rosout_qos,
-                    )
-                elif (
-                    not self._session.remote_logs_enabled
-                    and rosout_subscription is not None
-                ):
-                    node.destroy_subscription(rosout_subscription)
-                    rosout_subscription = None
-                executor.spin_once(timeout_sec=0.02)
-                backend_client = clients.get("avoidance_backend")
-                self._backend.observe_service(backend_client.service_is_ready if backend_client is not None else None)
-                monitor.observe_publishers(node.count_publishers(status_topic))
+            while self._session.running and link.ok():
+                link.spin_once(self._session.remote_logs_enabled, self._session.ingest_remote_rosout)
+                backend = commands.backend
+                self._backend.observe_service(backend.client.service_is_ready if backend is not None else None)
+                monitor.observe_publishers(link.status_publishers())
                 transport.poll_services()
                 update_lease()
                 transport.send_one()
-                preview_publishers = self._preview.send_one(node, self._state.snapshot, preview_publishers)
+                publishers = preview.send_one(commands.node, self._state.snapshot, publishers)
 
             self._lease.notify_context_exit()
         except Exception as exc:
@@ -607,76 +421,4 @@ class GroundStationRosController:
             self._session.worker_finished()
             if transport is not None:
                 transport.disconnect()
-            if executor is not None:
-                try:
-                    executor.shutdown(timeout_sec=1.0)
-                except Exception:
-                    pass
-            if node is not None:
-                try:
-                    node.destroy_node()
-                except Exception:
-                    pass
-            if context is not None:
-                try:
-                    if context.ok():
-                        context.shutdown()
-                except Exception:
-                    pass
-
-    def _subscribe_calibration_config(self, node, qos) -> None:
-        """只读实时配置，点击起飞时不等待服务，也不读写飞机文件。"""
-        topic = "/correction_service/status"
-        try:
-            from correction_interfaces.msg import CorrectionStatus
-            from correction_service import INTERFACE_VERSION as correction_version
-
-            required = {"interface_version", "service_available", "service_instance_id",
-                        "config_fingerprint", "window_size", "configured_tag_ids", "tag_search_protocol"}
-            if not required.issubset(CorrectionStatus.get_fields_and_field_types()):
-                raise ValueError("本地校准状态接口缺少必要字段")
-
-            def observe(status: CorrectionStatus) -> None:
-                config = None
-                error = warning = ""
-                if status.interface_version != correction_version:
-                    error = "校准服务接口版本不兼容"
-                elif not status.service_available:
-                    error = "校准服务报告不可用"
-                elif not status.service_instance_id or not status.config_fingerprint or status.window_size <= 0:
-                    warning = "校准服务配置不完整"
-                elif node.count_publishers(topic) != 1:
-                    error = "校准状态发布者不唯一或已离线"
-                else:
-                    config = CalibrationConfig(
-                        frozenset(status.configured_tag_ids), status.window_size,
-                        status.tag_search_protocol,
-                    )
-                    if getattr(status, "application_state_text", "") == "unknown":
-                        warning = "校准应用结果未知"
-                self._state.update_calibration(config, error, warning)
-
-            node.create_subscription(CorrectionStatus, topic, observe, qos)
-        except Exception as exc:
-            self._state.update_calibration(None, f"校准状态订阅不可用：{exc}")
-            self._events.warn("waypoints", f"起飞提示无法核对机载 Tag 配置：{exc}")
-
-    def _create_avoidance_backend_entities(self, node: object, rclpy: object) -> dict:
-        """创建标准消息可选接入点；任何缺失都不阻止原 ROS 客户端启动。"""
-        try:
-            from std_msgs.msg import String
-            from std_srvs.srv import SetBool
-
-            subscription = node.create_subscription(
-                String, _BACKEND_STATUS_TOPIC, self._backend.update,
-                rclpy.qos.QoSProfile(
-                    depth=1,
-                    reliability=rclpy.qos.ReliabilityPolicy.RELIABLE,
-                    durability=rclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL,
-                ),
-            )
-            client = node.create_client(SetBool, _BACKEND_SELECT_SERVICE)
-            return {"client": client, "SetBool": SetBool, "backend_subscription": subscription}
-        except Exception as exc:
-            self._events.warn("avoidance", f"可选 FPGA 接口不可用，CPU 功能保持：{exc}")
-            return {}
+            link.close()

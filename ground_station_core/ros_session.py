@@ -240,7 +240,6 @@ class RosSession:
                 return
             results.record(command.ticket, command.name, False, "ROS 传输环境已切换，旧命令已取消")
 
-    @property
     def remote_logs_enabled(self) -> bool:
         return self._remote_logs_enabled.is_set()
 
