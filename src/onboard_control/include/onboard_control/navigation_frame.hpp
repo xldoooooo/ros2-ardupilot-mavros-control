@@ -39,6 +39,17 @@ struct NavigationTransform
     return {inverse_rotation, -(inverse_rotation * translation)};
   }
 
+  /** Compare both mappings at the vehicle. A distant map origin can move even when the vehicle does not. */
+  bool exceeds_jump_limits(
+    const NavigationTransform & previous, const Eigen::Vector3d & odom_position,
+    double max_distance, double max_angle) const
+  {
+    const Eigen::Vector3d map_position = previous.inverse().point(odom_position);
+    const double jump = (point(map_position) - odom_position).norm();
+    const double rotation_jump = rotation.angularDistance(previous.rotation);
+    return jump > max_distance || rotation_jump > max_angle;
+  }
+
   /** Transform a horizontal heading and project it onto the destination XY plane. */
   double yaw(double value) const
   {

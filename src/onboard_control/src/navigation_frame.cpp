@@ -176,10 +176,9 @@ void OnboardControlNode::on_navigation_tf(const tf2_msgs::msg::TFMessage::Shared
           navigation_extnav_->lever_arm_z_m};
       }
       const Eigen::Vector3d odom_position = vehicle_.position - local_origin;
-      const Eigen::Vector3d map_position = odom_from_map_.inverse().point(odom_position);
-      const double jump = (candidate.point(map_position) - odom_position).norm();
-      const double rotation_jump = candidate.rotation.angularDistance(odom_from_map_.rotation);
-      if (jump > navigation_max_jump_m_ || rotation_jump > navigation_max_jump_rad_) {
+      if (candidate.exceeds_jump_limits(
+          odom_from_map_, odom_position, navigation_max_jump_m_, navigation_max_jump_rad_))
+      {
         navigation_fault_ = "Odin 重定位修正跳变超过配置范围，请落地后重新确认定位";
         navigation_tf_valid_ = false;
         continue;
