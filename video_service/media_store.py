@@ -1,5 +1,6 @@
 """Persistent ground media inventory, verified inbox ingestion and photo correction."""
 
+from contextlib import contextmanager
 import hashlib
 from datetime import datetime
 import json
@@ -71,6 +72,8 @@ class MediaStore:
         self.photo_maps = None
         self.photo_session = None
         self.stopped_sessions = set()
+        # Receipts survive restart, actual file users do not.
+        self._remote_uploads = set()
         for name in ('inbox', 'internal', 'public', 'ack', 'staging'):
             (self.root / name).mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.root / 'media.sqlite3', check_same_thread=False)
@@ -379,13 +382,35 @@ class MediaStore:
                     error='地面媒体存储超过容量上限；活动文件或新入库原片暂受保护' if over_limit else '',
                     scope='internal/public/inbox/staging (includes active media; excludes indexes and logs)')
 
+    @contextmanager
+    def hold_for_upload(self, record):
+        """Reserve a current queue snapshot without holding the store lock over FTP."""
+        record_id = record['id']
+        with self.lock:
+            # Deletion, a newer receipt or a stopped session may have won the race.
+            claimed = (record_id not in self._remote_uploads
+                       and (record['aircraft_id'], record['session_id']) not in self.stopped_sessions
+                       and self.get(record_id) == record)
+            if claimed:
+                self._remote_uploads.add(record_id)
+        try:
+            yield claimed
+        finally:
+            if claimed:
+                with self.lock:
+                    self._remote_uploads.remove(record_id)
+
+    def _in_use(self, record):
+        """Check both processing and remote use while holding the store lock."""
+        return record['state'] in ACTIVE_STATES or record['id'] in self._remote_uploads
+
     def delete(self, record_id):
         """Remove a completed record's media and retain its deletion history."""
         with self.lock:
             record = self.get(record_id)
             if not record:
                 return False
-            if record['state'] in ACTIVE_STATES:
+            if self._in_use(record):
                 raise ValueError('Cannot delete active media')
             # Revoke the receipt before deleting its original, including across a restart.
             (self.root / 'ack' / record['aircraft_id'] / (record_id + '.json')).unlink(missing_ok=True)
@@ -409,7 +434,7 @@ class MediaStore:
             for record in self.records():
                 if used <= self.max_bytes:
                     break
-                if record['state'] in ACTIVE_STATES or record['state'] == 'deleted':
+                if self._in_use(record) or record['state'] == 'deleted':
                     continue
                 if (record.get('original_path') and
                         time.time() - record.get('ingested_at', 0) < INGEST_GRACE_SECONDS):
