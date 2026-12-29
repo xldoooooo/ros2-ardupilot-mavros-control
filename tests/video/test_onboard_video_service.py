@@ -162,6 +162,28 @@ def test_video_main_does_not_start_camera_during_interrupted_executor_init(video
     ros.try_shutdown.assert_called_once_with()
 
 
+def test_duplicate_entry_never_constructs_or_finalizes_a_media_session(video_entry):
+    """同机第二个入口必须在创建 ROS 接口、相机和媒体通知之前失败。"""
+    video, ros, node = video_entry
+    results = []
+
+    def compete(*_args, **_kwargs):
+        """Probe both the running and closing windows without opening a real camera."""
+        ros.spin.side_effect = None
+        node.close.side_effect = None
+        results.append(video.main())
+        node.close.side_effect = compete if len(results) == 1 else None
+
+    ros.spin.side_effect = compete
+    assert video.main() == 0
+    assert len(results) == 2 and all(result != 0 for result in results)
+    ros.init.assert_called_once()
+    video.OnboardVideoNode.assert_called_once()
+    node.close.assert_called_once_with()
+    assert video.main() == 0
+    assert node.close.call_count == 2
+
+
 @pytest.mark.parametrize("interrupt", ["ready", "spin", "close"])
 def test_video_main_has_executor_before_ready_and_reports_cleanup_errors(video_entry, interrupt):
     """就绪日志可能尚未返回就收到停机信号；控制器清理错误仍须向外报告。"""
