@@ -3,6 +3,7 @@
  */
 #include <gtest/gtest.h>
 
+#include "onboard_control/tag_search.hpp"
 #include "onboard_control/waypoint_segment.hpp"
 
 namespace onboard_control
@@ -35,7 +36,7 @@ TEST(WaypointSegment, ProfileLifetimeIsSeparateFromPointSelectionAndFinalHold)
   EXPECT_TRUE(segment.has_profile());
   EXPECT_FALSE(segment.needs_start(2));
   EXPECT_TRUE(segment.needs_start(3));
-  EXPECT_EQ(segment.search_method(), Method::kJerkLimitedSCurve);
+  EXPECT_EQ(tag::Search::motion_method(segment.method()), Method::kJerkLimitedSCurve);
   segment.next_point();
   EXPECT_TRUE(segment.needs_start(2));
   segment.anchor(initial);
@@ -52,7 +53,7 @@ TEST(WaypointSegment, ProfileLifetimeIsSeparateFromPointSelectionAndFinalHold)
   EXPECT_EQ(segment.method(), Method::kJerkLimitedSCurve);
   segment.retire();
   EXPECT_TRUE(segment.step());
-  EXPECT_EQ(segment.search_method(), Method::kTrapezoidalProfile);
+  EXPECT_EQ(tag::Search::motion_method(segment.method()), Method::kTrapezoidalProfile);
   EXPECT_EQ(segment.phase(), Phase::kIdle);
 }
 

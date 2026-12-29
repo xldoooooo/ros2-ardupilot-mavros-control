@@ -36,12 +36,6 @@ public:
   bool needs_start(std::size_t index) const {return index_ != index;}
   bool step() const {return method_ == ReferenceGeneratorType::kStepPosition;}
 
-  /** Tag sweeps need continuous motion, including when the underlying route uses steps. */
-  ReferenceGeneratorType search_method() const
-  {
-    return step() ? ReferenceGeneratorType::kTrapezoidalProfile : method_;
-  }
-
   /** The node selects both profiles before attempting to construct the generator. */
   void select(ReferenceGeneratorType method) {method_ = method;}
   void prepare(const ReferenceGeneratorParameters & parameters)

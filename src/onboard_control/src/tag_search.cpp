@@ -287,8 +287,7 @@ void Search::create_motion(ReferenceGeneratorType type, ReferenceGeneratorParame
   filter.use_limited_acceleration = true;
   filter.completion_position_tolerance = std::min(filter.completion_position_tolerance, .0005);
   filter.completion_velocity_tolerance = std::min(filter.completion_velocity_tolerance, .001);
-  if (type == ReferenceGeneratorType::kStepPosition) {type = ReferenceGeneratorType::kTrapezoidalProfile;}
-  motion_ = make_reference_generator(type, params);
+  motion_ = make_reference_generator(motion_method(type), params);
 }
 
 /** The line servo adds its retained mapping exactly once to each unadjusted sample. */

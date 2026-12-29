@@ -130,6 +130,12 @@ public:
   Decision decide(Time now, std::int64_t stamp, const Parameters & config, const Flight & flight);
 
   std::optional<double> next_stop(const Parameters & config);
+  /** Sweeps need continuous motion. Keep the locked route setting unchanged. */
+  static constexpr ReferenceGeneratorType motion_method(ReferenceGeneratorType route)
+  {
+    return route == ReferenceGeneratorType::kStepPosition ?
+      ReferenceGeneratorType::kTrapezoidalProfile : route;
+  }
   void create_motion(ReferenceGeneratorType type, ReferenceGeneratorParameters params, const Parameters & config);
   void move(const Eigen::Vector3d & origin, double stop, double heading);
   void wait_for_clearance(Time now) {visit_.waiting = now;}

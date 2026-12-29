@@ -2356,7 +2356,7 @@ void OnboardControlNode::fill_control_status(
   message.target_yaw = reference.yaw;
   message.target_yaw_rate = reference_state_.yaw_rate();
   message.active_reference_generator = static_cast<std::uint8_t>(
-    search_.has_motion() ? segment_.search_method() : segment_.method());
+    search_.has_motion() ? tag::Search::motion_method(segment_.method()) : segment_.method());
   if (waypoint_task_.strategy() == 1 && flight_.task() == ActiveTask::kWaypoint) {
     message.active_reference_generator = guided_interfaces::msg::ControlStatus::REFERENCE_PLANNER_TRAJECTORY;
   }
