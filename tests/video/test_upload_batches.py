@@ -461,7 +461,7 @@ def test_unlabelled_lifecycle_never_creates_a_round_from_archive_metadata(tmp_pa
         assert '归属' in service.error
         service.begin('local')
         request, = sync_history(service)
-        assert media.sessions['uav002']['session_id'] == service.session['session_id'] != 'old'
+        assert media.sessions['uav002'].session_id == service.session['session_id'] != 'old'
         summary, = json.loads(request.data)['upload_records']
         assert summary['id'] == key and summary['aircraft_id'] == 'uav002'
         assert 'aircraft_id' not in service.queue.records()[0]
@@ -485,7 +485,7 @@ def test_restart_uses_latest_recoverable_session(tmp_path, witness):
     with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
         sync_history(service)
         expected = 'later' if witness else 'local'
-        assert media.sessions['uav002']['session_id'] == expected
+        assert media.sessions['uav002'].session_id == expected
         assert {'local', 'later'} <= service._session_ids
 
 
@@ -573,7 +573,7 @@ def test_new_round_reserves_preexisting_orphan_decision_id(tmp_path):
             clock.now.return_value = datetime(2026, 10, 27, 12, 34, 56)
             assert service.begin('current')
         assert service.session['session_id'] == 'mission-20261027-123457'
-        assert media.sessions['uav002']['session_id'] == service.session['session_id']
+        assert media.sessions['uav002'].session_id == service.session['session_id']
         assert list(service.queue.db.execute('SELECT * FROM delivery')) == [(candidate, 'ready', '')]
 
 
