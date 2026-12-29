@@ -207,6 +207,9 @@ void OdometryCapture::add(nav_msgs::msg::Odometry::ConstSharedPtr message, std::
         state_.received = monotonic;
         state_.header = header;
         state_.arrival = arrival;
+        // A growing history must not bring unrelated epochs into apparent agreement.
+        if (records_.empty() || records_.back().header <= 0)
+          separate_clocks_ = std::llabs(header - arrival) > epoch_;
         records_.push_back({std::move(message), header, arrival});
         while (!records_.empty() && records_.front().arrival < arrival - history_)
           records_.pop_front();
@@ -233,9 +236,17 @@ Match OdometryCapture::match(std::int64_t stamp) const {
       arrival = &record;
     }
   }
-  if (dh <= epoch_)
-    return dh <= header_limit_ ? Match{header->message, dh / 1e6, "header"} : Match{};
-  return da <= arrival_limit_ ? Match{arrival->message, da / 1e6, "arrival_history"} : Match{};
+  // Host-clock images use bounded arrival history when source and host epochs differ.
+  // Explicit source-clock queries remain possible outside the host epoch.
+  if (separate_clocks_ && da <= epoch_) {
+    if (da > arrival_limit_ || std::llabs(arrival->header - arrival->arrival) <= epoch_) return {};
+    return {arrival->message, da / 1e6, "arrival_history"};
+  }
+  // A pose already delivered long before the image cannot be contemporaneous, even
+  // with a perfect header match. Genuine transport delay has the opposite sign.
+  if (dh > header_limit_ || (!separate_clocks_ && stamp - header->arrival > arrival_limit_))
+    return {};
+  return {header->message, dh / 1e6, "header"};
 }
 
 // Copy a coherent latest state while the native receiver continues independently.

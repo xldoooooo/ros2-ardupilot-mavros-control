@@ -43,7 +43,7 @@ class OdometryCapture {
   void shutdown();
   // Accept a sample with its actual callback arrival, also used by isolated replay tests.
   void add(nav_msgs::msg::Odometry::ConstSharedPtr message, std::int64_t arrival, double monotonic);
-  // Select the oldest equal-distance match on the original preferred time axis.
+  // Select the oldest equal-distance match on the clock established by the current history.
   Match match(std::int64_t stamp) const;
   // Return the latest valid state without converting all 400Hz messages to Python.
   RawState snapshot() const;
@@ -65,6 +65,8 @@ class OdometryCapture {
   std::function<void()> notify_;
   mutable std::mutex mutex_;
   std::deque<Record> records_;
+  // Establish the clock relationship on paired measurements, independently of history depth.
+  bool separate_clocks_ = false;
   std::vector<Fault> faults_;
   RawState state_;
   // Observe delivery gaps and host clock jumps even when a payload repeats an older source stamp.
