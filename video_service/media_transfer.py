@@ -64,11 +64,16 @@ class UploadQueue:
         if foreign and foreign != self._blocked_sessions:
             logging.warning('媒体缓存有外机或归属不明的会话，已暂停这些会话的传输和清理')
         self._blocked_sessions = foreign
+        # enqueue() stores resolved paths. A new recording may reuse an older profile's
+        # filename before that profile's retention timer expires.
+        self._blocked_paths = {r['path'] for r in records if r.get('session_id') in foreign
+                               and r.get('path') and r.get('state') != 'cache_deleted'}
 
     def _can_process(self, record):
         """Keep foreign and ambiguous history readable but out of automatic work."""
         return (record.get('aircraft_id') in (None, '', self.aircraft_id)
-                and record.get('session_id') not in self._blocked_sessions)
+                and record.get('session_id') not in self._blocked_sessions
+                and record.get('path') not in self._blocked_paths)
 
     def _work_records(self):
         """Filter only the worker view. Callers still reserve every historical session ID."""
@@ -171,8 +176,11 @@ class UploadQueue:
             # Repeated enqueue of the same finalized pathname is one business file.
             for record in self.records():
                 if (record.get('path') == str(path) and record['session_id'] == session_id
-                        and record['state'] != 'cache_deleted'):
+                        and record['state'] != 'cache_deleted'
+                        and (record.get('aircraft_id') == self.aircraft_id or self._can_process(record))):
                     return record['id']
+            if str(path) in self._blocked_paths:
+                logging.warning('媒体路径与其他飞机的记录冲突，暂停该文件的传输和清理：%s', path)
             record_id = uuid.uuid4().hex
             self._save(dict(id=record_id, aircraft_id=self.aircraft_id, session_id=session_id,
                             kind=kind, path=str(path), metadata=metadata or {}, state='held' if held else 'queued',
