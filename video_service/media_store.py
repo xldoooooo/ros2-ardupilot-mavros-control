@@ -324,7 +324,7 @@ class MediaStore:
         expected = record.get('processed_size')
         if not stat.S_ISREG(info.st_mode) or (expected and info.st_size != expected):
             return ''
-        return path.relative_to(self.root / 'public').as_posix()
+        return path.relative_to((self.root / 'public').resolve()).as_posix()
 
     def events(self):
         """Return persistent aircraft session events in chronological order."""
