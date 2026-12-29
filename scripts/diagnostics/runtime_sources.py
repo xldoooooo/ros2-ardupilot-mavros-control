@@ -77,7 +77,7 @@ def check_programs(name, prefix, source, install, errors):
         print(f"executable={path} target={target}")
         if not path.is_file() or not os.access(path, os.X_OK):
             errors.append(f"{name}: missing executable {path}")
-        elif source and not target.is_relative_to(prefix):
+        elif source and not target.is_relative_to(prefix.resolve()):
             build = install.parent / "build" / name
             if not target.is_relative_to(build.resolve()) and not target.is_relative_to(source.resolve()):
                 errors.append(f"{name}: unexpected executable target {target}")
