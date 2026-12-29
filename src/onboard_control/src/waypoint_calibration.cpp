@@ -388,13 +388,13 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     std::min(waypoint_tolerance_, search_config_.stop_error) : waypoint_tolerance_;
   const auto & pose = measurements_.pose();
   const auto & velocity = measurements_.velocity();
-  const auto through = calibration_evidence_.fusion_through(now, get_clock()->now().nanoseconds(), run,
+  const auto evidence = calibration_evidence_.fusion(now, get_clock()->now().nanoseconds(), run,
     {measurements_.motion(), measurements_.attitude().yaw, pose, velocity},
     pose_timeout_seconds_, fusion_tolerance, waypoint_arrival_speed_tolerance_);
   const bool check_join = line_run_.active() && line_reference_.history() && waypoint_task_.next() != nullptr;
   const double join_speed = searched ?
     std::min(search_config_.stop_speed, waypoint_arrival_speed_tolerance_) : waypoint_arrival_speed_tolerance_;
-  const auto settled = calibration_.settle(now, through, reference_state_.current().position.head<2>(),
+  const auto settled = calibration_.settle(now, evidence, reference_state_.current().position.head<2>(),
     waypoint_hold_seconds_, searched || check_join, join_speed);
   if (settled == CalibrationRun::Settlement::Waiting) {return;}
   if (settled == CalibrationRun::Settlement::Settling) {

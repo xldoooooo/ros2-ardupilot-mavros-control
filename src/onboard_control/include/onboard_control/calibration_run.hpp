@@ -3,6 +3,7 @@
  */
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -19,6 +20,13 @@ class CalibrationRun
 {
 public:
   using Time = std::chrono::steady_clock::time_point;
+  // FCU pose and velocity, then bridge pose and velocity. Zero denotes an unstamped input.
+  using SourceStamps = std::array<std::int64_t, 4>;
+  struct Fusion
+  {
+    Time received_through;
+    SourceStamps source_ns{};
+  };
   enum class Settlement {Waiting, Settling, Complete};
   struct Window
   {
@@ -67,7 +75,7 @@ public:
   void observe_application(bool applying, std::uint64_t revision);
   void applied(Time observed, std::int64_t stamp, std::uint64_t revision, std::uint64_t window);
   void interrupt_fusion();
-  Settlement settle(Time now, std::optional<Time> through, const Eigen::Vector2d & reference,
+  Settlement settle(Time now, const std::optional<Fusion> & evidence, const Eigen::Vector2d & reference,
     double hold_seconds, bool check_motion, double join_speed);
   void failed(const std::string & reason);
   void taken_over();
@@ -79,5 +87,6 @@ private:
   std::uint64_t sequence_{};
   Time renewed_{};
   Eigen::Vector2d fusion_start_{Eigen::Vector2d::Zero()};
+  SourceStamps first_stamps_{};  // Each clock must cover the dwell from its own first observation.
 };
 }  // namespace onboard_control

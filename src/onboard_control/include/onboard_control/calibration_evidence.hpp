@@ -64,7 +64,7 @@ public:
   bool released(const Run & run, Time since) const;
   bool velocity_ready(Time now, double timeout) const;
   bool applied(const Run & run) const;
-  std::optional<Time> fusion_through(Time now, std::int64_t ros_now_ns, const Run & run,
+  std::optional<CalibrationRun::Fusion> fusion(Time now, std::int64_t ros_now_ns, const Run & run,
     const Fcu & fcu, double pose_timeout, double distance_tolerance, double speed_tolerance) const;
   RawObservation raw_observation(Time now, std::int64_t stamp, double timeout) const;
 
