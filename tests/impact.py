@@ -75,6 +75,9 @@ CHECKS = {
     "route-upload": (
         "tests/correction/test_correction_node_state.py::test_route_upload_waits_for_real_cache_and_live_status",
     ),
+    "calibration-indicator": (
+        "tests/ui/test_ui_gui.py::test_calibration_indicator_tracks_idle_warning_expiry_and_disconnect",
+    ),
     "inspection-media": (
         "tests/video/test_media_store.py::test_serial_inspections_upload_finalize_and_download_their_single_08_video",
     ),
@@ -90,6 +93,7 @@ SELF_TESTS = ("tests/test_selection.py", "tests/test_build_native.py")
 # 同一个文件可命中多条规则，取并集；跨模块调用点必须包含消费方闭环。
 RULES = {
     "visual_simulation/*": ("visual_simulation",),
+    "visual_simulation/station.py": ("ground-gui",),
     "ground_station.py": ("runtime", "ground-gui"),
     "requirements-gui.txt": ("runtime", "upstream"),
     "ground_station_core/bootstrap.py": ("runtime",),
@@ -127,6 +131,12 @@ RULES = {
     "ground_station_core/__init__.py": GROUND,
     "ground_station_core/ros_controller.py": COMMAND_TRANSPORT,
     "ground_station_core/command_codec.py": COMMAND_TRANSPORT,
+    "ground_station_core/command_transport.py": COMMAND_TRANSPORT,
+    "ground_station_core/ros_connection.py": COMMAND_TRANSPORT,
+    "ground_station_core/ros_session.py": COMMAND_TRANSPORT,
+    "ground_station_core/vehicle_telemetry.py": (*COMMAND_TRANSPORT, "calibration-indicator"),
+    "ground_station_core/service_telemetry.py": COMMAND_TRANSPORT,
+    "ground_station_core/waypoint_preview.py": COMMAND_TRANSPORT,
     "ground_station_core/command_results.py": COMMAND_TRANSPORT,
     "ground_station_core/control_lease.py": COMMAND_TRANSPORT,
     "ground_station_core/waypoint_io.py": ("waypoints", "upstream", "route-upload"),
@@ -134,6 +144,9 @@ RULES = {
     "examples/route-with-tags.csv": ("waypoints", "correction"),
     "examples/waypoints-example.csv": ("waypoints",),
     "ground_station_core/upstream/*": ("upstream",),
+    "ground_station_core/upstream/inspection.py": ("ground-gui",),
+    "ground_station_core/upstream/sequence.py": ("ground-gui",),
+    "ground_station_core/upstream/admission.py": ("ground-gui",),
     "ground_station_core/upstream/status_projector.py": ("upstream", "video"),
     "ground_station_core/upstream/mapping.py": ("upstream", "flight"),
     "ground_station_core/qt_ui/main_window.py": ("ground-gui",),

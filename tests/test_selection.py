@@ -13,6 +13,7 @@ from tests import run
     ("path", "expected"),
     [
         ("visual_simulation/scene.py", {"visual_simulation"}),
+        ("visual_simulation/station.py", {"visual_simulation", "ground-gui"}),
         ("visual_simulation/sitl/mission.py", {"visual_simulation"}),
         ("visual_simulation/scenes/broken.yaml", {"visual_simulation"}),
         ("visual_simulation/workbench/up.svg", {"visual_simulation"}),
@@ -33,6 +34,9 @@ from tests import run
         ("tests/support/correction_node.py", {"correction"}),
         ("src/correction_interfaces/msg/CorrectionStatus.msg", {"correction", "flight", "waypoints"}),
         ("ground_station_core/upstream/protocol.py", {"upstream"}),
+        ("ground_station_core/upstream/inspection.py", {"upstream", "ground-gui"}),
+        ("ground_station_core/upstream/sequence.py", {"upstream", "ground-gui"}),
+        ("ground_station_core/upstream/admission.py", {"upstream", "ground-gui"}),
         ("ground_station_core/waypoint_io.py", {"waypoints", "upstream", "route-upload"}),
         ("examples/route-with-tags.csv", {"waypoints", "correction"}),
         ("examples/waypoints-example.csv", {"waypoints"}),
@@ -120,6 +124,12 @@ def test_line_changes_include_shared_camera_consumers(path):
 @pytest.mark.parametrize("path,upload,media", [
     ("ground_station_core/ros_controller.py", True, False),
     ("ground_station_core/command_codec.py", True, False),
+    ("ground_station_core/command_transport.py", True, False),
+    ("ground_station_core/ros_connection.py", True, False),
+    ("ground_station_core/ros_session.py", True, False),
+    ("ground_station_core/vehicle_telemetry.py", True, False),
+    ("ground_station_core/service_telemetry.py", True, False),
+    ("ground_station_core/waypoint_preview.py", True, False),
     ("ground_station_core/command_results.py", True, False),
     ("ground_station_core/control_lease.py", True, False),
     ("ground_station_core/waypoint_io.py", True, False),
@@ -137,6 +147,8 @@ def test_single_changes_add_only_direct_cross_module_cases(path, upload, media):
     media_case = "tests/video/test_media_store.py::test_serial_inspections_upload_finalize_and_download_their_single_08_video"
     assert (route_case in targets) == upload
     assert (media_case in targets) == media
+    if path.endswith("/vehicle_telemetry.py"):
+        assert "tests/ui/test_ui_gui.py::test_calibration_indicator_tracks_idle_warning_expiry_and_disconnect" in targets
     assert "tests/correction" not in targets
     if path.startswith("ground_station_core/"):
         assert "tests/video" not in targets
