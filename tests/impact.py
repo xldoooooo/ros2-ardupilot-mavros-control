@@ -168,7 +168,6 @@ RULES = {
     "ground_station_core/qt_ui/widgets.py": ("gui",),
     "ground_station_core/qt_ui/window_chrome.py": ("gui",),
     "ground_station_core/qt_ui/__init__.py": ("gui",),
-    "ground_station_core/qt_ui/legacy/*": ("ground-gui",),
     "video_service/*": ("video",),
     "video_service/camera_panel.py": ("video", "ui"),
     "*onboard_video.sh": ("video",),
@@ -250,7 +249,6 @@ RULES = {
     "*onboard_control.sh": ("runtime", "flight", "video", "correction"),
     "scripts/onboard/reboot_fcu.sh": ("flight",),
     "scripts/ground/start_ground_all.sh": ("runtime",),
-    "scripts/ground/start_ground_legacy.sh": ("runtime",),
     "scripts/ground/start_ground_v5.sh": ("runtime",),
     "scripts/ground/setup_ground_station.sh": ("runtime", "video", "correction"),
     "tests/support/__init__.py": GROUPS,
@@ -281,6 +279,8 @@ RULES = {
     "tests/test_ros_controller.py": ("flight", "waypoints"),
 }
 # 允许 --changed 的基线早于目录重构：旧路径删除仍归入迁移后的闭环。
+RULES["ground_station_core/qt_ui/legacy/*"] = ("ground-gui",)
+RULES["scripts/ground/start_ground_legacy.sh"] = ("runtime",)
 for _group in GROUPS:
     for _test in (ROOT / "tests" / _group).glob("test_*.py"):
         RULES.setdefault(f"tests/{_test.name}", (_group,))
