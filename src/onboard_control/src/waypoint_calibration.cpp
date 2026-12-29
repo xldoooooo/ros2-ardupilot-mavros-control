@@ -13,6 +13,8 @@ namespace onboard_control
 {
 namespace
 {
+using Status = correction_interfaces::msg::CorrectionStatus;
+
 // Service/pose observations may miss a few messages, but never reuse an offline history.
 constexpr double kCalibrationStatusTimeout = 3.0;
 // Ownership renewal leaves ample margin inside the service's 15 second lease.
@@ -21,6 +23,22 @@ constexpr double kOwnerRenewInterval = 2.0;
 constexpr double kFusionYawTolerance = 5.0 * 3.14159265358979323846 / 180.0;
 // Camera-free SITL demonstrates the arrival action without changing flight execution.
 constexpr double kSimulationCalibrationWaitSeconds = 5.0;
+
+/** A successful job permits fusion only after extnav confirms its exact applied sample. */
+bool applied_sample_matches(
+  const Status & status, const correction_interfaces::msg::ExtnavCorrectionStatus & extnav,
+  const std::string & job, std::uint64_t base_revision, const std::string & session)
+{
+  return status.state == Status::STATE_SUCCEEDED && status.resources_released &&
+    status.window_saved && status.extnav_applied &&
+    (status.application_state == Status::APPLICATION_APPLIED_ACK ||
+    status.application_state == Status::APPLICATION_APPLIED_STATUS) &&
+    extnav.correction_valid && extnav.applied_job_id == job &&
+    extnav.revision == status.extnav_revision && extnav.revision > base_revision &&
+    extnav.final_sample_available && extnav.final_sample_correction_valid &&
+    extnav.final_sample_revision == extnav.revision &&
+    extnav.final_sample_odin_session_id == session;
+}
 
 /** Inspect an asynchronous response without blocking the 100 Hz control thread. */
 template<typename Future>
@@ -298,7 +316,6 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     complete_waypoint();
     return;
   }
-  using Status = correction_interfaces::msg::CorrectionStatus;
   const auto fail = [this](const std::string & reason) {
       calibration_detail_ = "自动校准失败：" + reason;
       fail_active_task(calibration_detail_, true);
@@ -454,16 +471,9 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     record_control_diagnostic(calibration_hold_failure_, true, now);
     fail("原始Odin位姿/速度无效或超时，无法保持校准悬停点"); return;
   }
-  const bool applied = status.state == Status::STATE_SUCCEEDED && status.resources_released &&
-    status.window_saved && status.extnav_applied &&
-    (status.application_state == Status::APPLICATION_APPLIED_ACK ||
-    status.application_state == Status::APPLICATION_APPLIED_STATUS) &&
-    extnav.correction_valid && extnav.applied_job_id == calibration_job_ &&
-    extnav.revision == status.extnav_revision && extnav.revision > calibration_base_revision_ &&
-    extnav.final_sample_available && extnav.final_sample_correction_valid &&
-    extnav.final_sample_revision == extnav.revision &&
-    extnav.final_sample_odin_session_id == calibration_session_;
-  if (!applied) {return;}
+  if (!applied_sample_matches(status, extnav, calibration_job_, calibration_base_revision_, calibration_session_)) {
+    return;
+  }
   if (calibration_stage_ != CalibrationStage::kFusion) {
     calibration_stage_ = CalibrationStage::kFusion;
     calibration_application_stamp_ = get_clock()->now().nanoseconds();
