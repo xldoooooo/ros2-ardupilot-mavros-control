@@ -37,7 +37,8 @@ class ExecutionPlan:
     coordinate_frame: str
     client_no: str
     flight_type: int | None
-    staged_command_id: str
+    # None 表示未经过 02；旧工具可以发送没有业务编号的 02，此时保留空串。
+    staged_command_id: str | None
     # 旧编辑器不接受完整 Tag 表，航点携带 Tag ID，参数沿用机载配置。
     route_tags: None = None
 
@@ -61,7 +62,7 @@ class FlightSequence:
         ticket: int | None = None, standby_not_before: float = 0.0,
         command_id: str = "", tag_search: bool = False, *,
         coordinate_frame: str = "", client_no: str = "", flight_type: int | None = None,
-        staged_command_id: str = "",
+        staged_command_id: str | None = None,
     ) -> None:
         """只保留值对象，不引用命令原文、航点编辑器或可变 Tag 表。"""
         self.kind = kind

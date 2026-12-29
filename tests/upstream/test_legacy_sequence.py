@@ -11,9 +11,11 @@ from ground_station_core.upstream.mapping import parse_command
 from tests.support.qt import _close_window, _operational_snapshot, _window, _window_factory
 
 
-def _command(number):
+def _command(number, *, identified=True):
     """区分暂存、执行和抢占的业务编号。"""
-    data = {"id": str(UUID(int=int(number))), "commandNo": number, "clientNo": "UAV01001"}
+    data = {"commandNo": number, "clientNo": "UAV01001"}
+    if identified:
+        data["id"] = str(UUID(int=int(number)))
     if number == "02":
         data["taskPoints"] = [
             {"index": 23, "x": 1, "y": 0, "z": 1, "forwardAngle": 0, "cameraAngle": 0, "photoNo": "pic-23"},
@@ -22,19 +24,42 @@ def _command(number):
 
 
 @pytest.fixture
-def staged(tmp_path):
+def legacy_window(tmp_path):
     """主动推进旧窗刷新，模拟实机门控，不启动任何后台流程。"""
     window, ros = _window(_operational_snapshot(armed=False), factory=_window_factory(tmp_path, legacy=True))
     window._timer.stop()
     window._environment_active = True
     window._connection_mode = "hardware"
     try:
-        window._handle_upstream_command(_command("02"))
-        assert window._inspection.current.command_id == _command("02").command_id
-        assert not ros.calls
         yield window, ros
     finally:
         _close_window(window)
+
+
+@pytest.fixture
+def staged(legacy_window):
+    window, ros = legacy_window
+    window._handle_upstream_command(_command("02"))
+    assert window._inspection.current.command_id == _command("02").command_id
+    assert not ros.calls
+    return window, ros
+
+
+@pytest.mark.parametrize("from_02", [True, False])
+def test_legacy_execution_origin_without_optional_uuid(legacy_window, from_02):
+    """旧工具可省略业务编号。无编号的 02 与直接执行编辑器草稿必须可辨。"""
+    window, ros = legacy_window
+    window._confirm_action = Mock(return_value=True)
+    route = _command("02", identified=False)
+    if from_02:
+        window._handle_upstream_command(route)
+    else:
+        window.waypoints.replace_waypoints(route.waypoints, "本地草稿")
+    window._handle_upstream_command(_command("03", identified=False))
+    assert [name for name, _ in ros.calls] == ["takeoff"]
+    plan = window._upstream_sequence.plan
+    assert plan.command_id == ""
+    assert plan.staged_command_id == ("" if from_02 else None)
 
 
 def test_legacy_sequence_waits_for_authority_and_rebinds_manual_land(staged):

@@ -1389,7 +1389,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             tag_search=self.waypoints.tag_search.isChecked(),
             coordinate_frame=snapshot.navigation_frame,
             client_no=command.client_no, flight_type=command.flight_type,
-            staged_command_id=staged.command_id if staged and staged.command_no == "02" else "",
+            staged_command_id=staged.command_id if staged and staged.command_no == "02" else None,
         )
         try:
             if reason := inspection_error(self, sequence, snapshot):
