@@ -232,7 +232,7 @@ class UploadQueue:
                             kind=kind, path=str(path), metadata=metadata or {}, state='held' if held else 'queued',
                             created_at=time.time(), attempts=0, retry_at=0, error='',
                             size=source.st_size, source_mtime_ns=source.st_mtime_ns,
-                            sha256='', acknowledged_at=None))
+                            source_identity=self._source_identity(source), sha256='', acknowledged_at=None))
         self.wake.set()
         return record_id
 
@@ -383,11 +383,17 @@ class UploadQueue:
         return str(PurePosixPath(self.remote_root).joinpath(*parts))
 
     @staticmethod
-    def _verify_source(record, info):
+    def _source_identity(info):
+        """A replacement can preserve size and mtime. ctime also covers in-place overwrites."""
+        return [info.st_dev, info.st_ino, info.st_ctime_ns]
+
+    @classmethod
+    def _verify_source(cls, record, info):
         """Recheck the fingerprint when available. Older unsent files had no timestamp."""
         if not record.get('sha256') and record.get('source_mtime_ns') is None:
             return
-        if info.st_size != record['size'] or info.st_mtime_ns != record.get('source_mtime_ns'):
+        if (info.st_size != record['size'] or info.st_mtime_ns != record.get('source_mtime_ns')
+                or 'source_identity' in record and cls._source_identity(info) != record['source_identity']):
             if record.get('sha256'):
                 raise OSError('Finalized upload source changed after its first attempt')
             raise OSError('Finalized upload source changed after enqueue')
@@ -416,7 +422,8 @@ class UploadQueue:
             self._verify_source(record, before)
             sha256 = record['sha256'] or file_hash(source)
             after = source.stat()
-            if before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:
+            if (before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns
+                    or self._source_identity(before) != self._source_identity(after)):
                 raise OSError('Media changed while hashing; enqueue only finalized files')
             filename = record['id'] + source.suffix.lower()
             safe_component(filename)
@@ -426,7 +433,8 @@ class UploadQueue:
                             original_filename=safe_media_filename(source.name))
             self._rsync(source, f'{self.ssh_target}:{inbox}/{filename}')
             final = source.stat()
-            if (final.st_size, final.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            if (final.st_size != after.st_size or final.st_mtime_ns != after.st_mtime_ns
+                    or self._source_identity(final) != self._source_identity(after)):
                 raise OSError('Media changed during upload; manifest withheld')
         local = self.root / 'manifests' / (record['id'] + '.json')
         self._check_active()
