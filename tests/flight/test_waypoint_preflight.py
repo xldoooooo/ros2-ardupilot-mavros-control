@@ -12,9 +12,9 @@ from ground_station_core.models import (
     CalibrationConfig, WaypointFlightStrategy as Strategy, WaypointReferenceGenerator as Generator,
     WaypointTrackingController as Controller,
 )
-from ground_station_core.qt_ui.waypoint_preflight import waypoint_errors
 from ground_station_core.ros_controller import _VehicleStateStore
 from ground_station_core.waypoint_io import Waypoint
+from ground_station_core.waypoint_preflight import waypoint_errors
 from tests.support.qt import _close_window, _operational_snapshot, _window, _window_factory
 
 _POINT = Waypoint(0., 0., 1., 0.)

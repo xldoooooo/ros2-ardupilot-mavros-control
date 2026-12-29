@@ -7,12 +7,15 @@ from pathlib import Path
 
 import pytest
 
+from ground_station_core.config import INTERFACE_VERSION
 from ground_station_core.models import (
-    FlightMode, VehicleSnapshot, WaypointFlightStrategy as Strategy,
+    CalibrationConfig, FlightMode, VehicleSnapshot, WaypointFlightStrategy as Strategy,
     WaypointReferenceGenerator as Generator, WaypointTrackingController as Controller,
 )
+from ground_station_core.upstream.sequence import ExecutionPlan
 from ground_station_core.waypoint_confirmation import ManualConfirmation, WaypointSession
-from ground_station_core.waypoint_io import Waypoint
+from ground_station_core.waypoint_io import RouteTag, Waypoint
+from ground_station_core.waypoint_preflight import inspection_error
 
 
 def test_no_ui_or_ros_modules_are_loaded():
@@ -20,6 +23,7 @@ def test_no_ui_or_ros_modules_are_loaded():
     subprocess.run([sys.executable, "-B", "-c", """
 import sys
 from ground_station_core.waypoint_confirmation import ManualConfirmation
+from ground_station_core.waypoint_preflight import inspection_error, waypoint_errors
 assert not set(sys.modules).intersection({
     "PySide6", "rclpy", "ground_station_core.qt_ui", "ground_station_core.ros_controller",
 })
@@ -95,3 +99,23 @@ def test_movement_does_not_invalidate_a_frozen_confirmation(intent):
         intent.points = ()
     with pytest.raises(FrozenInstanceError):
         intent.session.domain_id = 9
+
+
+def test_inspection_uses_live_tag_table_and_preserves_error_order():
+    """执行副本中的首次确认记录不能覆盖再次检查时的活动表。"""
+    point = Waypoint(0., 0., 0., 0., is_calibration=True, calibration_tag_id=7)
+    tag = RouteTag(0., 0., 0., 0., .15)
+    plan = ExecutionPlan(waypoints=(point,), route_tags=((7, tag),), tag_search=True)
+    live = VehicleSnapshot(
+        onboard_available=True, connected=True, interface_version=INTERFACE_VERSION,
+        calibration_config=CalibrationConfig(frozenset({2}), 2, 1),
+    )
+    assert inspection_error(plan, live, simulation=False, tags={}) == (
+        "03 巡检航点预检失败（2 项），未发送起飞请求："
+        "航点 #1 · 本地高度 0.0 m 超出 [0.1, 50] m。；航点 #1 · 机载标记表中没有 Tag 7。"
+    )
+    valid = replace(plan, waypoints=(point._replace(z=1.),))
+    assert not inspection_error(valid, live, simulation=False, tags={7: tag})
+    assert inspection_error(valid, live, simulation=True, tags={7: tag}) == (
+        "03 巡检航点预检失败（1 项），未发送起飞请求：自动寻码协议不兼容，仿真等待校准不支持自动寻码。"
+    )

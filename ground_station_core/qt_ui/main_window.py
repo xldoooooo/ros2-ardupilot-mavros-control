@@ -94,6 +94,7 @@ from ..waypoint_io import (
     waypoint_export_dialog_filter,
     waypoint_file_dialog_filter,
 )
+from ..waypoint_preflight import inspection_error, waypoint_errors
 from .cached_shadow import CachedShadowEffect
 from .log_panel import LogPanel
 from .module_status import (
@@ -110,7 +111,7 @@ from .route_workspace import RouteWorkspace
 from .navigation_restart import NavigationRestartMixin
 from .state import UiAvailability, derive_availability, takeoff_voltage_reason
 from .upstream_panel import UpstreamCommunicationPanel
-from .waypoint_preflight import inspection_error, warn_waypoint_errors
+from .waypoint_preflight import warn_waypoint_errors
 from .tag_search import SEARCH_PHASES, SEARCH_WARNING, search_tone
 from .waypoint_panel import WaypointPanel
 from .widgets import (
@@ -1495,6 +1496,14 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         self.waypoints.apply_availability(self._availability, inspection_locked=True)
         self._last_availability_render_key = None
 
+    def _inspection_error(self, plan: ExecutionPlan, snapshot: VehicleSnapshot) -> str:
+        """每次复核都读当时的标记表；适配航线仅使用机载缓存。"""
+        route = getattr(self.waypoints, "route", None) if self._upstream_route is None else None
+        return inspection_error(
+            plan, snapshot, simulation=self._connection_mode == "simulation",
+            tags=route.tags if route else {},
+        )
+
     def _start_inspection_sequence(
         self, command: UpstreamCommand, snapshot: VehicleSnapshot
     ) -> None:
@@ -1525,7 +1534,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             tag_search=self.waypoints.tag_search.isChecked(),
         )
         try:
-            if reason := inspection_error(self, plan, snapshot):
+            if reason := self._inspection_error(plan, snapshot):
                 raise ValueError(reason)
             checked = validate_waypoint_task(
                 values, coordinate_frame=snapshot.navigation_frame, strategy=plan.strategy,
@@ -2006,6 +2015,21 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         self._refresh()
         return False
 
+    def _warn_waypoint_errors(self) -> None:
+        """只在手动起飞且有本地列表时读取最新状态，告警不参与起飞确认。"""
+        panel = self.waypoints
+        points = panel.waypoints
+        if not points:
+            return
+        route = getattr(panel, "route", None)
+        errors = waypoint_errors(
+            points, self._ros.snapshot(), strategy=panel.selected_strategy(),
+            generator=panel.selected_reference_generator(), controller=panel.selected_tracking_controller(),
+            search=panel.tag_search.isChecked(), simulation=self._connection_mode == "simulation",
+            tags=route.tags if route else {},
+        )
+        warn_waypoint_errors(errors, show_notice=self._show_notice, message_box=self._message_box)
+
     def _takeoff(
         self, *, refresh_after_queue: bool = True, upstream: bool = False
     ) -> int | None:
@@ -2013,7 +2037,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         if not self._takeoff_preflight_allowed():
             return None
         if not upstream:
-            warn_waypoint_errors(self)
+            self._warn_waypoint_errors()
         altitude = self.operations.takeoff_altitude()
         strategy = self.waypoints.selected_strategy()
         snapshot = self._ros.snapshot()
@@ -2038,7 +2062,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             if sequence is not None and sequence.kind == "inspection":
                 if self._upstream_sequence is not sequence:
                     return None
-                if reason := inspection_error(self, sequence.plan, self._ros.snapshot()):
+                if reason := self._inspection_error(sequence.plan, self._ros.snapshot()):
                     self._abort_upstream_sequence(reason)
                     self.waypoints.set_result(reason, running=False)
                     self._refresh()
