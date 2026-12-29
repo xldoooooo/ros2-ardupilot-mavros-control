@@ -162,11 +162,14 @@ GUI 重开只读取这些权威状态，不自计数，也不要求磁盘窗口�
   完全不调用 extnav；
 - `apply=true`：先保留临时窗口，通过 Odin session + expected extnav revision CAS 提交；
   只有 ACK 或匹配 `applied_job_id/session/revision/value` 的新鲜权威状态确认后才保存窗口；
-- `apply_saved`：不重开相机、不增加 N，只短时订阅 raw 复算当前 FCU 中心实际跳变，随后释放；
+- `apply_saved` 应用已保存候选时不重开相机、不增加 N。写入前短时订阅 raw 复算当前 FCU 中心实际跳变，随后释放。
 - `stop`：应用发出前丢弃本次临时 keyframe；应用发出后不能撤销，只继续 ACK/状态对账；
 - `clear_window`：只清窗口、保存候选和 N，不调用 extnav maintenance clear，不改变 active；
 - 明确拒绝时保留旧正式窗口；ACK 超时不能冒充“未应用”，对账仍无结论时锁存
-  `application_unknown`，只允许同一 job/candidate 幂等重试，禁止刷新 CAS 覆盖第三方 revision。
+  `application_unknown`，只允许同一 job/candidate 按首次提交基线幂等重试，禁止刷新 CAS 覆盖第三方 revision。
+  用 `apply_saved` 对账时，若新鲜状态的 job、会话、修正值一致且 revision 高于原基线，只补本地记录。
+  这时不订阅 raw、不重发修正，未落窗的首次或后续采样仅计一次。过期候选也可核查，但不能重发。
+  切换 Odin 会话后，旧请求的证据只保留在结果与日志中。刷新状态后从新窗口开始首次校准。
 
 结果分别表达 `window_saved`、`resources_released`、`application_state` 与
 `application_confirmed_by_status`，不会压成一个含糊的 success。extnav 已确认应用、但本地窗口

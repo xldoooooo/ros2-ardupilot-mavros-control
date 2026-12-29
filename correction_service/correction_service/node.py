@@ -879,6 +879,8 @@ class CorrectionServiceNode(Node):
                 return response
 
             application_job_id = candidate.application_job_id
+            # 请求携带的是面板所见版本。重试只能沿用首次提交的 CAS，禁止刷新基线。
+            base_revision = candidate.expected_extnav_revision if retrying_unknown else self._extnav.revision
             job = _Job(
                 job_id=application_job_id,
                 service_instance_id=self._service_instance_id,
@@ -888,7 +890,7 @@ class CorrectionServiceNode(Node):
                 window_size=window.size,
                 apply_requested=True,
                 odin_session_id=candidate.odin_session_id,
-                base_revision=self._extnav.revision,
+                base_revision=base_revision,
                 base_window_revision=window.revision,
                 started_monotonic=time.monotonic(),
                 started_ros_ns=self.get_clock().now().nanoseconds,
@@ -900,6 +902,18 @@ class CorrectionServiceNode(Node):
                 lifecycle=JobLifecycle("正在获取新鲜 raw 复算当前飞控中心跳变"),
             )
             self._job = job
+            if retrying_unknown and self._extnav.revision != base_revision:
+                # 上面的准入已核对同一 job、值和严格更新的权威状态；在同一锁内只补本地账。
+                confirmed = reconciliation_outcome(
+                    candidate, "核查历史提交", confirmed_revision=self._extnav.revision,
+                )
+                job.lifecycle.capture_closed(True)
+                self._apply_and_finalize(job, confirmed=confirmed)
+                response.accepted = True
+                response.job_id = application_job_id
+                response.window_revision = self._window.snapshot().revision
+                response.message = "已按权威状态对账，未重发修正请求"
+                return response
             try:
                 self._start_odometry_capture()
             except Exception as exc:  # noqa: BLE001 - ROS 创建实体会透传多类运行时异常
@@ -1357,7 +1371,7 @@ class CorrectionServiceNode(Node):
             and (window.pending is None or window.pending.application_job_id == candidate.application_job_id)
         )
 
-    def _apply_and_finalize(self, job: _Job) -> None:
+    def _apply_and_finalize(self, job: _Job, *, confirmed: _ApplicationOutcome | None = None) -> None:
         """资源释放后提交冻结候选，并按 ACK/status/unknown 分别落账。"""
         application = job.application
         with self._lock:
@@ -1366,9 +1380,12 @@ class CorrectionServiceNode(Node):
             current = self._owns_application_locked(job, pending)
             if current:
                 self._window.begin_application(pending)
-        outcome = self._apply_to_extnav(job) if current else application.snapshot().before_send_failure(
-            "提交前会话或窗口已更替",
-        )
+        if not current:
+            outcome = application.snapshot().before_send_failure("提交前会话或窗口已更替")
+        elif confirmed is not None:
+            outcome = confirmed
+        else:
+            outcome = self._apply_to_extnav(job)
         with self._lock:
             candidate = application.resolve(outcome)
             attempt = application.snapshot()

@@ -252,7 +252,8 @@ class ApplicationAttempt:
         """保留原先申请时的 CAS 基线和是否需要追加新窗口的判定。"""
         return cls(AttemptSnapshot(
             candidate=replace(
-                candidate, expected_extnav_revision=revision,
+                candidate,
+                expected_extnav_revision=candidate.expected_extnav_revision if retrying_unknown else revision,
                 application_state="unknown" if retrying_unknown else "pending",
             ),
             state="pending", retrying_unknown=retrying_unknown,
@@ -267,8 +268,13 @@ class ApplicationAttempt:
         self._state = replace(self._state, candidate=candidate)
 
     def reject_before_apply(self) -> None:
-        """输入或资源故障导致本次申请在提交前终止。"""
-        self._state = replace(self._state, state="rejected")
+        """本次预检失败不证明上次未决请求曾被拒绝。"""
+        if self._state.retrying_unknown:
+            self._state = replace(
+                self._state, state="unknown", revision=self._state.require_candidate().expected_extnav_revision,
+            )
+        else:
+            self._state = replace(self._state, state="rejected")
 
     def begin(self) -> WindowCandidate:
         """在服务发现前进入待确认状态。"""
@@ -326,8 +332,6 @@ def saved_candidate_rejection(
     now: float, window_revision: int, retrying_unknown: bool,
 ) -> str:
     """节点核对实例与请求版本后，按原顺序检查保存候选和未知提交基线。"""
-    if candidate.aged(now, config.window):
-        return "保存候选已过期，不能应用"
     if candidate.odin_session_id != extnav.odin_session_id:
         return "保存候选 Odin session 已失效"
     if candidate.config_fingerprint != config.config_fingerprint:
@@ -337,15 +341,15 @@ def saved_candidate_rejection(
     if not candidate.saved and candidate.base_window_revision != window_revision:
         return "unknown pending 的窗口基线已改变"
     if retrying_unknown and extnav.revision != candidate.expected_extnav_revision:
-        if not (
-            extnav.correction_valid
-            and extnav.applied_job_id == candidate.application_job_id
-            and _same_correction(candidate, extnav)
-        ):
-            return (
-                "unknown 后 extnav 已被其他 revision 覆盖；"
-                "不能刷新 CAS 强行重放，未知诊断保持锁存"
-            )
+        # 已核对状态新鲜度。过期只限制重发，不能拒绝核实已应用的事实。
+        if status_matches(candidate, extnav, candidate.expected_extnav_revision):
+            return ""
+        return (
+            "unknown 后 extnav 已被其他 revision 覆盖；"
+            "不能刷新 CAS 强行重放，未知诊断保持锁存"
+        )
+    if candidate.aged(now, config.window):
+        return "保存候选已过期，不能应用"
     return ""
 
 

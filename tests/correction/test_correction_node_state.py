@@ -976,6 +976,110 @@ def test_ack_timeout_without_matching_status_locks_unknown(
     assert "无定论" in outcome.message
 
 
+def _retry_pending(node, sequence):
+    """从实际 ApplySaved 入口提交当前实例和当前窗口的请求，等待可选工作线程退出。"""
+    from correction_interfaces.srv import ApplySavedCorrection
+
+    node._extnav.received_monotonic = time.monotonic()
+    response = node._on_apply_saved(ApplySavedCorrection.Request(
+        source_id="panel", sequence=sequence, expected_service_instance_id=node._service_instance_id,
+        expected_window_revision=node._window.snapshot().revision, expected_extnav_revision=node._extnav.revision,
+    ), ApplySavedCorrection.Response())
+    if response.accepted and node._job.io.thread is not None:
+        node._job.io.thread.join(timeout=2.)
+        assert not node._job.io.thread.is_alive()
+    return response
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_unknown_retry_preserves_initial_revision_and_reconciles_without_writing(
+    correction_node, monkeypatch, saved,
+):
+    """连续丢 ACK 保留首次 CAS；新鲜权威证据可只读对账，过期候选也不得再次发送。"""
+    node = correction_node
+    node.config = replace(node.config, timeouts=replace(
+        node.config.timeouts, extnav_apply_seconds=.01, extnav_reconcile_seconds=.01,
+    ))
+    if saved:
+        _seed_window(node, revision=1, successful_calibrations=1)
+    candidate = _candidate(node, saved=saved)
+    if saved:
+        _seed_window(node, keyframes=candidate.keyframes, saved=candidate)
+    node._window.application_unknown(candidate)
+    node._set_client = _FakeSetClient(_NeverFuture())
+    results, captures = [], []
+    node._result_pub = SimpleNamespace(publish=results.append)
+    monkeypatch.setattr(node, "_start_odometry_capture", lambda: captures.append("start"))
+
+    def provide_raw(_job):
+        """仅提供本地复算所需的合成 raw，不打开设备。"""
+        node._latest_raw_transform = np.eye(4)
+        node._raw_received_monotonic = time.monotonic()
+
+    monkeypatch.setattr(node, "_await_fresh_odometry", provide_raw)
+    for sequence in (1, 2):
+        assert _retry_pending(node, sequence).accepted
+        assert results[-1].application_state_text == "unknown"
+        assert node._window.snapshot().pending.expected_extnav_revision == 0
+    assert [request.expected_revision for request in node._set_client.requests] == [0, 0]
+    if saved:
+        pending = node._window.snapshot().pending
+        node._window.application_unknown(replace(
+            pending, created_monotonic=time.monotonic() - node.config.window.candidate_max_age_seconds - 1.,
+        ))
+        assert not _retry_pending(node, 3).accepted
+    node._extnav = replace(
+        node._extnav, revision=1, correction_valid=True, applied_job_id=candidate.application_job_id,
+        correction_x_m=candidate.x_m, correction_y_m=candidate.y_m, correction_yaw_rad=candidate.yaw_rad,
+    )
+    response = _retry_pending(node, 4)
+    assert response.accepted, response.message
+    assert node._job.base_revision == 0 and not node._job.application.snapshot().request_sent
+    assert results[-1].success and results[-1].application_state_text == "applied_status"
+    assert results[-1].application_confirmed_by_status and results[-1].extnav_revision == 1
+    assert len(node._set_client.requests) == len(captures) == 2
+    window = node._window.snapshot()
+    assert window.pending is None and window.saved.application_job_id == candidate.application_job_id
+    assert window.successful_calibrations == window.revision == 1
+
+
+@pytest.mark.parametrize("failure", ["capture", "raw", "stop"])
+def test_unknown_preflight_failure_does_not_mask_pending(correction_node, monkeypatch, failure):
+    """未知重试尚未再次发出就失败，可靠结果、当前状态和未决窗口必须一致。"""
+    from correction_interfaces.srv import StopCorrection
+
+    node = correction_node
+    node._window.application_unknown(_candidate(node))
+    pending = node._window.snapshot().pending
+    node._set_client = _FakeSetClient(_NeverFuture())
+    results, statuses = [], []
+    node._result_pub = SimpleNamespace(publish=results.append)
+    node._status_pub = SimpleNamespace(publish=statuses.append)
+
+    def open_capture():
+        """启动失败发生在工作线程创建之前。"""
+        if failure == "capture":
+            raise RuntimeError("synthetic capture error")
+
+    def observe(job):
+        """对照原始样本超时和提交前显式停止。"""
+        if failure == "stop":
+            assert node._on_stop(StopCorrection.Request(
+                source_id="panel", sequence=2, expected_service_instance_id=node._service_instance_id,
+                job_id=job.job_id,
+            ), StopCorrection.Response()).accepted
+            node._raise_if_stopping(job)
+        raise RuntimeError("synthetic raw timeout")
+
+    monkeypatch.setattr(node, "_start_odometry_capture", open_capture)
+    monkeypatch.setattr(node, "_await_fresh_odometry", observe)
+    assert _retry_pending(node, 1).accepted == (failure != "capture")
+    assert not node._set_client.requests and node._window.snapshot().pending is pending
+    assert not results[-1].success and results[-1].resources_released
+    assert results[-1].application_state_text == statuses[-1].application_state_text == "unknown"
+    assert statuses[-1].window_state == "application_unknown"
+
+
 def test_unknown_retry_refuses_to_refresh_cas_after_third_party_override(
     correction_node,
 ) -> None:
