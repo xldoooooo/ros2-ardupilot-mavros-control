@@ -1,6 +1,7 @@
 """Exercise one ground relay poll at a time without network or camera processes."""
 
 from contextlib import closing
+import threading
 import time
 from unittest.mock import Mock, patch
 
@@ -95,12 +96,15 @@ def test_dual_loss_closes_session_once_without_assuming_landing(media, relay):
         poll_once(media)
         assert session['relay'] is media._spawn.return_value
 
+    submitted = threading.Event()
+    media.workers.submit.side_effect = lambda *_: submitted.set()
     media._paths.return_value = {}
     poll_once(media)
     assert not media.sessions
     delivery = media.delivery_status('uav002', 'flight')
     assert delivery['ended_at'] and not delivery.get('landed_at')
     if relay == 'running':
+        assert submitted.wait(5)
         media._spawn.return_value.wait.assert_called_once()
         media.workers.submit.assert_called_once()
     else:
