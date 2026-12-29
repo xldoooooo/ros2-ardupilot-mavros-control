@@ -27,13 +27,13 @@ function legacy_isolated() {
       --setenv PYTHONDONTWRITEBYTECODE 1 --setenv PYTEST_ADDOPTS '-p no:cacheprovider' \
       --setenv ROS_AUTOMATIC_DISCOVERY_RANGE LOCALHOST --setenv ROS_DOMAIN_ID 231 \
       --setenv ROS_LOG_DIR /tmp/ros --setenv QT_QPA_PLATFORM offscreen \
-      --setenv GROUND_STATION_UI legacy -- "$@"
+      -- "$@"
 }
 ```
 
 ## 常规检查
 
-仅针对旧入口时保留上面的 `GROUND_STATION_UI=legacy`。跨版本组含默认入口行为，使用 `legacy_isolated env -u GROUND_STATION_UI bash tests/run.sh --changed <基线> --list` 预览，再把 `--list` 换成 `-- -ra --tb=short`。两种模式都在隔离环境内运行。
+当前地面站统一为 V5。先用 `legacy_isolated bash tests/run.sh --changed <基线> --list` 预览，再将 `--list` 改为 `-- -ra --tb=short`。显式缺陷回放和常规组分开记录结果。
 
 逐个预览 T1 和协议相关文件，避免多个变更的并集掩盖漏选。检查真实收集时，将预览中首条产品 pytest 命令的路径参数传给 `legacy_isolated bash tests/run.sh --tests <路径...> -- --collect-only -ra`。若收集提前中断，检查跳过原因和本树依赖。涉及巡线的整组收集会导入已有仿真测试，本机用与主工作区相同的 `embreex==4.4.0.post1`。这里只运行合成样本的离线兼容用例，不启动 UE。
 
@@ -43,13 +43,13 @@ for file in line_follow/{camera,worker}.py tests/support/line_geometry.py \
             src/guided_interfaces/{msg/Waypoint.msg,srv/ExecuteWaypoints.srv} \
             src/guided_sim/package.xml src/onboard_control/src/reference_generator.cpp \
             src/onboard_control/include/onboard_control/reference_generator.hpp \
-            ground_station_core/qt_ui/legacy/main_window.py
+            ground_station_core/qt_ui/main_window.py
 do
   legacy_isolated bash tests/run.sh --files "$file" --list || break
 done
 ```
 
-定向验证入口、跨模块用例和旧窗口。窗口选择由夹具显式传入，`-k legacy` 包括原有共用动作和航线适配对照。
+定向验证入口、跨模块用例和 V5 窗口，离屏外观对照见[测试说明](../tests/README.md)。
 
 ```bash
 legacy_isolated bash tests/run.sh --tests tests/test_selection.py tests/test_build_native.py
@@ -57,7 +57,7 @@ legacy_isolated bash tests/run.sh --group shared-camera line-samples route-uploa
   inspection-media flight-protocol waypoint-methods configuration -- -ra --tb=short
 legacy_isolated bash tests/run.sh --tests tests/upstream/test_inspection_feedback.py \
   tests/upstream/test_upstream_gui.py tests/upstream/test_upstream_countdown.py \
-  tests/upstream/test_route_adapter.py -- -k legacy -ra --tb=short
+  tests/upstream/test_route_adapter.py -- -ra --tb=short
 ```
 
 按[首轮范围](legacy-cleanup-plan.md#本轮核验)复跑六组旧业务与校准包内用例，混合界面文件另跑。以下命令不包括 CTest。需要预览收集时在尾行 `verify` 后加 `--collect-only`。
@@ -101,14 +101,13 @@ ctest --test-dir build/avoidance_bridge --output-on-failure --no-tests=error
 ```bash
 legacy_isolated bash tests/run.sh --tests tests/video/test_upload_lookup.py \
   tests/video/test_delivery_upload.py tests/video/test_media_store.py -- -ra --tb=short
-legacy_isolated env -u GROUND_STATION_UI bash tests/run.sh --group video -- -ra --tb=short
 legacy_isolated bash tests/run.sh --group video -- -ra --tb=short
 legacy_isolated bash tests/run.sh --tests tests/video/test_delivery_isolation.py -- -ra --tb=short
 legacy_isolated env PYTHONFAULTHANDLER=1 bash tests/run.sh --tests \
   tests/video/test_onboard_video_service.py::test_video_node_process_exits_cleanly_on_sigint -- -ra --tb=short
 ```
 
-逐条执行，分别记默认测试环境、强制旧窗、M1 回归和节点退出的结果。旧窗最小宽度、M1 及节点退出偶发失败见[专项台账](legacy-progress.md#第二批验收)。重跑时保留失败记录和原断言。
+逐条执行，分别记视频组、M1 回归和节点退出的结果。旧窗最小宽度、M1 及节点退出偶发失败见[专项台账](legacy-progress.md#第二批验收)。重跑时保留失败记录和原断言。
 
 以下在私有临时目录从已核对的阶段标签取出两个 Python 文件，与当前工作树配对。仅测 `_check_active()`，活动项排在队尾，预热 3 次后交替计时 31 次。每行依次是 SQLite 模式、条数、旧版与本版中位毫秒数。文件模式在临时内存文件系统上使用 WAL，不能据此估计现场磁盘或网络吞吐。
 
@@ -176,7 +175,7 @@ legacy_isolated bash tests/run.sh --tests tests/*/replay_*.py -- -s -ra --tb=sho
 | 入口 | 触发和观察 |
 | --- | --- |
 | [A、B、F1–F4](../tests/flight/replay_flight.py) | 延迟 GUIDED 回执、LAND 证据、接管与地图计时、残缺导航、终态、阻塞与真实断流。F1 是待评审的优先级假设 |
-| [C、D、G1](../tests/upstream/replay_legacy.py) | 内存报文经过收件、旧窗与投影器。无效替换、切站、迟到回执、拒绝后人工按钮。D 只核对当前提示和人工处置入口 |
+| [C、D、G1](../tests/upstream/replay_station.py) | 内存报文经过收件、V5 与投影器。无效替换、切站、迟到回执、拒绝后人工按钮。D 只核对当前提示和人工处置入口 |
 | [G3、G7](../tests/waypoints/replay_confirmation.py) | 确认期间换坐标系及 511/512/513 条后续进度。只用地面客户端队列，不启动 ROS 客户端线程 |
 | [E](../tests/flight/replay_calibration.py) | 分别暂停位置、速度和两路，检查超时前的中间进度和最终票据，保留正常与超出容差对照 |
 | [K1](../tests/correction/replay_ownership.py) | 分域捕获清理请求，再按两种顺序送到校准回调。采样和相机关闭，不能推断现场先后顺序 |
