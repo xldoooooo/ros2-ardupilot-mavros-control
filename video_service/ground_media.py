@@ -574,6 +574,22 @@ class GroundMedia:
             else:
                 self._stream_error = '；'.join(errors)
 
+    def _submit_fragment(self, pool, operation, *args):
+        """Only a successfully submitted stop or validation may act on this fragment."""
+        accepted = False
+
+        def run(*values):
+            # Thread creation can fail after enqueue. A later retry may start both items.
+            with self.lock:
+                if not accepted:
+                    return
+            operation(*values)
+
+        with self.lock:
+            task = pool.submit(run, *args)
+            accepted = True
+            return task
+
     def _finish_fragment(self, session, error=''):
         """Detach one fragment under the session lock and reserve its aircraft's RTSP path."""
         if error:
@@ -583,8 +599,17 @@ class GroundMedia:
             return
         snapshot = {**session, 'metadata': dict(session['metadata']), 'options': dict(session['options']),
                     'interruptions': list(session['interruptions']), 'finished_at': time.time()}
-        task = self._relay_stops.submit(self._stop_fragment, snapshot, self._processes.get(relay, False))
-        self._closing_relays[session['aircraft_id']] = relay, task
+        group = self._processes.get(relay, False)
+        try:
+            task = self._submit_fragment(self._relay_stops, self._stop_fragment, snapshot, group)
+        except (OSError, RuntimeError) as exc:
+            if not self.stop.is_set():
+                # Keep the live handle attached so the caller can retry the same end notice.
+                raise OSError(f'录像中继收尾未启动：{exc}') from exc
+            logging.warning('服务关闭时无法启动收尾线程，直接等待中继退出：%s', exc)
+            self._stop_fragment(snapshot, group)
+        else:
+            self._closing_relays[session['aircraft_id']] = relay, task
         session.update(relay=None, record_id=None, record_started=None)
 
     def _stop_fragment(self, snapshot, relay_group):
@@ -617,7 +642,7 @@ class GroundMedia:
                     self.store.update_recording(record_id, state='error', error=reason)
                 else:
                     self.store.update_recording(record_id, state='processing')
-                    self.workers.submit(self._validate_recording, snapshot)
+                    self._submit_fragment(self.workers, self._validate_recording, snapshot)
         except Exception as exc:
             warning = f'{aircraft}/{session_id} 录像收尾失败，待重试：{exc}'
             previous = self._pending_fragments.get(record_id)
