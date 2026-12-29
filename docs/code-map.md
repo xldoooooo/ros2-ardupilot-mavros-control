@@ -39,6 +39,8 @@
 
 ## 验证与按需资料
 
+在仓库根目录运行 [只读构建清单](../scripts/diagnostics/runtime_plan.sh) `bash scripts/diagnostics/runtime_plan.sh onboard --ros-distro humble`。可选 `ground`（旧地面站）、`onboard`（基础机载）、`camera`（共享下视）、`bridge`（独立桥）或 `full`（原机载完整包集）。只打印包选择和构建、测试命令。另行准备所列 ROS 依赖及外部工作区，原部署入口和安装步骤保持不变。
+
 - 旧链路清理与重构从[专项进度](legacy-progress.md)接续。未修复的场景按[隔离回放](legacy-replays.md)显式执行，单独核对失败断言与正常对照。
 - 产品测试以 [测试指南](../tests/README.md)和 [影响映射/专项清单](../tests/impact.py)为准，[执行器](../tests/run.py)负责生成计划，不在地图复制测试组规则。先运行 `bash tests/run.sh --files <本次相关文件...> --list`，再按命中规则及实际消费者验证，避免混入工作区其他任务。共享界面可选专项，定向 Python 用例用 `--tests`。窗口与工具的离线替身见 [qt.py](../tests/support/qt.py) 和 [panel_clients.py](../tests/support/panel_clients.py)。
 - 接口/C++ 修改先按测试指南运行 `bash tests/build_native.sh`，不能用旧二进制通过替代新源码验证。FPGA 使用独立 `bash fpga_avoidance/test.sh`；外部 CPU 规划器还有自身验证范围。

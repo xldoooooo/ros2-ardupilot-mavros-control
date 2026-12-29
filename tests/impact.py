@@ -213,6 +213,7 @@ RULES = {
     "scripts/diagnostics/record_hover.py": ("flight",),
     "scripts/diagnostics/record_downcam.py": ("correction", "waypoints", "video"),
     "scripts/diagnostics/analyze_hover.py": ("flight",),
+    "scripts/diagnostics/runtime_plan.sh": ("runtime",),
     "scripts/diagnostics/requirements.txt": ("flight", "correction"),
     "src/onboard_control/src/navigation_frame.cpp": ("flight", "waypoints"),
     "src/onboard_control/include/onboard_control/navigation_frame.hpp": ("flight", "waypoints"),
