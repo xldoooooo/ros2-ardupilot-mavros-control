@@ -51,6 +51,14 @@ for _source_parent in Path(__file__).resolve().parents:
 from project_configuration import config_file
 
 from . import INTERFACE_VERSION
+from .application import (
+    ApplicationOutcome as _ApplicationOutcome,
+    ExtnavSnapshot as _ExtnavSnapshot,
+    acknowledgement_outcome,
+    reconciliation_outcome,
+    saved_candidate_rejection,
+    status_matches,
+)
 from .shared_camera import Frame, Reader
 from .tag_watch import TagObserver
 from .native_odometry import NativeOdometrySynchronizer
@@ -105,35 +113,6 @@ APPLICATION_TO_MESSAGE = {
     "rejected": CorrectionStatus.APPLICATION_REJECTED,
     "unknown": CorrectionStatus.APPLICATION_UNKNOWN,
 }
-
-
-@dataclass
-class _ExtnavSnapshot:
-    """带本机接收时间的 extnav 权威 active、session 和物理参数快照。"""
-
-    received_monotonic: float = 0.0
-    interface_version: str = ""
-    service_available: bool = False
-    odin_available: bool = False
-    odin_session_id: str = ""
-    correction_valid: bool = False
-    revision: int = 0
-    applied_job_id: str = ""
-    correction_x_m: float = 0.0
-    correction_y_m: float = 0.0
-    correction_yaw_rad: float = 0.0
-    lever_arm_m: np.ndarray = field(default_factory=lambda: np.zeros(3))
-    installation_rpy: np.ndarray = field(default_factory=lambda: np.zeros(3))
-
-
-@dataclass(frozen=True)
-class _ApplicationOutcome:
-    """SetCorrection 的 ACK、权威状态对账或不确定终态。"""
-
-    state: str
-    revision: int
-    message: str
-    confirmed_by_status: bool = False
 
 
 @dataclass
@@ -1011,51 +990,13 @@ class CorrectionServiceNode(Node):
             if candidate is None or not candidate.valid:
                 response.message = "当前没有已保存的合格候选"
                 return response
-            if candidate.aged(time.monotonic(), self.config.window):
-                response.message = "保存候选已过期，不能应用"
+            reason = saved_candidate_rejection(
+                candidate, self._extnav, self.config, now=time.monotonic(),
+                window_revision=self._window_revision, retrying_unknown=retrying_unknown,
+            )
+            if reason:
+                response.message = reason
                 return response
-            if candidate.odin_session_id != self._extnav.odin_session_id:
-                response.message = "保存候选 Odin session 已失效"
-                return response
-            if candidate.config_fingerprint != self.config.config_fingerprint:
-                response.message = "保存候选配置指纹已失效"
-                return response
-            if (
-                candidate.saved
-                and candidate.saved_window_revision != self._window_revision
-            ):
-                response.message = "保存候选不属于当前窗口 revision"
-                return response
-            if (
-                not candidate.saved
-                and candidate.base_window_revision != self._window_revision
-            ):
-                response.message = "unknown pending 的窗口基线已改变"
-                return response
-            if (
-                retrying_unknown
-                and self._extnav.revision != candidate.expected_extnav_revision
-            ):
-                already_matches = (
-                    self._extnav.correction_valid
-                    and self._extnav.applied_job_id == candidate.application_job_id
-                    and np.allclose(
-                        (
-                            self._extnav.correction_x_m,
-                            self._extnav.correction_y_m,
-                            self._extnav.correction_yaw_rad,
-                        ),
-                        (candidate.x_m, candidate.y_m, candidate.yaw_rad),
-                        atol=1e-9,
-                        rtol=0.0,
-                    )
-                )
-                if not already_matches:
-                    response.message = (
-                        "unknown 后 extnav 已被其他 revision 覆盖；"
-                        "不能刷新 CAS 强行重放，未知诊断保持锁存"
-                    )
-                    return response
 
             application_job_id = candidate.application_job_id
             job = _Job(
@@ -1983,16 +1924,13 @@ class CorrectionServiceNode(Node):
                 return self._reconcile_application(
                     candidate, f"SetCorrection 返回异常：{exc}"
                 )
-            if (
-                response is not None
-                and response.accepted
-                and response.applied
-                and response.odin_session_id == candidate.odin_session_id
-                and int(response.revision) >= candidate.expected_extnav_revision
-            ):
+            outcome = acknowledgement_outcome(
+                candidate, response, retrying_unknown=job.retrying_unknown,
+            )
+            if outcome.state == "applied_ack":
                 job.journal.write(
                     "extnav_applied_ack",
-                    revision=int(response.revision),
+                    revision=outcome.revision,
                     response=str(response.message),
                 )
                 with self._lock:
@@ -2000,28 +1938,14 @@ class CorrectionServiceNode(Node):
                 if automatic:
                     # 自动航点必须另见权威状态；ACK 仍不能代表飞控已融合。
                     confirmed = self._reconcile_application(
-                        candidate, "extnav ACK 已确认应用", applied_revision=int(response.revision)
+                        candidate, "extnav ACK 已确认应用", applied_revision=outcome.revision
                     )
                     if confirmed.confirmed_by_status:
                         return confirmed
-                return _ApplicationOutcome(
-                    "applied_ack",
-                    int(response.revision),
-                    "extnav ACK 已确认应用；这不代表 MAVROS EKF 已稳定接受坐标重置",
-                )
-            detail = response.message if response is not None else "空响应"
-            if job.retrying_unknown:
-                return _ApplicationOutcome(
-                    "unknown",
-                    candidate.expected_extnav_revision,
-                    f"unknown 幂等重试被拒绝（{detail}）；无法断言历史请求从未应用",
-                )
-            job.journal.write("extnav_rejected", response=str(detail))
-            return _ApplicationOutcome(
-                "rejected",
-                candidate.expected_extnav_revision,
-                f"extnav 明确拒绝候选：{detail}",
-            )
+            elif outcome.state == "rejected":
+                detail = response.message if response is not None else "空响应"
+                job.journal.write("extnav_rejected", response=str(detail))
+            return outcome
         return self._reconcile_application(candidate, "等待 extnav ACK 超时")
 
     def _application_matches_extnav_locked(
@@ -2032,17 +1956,7 @@ class CorrectionServiceNode(Node):
         return bool(
             extnav.received_monotonic > 0.0
             and time.monotonic() - extnav.received_monotonic <= self.EXTNAV_STATUS_MAX_AGE_S
-            and extnav.interface_version == INTERFACE_VERSION
-            and extnav.service_available
-            and extnav.odin_available
-            and extnav.odin_session_id == candidate.odin_session_id
-            and extnav.correction_valid
-            and extnav.applied_job_id == candidate.application_job_id
-            and extnav.revision > expected_revision
-            and np.allclose(
-                (extnav.correction_x_m, extnav.correction_y_m, extnav.correction_yaw_rad),
-                (candidate.x_m, candidate.y_m, candidate.yaw_rad), atol=1e-9, rtol=0.0,
-            )
+            and status_matches(candidate, extnav, expected_revision)
         )
 
     def _reconcile_application(
@@ -2059,18 +1973,9 @@ class CorrectionServiceNode(Node):
                 revision = extnav.revision
                 matches = matches and (applied_revision is None or revision == applied_revision)
             if matches:
-                return _ApplicationOutcome(
-                    "applied_status",
-                    revision,
-                    f"{trigger}；经新鲜 extnav 权威状态确认已应用（非服务 ACK）",
-                    confirmed_by_status=True,
-                )
+                return reconciliation_outcome(candidate, trigger, confirmed_revision=revision)
             time.sleep(0.05)
-        return _ApplicationOutcome(
-            "unknown",
-            candidate.expected_extnav_revision,
-            f"{trigger}且状态对账仍无定论；锁存 application_unknown，禁止覆盖",
-        )
+        return reconciliation_outcome(candidate, trigger, confirmed_revision=None)
 
     def _raise_if_stopping(self, job: _Job) -> None:
         """提交前响应 stop；提交后 stop 不撤销已发出的服务请求。"""
