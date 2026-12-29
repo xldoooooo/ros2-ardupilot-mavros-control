@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -17,6 +18,8 @@ from .event_log import EventLog, LogLevel
 
 
 LOG_DIRECTORY = Path("/tmp/ros2_ardupilot_ground_station")
+# surrogateescape 仅将无法解码的字节映射到此范围，正常文本中的 � 不会误报。
+_INVALID_UTF8_BYTES = re.compile(r"[\udc80-\udcff]")
 
 
 @dataclass
@@ -27,7 +30,7 @@ class ManagedProcess:
     process: subprocess.Popen
     command: tuple[str, ...]
     log_path: Path
-    log_stream: TextIO
+    log_stream: TextIO | None
     process_group_id: int
     output_thread: threading.Thread | None = None
 
@@ -102,11 +105,10 @@ class ProcessSupervisor:
     }
 
     def __init__(self, event_log: EventLog | None = None) -> None:
-        """创建线程安全的进程表、共享日志目录和实时日志出口。"""
+        """创建线程安全的进程表和实时日志出口，文件按进程启动时打开。"""
         self._lock = threading.RLock()
         self._managed: dict[str, ManagedProcess] = {}
         self._events = event_log or EventLog()
-        LOG_DIRECTORY.mkdir(parents=True, exist_ok=True)
 
     @property
     def event_log(self) -> EventLog:
@@ -151,10 +153,16 @@ class ProcessSupervisor:
             if extra_environment:
                 environment.update(extra_environment)
             log_path = LOG_DIRECTORY / f"{name}.log"
-            log_stream = log_path.open("a", encoding="utf-8", buffering=1)
-            started_at = datetime.now().isoformat(timespec="seconds")
-            log_stream.write(f"\n--- {name} started {started_at} ---\n")
-            log_stream.write("command: " + " ".join(argv) + "\n")
+            log_stream = None
+            try:
+                LOG_DIRECTORY.mkdir(parents=True, exist_ok=True)
+                log_stream = log_path.open("a", encoding="utf-8", buffering=1)
+                started_at = datetime.now().isoformat(timespec="seconds")
+                log_stream.write(f"\n--- {name} started {started_at} ---\n")
+                log_stream.write("command: " + " ".join(argv) + "\n")
+            except (OSError, ValueError) as exc:
+                self._close_log(name, log_path, log_stream, exc)
+                log_stream = None
             self._events.info(name, f"启动进程：{' '.join(argv)}")
             try:
                 process = subprocess.Popen(
@@ -168,10 +176,12 @@ class ProcessSupervisor:
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="surrogateescape",
                     bufsize=1,
                 )
             except Exception as exc:
-                log_stream.close()
+                self._close_log(name, log_path, log_stream)
                 self._events.error(name, f"进程启动失败：{exc}")
                 raise
             record = ManagedProcess(
@@ -312,13 +322,36 @@ class ProcessSupervisor:
             )
         return report
 
+    def _close_log(
+        self, name: str, path: Path, stream: TextIO | None, error: Exception | None = None
+    ) -> None:
+        """关闭时也可能因写满而失败；同一次落盘故障只提示首个原因。"""
+        if stream is not None:
+            try:
+                stream.close()
+            except (OSError, ValueError) as exc:
+                error = error or exc
+        if error is not None:
+            self._events.warn(name, f"进程日志落盘失败 {path}：{error}。本次仅保留实时日志")
+
     def _capture_output(self, record: ManagedProcess) -> None:
-        """将子进程输出同时写入磁盘和结构化实时日志。"""
+        """持续排空子进程管道；文件写入失败时保留实时日志，避免反压阻塞子进程。"""
         if record.process.stdout is None:
             return
+        warned_decode = False
         try:
             for raw_line in record.process.stdout:
-                record.log_stream.write(raw_line)
+                if not raw_line.isascii():
+                    raw_line, replaced = _INVALID_UTF8_BYTES.subn("\ufffd", raw_line)
+                    if replaced and not warned_decode:
+                        self._events.warn(record.name, "进程输出含无效 UTF-8 字节，已替换并继续读取")
+                        warned_decode = True
+                if record.log_stream is not None:
+                    try:
+                        record.log_stream.write(raw_line)
+                    except (OSError, ValueError) as exc:
+                        self._close_log(record.name, record.log_path, record.log_stream, exc)
+                        record.log_stream = None
                 line = raw_line.rstrip("\r\n")
                 if line:
                     level = self._explicit_output_level(line, record.name)
@@ -713,9 +746,5 @@ class ProcessSupervisor:
                 record.process.stdout.close()
         except OSError:
             pass
-        try:
-            record.log_stream.flush()
-            record.log_stream.close()
-        except OSError:
-            pass
+        self._close_log(record.name, record.log_path, record.log_stream)
         return True
