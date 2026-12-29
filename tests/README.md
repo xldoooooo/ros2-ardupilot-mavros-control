@@ -54,13 +54,13 @@ bash tests/run.sh --all
 | 专项 | 范围 |
 | --- | --- |
 | `waypoint-gui` | 航点面板编辑、预览交互、执行状态和后端按钮门控 |
-| `ground-gui` | 地面主窗口、双入口、连接恢复、手动/上位机起飞门控、倒计时和工具页切换 |
+| `ground-gui` | V5 主窗口、启动参数、连接恢复、手动/上位机起飞门控、倒计时和工具页切换 |
 | `gui` | `ground-gui` 加摄像头、文件管理、Tag 修正独立窗口；保留相关模态/本机 HTTP 交互 |
 | `configuration` | Python/Shell 档案选择、设备身份与主机设置契约 |
 | `shared-camera` | 巡线与校准的共享采集、掉线重连及像素一致性 |
 | `line-samples` | 巡线几何、视觉进程与合成 JPEG 离线回放。改动 `support/line_geometry.py` 时同时选择 `shared-camera` |
 | `route-upload` | 航线读取、真实校准服务缓存和磁盘回读、生成航点请求 |
-| `odometry-chain` | 合成里程计经原生采集、生产 extnav、机载节点与虚构 FCU 回读。需构建 `correction_native`、`extnav_bridge`、`onboard_control`。联选 `flight` 和 `correction` 时自动包含，单跑各组不增加依赖 |
+| `odometry-chain` | 合成里程计经原生采集、生产 extnav、机载节点与虚构 FCU 回读。需构建 `correction_native`、`extnav_bridge`、`onboard_control`。非单元层联选 `flight` 和 `correction` 或直接改动机载主节点、导航等链路源码时自动包含。显式单跑各业务组不增加依赖 |
 | `inspection-media` | 地面事件和巡检结果投影、串行两轮照片与录像交付 |
 | `flight-protocol` | 独立版本、源码消息/服务、实际生成类型、地面枚举和机载运行回读 |
 | `waypoint-methods` | 机载短航段、巡线的四种生成器与两种跟踪器、寻码参考的实际执行 |
@@ -118,7 +118,7 @@ FPGA 模块保留独立的 `bash fpga_avoidance/test.sh`；修改该目录时统
 
 ```bash
 bash tests/build_native.sh --packages correction_native --list
-bash tests/build_native.sh --packages correction_native
+bash tests/build_native.sh --packages correction_interfaces correction_native onboard_control extnav_bridge
 bash tests/run.sh --files src/correction_native/src/odometry.cpp
 
 # 接口变化需显式包含全部消费者；完整构建仍可不带参数执行

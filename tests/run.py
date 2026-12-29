@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from fnmatch import fnmatchcase
 import json
 from pathlib import Path
@@ -83,6 +84,18 @@ def python_commands(paths: list[str], pytest_args: list[str], level: str) -> lis
     return [python_command(batch, pytest_args, level) for batch in (regular, replays) if batch]
 
 
+def integration_replay(path: str) -> bool:
+    """仅识别整份回放声明的集成标记，混合文件和点名测试留给 pytest。"""
+    if not Path(path).name.startswith("replay_"):
+        return False
+    source = ROOT / path
+    body = ast.parse(source.read_text(encoding="utf-8"), filename=str(source)).body
+    return any(isinstance(node, ast.Assign) and len(node.targets) == 1
+               and ast.unparse(node.targets[0]) == "pytestmark"
+               and ast.unparse(node.value) == "pytest.mark.integration"
+               for node in body)
+
+
 def commands(groups: set[str], pytest_args: list[str], level: str = "all") -> list[list[str]]:
     """每次 pytest 只收集所选目录；C++ 测试沿用现有 CTest 注册。"""
     # 两端同时入选时复测真实连接，单跑飞行组不额外依赖原生校准库和 extnav。
@@ -96,7 +109,8 @@ def commands(groups: set[str], pytest_args: list[str], level: str = "all") -> li
     for check, targets in CHECKS.items():
         if check in groups:
             paths.extend(targets)
-    paths.extend(sorted(target for target in groups if target.startswith("tests/")))
+    paths.extend(sorted(target for target in groups if target.startswith("tests/")
+                        and not (level == "unit" and integration_replay(target))))
     result = python_commands(paths, pytest_args, level)
     cpp = [
         name for group, names in CPP_TESTS.items() if group in groups for name in names
