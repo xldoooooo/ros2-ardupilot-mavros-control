@@ -84,6 +84,39 @@ def test_telemetry_gap_recovers_before_configured_protection(calibration_node, t
     assert h.status[-1].failsafe_reason == "本地位置或速度遥测无效/超时"
 
 
+@pytest.mark.parametrize("first,second", [("pose", "velocity"), ("velocity", "pose")])
+def test_fault_keeps_first_receives_across_separate_log_flushes(calibration_node, tmp_path, first, second):
+    """Recover each stream after an independent log flush without restarting the task."""
+    h = calibration_node
+    assert execute(h, [point()]).accepted
+    h.until(lambda: bool(h.starts))
+    log, = (tmp_path / "ros").glob("onboard-control-diagnostics-*.log")
+    topics = {"pose": "local_position/pose", "velocity": "local_position/velocity_local"}
+    publishers = {stream: h.pubs[name] for stream, name in topics.items()}
+    for name in topics.values():
+        h.pubs[name] = SimpleNamespace(publish=lambda _: None)
+    h.until(lambda: h.land_calls == ["LAND"])
+    h.until(lambda: "[TELEMETRY_FAULT]" in log.read_text(), 3.)
+    fault, = (line for line in log.read_text().splitlines() if line.startswith("[TELEMETRY_FAULT]"))
+    event = fault.split("event_ns=")[1].split()[0]
+
+    def count(phase, stream):
+        marker = f"[TELEMETRY_RX] event_ns={event} phase={phase} stream={stream} count="
+        line, = (line for line in log.read_text().splitlines() if line.startswith(marker))
+        return int(line[len(marker):].split()[0])
+
+    for stream in (first, second):
+        assert f"phase=first_after stream={stream} " not in log.read_text()
+        h.pubs[topics[stream]] = publishers[stream]
+        h.until(lambda: f"phase=first_after stream={stream} " in log.read_text(), 3.)
+    h.spin(1.1)
+    for stream in topics:
+        assert count("first_after", stream) == count("before", stream) + 1
+    assert log.read_text().count("[TELEMETRY_FAULT]") == 1
+    assert h.land_calls == ["LAND"] and not h.status[-1].calibration_active
+    assert h.status[-1].failsafe_reason == "本地位置或速度遥测无效/超时"
+
+
 def test_fusion_metrics_are_deferred_and_rate_limited(calibration_node, tmp_path):
     """Pending fusion gets bounded evidence without changing references or completing the task."""
     from guided_interfaces.srv import FlightCommand
