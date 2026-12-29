@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import multiprocessing
 import os
 import signal
 import subprocess
@@ -145,6 +146,58 @@ def test_video_main_has_executor_before_ready_and_reports_cleanup_errors(video_e
     node.destroy_node.assert_called_once_with()
     ros.signals.uninstall_signal_handlers.assert_called_once_with()
     ros.try_shutdown.assert_called_once_with()
+
+
+def _interrupt_video_cleanup(first_signal):
+    """在独立进程使用真实 ROS 信号守卫，仅替换视频节点和设备。"""
+    import onboard_video_node as video
+
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    completed = []
+
+    def repeat_stop(stage):
+        """每个阶段再次请求停机，检查清理没有半途退出。"""
+        signal.raise_signal(signal.SIGTERM)
+        signal.raise_signal(signal.SIGINT)
+        completed.append(stage)
+
+    shutdown = video.rclpy.try_shutdown
+
+    def finish():
+        repeat_stop("shutdown")
+        shutdown()
+
+    node = Mock()
+    if first_signal is None:
+        # 正常返回时，首个信号直到 close 才到达。
+        video.rclpy.spin = Mock()
+    else:
+        node.get_logger.return_value.info.side_effect = lambda _: signal.raise_signal(first_signal)
+    node.close.side_effect = lambda: repeat_stop("close")
+    node.destroy_node.side_effect = lambda: repeat_stop("destroy")
+    video.OnboardVideoNode = lambda: node
+    video.rclpy.try_shutdown = finish
+    assert video.main() == 0
+    assert completed == ["close", "destroy", "shutdown"]
+    assert not video.rclpy.ok()
+    assert {sig: signal.getsignal(sig) for sig in previous} == previous
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("first_signal", [signal.SIGINT, signal.SIGTERM, None], ids=["int", "term", "close"])
+def test_repeated_stop_signals_finish_video_cleanup(first_signal):
+    """子进程自行发信号，不向运行 pytest 的进程或其他服务发送。"""
+    probe = multiprocessing.get_context("spawn").Process(
+        target=_interrupt_video_cleanup, args=(first_signal,)
+    )
+    probe.start()
+    try:
+        probe.join(timeout=10.0)
+        assert probe.exitcode == 0
+    finally:
+        if probe.is_alive():
+            probe.kill()
+            probe.join()
 
 
 @pytest.mark.integration
