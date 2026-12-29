@@ -1,5 +1,6 @@
 """Check camera state transitions with a synthetic capture and no Qt, ROS or devices."""
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -96,3 +97,25 @@ def test_stream_copy_progress_uses_first_positive_sample_and_resets_at_stop(came
     stopped = camera.stop()
     assert stopped['elapsed_seconds'] == stopped['measured_fps'] == stopped['frame'] == 0
     assert stopped['speed'] == stopped['bitrate'] == ''
+
+
+@pytest.mark.parametrize('container,muxer', [('mp4', 'mp4'), ('mkv', 'matroska'), ('avi', 'avi')])
+def test_camera_probe_and_recording_share_the_exact_v4l2_input(camera, container, muxer):
+    """Keep the device mode and timestamps identical when only RTSP needs DRI conversion."""
+    config = replace(camera.config, codec='mjpeg', fps=29.97003, container=container)
+    probe = SimpleNamespace(returncode=0, stdout=b'\xff\xdd\xff\xda')
+    with patch.object(controller.subprocess, 'run', return_value=probe) as run:
+        assert camera._mjpeg_has_restart_interval(config)
+    mode = run.call_args.args[0]
+    mode = mode[mode.index('-f'):mode.index('-i') + 2]
+    assert mode == ['-f', 'v4l2', '-input_format', 'mjpeg', '-video_size',
+                    f'{config.width}x{config.height}', '-framerate', '29.97', '-i', config.device]
+    partial = Path(f'file.partial.{container}')
+    tee = camera.build_ffmpeg_command(config, partial)
+    converted = camera.build_ffmpeg_command(config, partial, normalize_mjpeg_for_rtsp=True)
+    for command in (tee, converted):
+        assert command[command.index('-f'):command.index('-i') + 2] == mode
+        assert command[command.index('-bsf:v') + 1] == 'setts=pts=N/(29.97*TB):dts=N/(29.97*TB)'
+    assert f'|[f={muxer}:' in tee[-1]
+    assert converted[converted.index('-f', converted.index('-i')) + 1] == muxer
+    assert converted.index(str(partial)) < converted.index('-pix_fmt')
