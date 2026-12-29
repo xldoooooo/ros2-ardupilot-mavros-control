@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from video_service.ground_media import GroundMedia
+from video_service.ground_media import GroundMedia, _choose_live, _choose_original, _choose_rebuilt
 from tests.video.support import LocalQueue, calibration_file
 
 
@@ -244,6 +244,31 @@ def test_late_binding_survives_final_video_processing(tmp_path, variant):
             assert record['variant'] == 'rebuilt' and record['state'] == 'ready'
     finally:
         close(media)
+
+
+def test_delivery_choices_use_only_the_supplied_record_snapshots():
+    """Choose by availability and order without a service, catalog or media files."""
+    short = dict(metadata=dict(duration=2))
+    long = dict(metadata=dict(duration=5))
+    merged = dict(metadata=dict(duration=1, assembled=True))
+    clips = [short, long]
+    assert _choose_live(clips, []).action == 'fallback'
+    assert _choose_live(clips, clips).fragments == [short, long]
+    assert _choose_live([*clips, merged], clips).record is long
+    assert _choose_live([*clips, merged], [*clips, merged]).record is merged
+
+    pending = dict(state='processing')
+    failed = dict(state='error')
+    assert _choose_rebuilt([failed, pending], []).action == 'wait'
+    assert _choose_rebuilt([short, long, pending], clips).record is long
+    assert _choose_rebuilt([failed], []).error == '原片处理失败，需要人工处理'
+
+    uploads = [dict(session_id='old', kind='video', state='failed'),
+               dict(session_id='live', kind='photo', cache_state='deleted')]
+    assert _choose_original([], uploads, 'live').action == 'wait'
+    uploads.append(dict(session_id='live', kind='video', state='needs_attention'))
+    assert _choose_original([], uploads, 'live').error == '机载原片无法交付，需要人工处理'
+    assert _choose_original(clips, uploads, 'live').record is long
 
 
 @pytest.mark.parametrize('assembled', ['ready', 'error', 'missing'])

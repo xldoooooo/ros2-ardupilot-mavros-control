@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Literal, NamedTuple
 import uuid
 from urllib.parse import parse_qs, quote, urlparse
 from urllib.request import urlopen
@@ -208,6 +209,54 @@ class _RecordingSession(dict):
                'interruptions': list(self['interruptions']), 'finished_at': time.time()}
         # If submission failed, a repeated end notice still needs the live handle.
         self.update(relay=None, record_id=None, record_started=None)
+
+
+class _DeliveryChoice(NamedTuple):
+    """One decision about records belonging to a single ended session."""
+
+    action: Literal['wait', 'assemble', 'complete', 'fallback', 'rebuild', 'fail']
+    record: dict | None = None
+    fragments: list[dict] | None = None
+    error: str = ''
+
+
+def _recording_pending(records):
+    """A live writer or a queued validation can still produce a playable file."""
+    return any(row['state'] in {'recording', 'processing'} for row in records)
+
+
+def _choose_live(live, playable):
+    """Prefer a playable assembly, attempting a merge only once per session."""
+    if not playable:
+        return _DeliveryChoice('fallback')
+    assembled = [row for row in live if row['metadata'].get('assembled')]
+    if len(playable) > 1 and not assembled:
+        return _DeliveryChoice('assemble', fragments=playable)
+    chosen = max(playable, key=lambda row: (
+        bool(row['metadata'].get('assembled')), row['metadata'].get('duration', 0)))
+    return _DeliveryChoice('complete', record=chosen)
+
+
+def _choose_rebuilt(rebuilt, ready):
+    """Resolve an existing rebuild attempt before considering another original."""
+    if ready:
+        return _DeliveryChoice('complete', record=ready[-1])
+    if _recording_pending(rebuilt):
+        return _DeliveryChoice('wait')
+    return _DeliveryChoice('fail', error=rebuilt[-1].get('error') or '原片处理失败，需要人工处理')
+
+
+def _choose_original(originals, uploads, session_id):
+    """Use the newest local original, otherwise consider this session's video uploads."""
+    if originals:
+        return _DeliveryChoice('rebuild', record=originals[-1])
+    videos = [row for row in uploads if row.get('session_id') == session_id and row.get('kind') == 'video']
+    stopped = next((row for row in videos if row.get('state') in {'needs_attention', 'failed'}), None)
+    if stopped:
+        return _DeliveryChoice('fail', error=stopped.get('error') or '机载原片无法交付，需要人工处理')
+    if any(row.get('cache_state') in {'missing', 'deleted'} for row in videos):
+        return _DeliveryChoice('fail', error='两端均无可用原片，也无可播放地面录像')
+    return _DeliveryChoice('wait')
 
 
 class GroundMedia:
@@ -859,49 +908,42 @@ class GroundMedia:
                     continue
                 videos = [row for row in records if row['kind'] == 'video'
                           and (row['aircraft_id'], row['session_id']) == identity]
-                live = [row for row in videos if row['variant'] == 'experiment']
-                if any(row['state'] in {'recording', 'processing'} for row in live):
-                    continue
-                playable = [row for row in live if row['state'] in {'ready', 'incomplete'}
-                            and self.store.public_url(row)]
-                if playable:
-                    assembled = [row for row in live if row['metadata'].get('assembled')]
-                    if len(playable) > 1 and not assembled:
-                        self._assemble_recordings(playable, delivery)
-                        continue
-                    chosen = max(playable, key=lambda row: (
-                        bool(row['metadata'].get('assembled')), row['metadata'].get('duration', 0)))
-                    self._complete_delivery(delivery, chosen)
-                    continue
-                if delivery['state'] != 'fallback':
-                    delivery.update(state='fallback', error='地面无可播放录像，请求机载原片')
-                    self._save_sessions()
-                    logging.warning('Requesting aircraft original: %s/%s', *identity)
-                rebuilt = [row for row in videos if row['variant'] == 'rebuilt']
-                ready = [row for row in rebuilt if row['state'] == 'ready' and self.store.public_url(row)]
-                if ready:
-                    self._complete_delivery(delivery, ready[-1])
-                    continue
-                if any(row['state'] in {'recording', 'processing'} for row in rebuilt):
-                    continue
-                if rebuilt:
-                    self.fail_delivery(dict(delivery, error=rebuilt[-1].get('error') or '原片处理失败，需要人工处理'))
-                    continue
-                originals = [row for row in videos if row['variant'] == 'original'
-                             and row.get('original_path') and Path(row['original_path']).is_file()]
-                if originals:
+                choice = self._delivery_choice(delivery, videos)
+                if choice.action == 'complete':
+                    self._complete_delivery(delivery, choice.record)
+                elif choice.action == 'assemble':
+                    self._assemble_recordings(choice.fragments, delivery)
+                elif choice.action == 'fail':
+                    self.fail_delivery(dict(delivery, error=choice.error))
+                elif choice.action == 'rebuild':
                     try:
-                        self.rebuild(originals[-1]['id'])
+                        self.rebuild(choice.record['id'])
                     except (OSError, ValueError) as exc:
                         self.fail_delivery(dict(delivery, error=f'原片重建需要人工处理：{exc}'))
-                    continue
-                uploads = [row for row in self._uploads.get(identity[0], [])
-                           if row.get('session_id') == identity[1] and row.get('kind') == 'video']
-                stopped = next((row for row in uploads if row.get('state') in {'needs_attention', 'failed'}), None)
-                if stopped:
-                    self.fail_delivery(dict(delivery, error=stopped.get('error') or '机载原片无法交付，需要人工处理'))
-                elif any(row.get('cache_state') in {'missing', 'deleted'} for row in uploads):
-                    self.fail_delivery(dict(delivery, error='两端均无可用原片，也无可播放地面录像'))
+
+    def _delivery_choice(self, delivery, videos):
+        """Check files in priority order, persisting fallback before probing other sources."""
+        live = [row for row in videos if row['variant'] == 'experiment']
+        if _recording_pending(live):
+            return _DeliveryChoice('wait')
+        playable = [row for row in live if row['state'] in {'ready', 'incomplete'}
+                    and self.store.public_url(row)]
+        choice = _choose_live(live, playable)
+        if choice.action != 'fallback':
+            return choice
+
+        aircraft, session_id = delivery['aircraft_id'], delivery['session_id']
+        if delivery['state'] != 'fallback':
+            delivery.update(state='fallback', error='地面无可播放录像，请求机载原片')
+            self._save_sessions()
+            logging.warning('Requesting aircraft original: %s/%s', aircraft, session_id)
+        rebuilt = [row for row in videos if row['variant'] == 'rebuilt']
+        if rebuilt:
+            ready = [row for row in rebuilt if row['state'] == 'ready' and self.store.public_url(row)]
+            return _choose_rebuilt(rebuilt, ready)
+        originals = [row for row in videos if row['variant'] == 'original'
+                     and row.get('original_path') and Path(row['original_path']).is_file()]
+        return _choose_original(originals, self._uploads.get(aircraft, []), session_id)
 
     def _complete_delivery(self, delivery, record):
         """Freeze the selected recording after its configured FTP destination is ready."""
