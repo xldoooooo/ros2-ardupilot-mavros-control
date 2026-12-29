@@ -435,6 +435,27 @@ def test_raw_capture_requires_fcu_frame_and_nonzero_installation_can_apply(
     assert math.isclose(evaluated.expected_position_jump_m, expected, abs_tol=1e-12)
 
 
+def test_capture_rollback_retires_the_nodes_cached_transform(correction_node):
+    """原生采集撤销旧会话后，轮询不能继续复用上一次有效位姿或到达时间。"""
+    from nav_msgs.msg import Odometry
+
+    node = correction_node
+    node._start_odometry_capture()
+    raw = Odometry(child_frame_id="fcu")
+    raw.header.frame_id = "odom"
+    raw.pose.pose.orientation.w = 1.
+    with node._lock:
+        for stamp in (10, 9):
+            raw.header.stamp.sec = stamp
+            node._synchronizer._capture.add(
+                serialize_message(raw), node.get_clock().now().nanoseconds, time.monotonic(),
+            )
+            node._refresh_odometry_locked()
+            if stamp == 10:
+                assert node._raw_received_monotonic > 0. and node._latest_raw_transform is not None
+        assert node._raw_received_monotonic == 0. and node._latest_raw_transform is None
+
+
 def test_native_cleanup_retains_faults_before_final_commit(correction_node, tmp_path):
     """原生线程退出前的异常仍须令任务失败，不能被close清理吞掉。"""
     from nav_msgs.msg import Odometry
