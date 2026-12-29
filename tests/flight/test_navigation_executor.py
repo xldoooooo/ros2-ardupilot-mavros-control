@@ -72,6 +72,43 @@ def test_map_endpoint_and_ordinary_relocalization(navigation_node, strategy):
     assert not h.arm_calls
 
 
+@pytest.mark.parametrize("avoidance_node", [{"avoidance_result_timeout_seconds": .8}], indirect=True)
+def test_reprojected_line_waits_for_its_own_permission(navigation_node):
+    """A fresh reply for the previous endpoint cannot release a new lateral map correction."""
+    from guided_interfaces.msg import AvoidanceRequest, ControlStatus
+    from rclpy.time import Time
+
+    h = navigation_node
+    h.map_ready()
+    h.state.armed = True
+    h.until(lambda: h.status[-1].armed)
+    assert h.execute_navigation(ControlStatus.STRATEGY_HOVER_ON_OBSTACLE).accepted
+    h.until(lambda: h.status[-1].avoidance_state == ControlStatus.AVOIDANCE_EXECUTING and
+            h.status[-1].target_velocity.x > 0.)
+    old = next(r for _, r in reversed(h.requests) if r.mode == AvoidanceRequest.CHECK_LINE)
+    ticket = h.status[-1].active_command_sequence
+    h.policy = "silent"
+    h.translation[1] += .2
+    h.until(lambda: any(r.task_revision != old.task_revision and r.mode == AvoidanceRequest.CHECK_LINE
+                        for _, r in h.requests))
+    pending = h.requests[-1][1]
+    assert pending.request_id != old.request_id and pending.goal.y == pytest.approx(.2)
+    stale = h.result(old)
+    h.reply.publish(stale)
+    before = len(h.status)
+    # Observe a full 0.2 s map blend, within the normal 0.8 s CHECK_LINE deadline.
+    sent = Time.from_msg(stale.header.stamp)
+    h.until(lambda: len(h.status) >= before + 2 and
+            (Time.from_msg(h.status[-1].header.stamp) - sent).nanoseconds > 200_000_000)
+    assert all(s.avoidance_state == ControlStatus.AVOIDANCE_EXECUTING and
+               s.target_position.y == pytest.approx(0., abs=1.e-6) for s in h.status[before:])
+    assert h.status[-1].target_position.x > h.status[before].target_position.x
+    h.reply.publish(h.result(pending))
+    h.until(lambda: h.status[-1].target_position.y == pytest.approx(.2))
+    assert h.status[-1].active_command_sequence == ticket
+    assert h.status[-1].avoidance_state == ControlStatus.AVOIDANCE_EXECUTING
+
+
 def test_rejected_local_return_preserves_running_map_task(navigation_node):
     """A partial local upload cannot change the active map ticket or its next TF update."""
     from guided_interfaces.msg import CommandResult, Waypoint
