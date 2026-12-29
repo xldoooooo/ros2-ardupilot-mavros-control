@@ -26,8 +26,8 @@ class UploadIndex:
         self.aircraft_id = aircraft_id
         self._blocked_sessions = set()
         self._duplicate_starts = set()
-        self._unverified_paths = set()
-        self._unverified_ids = set()
+        self._unverified_paths = frozenset()
+        self._unverified_ids = frozenset()
 
     @staticmethod
     def _indexable(record):
@@ -57,11 +57,14 @@ class UploadIndex:
 
     def rebuild(self, records, check: KeyCheck, *, version, changes, in_transaction):
         """Publish one complete, sorted scan. A rollback cannot undo total_changes."""
-        if ((check.bad_ids and check.bad_ids != self._unverified_ids)
-                or (check.unverified_paths and check.unverified_paths != self._unverified_paths)):
+        # The caller owns the temporary sets. Its later edits must not release a protected file.
+        bad_ids = frozenset(check.bad_ids)
+        unverified_paths = frozenset(check.unverified_paths)
+        if ((bad_ids and bad_ids != self._unverified_ids)
+                or (unverified_paths and unverified_paths != self._unverified_paths)):
             logging.warning('媒体队列主键无法核对，已暂停受影响记录的传输、写回和清理')
-        self._unverified_ids = check.bad_ids
-        self._unverified_paths = check.unverified_paths
+        self._unverified_ids = bad_ids
+        self._unverified_paths = unverified_paths
         self._identify_owners(records)
         # An uncommitted view is usable now but must never be reused after a rollback.
         self.owner_version = None if in_transaction else version
