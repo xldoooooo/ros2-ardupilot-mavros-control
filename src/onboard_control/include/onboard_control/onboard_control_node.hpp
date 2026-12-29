@@ -72,6 +72,7 @@
 #include "onboard_control/fcu_session.hpp"
 #include "onboard_control/flight_authority.hpp"
 #include "onboard_control/flight_mission.hpp"
+#include "onboard_control/local_measurements.hpp"
 #include "onboard_control/reference_generator.hpp"
 #include "onboard_control/reference_state.hpp"
 #include "onboard_control/waypoint_segment.hpp"
@@ -372,15 +373,8 @@ private:
   rclcpp::Client<mavros_msgs::srv::CommandLong>::SharedPtr reboot_client_;
   bool airborne_{false};
   std::string autopilot_mode_;
-  bool pose_valid_{false};
-  bool velocity_valid_{false};
-  VehicleKinematics vehicle_;
-  double roll_{0.0};
-  double pitch_{0.0};
-  double yaw_{0.0};
+  LocalMeasurements<SteadyClock> measurements_;
   SteadyTime last_state_time_{};
-  SteadyTime last_pose_time_{};
-  SteadyTime last_velocity_time_{};
   bool battery_present_{false};
   double battery_voltage_{0.0};
   double battery_current_{0.0};
@@ -392,8 +386,6 @@ private:
   ReferenceState reference_state_;
   std::string status_message_{"机载控制服务已启动"};
   std::string failsafe_reason_;
-  double relative_home_altitude_{0.0};
-  SteadyTime last_relative_altitude_time_{};
 
   // Optional vision never owns a flight client or the original waypoint vector.
   struct LineEvent

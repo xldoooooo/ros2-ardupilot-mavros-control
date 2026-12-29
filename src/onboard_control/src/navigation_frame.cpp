@@ -175,7 +175,7 @@ void OnboardControlNode::on_navigation_tf(const tf2_msgs::msg::TFMessage::Shared
         local_origin = {extnav->lever_arm_x_m, extnav->lever_arm_y_m,
           extnav->lever_arm_z_m};
       }
-      const Eigen::Vector3d odom_position = vehicle_.position - local_origin;
+      const Eigen::Vector3d odom_position = measurements_.motion().position - local_origin;
       if (candidate.exceeds_jump_limits(
           odom_from_map_, odom_position, navigation_max_jump_m_, navigation_max_jump_rad_))
       {
@@ -312,7 +312,7 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
     enter_hover("地图定位异常：本地制动悬停，超时后 LAND", Hold::kFailsafe,
       StatusLogLevel::kWarn);
     navigation_brake_start_ = reference_state_.current();
-    navigation_brake_start_.velocity = vehicle_.velocity;
+    navigation_brake_start_.velocity = measurements_.motion().velocity;
     failsafe_reason_ = reason;
   }
   if (navigation_hold_started_ && armed_) {
@@ -349,9 +349,9 @@ void OnboardControlNode::fill_navigation_status(guided_interfaces::msg::ControlS
   message.task_to_local.rotation.z = transform.rotation.z();
   message.task_to_local.rotation.w = transform.rotation.w();
   const auto inverse = transform.inverse();
-  write_vector(message.task_position, inverse.point(vehicle_.position));
-  write_vector(message.task_velocity, inverse.rotation * vehicle_.velocity);
-  message.task_yaw = inverse.yaw(yaw_);
+  write_vector(message.task_position, inverse.point(measurements_.motion().position));
+  write_vector(message.task_velocity, inverse.rotation * measurements_.motion().velocity);
+  message.task_yaw = inverse.yaw(measurements_.attitude().yaw);
 }
 
 /** Validate ground-only authority before spawning the independent restart worker. */

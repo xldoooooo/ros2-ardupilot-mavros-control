@@ -61,8 +61,8 @@ void OnboardControlNode::capture_tracking_sample(
   sample.sequence = ++tracking_sequence_;
   sample.monotonic_s = std::chrono::duration<double>(now.time_since_epoch()).count();
   sample.dt_s = dt_seconds;
-  sample.pose_age_s = std::chrono::duration<double>(now - last_pose_time_).count();
-  sample.velocity_age_s = std::chrono::duration<double>(now - last_velocity_time_).count();
+  sample.pose_age_s = std::chrono::duration<double>(now - measurements_.pose().received).count();
+  sample.velocity_age_s = std::chrono::duration<double>(now - measurements_.velocity().received).count();
   sample.control_mode = flight_.mode_code();
   sample.tracking_controller = static_cast<std::uint8_t>(active_tracking_controller_);
   sample.calibration_active = calibration_.active();
@@ -82,7 +82,8 @@ void OnboardControlNode::capture_tracking_sample(
   vector(sample.controller_acceleration, output.acceleration);
   vector(sample.mapped_acceleration, output.mapped_acceleration);
   tf2::Quaternion attitude;
-  attitude.setRPY(roll_, pitch_, yaw_);
+  const auto & angles = measurements_.attitude();
+  attitude.setRPY(angles.roll, angles.pitch, angles.yaw);
   sample.attitude = tf2::toMsg(attitude);
   sample.attitude_setpoint.x = output.attitude.x();
   sample.attitude_setpoint.y = output.attitude.y();
