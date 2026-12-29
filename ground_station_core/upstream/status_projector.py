@@ -6,7 +6,7 @@ import math
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -26,6 +26,15 @@ from ..models import (
 
 # 这些状态已明确不能交付处理文件；传输 retry 仍可恢复，继续等待。
 MEDIA_FAILURE_STATES = frozenset({"error", "processing_error", "deleted", "missing"})
+
+
+@dataclass(frozen=True, kw_only=True)
+class _CommandIdentity:
+    """在绑定时记录命令编号和模式。降落终态清票后仍可用原身份补发 07。"""
+
+    ticket: int | None
+    command_id: str
+    flight_type: int
 
 
 @dataclass
@@ -78,8 +87,6 @@ class UpstreamStatusProjector:
         self._client_no = client_no
         self._simulation_media = simulation_media
         self._flight_type = 0
-        self._landing_command_id = ""
-        self._landing_flight_type = 0
         self._emit = emit
         self._events = event_log
         self._standby_policy = standby_policy or UpstreamStandbyPolicy()
@@ -87,7 +94,7 @@ class UpstreamStatusProjector:
         self._last_telemetry_at = 0.0
         self._low_power_reported = False
         self._mission: _MissionState | None = None
-        self._landing_ticket: int | None = None
+        self._landing = _CommandIdentity(ticket=None, command_id="", flight_type=0)
         self._landing_reported = False
         self._landing_pending = False
         self._standby_blocked = False
@@ -166,9 +173,9 @@ class UpstreamStatusProjector:
     def begin_landing(self, ticket: int, command_id: str = "") -> None:
         """记录降落请求；真正进入 LAND 或收到运行回报后才发送 07。"""
         with self._lock:
-            self._landing_ticket = int(ticket)
-            self._landing_command_id = command_id
-            self._landing_flight_type = self._flight_type
+            self._landing = _CommandIdentity(
+                ticket=int(ticket), command_id=command_id, flight_type=self._flight_type,
+            )
             self._landing_reported = False
 
     def observe_vehicle(
@@ -195,7 +202,7 @@ class UpstreamStatusProjector:
                 self._generic_state_notice_logged = True
             self._observe_mission(snapshot)
             if (
-                self._landing_ticket is not None
+                self._landing.ticket is not None
                 and not self._landing_reported
                 and snapshot.active_mode is FlightMode.LAND
             ):
@@ -230,8 +237,9 @@ class UpstreamStatusProjector:
 
     def _flush_landing(self) -> None:
         """07入队失败时保留证据，即使可靠降落终态已清除ticket。"""
+        # 保留现有寻址时机，07 仍由 _send 在尝试入队时读取站号。
         if self._landing_pending and self._send(
-            "07", command_id=self._landing_command_id, flight_type=self._landing_flight_type
+            "07", command_id=self._landing.command_id, flight_type=self._landing.flight_type
         ):
             self._landing_pending = False
             self._landing_reported = True
@@ -239,7 +247,7 @@ class UpstreamStatusProjector:
     def observe_result(self, result: CommandResult) -> None:
         """用同一可靠终态驱动 GUI 完成态与上位机 08，杜绝推测完成。"""
         with self._lock:
-            if result.command == "land" and result.ticket == self._landing_ticket:
+            if result.command == "land" and result.ticket == self._landing.ticket:
                 if result.success and not self._landing_reported:
                     self._landing_pending = True
                     self._flush_landing()
@@ -255,7 +263,7 @@ class UpstreamStatusProjector:
                     mission.landing_completed = True
                     mission.landed_at = time.monotonic()
                 if result.final:
-                    self._landing_ticket = None
+                    self._landing = replace(self._landing, ticket=None)
                 self._finish_completed_mission()
                 return
 
@@ -378,7 +386,7 @@ class UpstreamStatusProjector:
         """环境断开时丢弃飞行事件关联，不影响 WebSocket 独立连接。"""
         with self._lock:
             self._mission = None
-            self._landing_ticket = None
+            self._landing = replace(self._landing, ticket=None)
             self._landing_reported = False
             self._landing_pending = False
             self._last_telemetry_at = 0.0
