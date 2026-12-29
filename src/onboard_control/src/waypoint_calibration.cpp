@@ -29,7 +29,7 @@ void OnboardControlNode::initialize_calibration()
   if (!std::isfinite(calibration_timeout_seconds_) || calibration_timeout_seconds_ <= 0.0) {
     throw std::invalid_argument("calibration_timeout_seconds must be positive");
   }
-  // Create the subscription at startup, not in the airborne control loop. Retain one sample only.
+  // Keep the latest accepted sample and at most one outstanding frame fault.
   calibration_odometry_subscription_ = create_subscription<nav_msgs::msg::Odometry>(
     declare_parameter<std::string>("calibration_odometry_topic", "/odin1/odometry_highfreq"),
     rclcpp::SensorDataQoS().keep_last(1),
@@ -75,7 +75,7 @@ const char * OnboardControlNode::update_calibration_hold(const SteadyTime & now,
   // Only a terminal failure is logged by the caller.
   const double yaw = measurements_.attitude().yaw;
   if (!measurements_.pose().valid || !std::isfinite(yaw)) {return "calibration_fcu_pose_invalid";}
-  if (samples.raw_frame_error) {return "calibration_raw_frame";}
+  if (samples.rejected_frame) {return "calibration_raw_frame";}
   if (!samples.raw) {return "calibration_raw_missing";}
   if (std::chrono::duration<double>(now - samples.raw_time).count() > pose_timeout_seconds_) {
     return "calibration_raw_stale";

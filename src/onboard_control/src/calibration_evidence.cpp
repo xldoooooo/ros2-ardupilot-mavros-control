@@ -81,7 +81,8 @@ void CalibrationEvidence::observe(nav_msgs::msg::Odometry::ConstSharedPtr messag
 {
   raw_reversed_ = repeated_jump_ = false;
   if (message->header.frame_id != "odom" || message->child_frame_id != "fcu") {
-    samples_.raw_frame_error = true;
+    samples_.rejected_frame = std::move(message);
+    samples_.rejected_frame_time = received;
     return;
   }
   if (samples_.raw) {
@@ -100,7 +101,7 @@ void CalibrationEvidence::observe(nav_msgs::msg::Odometry::ConstSharedPtr messag
     }
   }
   // Only a newly admitted odom/fcu sample clears a frame fault.
-  samples_.raw_frame_error = false;
+  samples_.rejected_frame.reset();
   samples_.raw = std::move(message);
   samples_.raw_arrival_ns = arrival_ns;
   samples_.raw_time = received;
@@ -247,7 +248,7 @@ RawObservation CalibrationEvidence::raw_observation(Time now, std::int64_t stamp
     // such samples by callback arrival, exactly as the independent correction synchronizer does.
     const auto sample = RawObservation::separate_clocks(input.raw_ns, input.raw_arrival_ns) ?
       input.raw_arrival_ns : input.raw_ns;
-    input.raw_valid = !raw_reversed_ && !samples_.raw_frame_error &&
+    input.raw_valid = !raw_reversed_ && !samples_.rejected_frame &&
       std::chrono::duration<double>(now - samples_.raw_time).count() <= timeout &&
       input.raw_ns > 0 && input.raw_arrival_ns > 0 &&
       std::abs(input.now_ns - sample) * 1.e-9 <= timeout;
