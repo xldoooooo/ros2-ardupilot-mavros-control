@@ -265,6 +265,28 @@ TEST(CalibrationRun, SourceSpanExcludesInitialClockOffset)
   EXPECT_EQ(settle(), Settlement::Complete);
 }
 
+/** A clock step after a good first frame cannot pay for a subsequent slow source. */
+TEST(CalibrationRun, LeadingStepCannotCoverLaterBacklog)
+{
+  CalibrationRun run;
+  run.begin(t0, {"service", "session", 4}, 8, 15, 1);
+  run.started("job");
+  run.applied(t0, 1, 9, 5);
+  const auto settle = [&](int tick, std::int64_t velocity_stamp) {
+      const auto stamp = 1'000'000'000 + tick * 25'000'000;
+      const Fusion evidence{t0 + 1s + tick * 25ms, {stamp, velocity_stamp, stamp, stamp}};
+      return run.settle(evidence.received_through, evidence, {0., 0.}, .3, false, 0.);
+    };
+  EXPECT_EQ(settle(0, 1'000'000'000), Settlement::Waiting);
+  // Velocity gains 400 ms at tick one, then advances by just 1 ms per 25 ms.
+  for (int tick = 1; tick <= 13; ++tick) {
+    EXPECT_EQ(settle(tick, 1'425'000'000 + (tick - 1) * 1'000'000), Settlement::Waiting);
+  }
+  // The same clock resumes at real speed, with no further jump or loss of identity.
+  EXPECT_EQ(settle(23, 1'687'000'000), Settlement::Waiting);
+  EXPECT_EQ(settle(24, 1'712'000'000), Settlement::Complete);
+}
+
 TEST(CalibrationEvidence, FusionKeepsDistinctAcquisitionAndReceiptBoundaries)
 {
   CalibrationEvidence evidence;
