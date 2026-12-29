@@ -316,6 +316,19 @@ def test_endpoint_conflict_needs_new_status_to_restore_authority() -> None:
     assert not store.preview_samples(0)
 
 
+@pytest.mark.parametrize("conflict", [True, False])
+def test_stable_endpoint_poll_reuses_snapshot(conflict) -> None:
+    """稳定轮询复用不可变快照，避免以机器相关的耗时判断优化是否生效。"""
+    from guided_interfaces.msg import ControlStatus
+
+    store = _VehicleStateStore("gcs")
+    store.set_endpoint_conflict(conflict)
+    store.update(ControlStatus(lease_active=True, lease_owner="gcs"))
+    saved = store._snapshot
+    store.set_endpoint_conflict(conflict)
+    assert store._snapshot is saved
+
+
 def test_repeated_conflict_revokes_inconsistent_authority() -> None:
     """两个冲突位相同也不能保留相互矛盾的控制权。"""
     store = _VehicleStateStore("gcs")
