@@ -45,7 +45,7 @@ OnboardControlNode::LineStep OnboardControlNode::adjust_line_reference(const Ste
   // Withhold local residuals until the previous transaction releases its write lock.
   // The shared reader remains alive, even while only the confirmed raw fit can be used.
   input.waiting_camera = line_wait_tag_;
-  input.searching = search_.motion != nullptr;
+  input.searching = search_.has_motion();
   line_reference_.prepare(input);
   std::optional<line::Observation> sample;
   // An initial calibration already inside the arrival radius cannot apply any
@@ -96,7 +96,7 @@ void OnboardControlNode::stop_line()
 std::string OnboardControlNode::line_detail(const SteadyTime & now) const
 {
   if (!line_active_) {return "";}
-  if (calibration_.active() && !search_.motion) {
+  if (calibration_.active() && !search_.has_motion()) {
     return "校准悬停期间暂停巡线修正";
   }
   std::ostringstream text;

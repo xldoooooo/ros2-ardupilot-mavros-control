@@ -282,8 +282,7 @@ private:
   void fill_tag_search(guided_interfaces::msg::ControlStatus & message) const;
   tag::Parameters search_config_;
   tag::Search search_;
-  bool search_enabled_{false}, search_config_valid_{false};
-  std::string search_failure_;
+  bool search_config_valid_{false};
   rclcpp::Publisher<correction_interfaces::msg::TagWatch>::SharedPtr tag_watch_;
   rclcpp::Subscription<correction_interfaces::msg::TagObservation>::SharedPtr tag_observations_;
   /** Stop and release asynchronously; cancelled jobs can never resume a waypoint task. */

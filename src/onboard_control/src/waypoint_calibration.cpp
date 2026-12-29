@@ -185,17 +185,13 @@ void OnboardControlNode::start_waypoint_calibration(const SteadyTime & now)
   {
     fail_active_task("自动校准必需窗口已失效/被修改，不能静默改为首次校准", true); return;
   }
-  if (!calibration_evidence_.can_claim(now, search_.id >= 0, ExecuteWaypoints::Request::TAG_SEARCH_PROTOCOL) ||
+  if (!calibration_evidence_.can_claim(now, search_.active(), ExecuteWaypoints::Request::TAG_SEARCH_PROTOCOL) ||
     !calibration_owner_client_->service_is_ready())
   {
     fail_active_task("自动校准服务/extnav不可用或存在并发操作", true); return;
   }
-  if (search_.id >= 0) {
-    search_.phase = tag::Phase::Observe;
-    search_.center = reference_state_.current().position;
-    search_.target = search_.center;
-    search_.started = search_.waiting = now;
-    search_.evidence.begin(get_clock()->now().nanoseconds());
+  if (search_.active()) {
+    search_.arrive(now, get_clock()->now().nanoseconds(), reference_state_.current().position);
     if (uses_avoidance(waypoint_task_.strategy())) {reset_avoidance();}
   }
   calibration_.begin(now, {status.service_instance_id, extnav.odin_session_id, status.window_revision},
@@ -268,7 +264,7 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
       calibration_owner_future_ = {};
       calibration_owner_request_ = 0;
       if (!response->accepted) {fail(response->message); return;}
-      calibration_.claimed(now, search_.id >= 0);
+      calibration_.claimed(now, search_.active());
     }
     if (run.stage == CalibrationStage::kSearch) {
       if (status.tag_search_protocol != ExecuteWaypoints::Request::TAG_SEARCH_PROTOCOL ||
@@ -369,7 +365,7 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
   }
   // A search can recover large longitudinal drift. A 30 cm arrival tolerance
   // alone can accept an EKF that is still changing coordinates under a stationary body.
-  const bool searched = search_.phase == tag::Phase::Sampling && search_.direction != 0;
+  const bool searched = search_.searched();
   const double fusion_tolerance = searched ?
     std::min(waypoint_tolerance_, search_config_.stop_error) : waypoint_tolerance_;
   const bool fused = calibration_evidence_.fused(now, run,

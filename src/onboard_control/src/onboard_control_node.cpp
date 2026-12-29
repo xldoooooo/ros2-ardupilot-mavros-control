@@ -1205,8 +1205,7 @@ void OnboardControlNode::on_execute_waypoints(
   CommandIdentity command{request->source_id, request->sequence, "waypoints"};
   cancel_active_task("旧任务已被新的航点任务覆盖");
   waypoint_task_.accept(requested, request->waypoints, request->local_coordinates);
-  search_enabled_ = request->tag_search_protocol != 0;
-  search_failure_.clear();
+  search_.begin_task(request->tag_search_protocol != 0);
   start_waypoint_task(command, local_waypoints, requested.generator, requested.tracking);
   response->accepted = true;
   response->message = "航点任务已上传至机载执行器";
@@ -1523,7 +1522,7 @@ void OnboardControlNode::activate_tracking_controller(const TrackingControllerTy
 void OnboardControlNode::reset_waypoint_reference_state()
 {
   clear_tag_search();
-  search_enabled_ = false;
+  search_.disable();
   stop_line();
   if (calibration_.active()) {
     calibration_.taken_over();
@@ -1553,7 +1552,7 @@ void OnboardControlNode::initialize_waypoint_segment()
   navigation_last_goal_yaw_ = waypoint.yaw;
   navigation_reference_join_.clear();
   Eigen::Vector3d start = reference_state_.current().position;
-  if (search_enabled_ && waypoint.is_calibration) {prepare_tag_search(start);}
+  if (search_.enabled() && waypoint.is_calibration) {prepare_tag_search(start);}
   if (line_active_) {
     start.head<2>() = line_reference_.generator_start(line_input(SteadyClock::now()), start.head<2>());
   }
@@ -1604,7 +1603,7 @@ void OnboardControlNode::cancel_active_task(const std::string & reason)
 
 void OnboardControlNode::fail_active_task(const std::string & reason, const bool request_land)
 {
-  if (search_.id >= 0) {search_failure_ = "Tag " + std::to_string(search_.id) + "：" + reason;}
+  search_.failed(reason);
   stop_waypoint_calibration();
   const CommandIdentity failed = active_command_;
   release_task_state(TaskExit::kFailed);
@@ -2196,7 +2195,7 @@ void OnboardControlNode::update_waypoint_executor(
     return;
   }
 
-  if (!search_.token.empty()) {update_tag_watch(now);}
+  if (!search_.visit().token.empty()) {update_tag_watch(now);}
   if (calibration_.active()) {
     if (line_active_) {line_reference_.observe_raw(raw_observation(now));}
     update_waypoint_calibration(now, dt_seconds);
@@ -2604,7 +2603,7 @@ void OnboardControlNode::fill_control_status(
   message.target_yaw = reference.yaw;
   message.target_yaw_rate = reference_state_.yaw_rate();
   message.active_reference_generator = static_cast<std::uint8_t>(
-    search_.motion && active_reference_generator_ == ReferenceGeneratorType::kStepPosition ?
+    search_.has_motion() && active_reference_generator_ == ReferenceGeneratorType::kStepPosition ?
     ReferenceGeneratorType::kTrapezoidalProfile : active_reference_generator_);
   if (waypoint_task_.strategy() == 1 && active_task_ == ActiveTask::kWaypoint) {
     message.active_reference_generator = guided_interfaces::msg::ControlStatus::REFERENCE_PLANNER_TRAJECTORY;

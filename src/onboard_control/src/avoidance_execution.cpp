@@ -66,14 +66,14 @@ void OnboardControlNode::begin_avoidance_wait(
     avoidance_wait_started_ = now;
     // 独立等待不调用enter_hover：保持业务任务、方法锁和航点索引。
     avoidance_brake_start_ = reference_state_.current();
-    if (!search_.motion) {avoidance_brake_start_.position = vehicle_.position;}
+    if (!search_.has_motion()) {avoidance_brake_start_.position = vehicle_.position;}
     else if (avoidance_last_valid_) {
       avoidance_brake_start_.position.head<2>() = vehicle_.position.head<2>();
     }
     avoidance_brake_start_.velocity.setZero();
     avoidance_brake_start_.acceleration.setZero();
     avoidance_brake_acceleration_.setZero();
-    if (waypoint_task_.strategy() == 2 && (!search_.motion || avoidance_last_valid_)) {
+    if (waypoint_task_.strategy() == 2 && (!search_.has_motion() || avoidance_last_valid_)) {
       // A new search leg awaits CHECK_LINE at the established zero-velocity hold.
       // Start from measured velocity, never from a reference the aircraft is still chasing.
       const double speed_xy = vehicle_.velocity.head<2>().norm();
@@ -82,7 +82,7 @@ void OnboardControlNode::begin_avoidance_wait(
         avoidance_brake_acceleration_.head<2>() =
           -vehicle_.velocity.head<2>() * (avoidance_motion_limits_[2] / speed_xy);
       }
-      if (!search_.motion && std::abs(vehicle_.velocity.z()) > 0.0 && avoidance_motion_limits_[3] > 0.0) {
+      if (!search_.has_motion() && std::abs(vehicle_.velocity.z()) > 0.0 && avoidance_motion_limits_[3] > 0.0) {
         avoidance_brake_start_.velocity.z() = vehicle_.velocity.z();
         avoidance_brake_acceleration_.z() =
           -std::copysign(avoidance_motion_limits_[3], vehicle_.velocity.z());
@@ -142,7 +142,7 @@ void OnboardControlNode::avoidance_tick()
     return;
   }
   if (calibration_.active() &&
-    (!search_.motion || search_.phase == tag::Phase::Recheck)) {return;}
+    (!search_.has_motion() || search_.visit().phase == tag::Phase::Recheck)) {return;}
   if (!avoidance_ready(steady_now)) {return;}
   if (waypoint_task_.strategy() == 1 && avoidance_goal_acknowledged_) {return;}
   if (avoidance_pending_) {
@@ -168,7 +168,7 @@ void OnboardControlNode::avoidance_tick()
   request.velocity.x = vehicle_.velocity.x();
   request.velocity.y = vehicle_.velocity.y();
   request.velocity.z = vehicle_.velocity.z();
-  request.goal = search_.motion ? point(search_.target) : waypoint_task_.current()->position;
+  request.goal = search_.has_motion() ? point(search_.visit().target) : waypoint_task_.current()->position;
   if (request.mode == Request::PLAN) {avoidance_goal_ = request;}
   avoidance_pending_ = AvoidancePending{request.request_id, request.mode, steady_now};
   avoidance_request_publisher_->publish(request);
@@ -235,7 +235,7 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
     avoidance_heartbeat_time_ = now;
     if (changed && uses_avoidance(waypoint_task_.strategy()) && active_task_ == ActiveTask::kWaypoint &&
       (!calibration_.active() ||
-      (search_.motion && search_.phase != tag::Phase::Recheck)))
+      (search_.has_motion() && search_.visit().phase != tag::Phase::Recheck)))
     {
       avoidance_pending_.reset();
       avoidance_goal_acknowledged_ = false;
@@ -355,11 +355,8 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
       avoidance_trajectory_started_ = now;  // 裁剪后的最近点是零秒，所有消费者共享此时间原点。
     } else {
       const auto & reference = reference_state_.current();
-      if (search_.motion) {
-        // A sighting made before the obstacle wait cannot authorize a restart.
-        search_.stable = {};
-        search_.phase = tag::Phase::Moving;
-        search_.motion->reset(reference.position, reference.yaw, search_.target, reference.yaw);
+      if (search_.has_motion()) {
+        search_.resume(reference);
       } else {
         reference_generator_->reset(vehicle_.position, reference.yaw, target,
           normalize_angle(waypoint_task_.current()->yaw));
@@ -440,7 +437,7 @@ bool OnboardControlNode::update_avoidance_reference(const SteadyTime & now, doub
     return false;
   }
   if (waypoint_task_.strategy() == 2) {
-    const auto generated = search_.motion ? search_.motion->update(dt) :
+    const auto generated = search_.has_motion() ? search_.advance(dt) :
       navigation_reference_join_.update(reference_generator_->update(dt), dt);
     reference_state_.sample(generated);
     // A map join may outlast the underlying position/yaw generator.
