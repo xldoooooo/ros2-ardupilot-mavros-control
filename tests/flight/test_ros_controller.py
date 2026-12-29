@@ -18,6 +18,7 @@ from ground_station_core.ros_controller import (
     GroundStationRosController,
     _VehicleStateStore,
 )
+from ground_station_core.vehicle_telemetry import StatusMonitor, log_status_transitions
 
 
 @pytest.mark.integration
@@ -134,17 +135,15 @@ def test_clear_abnormal_uses_dedicated_flight_command_code() -> None:
 def test_idle_deadline_misses_do_not_spam_warn_but_active_control_still_warns() -> None:
     """空闲抖动只留在遥测；武装或控制激活后的新增超期仍必须告警。"""
     events = EventLog()
-    controller = GroundStationRosController(
-        source_id="gcs-deadline-log-gating", event_log=events
-    )
-
-    controller._log_status_transitions(
+    log_status_transitions(
+        events,
         VehicleSnapshot(deadline_miss_count=4),
         VehicleSnapshot(deadline_miss_count=5, max_jitter_ms=18.0),
     )
     assert not any(event.source == "controller" for event in events.snapshot())
 
-    controller._log_status_transitions(
+    log_status_transitions(
+        events,
         VehicleSnapshot(deadline_miss_count=5, controller_active=True),
         VehicleSnapshot(
             deadline_miss_count=6,
@@ -283,6 +282,32 @@ def test_status_store_maps_remote_mode_and_lease_owner(monkeypatch) -> None:
 
     store.mark_disconnected()
     assert store.observation() == (0, ())
+
+
+def test_endpoint_monitor_counts_consecutive_samples_in_one_connection():
+    """前一域的连续发现不能累加到新连接，单发布者还会重新开始计数。"""
+    from guided_interfaces.msg import ControlStatus
+
+    store = _VehicleStateStore("gcs")
+    store.update(ControlStatus(lease_active=True, lease_owner="gcs"))
+    events = EventLog()
+    for _ in range(2):
+        monitor = StatusMonitor(store, events)
+        for _ in range(9):
+            monitor.observe_publishers(2)
+        assert store.snapshot().control_authority and store.preview_samples(0)
+    monitor.observe_publishers(1)
+    for _ in range(9):
+        monitor.observe_publishers(2)
+    assert store.snapshot().control_authority
+    monitor.observe_publishers(3)
+    assert store.snapshot().endpoint_conflict and not store.snapshot().control_authority
+    assert not store.preview_samples(0)
+    monitor.observe_publishers(0)
+    assert not store.snapshot().endpoint_conflict and not store.snapshot().control_authority
+    assert [entry.level for entry in events.snapshot() if entry.source == "ros"] == [
+        LogLevel.ERROR, LogLevel.INFO,
+    ]
 
 
 def test_endpoint_conflict_needs_new_status_to_restore_authority() -> None:
