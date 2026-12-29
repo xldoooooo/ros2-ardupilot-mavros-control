@@ -2,12 +2,15 @@
 
 import asyncio
 import json
+from concurrent.futures import Future
 from dataclasses import replace
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
-from ground_station_core.models import CommandResult, FlightMode
+from ground_station_core.command_results import CommandResults, poll_services
+from ground_station_core.models import CommandRequest, CommandResult, FlightMode
 from ground_station_core.upstream.service import UpstreamCommunicationService
 from tests.support.qt import _close_window, _operational_snapshot, _window, _window_factory
 
@@ -280,8 +283,15 @@ def test_uncertain_waypoint_submission_waits_for_authoritative_result(launched):
     """D：服务超时只提示待核对，原票保留，迟到拒绝才产生唯一 0D。"""
     window, ros, service, uid = launched
     window._refresh()
-    ros.results.append(CommandResult(2, 2, "waypoints", False, "服务超时，结果未知", False))
+    results = CommandResults(ros.event_log)
+    results.record(1, "takeoff", True, "起飞完成")
+    ros.results_after = results.results_after
+    request = CommandRequest(2, "waypoints")
+    results.submitted(request, ros.source_id)
+    future = Future()
+    pending = {2: (future, request, 0.)}
     for _ in range(3):
+        poll_services(pending, results.service_result)
         window._refresh()
     assert not _events(service)
     assert window._upstream_sequence.ticket == 2
@@ -290,7 +300,8 @@ def test_uncertain_waypoint_submission_waits_for_authoritative_result(launched):
     banner = window.activity_banner.message_label.text()
     assert "结果未知" in banner and "核对机载进度" in banner
     assert FlightMode.HOVER.value in banner and f"持权 {ros.source_id}" in banner
-    ros.results.append(CommandResult(3, 2, "waypoints", False, "已拒绝"))
+    future.set_result(SimpleNamespace(accepted=False, message="已拒绝"))
+    poll_services(pending, results.service_result)
     window._refresh()
     assert _events(service) == [("0D", *STATION_A, uid)]
     assert [name for name, _ in ros.calls] == ["takeoff", "waypoints"]

@@ -17,6 +17,7 @@ from ground_station_core.event_log import EventLog, LogLevel
 from ground_station_core.models import CommandRequest, CommandResult, VehicleSnapshot
 from ground_station_core.ros_controller import GroundStationRosController
 from ground_station_core.ros_session import RosSession
+from ground_station_core.upstream.sequence import StationTask
 
 
 def _clock(stamp):
@@ -175,7 +176,8 @@ def test_service_acknowledgement_precedes_timeout_at_deadline(monkeypatch) -> No
     pending[4][0].set_exception(RuntimeError("断开"))
 
     poll_services(pending, client._command_results.record)
-    assert not pending
+    # 唯一没有完成的 future 继续保留，其他四个已归并并清退。
+    assert list(pending) == [5] and pending[5][2] is None
     assert client.wait_for_result(1, timeout=0, require_final=False) is None
     assert client.results_after(0) == [
         CommandResult(1, 2, "land", False, "拒绝"),
@@ -185,6 +187,9 @@ def test_service_acknowledgement_precedes_timeout_at_deadline(monkeypatch) -> No
     ]
     for ticket in (3, 4, 5):
         assert client.wait_for_result(ticket, timeout=0) is None
+    pending[5][0].set_result(FlightCommand.Response(accepted=True))
+    poll_services(pending, client._command_results.record)
+    assert not pending and not client.results_after(4)
 
 
 def test_navigation_ack_timeout_does_not_fabricate_a_rejection_or_accept_a_topic():
@@ -194,11 +199,38 @@ def test_navigation_ack_timeout_does_not_fabricate_a_rejection_or_accept_a_topic
     results.submitted(request, "local")
     topic = SimpleNamespace(sequence=1, source_id="local", command=request.name, message="错误话题", final=True)
     results.ingest(topic, True)
-    poll_services({1: (Future(), request, 0.)}, results.service_result)
+    future = Future()
+    pending = {1: (future, request, 0.)}
+    poll_services(pending, results.service_result)
     results.ingest(topic, True)
     unknown, = results.results_after(0)
     assert not unknown.success and not unknown.final and "结果未知" in unknown.message
     assert results.wait_for_result(1, 0) is None
+    future.set_result(SimpleNamespace(accepted=True, message="已受理重启"))
+    poll_services(pending, results.service_result)
+    assert results.wait_for_result(1, 0) == CommandResult(2, 1, request.name, True, "已受理重启")
+    assert not pending
+
+
+def test_takeoff_late_service_rejection_releases_the_original_station_ticket():
+    """超时并非拒绝，真正的服务拒绝可能没有对应话题，必须能单独结束原票。"""
+    task = StationTask()
+    results = CommandResults(EventLog())
+    request = CommandRequest(1, "takeoff")
+    future = Future()
+    pending = {1: (future, request, 0.)}
+    task.queued(request.name, request.ticket)
+    for _ in range(3):
+        poll_services(pending, results.record)
+    unknown, = results.results_after(0)
+    assert not unknown.final and "结果未知" in unknown.message
+    assert task.receive(unknown) and task.pending_tickets == (1,)
+    future.set_result(SimpleNamespace(accepted=False, message="飞控或本地位置尚未就绪"))
+    poll_services(pending, results.record)
+    rejection, = results.results_after(unknown.sequence)
+    assert rejection == CommandResult(2, 1, "takeoff", False, "飞控或本地位置尚未就绪")
+    assert task.receive(rejection) and not task.pending_tickets
+    assert results.wait_for_result(1, 0) == rejection and not pending
 
 
 def _flight_link(*, motion=None, stamp=None):
@@ -330,12 +362,63 @@ def test_service_and_reliable_topic_have_one_conclusion(monkeypatch, first):
     results.ingest(topic, False)
     topic.final = False
     results.ingest(topic, True)
+    link.poll_services()
     link.send_one()
     terminal, = [result for result in client.results_after(0) if result.final]
     assert terminal == client.wait_for_result(ticket, 0, False) == client.wait_for_result(ticket, 0)
     assert terminal.message == ("rejected" if first == "rejected" else "已降落")
     assert terminal.success == (first != "rejected")
     assert list(sent) == [ticket] and not link.pending_deadlines()
+
+
+@pytest.mark.parametrize("later", ["rejected", "accepted", "topic", "progress", "disconnect", "exception"])
+def test_service_timeout_keeps_current_future_until_resolution_or_disconnect(monkeypatch, later):
+    """真实发送后只提示一次未知。迟到回执按原票处理，断开和先到终态均封口。"""
+    client, link, sent = _flight_link()
+    ticket = client.request_takeoff(1.)
+    link.send_one()
+    future = sent[ticket]
+    deadline = link.pending_deadlines()[ticket]
+    monkeypatch.setattr(time, "monotonic", lambda: deadline)
+    for _ in range(3):
+        link.poll_services()
+        link.send_one()
+    unknown, = client.results_after(0)
+    assert not unknown.final and "结果未知" in unknown.message
+    topic = SimpleNamespace(sequence=ticket, source_id="local", command="takeoff", message="到达", final=True)
+    if later == "progress":
+        topic.message, topic.final = "上升中", False
+        client._command_results.ingest(topic, True)
+        topic.message, topic.final = "到达", True
+        link.poll_services()
+        assert client.wait_for_result(ticket, 0, False).message == "上升中"
+        assert link.pending_deadlines() == {ticket: None}
+    if later == "topic":
+        client._command_results.ingest(topic, True)
+        link.poll_services()
+        assert not link.pending_deadlines()
+    if later == "disconnect":
+        link.disconnect()
+    if later == "exception":
+        future.set_exception(RuntimeError("服务退出"))
+    else:
+        future.set_result(SimpleNamespace(accepted=later == "accepted", message="迟到回执"))
+    link.poll_services()
+    assert not link.pending_deadlines()
+    if later in {"accepted", "exception"}:
+        assert client.results_after(0) == [unknown]
+        assert client.wait_for_result(ticket, 0) is None
+    client._command_results.ingest(topic, True)
+    link.poll_services()
+    link.send_one()
+    assert list(sent) == [ticket]
+    if later == "disconnect":
+        assert client.results_after(0) == [unknown]
+    else:
+        final, = [event for event in client.results_after(0) if event.final]
+        rejected = later in {"rejected", "progress"}
+        assert final.success == (not rejected)
+        assert final.message == ("迟到回执" if rejected else "到达")
 
 
 def test_result_requires_current_connection_source_ticket_and_command():

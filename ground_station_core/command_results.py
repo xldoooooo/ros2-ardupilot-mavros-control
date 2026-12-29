@@ -11,8 +11,8 @@ from .config import AVOIDANCE_BACKEND_SWITCH_TIMEOUT_SECONDS
 from .event_log import EventLog
 from .models import CommandRequest, CommandResult
 
-# 服务 Future 属于当前 ROS context，不能与跨 context 的执行结果一起保留。
-PendingServices = dict[int, tuple[object, CommandRequest, float]]
+# 服务 Future 只属于本连接。截止时间为 None 表示已提示过超时，仍等真实响应。
+PendingServices = dict[int, tuple[object, CommandRequest, float | None]]
 
 # 这两个请求没有配套的命令结果话题，服务受理后由各自的状态回读核对。
 _SERVICE_ONLY = frozenset({"navigation_mode", "avoidance_backend"})
@@ -51,29 +51,35 @@ def track_service(pending_services: PendingServices, command: CommandRequest, fu
     )
 
 
-def poll_services(pending_services: PendingServices, emit_result) -> None:
-    """先处理就绪回执，再处理未响应的超时。飞行命令接收后另等机载执行结果。"""
+def poll_services(
+    pending_services: PendingServices, emit_result, *, is_active: Callable[[int], bool] | None = None,
+) -> None:
+    """先处理已到回执，超时只提示一次。机载未受理的请求可能只有服务拒绝。"""
     now = time.monotonic()
     for ticket, (future, command, deadline) in tuple(pending_services.items()):
-        done = future.done()
-        if not done and now < deadline:
+        if is_active is not None and not is_active(ticket):
+            # 可靠话题已终结本票，不再等待或使用服务回执。
+            pending_services.pop(ticket)
+            continue
+        if not future.done():
+            if deadline is not None and now >= deadline:
+                pending_services[ticket] = (future, command, None)
+                emit_result(ticket, command.name, False, "等待机载服务接收确认超时，结果未知", final=False)
             continue
         pending_services.pop(ticket)
-        unknown = "等待机载服务接收确认超时"
-        if done:
-            try:
-                response = future.result()
-            except Exception as exc:
-                unknown = f"机载服务调用异常: {exc}"
-            else:
-                if response is not None:
-                    accepted = bool(response.success if command.name == "avoidance_backend" else response.accepted)
-                    if not accepted or command.name in _SERVICE_ONLY:
-                        emit_result(ticket, command.name, accepted, response.message, final=True)
-                    continue
-                unknown = "机载服务无响应"
-        # 传输层失去回执不代表机载拒绝。保留原票，等待可靠结果，不重发。
-        emit_result(ticket, command.name, False, f"{unknown}，结果未知", final=False)
+        try:
+            response = future.result()
+        except Exception as exc:
+            unknown = f"机载服务调用异常: {exc}"
+        else:
+            if response is not None:
+                accepted = bool(response.success if command.name == "avoidance_backend" else response.accepted)
+                if not accepted or command.name in _SERVICE_ONLY:
+                    emit_result(ticket, command.name, accepted, response.message, final=True)
+                continue
+            unknown = "机载服务无响应"
+        if deadline is not None:
+            emit_result(ticket, command.name, False, f"{unknown}，结果未知", final=False)
 
 
 class CommandResults:
@@ -118,6 +124,11 @@ class CommandResults:
             if active is None or active[1] != command:
                 return
             self.record(ticket, command, success, message, final)
+
+    def is_active(self, ticket: int) -> bool:
+        """按在途登记判定，历史索引回收不影响服务清退。"""
+        with self._condition:
+            return ticket in self._submitted
 
     def results_after(self, sequence: int) -> list[CommandResult]:
         """返回指定本地结果序号之后的增量事件。"""
@@ -183,7 +194,7 @@ class CommandResults:
                 # 服务确认晚于机载进度，不能让本地超时覆盖已有执行证据。
                 self._events.warn("command", f"{command} (ticket={ticket}) 已有机载进度，继续等终态")
                 return
-            if final or command in _SERVICE_ONLY:
+            if final:
                 self._submitted.pop(ticket, None)
             self._sequence += 1
             result = CommandResult(
