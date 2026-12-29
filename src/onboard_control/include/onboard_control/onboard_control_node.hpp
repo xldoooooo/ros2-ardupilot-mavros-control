@@ -173,6 +173,7 @@ private:
   // Fixed-rate and diagnostic timers remain entirely onboard.
   void control_tick();
   void status_tick();
+  void publish_pending_status();
   void run_status_maintenance(const SteadyTime & now, std::size_t publisher_count);
   void fill_mission_status(guided_interfaces::msg::ControlStatus & message, const SteadyTime & now) const;
   void fill_vehicle_status(guided_interfaces::msg::ControlStatus & message, const SteadyTime & now) const;
@@ -672,7 +673,11 @@ private:
 
   rclcpp::TimerBase::SharedPtr control_timer_;
   rclcpp::TimerBase::SharedPtr status_timer_;
-  rclcpp::CallbackGroup::SharedPtr status_callback_group_;  // Do not exclude FCU State during DDS writes.
+  // Only the DDS write runs separately. Keep just the newest unsent snapshot under mutex_.
+  rclcpp::CallbackGroup::SharedPtr status_callback_group_;
+  rclcpp::TimerBase::SharedPtr status_send_timer_;
+  std::optional<guided_interfaces::msg::ControlStatus> pending_status_;
+  std::array<double, 6> pending_status_ms_{};  // Snapshot timings travel with the message.
   rclcpp::CallbackGroup::SharedPtr control_callback_group_;
 };
 

@@ -420,10 +420,15 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
   control_timer_ = create_wall_timer(
     control_period, std::bind(&OnboardControlNode::control_tick, this),
     control_callback_group_);
-  // A status publish can stall after both locks are released. Keep the default group runnable.
+  // A one-shot callback on the existing executor isolates only DDS. The regular timer must
+  // keep checking publisher conflicts and running maintenance even while a write is stalled.
   status_callback_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  status_send_timer_ = create_wall_timer(
+    std::chrono::microseconds(1), std::bind(&OnboardControlNode::publish_pending_status, this),
+    status_callback_group_);
+  status_send_timer_->cancel();
   status_timer_ = create_wall_timer(
-    status_period, std::bind(&OnboardControlNode::status_tick, this), status_callback_group_);
+    status_period, std::bind(&OnboardControlNode::status_tick, this));
   initialize_control_diagnostics();
   initialize_tracking_diagnostics();
 
@@ -2054,7 +2059,7 @@ void OnboardControlNode::fill_control_status(
   message.deadline_miss_count = deadline_miss_count_;
 }
 
-/** Query the graph outside both locks, snapshot after maintenance, then publish without either lock. */
+/** Keep maintenance and snapshot construction serialized with the command callbacks. */
 void OnboardControlNode::status_tick()
 {
   // ROS 图查询可能发生调度抖动，必须放在控制状态互斥锁之外。
@@ -2087,27 +2092,42 @@ void OnboardControlNode::status_tick()
   const auto navigation_finished = SteadyClock::now();
   fill_vehicle_status(message, now);
   fill_control_status(message, now);
+  const auto ready = SteadyClock::now();
+  const auto milliseconds = [](SteadyTime start, SteadyTime end) {
+      return std::chrono::duration<double, std::milli>(end - start).count();
+    };
+  pending_status_ms_ = {milliseconds(graph_started, graph_finished),
+    milliseconds(graph_finished, now), milliseconds(now, maintenance_finished),
+    milliseconds(maintenance_finished, navigation_finished),
+    milliseconds(navigation_finished, ready), 0.0};
+  record_slow_operation("status_locked", now, ready);
+  // Do not rearm a pending send on every tick or build a backlog of stale states.
+  const bool wake = !pending_status_;
+  pending_status_ = std::move(message);
+  if (wake) {status_send_timer_->reset();}
+}
+
+/** Send one snapshot at a time without holding either flight lock during publication. */
+void OnboardControlNode::publish_pending_status()
+{
+  std::unique_lock<std::recursive_mutex> lock(mutex_);
+  status_send_timer_->cancel();
+  if (!pending_status_ || !rclcpp::ok()) {return;}
+  auto message = std::move(*pending_status_);
+  auto timings = pending_status_ms_;
+  pending_status_.reset();
   const auto publish_started = SteadyClock::now();
   status_inflight_ = OutputInFlight{publish_started,
     std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count(),
-    flight_.command().sequence, static_cast<int>(::gettid())};
-  // The immutable status snapshot needs neither flight lock during DDS publication.
+    message.active_command_sequence, static_cast<int>(::gettid())};
   lock.unlock();
-  execution_lock.unlock();
   status_publisher_->publish(message);
   const auto finished = SteadyClock::now();
   lock.lock();
   status_inflight_.reset();
-  const auto milliseconds = [](SteadyTime start, SteadyTime end) {
-      return std::chrono::duration<double, std::milli>(end - start).count();
-    };
-  // Only slow/fault snapshots emit these durations; no periodic status logging.
-  status_diagnostic_ms_ = {milliseconds(graph_started, graph_finished),
-    milliseconds(graph_finished, now), milliseconds(now, maintenance_finished),
-    milliseconds(maintenance_finished, navigation_finished),
-    milliseconds(navigation_finished, publish_started), milliseconds(publish_started, finished)};
-  record_slow_operation("status_locked", now, publish_started);
+  timings.back() = std::chrono::duration<double, std::milli>(finished - publish_started).count();
+  status_diagnostic_ms_ = timings;
   record_slow_operation("status_publish", publish_started, finished);
 }
 
