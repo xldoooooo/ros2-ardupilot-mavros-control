@@ -3,8 +3,9 @@
 set -euo pipefail
 
 usage() {
-  echo 'Usage: bash scripts/diagnostics/runtime_plan.sh ground|onboard|bridge|camera|full [--ros-distro humble|jazzy]'
+  echo 'Usage: bash scripts/diagnostics/runtime_plan.sh ground|onboard|bridge|camera|full [--ros-distro humble|jazzy | --check]'
   echo 'Run from the checkout root. Full selects the existing onboard package set.'
+  echo '--check inspects the current sourced environment without loading setup files or ROS modules.'
   echo 'These plans do not install dependencies, build external workspaces or start services.'
 }
 
@@ -15,13 +16,15 @@ case "${role}" in
   *) usage >&2; exit 2 ;;
 esac
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+source "${root}/scripts/lib/runtime_common.bash"
 if (( $# == 2 )) && [[ "$1" == --ros-distro && ( "$2" == humble || "$2" == jazzy ) ]]; then
   ROS_DISTRO="$2"
+elif (( $# == 1 )) && [[ "$1" == --check ]]; then
+  [[ -n "${ROS_DISTRO:-}" ]] || { runtime_die 'source the target ROS and workspace overlays first'; exit 1; }
 elif (( $# != 0 )); then
   usage >&2
   exit 2
 elif [[ -z "${ROS_DISTRO:-}" ]]; then
-  source "${root}/scripts/lib/runtime_common.bash"
   setup="$(runtime_detect_ros_setup)"
   ros_dir="${setup%/*}"
   ROS_DISTRO="${ros_dir##*/}"
@@ -60,6 +63,19 @@ case "${role}" in
     ;;
 esac
 
+python="${root}/.venv/bin/python"
+if [[ "${1:-}" == --check ]]; then
+  [[ -x "${python}" ]] || { runtime_die "missing project Python: ${python}"; exit 1; }
+  # Query the final ament search order, including missing packages, without invoking ros2.
+  prefixes=()
+  for name in "${packages[@]}" "${runtime[@]}"; do
+    prefixes+=(--package "${name}" "$(runtime_package_prefix "${name}" || true)")
+  done
+  # Exclude sitecustomize, .pth hooks and the target overlay from the diagnostic's own imports.
+  exec "${python}" -I -S -B "${root}/scripts/diagnostics/runtime_sources.py" \
+    "${role}" --local "${packages[@]}" "${prefixes[@]}"
+fi
+
 # Shell-quote each argument, including virtual environments below paths with spaces.
 print_command() {
   printf '%q' "$1"
@@ -71,7 +87,6 @@ print_command() {
 printf '# role=%s ROS=%s cwd=%q\n' "${role}" "${ROS_DISTRO}" "${root}"
 printf '# Additional ROS packages: %s\n' "${runtime[*]:-none}"
 printf '# Controller/correction development packages: %s\n' "${apt[*]:-none}"
-python="${root}/.venv/bin/python"
 selection=(--base-paths "${bases[@]}" --packages-select "${packages[@]}")
 print_command "${python}" -m colcon build "${selection[@]}" --cmake-force-configure \
   --cmake-args -DCMAKE_BUILD_TYPE=Release -DAMENT_CMAKE_SYMLINK_INSTALL=OFF \
