@@ -15,6 +15,7 @@ import time
 from typing import Any, TextIO
 from urllib.parse import quote
 
+from . import capture_commands
 from .capture_state import CaptureRun
 from .config import (
     DEFAULT_MEDIAMTX_BINARY,
@@ -31,9 +32,6 @@ from .onboard_config import DEFAULT_LENS_CONFIG, load_lens_controls
 
 # MediaMTX 官方对“reader is too slow”建议至少使用 1024 个出站包槽位。
 MEDIAMTX_WRITE_QUEUE_SIZE = 1024
-
-# RFC 2435 的常规 RTP/JPEG 只携带标准 Huffman 表；质量 2 保持预览清晰度。
-RTP_MJPEG_QUALITY = 2
 
 
 class CameraServiceError(RuntimeError):
@@ -339,133 +337,14 @@ class CameraController:
         normalize_mjpeg_for_rtsp: bool = False,
     ) -> list[str]:
         """构造单次采集命令；录像始终保留摄像头原始压缩码流。"""
-        codec_input = "h264" if config.codec == "h264" else "mjpeg"
-        frame_rate = self._format_fps_argument(config.fps)
-        # FFmpeg 4.4 只有 setts 的 pts/dts 选项；用输入 time-base 表达式重建 CFR，
-        # 同一命令可在飞机 Ubuntu 22.04 和开发机 Ubuntu 24.04 上运行。
-        timestamp_filter = (
-            f"setts=pts=N/({frame_rate}*TB):dts=N/({frame_rate}*TB)"
+        return capture_commands.recording(
+            self.ffmpeg_binary, config, partial_recording,
+            normalize_mjpeg_for_rtsp=normalize_mjpeg_for_rtsp,
         )
-        rtsp_output = (
-            "[f=rtsp:rtsp_transport=tcp:onfail=abort]"
-            f"{config.local_rtsp_url}"
-        )
-        if config.container == "mp4":
-            record_options = (
-                "f=mp4:movflags=+frag_keyframe+empty_moov+default_base_moof:"
-                "onfail=abort"
-            )
-        elif config.container == "mkv":
-            record_options = "f=matroska:onfail=abort"
-        else:
-            record_options = "f=avi:onfail=abort"
-        record_output = f"[{record_options}]{partial_recording}"
-        common = [
-            self.ffmpeg_binary,
-            "-hide_banner",
-            "-loglevel",
-            "warning",
-            "-nostats",
-            "-thread_queue_size",
-            "512",
-            "-f",
-            "v4l2",
-            "-input_format",
-            codec_input,
-            "-video_size",
-            f"{config.width}x{config.height}",
-            "-framerate",
-            frame_rate,
-            "-i",
-            config.device,
-        ]
-        if normalize_mjpeg_for_rtsp:
-            # 部分 UVC MJPEG 帧含 DRI；FFmpeg 6/7 的 RTP/JPEG 发送端会丢失
-            # restart interval。只重编码 RTSP 分支，录像仍然 stream-copy。
-            record_muxer = {
-                "mp4": [
-                    "-f",
-                    "mp4",
-                    "-movflags",
-                    "+frag_keyframe+empty_moov+default_base_moof",
-                ],
-                "mkv": ["-f", "matroska"],
-                "avi": ["-f", "avi"],
-            }[config.container]
-            return common + [
-                "-progress",
-                "pipe:1",
-                "-map",
-                "0:v:0",
-                "-an",
-                "-c:v",
-                "copy",
-                "-bsf:v",
-                timestamp_filter,
-                *record_muxer,
-                str(partial_recording),
-                "-map",
-                "0:v:0",
-                "-an",
-                "-c:v",
-                "mjpeg",
-                "-pix_fmt",
-                "yuvj420p",
-                "-q:v",
-                str(RTP_MJPEG_QUALITY),
-                "-huffman",
-                "default",
-                "-bsf:v",
-                timestamp_filter,
-                "-f",
-                "rtsp",
-                "-rtsp_transport",
-                "tcp",
-                config.local_rtsp_url,
-            ]
-        return common + [
-            "-map",
-            "0:v:0",
-            "-an",
-            "-c:v",
-            "copy",
-            "-bsf:v",
-            timestamp_filter,
-            "-progress",
-            "pipe:1",
-            "-f",
-            "tee",
-            f"{rtsp_output}|{record_output}",
-        ]
 
     def _mjpeg_has_restart_interval(self, config: CameraConfig) -> bool:
         """读取一帧 MJPEG 头，判断是否需绕过 FFmpeg 的 RTP/DRI 缺陷。"""
-        command = [
-            self.ffmpeg_binary,
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "v4l2",
-            "-input_format",
-            "mjpeg",
-            "-video_size",
-            f"{config.width}x{config.height}",
-            "-framerate",
-            self._format_fps_argument(config.fps),
-            "-i",
-            config.device,
-            "-map",
-            "0:v:0",
-            "-frames:v",
-            "1",
-            "-c:v",
-            "copy",
-            "-f",
-            "image2pipe",
-            "pipe:1",
-        ]
+        command = capture_commands.jpeg_probe(self.ffmpeg_binary, config)
         try:
             result = subprocess.run(
                 command,
@@ -491,34 +370,7 @@ class CameraController:
         self, config: CameraConfig, destination: Path
     ) -> list[str]:
         """构造低探测延迟、仅解码首个关键帧的 JPG截图命令。"""
-        return [
-            self.ffmpeg_binary,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-rtsp_transport",
-            "tcp",
-            "-analyzeduration",
-            "0",
-            "-probesize",
-            "32768",
-            "-fflags",
-            "nobuffer",
-            "-skip_frame",
-            "nokey",
-            "-i",
-            config.local_rtsp_url,
-            "-map",
-            "0:v:0",
-            "-frames:v",
-            "1",
-            "-vsync",
-            "passthrough",
-            "-q:v",
-            "2",
-            "-y",
-            str(destination),
-        ]
+        return capture_commands.snapshot(self.ffmpeg_binary, config, destination)
 
     def _preflight(self, config: CameraConfig) -> None:
         """在启动任何子进程前验证依赖、设备模式、端口与目录。"""
@@ -742,20 +594,7 @@ class CameraController:
             if not self._ffmpeg_running():
                 detail = self._tail_log(self.paths.ffmpeg_log)
                 raise CameraServiceError(f"FFmpeg启动失败：{detail}")
-            command = [
-                self.ffprobe_binary,
-                "-v",
-                "error",
-                "-rtsp_transport",
-                "tcp",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "stream=codec_name,width,height",
-                "-of",
-                "json",
-                config.local_rtsp_url,
-            ]
+            command = capture_commands.stream_probe(self.ffprobe_binary, config)
             try:
                 result = subprocess.run(
                     command,
@@ -847,13 +686,8 @@ class CameraController:
                 raise CameraServiceError("FFmpeg 仍在写入，未封装录像")
             if not partial.is_file() or not partial.stat().st_size:
                 raise CameraServiceError("录像文件缺失或为空")
-            # 空 moov 也有视频轨道，自动探测还会接受单张图片。限定容器并解码首帧，
-            # 完整解码由地面负责。
-            demuxer = {"mp4": "mov", "mkv": "matroska", "avi": "avi"}[self._config.container]
             check = subprocess.run(
-                [self.ffmpeg_binary, "-v", "error", "-nostdin", "-xerror", "-abort_on",
-                 "empty_output", "-f", demuxer, "-i", str(partial), "-map", "0:V:0", "-frames:v", "1",
-                 "-f", "null", "-"],
+                capture_commands.verify_recording(self.ffmpeg_binary, self._config.container, partial),
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                 errors="replace", timeout=self._FRAME_TIMEOUT_SECONDS,
             )
@@ -959,11 +793,6 @@ class CameraController:
                 return True
         except OSError:
             return False
-
-    @staticmethod
-    def _format_fps_argument(fps: float) -> str:
-        """生成FFmpeg接受且不引入无意义小数的帧率参数。"""
-        return str(int(fps)) if float(fps).is_integer() else f"{fps:g}"
 
     @staticmethod
     def _write_log_header(stream: TextIO, component: str) -> None:

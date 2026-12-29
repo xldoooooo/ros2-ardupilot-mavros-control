@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from video_service.camera_app import controller
+from video_service.camera_app import capture_commands, controller
 from video_service.camera_app.config import CameraConfig
 from video_service.camera_app.controller import CameraController, CameraServiceError
 
@@ -119,3 +119,14 @@ def test_camera_probe_and_recording_share_the_exact_v4l2_input(camera, container
     assert f'|[f={muxer}:' in tee[-1]
     assert converted[converted.index('-f', converted.index('-i')) + 1] == muxer
     assert converted.index(str(partial)) < converted.index('-pix_fmt')
+
+
+@pytest.mark.parametrize('container,demuxer', [('mp4', 'mov'), ('mkv', 'matroska'), ('avi', 'avi')])
+def test_recording_check_requires_a_video_frame_in_the_configured_container(container, demuxer):
+    """Do not accept auto-detected images or a descriptor with no decodable output."""
+    partial = Path(f'file.partial.{container}')
+    command = capture_commands.verify_recording('/test/ffmpeg', container, partial)
+    assert command[0] == '/test/ffmpeg'
+    assert command[command.index('-abort_on') + 1] == 'empty_output'
+    assert command[command.index('-f'):command.index('-map')] == ['-f', demuxer, '-i', str(partial)]
+    assert command[command.index('-map'):] == ['-map', '0:V:0', '-frames:v', '1', '-f', 'null', '-']
