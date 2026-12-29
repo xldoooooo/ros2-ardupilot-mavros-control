@@ -149,16 +149,18 @@ def test_new_record_never_inherits_foreign_terminal_decision(tmp_path, decision)
 
 
 @pytest.mark.integration
-def test_unlabelled_legacy_transfer_resumes_only_in_an_unambiguous_cache(tmp_path, caplog):
-    """Do not write an inferred profile back into a legacy source record."""
+def test_unlabelled_legacy_transfer_requires_same_session_evidence(tmp_path, caplog):
+    """A local sibling identifies the owner without rewriting the legacy source record."""
     with closing(queue(tmp_path, 'simulation')) as old:
         old.enqueue(source(tmp_path, 'legacy.jpg'), 'image', 'legacy')
         record, = old.records()
         record.pop('aircraft_id')
         old._save(record)
+        old.unavailable_video('legacy')
     with closing(queue(tmp_path, 'simulation', local=True)) as current:
         current.tick()
-        record, = current.records()
+        record, witness = current.records()
+        assert witness['aircraft_id'] == current.aircraft_id
         assert record['state'] == 'awaiting_ack' and 'aircraft_id' not in record
         current.unavailable_video('sim-owner')
         baseline = stored(current)
@@ -401,3 +403,24 @@ def test_decision_does_not_commit_an_outer_transaction(tmp_path):
         assert current.delivery_sessions() == ['archived']
         current.set_delivery('archived', 'ready')
         assert not current.delivery_sessions()
+
+
+@pytest.mark.parametrize('state', ['queued', 'uploading', 'retained'])
+def test_unlabelled_original_alone_never_authorizes_a_profile_switch(tmp_path, state, caplog):
+    """A cache without labels gives the next profile no evidence of file ownership."""
+    path = source(tmp_path, 'legacy.jpg')
+    with closing(queue(tmp_path, 'simulation')) as old:
+        old.enqueue(path, 'image', 'legacy')
+        row, = old.records()
+        row.pop('aircraft_id')
+        old._save(dict(row, state=state, acknowledged_at=1))
+        baseline = stored(old)
+    with closing(queue(tmp_path, 'uav001', retain=0)) as current:
+        current._ssh = Mock()
+        current._rsync = Mock()
+        current.tick()
+        current._ssh.assert_not_called()
+        current._rsync.assert_not_called()
+        assert path.read_bytes() == b'legacy.jpg'
+        assert stored(current) == baseline
+        assert any('归属' in message for message in caplog.messages)
