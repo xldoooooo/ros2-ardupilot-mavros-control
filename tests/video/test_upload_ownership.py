@@ -223,3 +223,31 @@ def test_completed_deletion_does_not_reserve_a_path_forever(tmp_path):
         current._upload = Mock()
         current.tick()
         assert current._upload.call_args.args[0]['id'] == key
+
+
+@pytest.mark.parametrize('operation', ['cleanup', 'decision', 'enqueue'])
+def test_open_connection_observes_another_profiles_committed_ownership(tmp_path, operation):
+    """An earlier queue can outlive the profile switch, with a now-stale ownership snapshot."""
+    path = source(tmp_path, 'recording.mp4')
+    with closing(queue(tmp_path, 'simulation', retain=0)) as old:
+        old.enqueue(path, 'video', 'before', held=True)
+        old.set_delivery('before', 'ready')
+        old.unavailable_video('shared')
+        path.write_bytes(b'new recording')
+        with closing(queue(tmp_path, 'uav001')) as current:
+            current.enqueue(path, 'video', 'after', held=True)
+            current.unavailable_video('shared')
+            current.unavailable_video('later')
+            current.set_delivery('later', 'ready')
+        baseline = stored(old)
+        if operation == 'cleanup':
+            old._cleanup()
+            assert path.read_bytes() == b'new recording'
+        elif operation == 'decision':
+            old.set_delivery('shared', 'fallback')
+            assert not old.db.execute("SELECT 1 FROM delivery WHERE session_id='shared'").fetchone()
+        else:
+            old.unavailable_video('later')
+            assert old.records()[-1]['state'] == 'held'
+        after = stored(old)
+        assert {key: after[key] for key in baseline} == baseline
