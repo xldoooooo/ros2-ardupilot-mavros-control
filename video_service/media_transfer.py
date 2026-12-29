@@ -126,8 +126,9 @@ class UploadQueue:
         """Write inside the caller's locked transaction, without an implicit intermediate commit."""
         self.db.execute('INSERT OR REPLACE INTO uploads VALUES (?, ?)',
                         (record['id'], json.dumps(record, ensure_ascii=False)))
-        # Count only our own known writes to uploads and delivery. Other changes force a scan.
-        if self._indexable(record):
+        # A newly labelled sibling can establish ownership for an unlabelled original.
+        if (self._indexable(record)
+                and (not self._blocked_sessions or record['session_id'] not in self._blocked_sessions)):
             self._known_changes += 1
 
     def records(self):
@@ -154,8 +155,9 @@ class UploadQueue:
         records.sort(key=lambda row: row['created_at'])
         if check_index:
             self._identify_owners(records)
-            self._owner_version = version
-            self._index_version = version if valid and not self.db.in_transaction else None
+            # total_changes does not decrease on rollback. Never reuse an uncommitted view.
+            self._owner_version = None if self.db.in_transaction else version
+            self._index_version = self._owner_version if valid else None
             self._known_changes = changes
         return records
 
@@ -465,6 +467,9 @@ class UploadQueue:
             # Never commit a caller's transaction. A rollback cannot restore an unlinked file.
             if self.db.in_transaction:
                 return False
+            if self._owner_version is None:
+                # Rebuild once outside the write transaction, not once per expired original.
+                self._refresh_owners()
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
                 self._refresh_owners()
