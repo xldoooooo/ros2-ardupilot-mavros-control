@@ -457,7 +457,7 @@ void OnboardControlNode::on_fcu_state(
     }
   }
   if (!state.connected) {
-    if (edge.disconnected) {fcu_session_.invalidate_session();}
+    if (edge.disconnected) {invalidate_fcu_session();}
     fcu_.forget_landing_on_disconnect();
     cancel_parameter_read();
     thrust_parameters_.reset();

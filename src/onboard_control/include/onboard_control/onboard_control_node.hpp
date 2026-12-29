@@ -217,6 +217,7 @@ private:
   void finish_land(std::uint8_t status, const std::string & message);
 
   // Ground-only reboot transaction; observation also handles an external FCU reboot.
+  void invalidate_fcu_session();
   void initialize_reboot();
   void start_fcu_reboot(const CommandIdentity &, std::shared_ptr<FlightCommand::Response>);
   void send_fcu_reboot();
