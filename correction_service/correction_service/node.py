@@ -58,6 +58,7 @@ from .application import (
 )
 from .calibration_session import CalibrationSession
 from .calibration_window import CalibrationWindow, WindowSnapshot
+from .candidate import CandidateRejection, fit_candidate, make_keyframe
 from .shared_camera import Frame, Reader
 from .tag_watch import TagObserver
 from .native_odometry import NativeOdometrySynchronizer
@@ -84,13 +85,7 @@ from .synchronizer import (
     is_apply_time_source_safe,
     stamp_to_nanoseconds,
 )
-from .window import (
-    CalibrationKeyframe,
-    RegistrationResult,
-    WindowCandidate,
-    build_temporary_window,
-    residual_under_correction,
-)
+from .window import RegistrationResult, WindowCandidate
 
 
 @dataclass
@@ -1234,141 +1229,42 @@ class CorrectionServiceNode(Node):
             job.journal.write("sample_rejected", reason=reason)
 
     def _freeze_candidate_locked(self, job: _Job) -> None:
-        """从收敛停留段创建 keyframe，并在旧窗口副本上原子求候选。"""
+        """持锁取得收敛证据，按配准、应用预检、冻结审计的顺序处理。"""
         assert job.sampling is not None
-        snapshot = job.sampling.snapshot().quality
-        tag = self.config.tags[job.expected_tag_id]
-        keyframe = CalibrationKeyframe(
-            tag_id=tag.tag_id,
-            world_x_m=tag.x,
-            world_y_m=tag.y,
-            odin_x_m=snapshot.odin_tag_x_m,
-            odin_y_m=snapshot.odin_tag_y_m,
-            capture_start_ns=snapshot.capture_start_ns,
-            capture_end_ns=snapshot.capture_end_ns,
-            created_monotonic=time.monotonic(),
-            created_ros_ns=self.get_clock().now().nanoseconds,
-            samples_accepted=job.samples_accepted,
-            samples_rejected=job.samples_rejected,
-            independent_blocks=snapshot.independent_blocks,
-            position_std_m=snapshot.odin_tag_position_std_m,
-            effective_sigma_m=snapshot.effective_position_sigma_m,
-            reprojection_error_px=snapshot.reprojection_error_px,
-            odom_match_error_ms=snapshot.odom_match_error_ms,
-            max_sync_motion_error_m=snapshot.max_sync_motion_error_m,
-            correction_tilt_rad=snapshot.tilt_rad,
-            single_tag_yaw_rad=snapshot.yaw_rad,
-            odom_time_source=snapshot.odom_time_source,
-            odin_session_id=job.odin_session_id,
-            config_fingerprint=self.config.config_fingerprint,
+        quality = job.sampling.snapshot().quality
+        keyframe = make_keyframe(
+            self.config.tags[job.expected_tag_id], quality,
+            samples_accepted=job.samples_accepted, samples_rejected=job.samples_rejected,
+            created_monotonic=time.monotonic(), created_ros_ns=self.get_clock().now().nanoseconds,
+            odin_session_id=job.odin_session_id, config_fingerprint=self.config.config_fingerprint,
             source_job_id=job.job_id,
         )
         window = self._window.snapshot()
-        pre_registration = None
-        if job.operation == CorrectionStatus.OPERATION_FIRST:
-            registration = RegistrationResult(
-                valid=True,
-                reason="首次沿用 Task27 完整 SE(3) 粗修正；尚无空间基线",
-                x_m=snapshot.x_m,
-                y_m=snapshot.y_m,
-                yaw_rad=snapshot.yaw_rad,
-                rms_m=0.0,
-                max_residual_m=0.0,
-                model_yaw_std_rad=snapshot.yaw_std_rad,
-                residuals_m=(0.0,),
+        settings = self.config.window
+        fit = fit_candidate(
+            keyframe, quality, window, settings,
+            first=job.operation == CorrectionStatus.OPERATION_FIRST, window_size=job.window_size,
+        )
+        if isinstance(fit, CandidateRejection):
+            if fit.pre_eviction is None:
+                details = {
+                    "prior_model_residual_m": fit.keyframe.prior_model_residual_m,
+                    "threshold_m": settings.max_prior_model_residual_m,
+                }
+            else:
+                details = {"pre_eviction_registration": self._registration_audit(fit.pre_eviction)}
+            job.journal.write(
+                "window_candidate_rejected", reason=fit.reason,
+                new_keyframe=fit.keyframe.audit_dict(settings),
+                window_before=[item.audit_dict(settings) for item in window.keyframes],
+                **details,
             )
-            temporary_window = (keyframe,)
-            stage = "rough_single_tag"
-            candidate_x, candidate_y, candidate_yaw = (
-                snapshot.x_m,
-                snapshot.y_m,
-                snapshot.yaw_rad,
-            )
-            quality_reason = registration.reason
-        else:
-            prior = window.saved
-            if prior is not None:
-                prior_residual = residual_under_correction(
-                    keyframe, (prior.x_m, prior.y_m, prior.yaw_rad)
-                )
-                keyframe = replace(keyframe, prior_model_residual_m=prior_residual)
-                if prior_residual > self.config.window.max_prior_model_residual_m:
-                    job.journal.write(
-                        "window_candidate_rejected",
-                        reason="新 keyframe 在旧模型下残差明显超限",
-                        new_keyframe=keyframe.audit_dict(self.config.window),
-                        prior_model_residual_m=prior_residual,
-                        threshold_m=self.config.window.max_prior_model_residual_m,
-                        window_before=[
-                            item.audit_dict(self.config.window) for item in window.keyframes
-                        ],
-                    )
-                    raise RuntimeError(
-                        "新 keyframe 在旧模型下残差明显超限；保留旧窗口，"
-                        "不自动删除旧锚点"
-                    )
-            temporary_window, registration, pre_registration = build_temporary_window(
-                window.keyframes, keyframe, job.window_size, self.config.window
-            )
-            if not registration.valid:
-                job.journal.write(
-                    "window_candidate_rejected",
-                    reason=registration.reason,
-                    new_keyframe=keyframe.audit_dict(self.config.window),
-                    window_before=[
-                        item.audit_dict(self.config.window) for item in window.keyframes
-                    ],
-                    pre_eviction_registration=self._registration_audit(
-                        pre_registration
-                    ),
-                )
-                raise RuntimeError(registration.reason)
-            temporary_window = tuple(
-                replace(item, prior_model_residual_m=residual)
-                for item, residual in zip(
-                    temporary_window, registration.residuals_m, strict=True
-                )
-            )
-            stage = "refined_multi_tag"
-            candidate_x, candidate_y, candidate_yaw = (
-                registration.x_m,
-                registration.y_m,
-                registration.yaw_rad,
-            )
-            quality_reason = registration.reason
+            raise RuntimeError(fit.message)
 
-        candidate = WindowCandidate(
-            keyframes=temporary_window,
-            x_m=candidate_x,
-            y_m=candidate_y,
-            yaw_rad=candidate_yaw,
-            stage=stage,
-            odin_session_id=job.odin_session_id,
-            config_fingerprint=self.config.config_fingerprint,
-            source_job_id=job.job_id,
-            application_job_id=(
-                job.job_id if job.apply_requested else f"{job.job_id}-apply"
-            ),
-            base_window_revision=job.base_window_revision,
+        candidate = fit.freeze(
+            apply_requested=job.apply_requested, base_window_revision=job.base_window_revision,
             expected_extnav_revision=job.base_revision,
-            created_monotonic=time.monotonic(),
-            created_ros_ns=self.get_clock().now().nanoseconds,
-            valid=True,
-            quality_reason=quality_reason,
-            position_std_m=max(
-                snapshot.position_std_m, snapshot.effective_position_sigma_m
-            ),
-            yaw_std_rad=(
-                snapshot.yaw_std_rad
-                if stage == "rough_single_tag"
-                else registration.model_yaw_std_rad
-            ),
-            correction_tilt_rad=snapshot.tilt_rad,
-            reprojection_error_px=snapshot.reprojection_error_px,
-            odom_match_error_ms=snapshot.odom_match_error_ms,
-            odom_time_source=snapshot.odom_time_source,
-            registration=registration,
-            application_state="pending" if job.apply_requested else "not_requested",
+            created_monotonic=time.monotonic(), created_ros_ns=self.get_clock().now().nanoseconds,
         )
         candidate = self._evaluate_candidate_apply_locked(candidate)
         if job.apply_requested and not candidate.can_apply:
@@ -1377,20 +1273,14 @@ class CorrectionServiceNode(Node):
         job.journal.write(
             "candidate_frozen",
             candidate=self._candidate_audit(candidate),
-            temporary_window=[
-                item.audit_dict(self.config.window) for item in temporary_window
-            ],
+            temporary_window=[item.audit_dict(settings) for item in candidate.keyframes],
             evicted_tag_ids=[
                 item.tag_id
                 for item in window.keyframes
-                if all(item.tag_id != kept.tag_id for kept in temporary_window)
+                if all(item.tag_id != kept.tag_id for kept in candidate.keyframes)
             ],
-            pre_eviction_registration=(
-                self._registration_audit(pre_registration)
-                if pre_registration is not None
-                else None
-            ),
-            thresholds=self.config.window.__dict__,
+            pre_eviction_registration=self._registration_audit(fit.pre_eviction),
+            thresholds=settings.__dict__,
             fcu_reference={
                 "lever_arm_m": self.config.fcu_reference.lever_arm_m.tolist(),
                 "active_mode_before": (
