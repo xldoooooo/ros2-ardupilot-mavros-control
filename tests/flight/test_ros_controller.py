@@ -285,6 +285,83 @@ def test_status_store_maps_remote_mode_and_lease_owner(monkeypatch) -> None:
     assert store.observation() == (0, ())
 
 
+def test_endpoint_conflict_needs_new_status_to_restore_authority() -> None:
+    """冲突切换清空预览，重复轮询保留新样本，解冲突本身不能恢复控制权。"""
+    from guided_interfaces.msg import ControlStatus
+
+    store = _VehicleStateStore("gcs")
+    status = ControlStatus(lease_active=True, lease_owner="gcs")
+    store.update(status)
+    assert store.snapshot().control_authority
+    store.set_endpoint_conflict(True)
+    assert not store.snapshot().control_authority
+    assert not store.preview_samples(0)
+
+    store.update(status)
+    samples = store.preview_samples(0)
+    assert len(samples) == 1
+    store.set_endpoint_conflict(True)
+    assert store.preview_samples(0) == samples
+    assert not store.snapshot().control_authority
+    store.set_endpoint_conflict(False)
+    store.set_endpoint_conflict(False)
+    assert not store.preview_samples(0)
+    assert not store.snapshot().control_authority
+
+    store.update(status)
+    assert store.snapshot().control_authority
+    store.mark_disconnected()
+    store.set_endpoint_conflict(False)
+    assert store.snapshot() == VehicleSnapshot()
+    assert not store.preview_samples(0)
+
+
+def test_repeated_conflict_revokes_inconsistent_authority() -> None:
+    """两个冲突位相同也不能保留相互矛盾的控制权。"""
+    store = _VehicleStateStore("gcs")
+    store.set_endpoint_conflict(True)
+    store._snapshot = VehicleSnapshot(endpoint_conflict=True, control_authority=True)
+    store.set_endpoint_conflict(True)
+    assert store.snapshot() == VehicleSnapshot(endpoint_conflict=True)
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_endpoint_poll_reconciles_in_flight_status(monkeypatch, conflict) -> None:
+    """状态回调组装快照时切换冲突位，下一次轮询必须复核晚到的快照。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from guided_interfaces.msg import ControlStatus
+
+    store = _VehicleStateStore("gcs")
+    store.set_endpoint_conflict(not conflict)
+    entered, resume = Event(), Event()
+    transform = store._task_transform
+
+    def pause(message):
+        entered.set()
+        assert resume.wait(5)
+        return transform(message)
+
+    monkeypatch.setattr(store, "_task_transform", pause)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(store.update, ControlStatus(lease_active=True, lease_owner="gcs"))
+        try:
+            assert entered.wait(5)
+            store.set_endpoint_conflict(conflict)
+        finally:
+            resume.set()
+        pending.result()
+
+    samples = store.preview_samples(0)
+    assert len(samples) == 1
+    store.set_endpoint_conflict(conflict)
+    snapshot = store.snapshot()
+    assert snapshot.endpoint_conflict is conflict
+    assert not snapshot.control_authority
+    assert store.preview_samples(0) == samples
+
+
 def test_previous_interface_version_is_rejected_before_command_transport() -> None:
     """旧机载端不得在飞行接口升级后被误判为兼容。"""
     controller = GroundStationRosController(source_id="gcs-version-gate")
