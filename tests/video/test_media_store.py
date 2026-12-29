@@ -1,12 +1,14 @@
 """Exercise durable media transfer, verified ingestion and public-file boundaries locally."""
 
 from contextlib import closing
+import errno
 import json
 import io
 from ftplib import FTP
 from pathlib import Path
 import sqlite3
 import subprocess
+import tempfile
 import time
 
 import cv2
@@ -14,6 +16,7 @@ import numpy as np
 import pytest
 import yaml
 
+from video_service import media_store
 from video_service.media_store import MediaStore, atomic_json, file_hash
 from video_service.media_transfer import UploadQueue
 from video_service.ground_media import GroundMedia
@@ -245,7 +248,7 @@ def test_recording_publication_does_not_replace_a_racing_file(tmp_path, monkeypa
         assert not store.records() and not store.db.in_transaction
 
 
-@pytest.mark.parametrize('replace', ['source', 'destination'])
+@pytest.mark.parametrize('replace', ['source', 'destination', 'committed'])
 def test_recording_publication_never_removes_a_replacement_at_commit(tmp_path, replace):
     """Simulate a different file taking one of the names just as SQLite commits."""
     with closing(MediaStore(tmp_path / 'ground', 10000, calibration_file(tmp_path))) as store:
@@ -257,12 +260,13 @@ def test_recording_publication_never_removes_a_replacement_at_commit(tmp_path, r
         other.write_bytes(b'unrelated')
 
         def exchange(operation, action, *_):
-            if operation == sqlite3.SQLITE_TRANSACTION and action == 'COMMIT':
+            if operation == sqlite3.SQLITE_TRANSACTION and action == 'COMMIT' and other.exists():
                 if replace == 'source':
                     other.replace(source)
                 else:
                     other.replace(destination)
-                    return sqlite3.SQLITE_DENY
+                    if replace == 'destination':
+                        return sqlite3.SQLITE_DENY
             return sqlite3.SQLITE_OK
 
         store.db.set_authorizer(exchange)
@@ -271,11 +275,78 @@ def test_recording_publication_never_removes_a_replacement_at_commit(tmp_path, r
             assert source.read_bytes() == b'unrelated'
             assert destination.read_bytes() == b'validated'
         else:
-            with pytest.raises(sqlite3.DatabaseError):
+            with pytest.raises(sqlite3.DatabaseError if replace == 'destination' else OSError):
                 store.register_processed(source, 'uav002', 'flight', record_id=record_id)
             assert destination.read_bytes() == b'unrelated'
             assert source.read_bytes() == b'validated'
-            assert not store.get(record_id)['path']
+            record = store.get(record_id)
+            assert not record['path'] and not record['processed_size'] and not store.public_url(record)
+
+
+def test_recording_publication_checks_what_was_renamed(tmp_path, monkeypatch):
+    """Exchange the source after the initial check but before the actual rename."""
+    with closing(MediaStore(tmp_path / 'ground', 10000, calibration_file(tmp_path))) as store:
+        source = tmp_path / 'source.mkv'
+        source.write_bytes(b'validated')
+        other = tmp_path / 'other.mkv'
+        other.write_bytes(b'replacement')
+        move = media_store._move_exclusive
+
+        def exchange(path, target):
+            other.replace(path)
+            move(path, target)
+
+        monkeypatch.setattr(media_store, '_move_exclusive', exchange)
+        with pytest.raises(OSError):
+            store.register_processed(source, 'uav002', 'flight')
+        assert source.read_bytes() == b'validated' and not store.records()
+        foreign, = (store.root / 'public').rglob('*.mkv')
+        assert foreign.read_bytes() == b'replacement'
+
+
+@pytest.mark.parametrize('exchange', [True, False])
+def test_recording_publication_cross_device_rechecks_before_source_cleanup(tmp_path, exchange):
+    """A separate staging mount must preserve the original on conflict or repeated publication."""
+    other = Path('/dev/shm')
+    if not other.is_dir() or other.stat().st_dev == tmp_path.stat().st_dev:
+        pytest.skip('Requires a separate temporary filesystem')
+    root = tmp_path / 'ground'
+    root.mkdir()
+    with tempfile.TemporaryDirectory(dir=other) as directory:
+        (root / 'staging').symlink_to(directory)
+        with closing(MediaStore(root, 10000, calibration_file(tmp_path))) as store:
+            record_id = store.create_record('uav002', 'flight')
+            source = root / 'staging' / f'{record_id}.mkv'
+            source.write_bytes(b'validated')
+            destination = store._media_path('public', store.get(record_id), '.mkv')
+            if exchange:
+                replacement = tmp_path / 'other.mkv'
+                replacement.write_bytes(b'replacement')
+
+                def swap(operation, action, *_):
+                    if operation == sqlite3.SQLITE_TRANSACTION and action == 'COMMIT' and replacement.exists():
+                        replacement.replace(destination)
+                    return sqlite3.SQLITE_OK
+
+                store.db.set_authorizer(swap)
+                with pytest.raises(OSError):
+                    store.register_processed(source, 'uav002', 'flight', record_id=record_id)
+                assert source.read_bytes() == b'validated' and destination.read_bytes() == b'replacement'
+                assert not store.public_url(store.get(record_id))
+            else:
+                destination.parent.mkdir(parents=True)
+                destination.write_bytes(b'already published')
+                store.update(record_id, path=str(destination), state='ready')
+                store.register_processed(destination, 'uav002', 'flight', record_id=record_id)
+                assert destination.read_bytes() == b'already published' and store.public_url(store.get(record_id))
+
+
+def test_recording_publication_reports_missing_rename_api(tmp_path, monkeypatch):
+    """Unsupported libc must produce a normal filesystem error."""
+    monkeypatch.setattr(media_store.ctypes, 'CDLL', lambda *args, **kwargs: object())
+    with pytest.raises(OSError) as error:
+        media_store._move_exclusive(tmp_path / 'original.mkv', tmp_path / 'published.mkv')
+    assert error.value.errno == errno.ENOSYS
 
 
 def test_recording_publication_rolls_back_reservation_on_file_error(tmp_path):
