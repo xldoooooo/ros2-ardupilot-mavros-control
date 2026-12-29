@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import shutil
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -12,7 +11,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-import yaml
 from rclpy.serialization import serialize_message
 from correction_service.estimator import QualitySnapshot
 from correction_service.journal import JobJournal
@@ -22,12 +20,13 @@ from correction_service.window import (
     WindowCandidate,
 )
 
+from tests.support.correction_node import CONFIG_DIR, correction_node
+
 # These cases create real ROS contexts and subscriptions.
 pytestmark = pytest.mark.integration
 
-# 当前源码根目录和本机仿真档案；测试不使用飞机配置。
+# 当前源码根目录用于定位仓库内的航线样例。
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-CONFIG_DIR = PROJECT_ROOT / "config" / "aircraft" / "simulation" / "correction"
 
 
 def _keyframe(job_id: str = "sample-job") -> CalibrationKeyframe:
@@ -102,45 +101,6 @@ def _candidate(node: Any, *, saved: bool = False) -> WindowCandidate:
         saved_window_revision=node._window_revision if saved else 0,
         application_state="not_requested" if saved else "pending",
     )
-
-
-@pytest.fixture
-def correction_node(monkeypatch, tmp_path):
-    """在 localhost-only 独立 domain 创建不启动相机的真实节点实例。"""
-    rclpy = pytest.importorskip("rclpy")
-    from correction_service.node import CorrectionServiceNode, _ExtnavSnapshot
-    from rclpy.context import Context
-    from rclpy.parameter import Parameter
-
-    monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "LOCALHOST")
-    context = Context()
-    rclpy.init(args=[], context=context, domain_id=226)
-    config_dir = tmp_path / "node-profile" / "correction"
-    shutil.copytree(CONFIG_DIR, config_dir)
-    shutil.copy2(CONFIG_DIR.parent / "odin_extrinsics.yaml", config_dir.parent / "odin_extrinsics.yaml")
-    settings_path = config_dir / "general_settings.yaml"
-    settings = yaml.safe_load(settings_path.read_text())
-    settings["logging"]["directory"] = str(tmp_path / "logs")
-    settings_path.write_text(yaml.safe_dump(settings))
-    node = CorrectionServiceNode(
-        context=context,
-        parameter_overrides=[Parameter("config_dir", value=str(config_dir))],
-    )
-    node._extnav = _ExtnavSnapshot(
-        received_monotonic=time.monotonic(),
-        interface_version="2.0",
-        service_available=True,
-        odin_available=True,
-        odin_session_id="odin-a",
-        correction_valid=False,
-        revision=0,
-        lever_arm_m=node.config.fcu_reference.lever_arm_m.copy(),
-        installation_rpy=np.zeros(3),
-    )
-    yield node
-    node.close()
-    node.destroy_node()
-    context.shutdown()
 
 
 def test_idle_capture_subscriptions_are_created_and_released_on_demand(correction_node):

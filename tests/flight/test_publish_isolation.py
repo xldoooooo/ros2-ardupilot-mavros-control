@@ -1,6 +1,4 @@
 """Exercise slow DDS calls, fresh inputs, and LAND ordering in the unchanged flight state machine."""
-import os
-from pathlib import Path
 import re
 import subprocess
 import time
@@ -11,23 +9,7 @@ pytestmark = pytest.mark.integration
 
 from tests.support.avoidance_node import avoidance_node
 from tests.support.calibration_node import calibration_node, execute, point
-
-
-@pytest.fixture(scope="session")
-def publish_delay_library(tmp_path_factory):
-    """Compile the isolated publish hook using the already-sourced ROS installation."""
-    output = tmp_path_factory.mktemp("publish-hook") / "delay.so"
-    includes = set()
-    for prefix in os.environ.get("AMENT_PREFIX_PATH", "").split(os.pathsep):
-        base = Path(prefix) / "include"
-        if base.is_dir():
-            includes.add(str(base))
-            includes.update(str(p) for p in base.iterdir() if p.is_dir())
-    subprocess.run(["g++", "-std=c++17", "-O2", "-shared", "-fPIC",
-                    *["-I" + p for p in sorted(includes)],
-                    str(Path(__file__).with_name("publish_delay.cpp")),
-                    "-o", str(output), "-ldl", "-pthread"], check=True)
-    return output
+from tests.support.publish_delay import publish_delay_library
 
 
 @pytest.fixture

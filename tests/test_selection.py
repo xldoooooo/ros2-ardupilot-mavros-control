@@ -29,6 +29,8 @@ from tests import run
         ("src/onboard_control/include/onboard_control/reference_generator.hpp", {"waypoints", "waypoint-methods"}),
         ("src/guided_sim/package.xml", {"waypoints", "runtime", "flight-protocol"}),
         ("tests/support/line_worker.py", {"flight"}),
+        ("tests/support/publish_delay.py", {"flight"}),
+        ("tests/support/correction_node.py", {"correction"}),
         ("src/correction_interfaces/msg/CorrectionStatus.msg", {"correction", "flight", "waypoints"}),
         ("ground_station_core/upstream/protocol.py", {"upstream"}),
         ("ground_station_core/waypoint_io.py", {"waypoints", "upstream", "route-upload"}),
