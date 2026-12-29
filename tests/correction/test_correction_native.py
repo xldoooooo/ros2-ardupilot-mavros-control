@@ -96,6 +96,57 @@ def test_native_history_matches_original_time_axis_and_complete_message(epoch):
             assert deserialize_message(data, Odometry).pose.covariance[0] == .007
 
 
+@pytest.mark.parametrize("shift", [0, 1, 6])
+def test_native_match_does_not_change_clock_as_history_fills(shift):
+    """K6: a coincident old header cannot justify a one-second spatial error."""
+    receiver = capture()
+    results = []
+    # 400 Hz at 0.3 m/s, using a synthetic host-clock image on each arrival.
+    for index in range(401):
+        image = 100_000_000_000 + index * 2_500_000
+        stamp = image + shift * 1_000_000_000
+        truth = .3 * index * .0025
+        receiver.add(serialize_message(raw(stamp, truth)), image, 10. + index*.0025)
+        if index < 399:
+            continue
+        match = receiver.match(image)
+        if match is None:
+            results.append(None)
+            continue
+        data, delta, source = match
+        x = deserialize_message(data, Odometry).pose.pose.position.x
+        results.append((source, delta, round(x-truth, 6)))
+    print("K6", shift, results)
+    if shift == 1:
+        assert results == [None, None]
+    else:
+        assert results == [("header" if shift == 0 else "arrival_history", 0., 0.)] * 2
+
+
+def test_native_delayed_header_and_clock_drift_have_distinct_evidence():
+    """Allow real transport delay. Keep same-epoch drift and jumps out of arrival fallback."""
+    receiver = capture()
+    first = 100_000_000_000
+    # An image and its odometry have equal source time. The latter arrives 55 ms later.
+    data = serialize_message(raw(first))
+    receiver.add(data, first+55_000_000, 1.)
+    assert receiver.match(first) == (data, 0., "header")
+    for index in range(1, 81):
+        arrival = first + index*100_000_000
+        receiver.add(serialize_message(raw(arrival + index*1_250_000)), arrival, 1.+index*.1)
+    assert receiver.match(arrival) is None
+    # Outlive the four-second history after a jump. The stream did not restart.
+    for index in range(81, 131):
+        arrival = first + index*100_000_000
+        receiver.add(serialize_message(raw(arrival + 10_000_000_000)), arrival, 1.+index*.1)
+    assert receiver.match(arrival) is None
+    # A genuine gap creates a new context on the device epoch.
+    arrival += 3_000_000_000
+    data = serialize_message(raw(10_000_000_000))
+    receiver.add(data, arrival, 17.)
+    assert receiver.match(arrival) == (data, 0., "arrival_history")
+
+
 def test_native_same_epoch_rejection_and_explicit_epoch_fallback():
     """A bad same-epoch header cannot hide behind a close arrival timestamp."""
     receiver = capture()
