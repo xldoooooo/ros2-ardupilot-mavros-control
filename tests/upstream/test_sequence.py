@@ -14,8 +14,9 @@ from ground_station_core.upstream.inspection import Failure, interruption_reason
 from ground_station_core.upstream.models import UpstreamAction, UpstreamCommand
 from ground_station_core.upstream.route_adapter import AdaptedRoute
 from ground_station_core.upstream.sequence import (
-    Abort, Action, CommandState, Complete, ExecutionPlan, FlightSequence, Landed, LinkLanding, Progress, SequenceEnded,
-    RouteInvalidated, RouteStaged, StationTask, Submission, TaskSignal, WaypointsStopped,
+    Abort, Action, CommandState, Complete, ExecutionPlan, FlightSequence, HangarCheck, Landed, LandingRequest,
+    LinkLanding, Progress, RouteInvalidated, RouteStaged, SequenceEnded, StationTask, Submission, TaskSignal,
+    WaypointRequest, WaypointsStopped,
 )
 from ground_station_core.waypoint_io import Waypoint
 
@@ -137,10 +138,11 @@ def test_return_waits_for_hover_and_only_checks_hangar_on_next_refresh():
     assert seq.drive(alarm, gates, countdown=False, now=2) is None
     assert seq.progress == Progress("abnormal", "standby", standby_not_before=2)
     assert seq.drive(alarm, gates, countdown=False, now=2) is Action.CHECK_HANGAR
-    assert seq.hangar_checked(alarm, in_hangar=False, mode="hardware") is None
-    assert seq.hangar_checked(alarm, in_hangar=False, mode="simulation") is Action.CLEAR_ABNORMAL
-    assert seq.hangar_checked(alarm, in_hangar=True, mode="hardware") is Action.CLEAR_ABNORMAL
-    assert seq.hangar_checked(VehicleSnapshot(), in_hangar=True, mode="hardware") == Complete(
+    check = HangarCheck(seq, alarm)
+    assert check.resolve(in_hangar=False, mode="hardware") is None
+    assert check.resolve(in_hangar=False, mode="simulation") is Action.CLEAR_ABNORMAL
+    assert check.resolve(in_hangar=True, mode="hardware") is Action.CLEAR_ABNORMAL
+    assert HangarCheck(seq, VehicleSnapshot()).resolve(in_hangar=True, mode="hardware") == Complete(
         "已降落且位于机库阈值内"
     )
     seq.clearing_abnormal(5)
@@ -317,6 +319,7 @@ def test_nested_approval_cannot_commit_an_old_round_with_the_same_plan(staged_ta
     original = task.begin_inspection(run, plan)
     assert list(task.abort("取消"))[-1] == SequenceEnded("inspection", None, "取消", True)
     current = task.begin_inspection(run, plan)
+    assert task.prepare_waypoints(original) is None
     assert task.submitted(original, None) is Submission.SUPERSEDED
     assert task.submitted(original, 2) is Submission.SUPERSEDED
     assert original.ticket is None and current.ticket is None
@@ -331,10 +334,18 @@ def test_reliable_landing_hands_failure_ownership_to_media_before_standby(staged
     seq = task.begin_inspection(run, ExecutionPlan(command_id="run"))
     assert task.submitted(seq, 1) is Submission.QUEUED
     assert list(task.sequence_result(CommandResult(1, 1, "takeoff", True, "完成"))) == []
-    seq.begin_waypoints()
+    gates = SimpleNamespace(waypoint_send=True, land=True)
+    airborne = VehicleSnapshot(armed=True)
+    request = task.advance(airborne, gates, countdown=False, now=1)
+    assert request == WaypointRequest(seq, False) and request.mission_kind == "inspection"
+    assert seq.progress == Progress("inspection", "waypoints_submitting")
+    assert task.advance(airborne, gates, countdown=False, now=1) is None
     assert task.submitted(seq, 2) is Submission.QUEUED
     assert list(task.sequence_result(CommandResult(2, 2, "waypoints", True, "完成"))) == []
-    assert seq.drive(VehicleSnapshot(armed=True), SimpleNamespace(land=True), countdown=False, now=1) is Action.LAND
+    landing = task.advance(airborne, gates, countdown=False, now=1)
+    assert landing == LandingRequest(seq)
+    assert landing.link(3) == LinkLanding(3, "run", inspection=True)
+    assert task.advance(airborne, gates, countdown=False, now=1) is None
     assert task.submitted(seq, 3) is Submission.QUEUED
     assert list(task.land_queued(4, manual=True, rebind=True)) == [LinkLanding(4, "run", rebind=True)]
     assert list(task.sequence_result(CommandResult(3, 3, "land", True, "旧票"))) == []
@@ -343,9 +354,33 @@ def test_reliable_landing_hands_failure_ownership_to_media_before_standby(staged
     assert seq.progress == Progress("inspection", "standby")
     assert task.inspection.command is None
     assert list(task.observe(VehicleSnapshot())) == []
+    task.standby_delay_read(Landed(seq), now=5.25, delay=2.5)
+    assert seq.standby_not_before == 7.75
+    assert task.advance(VehicleSnapshot(), gates, countdown=False, now=7.74) is None
+    assert task.advance(VehicleSnapshot(), gates, countdown=False, now=7.75) == Complete("巡检已降落且待机延时结束")
     assert list(task.complete("待机")) == [
         TaskSignal.RELEASE_STANDBY, SequenceEnded("inspection", None, "待机", False),
     ]
+
+
+def test_return_and_alarm_preserve_the_in_flight_ticket_during_hangar_checks():
+    task = StationTask()
+    alarm = VehicleSnapshot(vehicle_abnormal=True)
+    gates = SimpleNamespace(hover=True, land=True)
+    assert task.advance(alarm, gates, countdown=False, now=1) is None
+    sequence = task.begin_return("return", ExecutionPlan())
+    request = task.prepare_waypoints(sequence)
+    assert request == WaypointRequest(sequence, True) and request.mission_kind == "return"
+    assert task.submitted(sequence, 1) is Submission.QUEUED
+    assert task.abnormal_handled()
+    assert list(task.sequence_result(CommandResult(1, 1, "waypoints", True, "完成"))) == []
+    assert task.advance(alarm, gates, countdown=False, now=1) is None
+    check = task.advance(alarm, gates, countdown=False, now=1)
+    assert check == HangarCheck(sequence, alarm)
+    assert check.resolve(in_hangar=False, mode="simulation") is Action.CLEAR_ABNORMAL
+    task.abnormal_clear_queued(sequence, 4)
+    assert task.commands.pending == {"clear_abnormal"}
+    assert sequence.progress == Progress("abnormal", "clear_abnormal", 4, standby_not_before=1)
 
 
 def test_emergency_landing_blocks_before_owning_the_ticket_and_preserves_alarm(staged_task):

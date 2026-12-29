@@ -212,13 +212,38 @@ class FlightSequence:
             return Action.CHECK_HANGAR
         return None
 
-    def hangar_checked(
-        self, snapshot: VehicleSnapshot, *, in_hangar: bool, mode: str,
-    ) -> Action | Complete | None:
+
+@dataclass(frozen=True)
+class WaypointRequest:
+    """航点提交前锁定本轮身份。返航允许覆盖在途任务，并使用 FCU local 坐标。"""
+
+    sequence: FlightSequence
+    returning: bool
+
+    @property
+    def mission_kind(self) -> str:
+        return "return" if self.returning else "inspection"
+
+
+@dataclass(frozen=True)
+class LandingRequest:
+    sequence: FlightSequence
+
+    def link(self, ticket: int) -> LinkLanding:
+        """在确认原轮次取得票据后，按当时的序列种类决定反馈归属。"""
+        return LinkLanding(ticket, self.sequence.plan.command_id, inspection=self.sequence.kind == "inspection")
+
+
+@dataclass(frozen=True)
+class HangarCheck:
+    sequence: FlightSequence
+    snapshot: VehicleSnapshot
+
+    def resolve(self, *, in_hangar: bool, mode: str) -> Action | Complete | None:
         """沿用仿真库外完成规则，实机仍须满足机库阈值。"""
         if not in_hangar and mode != "simulation":
             return None
-        if self.kind == "abnormal" and snapshot.vehicle_abnormal:
+        if self.sequence.kind == "abnormal" and self.snapshot.vehicle_abnormal:
             return Action.CLEAR_ABNORMAL
         return Complete("已降落且位于机库阈值内")
 
@@ -335,6 +360,38 @@ class StationTask:
     def begin_return(self, kind: str, plan: ExecutionPlan) -> FlightSequence:
         self._sequence = FlightSequence(kind, "waypoints_pending", plan)
         return self._sequence
+
+    def prepare_waypoints(self, sequence: FlightSequence) -> WaypointRequest | None:
+        """直接返航和自动进段使用同一个入口，先锁定提交阶段再允许外部刷新。"""
+        if self._sequence is not sequence:
+            return None
+        sequence.begin_waypoints()
+        return WaypointRequest(sequence, returning=sequence.kind != "inspection")
+
+    def advance(
+        self, snapshot: VehicleSnapshot, gates: FlightGates, *, countdown: bool, now: float,
+    ) -> WaypointRequest | LandingRequest | HangarCheck | Complete | None:
+        """同一刷新至多交付一次操作，请求携带原轮次供嵌套刷新后的票据核对。"""
+        sequence = self._sequence
+        if sequence is None:
+            return None
+        step = sequence.drive(snapshot, gates, countdown=countdown, now=now)
+        if step is Action.WAYPOINTS:
+            return self.prepare_waypoints(sequence)
+        if step is Action.LAND:
+            return LandingRequest(sequence)
+        if step is Action.CHECK_HANGAR:
+            return HangarCheck(sequence, snapshot)
+        return step
+
+    def abnormal_clear_queued(self, sequence: FlightSequence, ticket: int) -> None:
+        """保留已有顺序，先登记名称互锁，再把异常清除票交给发起轮次。"""
+        self.queued("clear_abnormal")
+        sequence.clearing_abnormal(ticket)
+
+    def standby_delay_read(self, landed: Landed, *, now: float, delay: float) -> None:
+        """可靠落地已移交巡检，读取延时策略和时钟后只更新原轮次。"""
+        landed.sequence.wait_until(now + delay)
 
     def submitted(self, sequence: FlightSequence, ticket: int | None) -> Abort | Submission:
         """确认和排队都可能触发嵌套刷新。即使两轮计划相同，也只能由原轮认领。"""

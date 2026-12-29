@@ -80,8 +80,9 @@ from ..upstream import admission
 from ..upstream.inspection import Failure
 from ..upstream.route_adapter import AdaptedRoute, adapt_route
 from ..upstream.sequence import (
-    Abort, Action, Complete, ExecutionPlan, FlightSequence, Landed, LinkLanding, Notice, SequenceEnded,
-    RouteInvalidated, RouteStaged, StationTask, Submission, TaskSignal, WaypointsStopped,
+    Abort, Action, Complete, ExecutionPlan, FlightSequence, HangarCheck, Landed, LandingRequest, LinkLanding,
+    Notice, RouteInvalidated, RouteStaged, SequenceEnded, StationTask, Submission, TaskSignal, WaypointRequest,
+    WaypointsStopped,
 )
 from ..waypoint_confirmation import ManualConfirmation, WaypointSession
 from ..waypoint_io import (
@@ -1625,7 +1626,8 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
                 "无人机状态异常已触发返航与降落组合："
                 f"{snapshot.vehicle_abnormal_reason or '--'}",
             )
-        self._submit_sequence_waypoints(sequence)
+        if request := self._task.prepare_waypoints(sequence):
+            self._submit_sequence_waypoints(request)
         return self._task.return_submitted(kind, sequence)
 
     def _handle_vehicle_abnormal(
@@ -1669,14 +1671,9 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             return
         self._start_return_sequence("abnormal", snapshot)
 
-    def _submit_sequence_waypoints(
-        self, sequence: FlightSequence
-    ) -> None:
-        """只在当前序列仍有效时下发其原子航点任务。"""
-        if self._upstream_sequence is not sequence:
-            return
-        # 先切换到不可重入阶段；_send_waypoints 可能会触发 Qt 刷新。
-        sequence.begin_waypoints()
+    def _submit_sequence_waypoints(self, request: WaypointRequest) -> None:
+        """任务模块已锁定本轮航点，提交后再核对轮次归属。"""
+        sequence = request.sequence
         plan = sequence.plan
         ticket = self._send_waypoints(
             plan.waypoints,
@@ -1684,15 +1681,15 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             plan.reference_generator,
             plan.tracking_controller,
             plan.photo_nos,
-            allow_running_override=sequence.kind != "inspection",
+            allow_running_override=request.returning,
             refresh_after_queue=False,
-            local_coordinates=sequence.kind != "inspection",
+            local_coordinates=request.returning,
             tag_search=plan.tag_search,
             upstream=True,
         )
         if not self._accept_sequence_ticket(sequence, ticket):
             return
-        mission_kind = "inspection" if sequence.kind == "inspection" else "return"
+        mission_kind = request.mission_kind
         try:
             self._upstream.begin_mission(
                 ticket, mission_kind, plan.point_indexes,
@@ -1703,7 +1700,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             self._events.warn("upstream", f"任务状态关联失败：{exc}")
             if mission_kind == "inspection":
                 self._apply_task_notices(self._task.fail("任务状态关联失败", str(exc)))
-        if sequence.kind != "inspection" and self._ros.snapshot().navigation_frame == "odom":
+        if request.returning and self._ros.snapshot().navigation_frame == "odom":
             # 新航点请求由机载端原子覆盖旧任务；GUI 同步显示真实返航点。
             self.waypoints.replace_waypoints(
                 plan.waypoints, "上位机返航组合"
@@ -1728,36 +1725,37 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
 
     def _drive_upstream_sequence(self, snapshot: VehicleSnapshot) -> None:
         """在每次权威快照刷新后驱动已就绪但尚未下发的阶段。"""
-        sequence = self._upstream_sequence
-        if sequence is None:
+        if self._upstream_sequence is None:
             return
-        action = sequence.drive(
+        action = self._task.advance(
             snapshot, self._availability, countdown=self._upstream_countdown is not None, now=time.monotonic(),
         )
-        if action is Action.WAYPOINTS:
-            self._submit_sequence_waypoints(sequence)
-        elif action is Action.LAND:
+        if isinstance(action, WaypointRequest):
+            self._submit_sequence_waypoints(action)
+            return
+        if isinstance(action, LandingRequest):
+            sequence = action.sequence
             ticket = self._land(refresh_after_queue=False, upstream=True)
             if not self._accept_sequence_ticket(sequence, ticket):
                 return
-            self._link_landing(LinkLanding(ticket, sequence.plan.command_id, inspection=sequence.kind == "inspection"))
+            self._link_landing(action.link(ticket))
             self._refresh()
             return
-        elif action is Action.CHECK_HANGAR:
+        if isinstance(action, HangarCheck):
+            sequence = action.sequence
             try:
-                in_hangar = self._upstream.is_in_hangar(snapshot)
+                in_hangar = self._upstream.is_in_hangar(action.snapshot)
             except Exception as exc:
                 self._events.warn("upstream", f"机库位置判定失败：{exc}")
                 return
-            action = sequence.hangar_checked(snapshot, in_hangar=in_hangar, mode=self._connection_mode)
-        if action is Action.CLEAR_ABNORMAL:
-            # TODO(异常清除): 现阶段的近原点判定只是机库证据占位；
-            # 未来必须在此叠加机库硬件确认后才允许清除。
-            ticket = self._ros.request_clear_abnormal()
-            self._task.queued("clear_abnormal")
-            sequence.clearing_abnormal(ticket)
-            self._events.info("upstream", "已入库并请求清除无人机异常状态")
-            return
+            action = action.resolve(in_hangar=in_hangar, mode=self._connection_mode)
+            if action is Action.CLEAR_ABNORMAL:
+                # TODO(异常清除): 现阶段的近原点判定只是机库证据占位；
+                # 未来必须在此叠加机库硬件确认后才允许清除。
+                ticket = self._ros.request_clear_abnormal()
+                self._task.abnormal_clear_queued(sequence, ticket)
+                self._events.info("upstream", "已入库并请求清除无人机异常状态")
+                return
         if isinstance(action, Complete):
             self._apply_task_notices(self._task.complete(action.reason))
 
@@ -1802,7 +1800,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
                     if sequence.kind == "inspection"
                     else 0.0
                 )
-                sequence.wait_until(time.monotonic() + delay)
+                self._task.standby_delay_read(notice, now=time.monotonic(), delay=delay)
                 self._events.info(
                     "upstream", f"{sequence.kind} 已降落，待机判定将在 {delay:.1f} s 后开放",
                 )
@@ -2697,7 +2695,8 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             self.activity_banner.set_message(
                 f"ROS 2 客户端错误：{self._ros.error}", LogLevel.ERROR
             )
-        self.workspace.update_status(snapshot, self._waypoint_running, self._upstream_sequence)
+        sequence = self._upstream_sequence
+        self.workspace.update_status(snapshot, self._waypoint_running, sequence.progress if sequence else None)
         self._refresh_flight_header(snapshot, voltage_reason)
         animated = self.station_identity.mode != "none" or any(
             button.tone in ("warn", "bad") for button in self._module_buttons
