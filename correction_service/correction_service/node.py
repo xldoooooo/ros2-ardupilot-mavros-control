@@ -1332,11 +1332,11 @@ class CorrectionServiceNode(Node):
             pending = application.begin()
             self._window.begin_application(pending)
         outcome = self._apply_to_extnav(job)
-        success = False
         try:
             with self._lock:
                 candidate = application.resolve(outcome)
                 attempt = application.snapshot()
+                automatic = False
                 if attempt.applied():
                     if attempt.increment_window_on_apply:
                         candidate = self._commit_new_window_locked(
@@ -1349,32 +1349,19 @@ class CorrectionServiceNode(Node):
                         candidate = self._window.confirm_saved(candidate, outcome.revision)
                     application.record_saved(candidate)
                     self._window.application_confirmed()
-                    job.outcome = outcome.state
-                    # 自动任务只有权威状态确认才成功；ACK 事实仍保存，不撤销已生效修正。
-                    success = not self._session.is_automatic(job.source_id) or outcome.confirmed_by_status
-                    if not success:
-                        job.outcome = "applied_ack_without_status"
+                    automatic = self._session.is_automatic(job.source_id)
                 elif outcome.state == "rejected":
                     self._window.application_rejected()
-                    job.outcome = "application_rejected"
                 else:
                     self._window.application_unknown(candidate)
-                    job.outcome = "application_unknown"
+                completion = outcome.completion(automatic=automatic)
+                job.outcome = completion.outcome
         except RuntimeError as exc:
-            # extnav 已确认后本地保存失败不能伪装成未应用或自动回滚。
             with self._lock:
-                job.outcome = "applied_but_window_commit_failed"
+                completion = outcome.commit_failure(str(exc))
+                job.outcome = completion.outcome
                 self._window.commit_failed_after_apply()
-            self._finish_job(
-                job,
-                success=False,
-                message=f"{outcome.message}；但本地窗口保存失败：{exc}",
-            )
-            return
-        message = outcome.message
-        if job.outcome == "applied_ack_without_status":
-            message += "；自动校准未获权威状态确认，任务失败；不能据 ACK 继续飞行"
-        self._finish_job(job, success=success, message=message)
+        self._finish_job(job, success=completion.success, message=completion.message)
 
     def _commit_new_window_locked(
         self,

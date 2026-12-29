@@ -17,6 +17,9 @@ from .window import WindowCandidate
 if TYPE_CHECKING:
     from correction_interfaces.srv import SetCorrection
 
+# 两种证据都说明 extnav 已应用，自动任务还必须取得权威状态确认。
+_APPLIED_STATES = ("applied_ack", "applied_status")
+
 
 @dataclass
 class ExtnavSnapshot:
@@ -130,6 +133,15 @@ def _evaluate_jump(
 
 
 @dataclass(frozen=True)
+class JobCompletion:
+    """任务终态与 extnav 写入证据分开，任务失败不撤销已生效的修正。"""
+
+    success: bool
+    outcome: str
+    message: str
+
+
+@dataclass(frozen=True)
 class ApplicationOutcome:
     """SetCorrection 的 ACK、权威状态对账或不确定终态。"""
 
@@ -137,6 +149,24 @@ class ApplicationOutcome:
     revision: int
     message: str
     confirmed_by_status: bool = False
+
+    def completion(self, *, automatic: bool) -> JobCompletion:
+        """窗口记账后按申请来源判断任务是否完成。"""
+        if self.state not in _APPLIED_STATES:
+            outcome = "application_rejected" if self.state == "rejected" else "application_unknown"
+            return JobCompletion(False, outcome, self.message)
+        if automatic and not self.confirmed_by_status:
+            return JobCompletion(
+                False, "applied_ack_without_status",
+                self.message + "；自动校准未获权威状态确认，任务失败；不能据 ACK 继续飞行",
+            )
+        return JobCompletion(True, self.state, self.message)
+
+    def commit_failure(self, reason: str) -> JobCompletion:
+        """已确认应用但正式窗口未保存，不能误报为等待对账。"""
+        return JobCompletion(
+            False, "applied_but_window_commit_failed", f"{self.message}；但本地窗口保存失败：{reason}",
+        )
 
 
 @dataclass(frozen=True)
@@ -157,7 +187,7 @@ class AttemptSnapshot:
         return self.candidate
 
     def applied(self) -> bool:
-        return self.state in ("applied_ack", "applied_status")
+        return self.state in _APPLIED_STATES
 
     def before_send_failure(self, reason: str, revision: int | None = None) -> ApplicationOutcome:
         """未发送新请求仍不能排除上次未知提交已被应用。"""

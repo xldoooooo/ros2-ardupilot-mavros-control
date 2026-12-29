@@ -175,6 +175,29 @@ def test_application_late_confirmation_keeps_ack_and_saved_baseline(candidate, m
     assert attempt.confirm_late(status, base_revision=7, max_age_s=2.) is None
 
 
+@pytest.mark.parametrize("state,automatic,success,outcome", [
+    ("applied_ack", False, True, "applied_ack"),
+    ("applied_ack", True, False, "applied_ack_without_status"),
+    ("applied_status", True, True, "applied_status"),
+    ("rejected", False, False, "application_rejected"),
+    ("unknown", True, False, "application_unknown"),
+])
+def test_job_completion_keeps_application_evidence(state, automatic, success, outcome):
+    """自动任务只收到 ACK 或本地提交失败时，已应用事实与任务成功相互独立。"""
+    evidence = ApplicationOutcome(state, 8, "extnav", confirmed_by_status=state == "applied_status")
+    result = evidence.completion(automatic=automatic)
+    assert (result.success, result.outcome) == (success, outcome)
+    if outcome == "applied_ack_without_status":
+        assert "不能据 ACK 继续飞行" in result.message
+    else:
+        assert result.message == "extnav"
+    if state.startswith("applied_"):
+        failure = evidence.commit_failure("窗口冲突")
+        assert not failure.success and failure.outcome == "applied_but_window_commit_failed"
+        assert failure.message == "extnav；但本地窗口保存失败：窗口冲突"
+        assert (evidence.state, evidence.revision) == (state, 8)
+
+
 def test_session_renewal_expiry_and_release_do_not_revive_old_sources(monkeypatch):
     """尚未退出的任务保持独占，退休来源仍属于自动任务，不能再作为手动来源写入。"""
     session = CalibrationSession(15.)
