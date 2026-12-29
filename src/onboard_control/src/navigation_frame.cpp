@@ -12,7 +12,6 @@
 #include <fstream>
 #include <cstdlib>
 #include <cerrno>
-#include <thread>
 
 extern char ** environ;
 
@@ -22,6 +21,8 @@ namespace
 {
 // Odin status is 2 Hz; extnav status has the same cadence, independent of FCU telemetry.
 constexpr double kExtnavStatusTimeout = 3.0;
+// A dispatched systemd worker has its own startup checks and a 90 s driver confirmation period.
+constexpr auto kSwitchHandoffTimeout = std::chrono::seconds(120);
 
 /** Match the restart script's atomic failure marker without creating another ROS participant. */
 std::string switch_result_path()
@@ -171,14 +172,6 @@ bool OnboardControlNode::navigation_ready(
 /** Retarget ordinary corrections or brake locally after localization failure. */
 void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt_seconds)
 {
-  if (navigation_.switch_pending()) {
-    std::ifstream result(switch_result_path());
-    std::string failure;
-    if (std::getline(result, failure) && !failure.empty()) {
-      navigation_.switch_failed();
-      set_status_message("定位切换失败：" + failure, StatusLogLevel::kError);
-    }
-  }
   std::string reason;
   bool ready = navigation_ready(now, reason, true);
   if (ready && navigation_.frame() == "map" && flight_.task() == ActiveTask::kWaypoint &&
@@ -280,6 +273,46 @@ void OnboardControlNode::fill_navigation_status(guided_interfaces::msg::ControlS
   message.task_yaw = inverse.yaw(measurements_.attitude().yaw);
 }
 
+/** Wait for our script without blocking flight locks on file reads or process completion. */
+void OnboardControlNode::check_navigation_switch()
+{
+  std::string failure;
+  {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!navigation_.switch_pending()) {return;}
+    if (navigation_switch_pid_ > 0) {
+      int status = 0;
+      const auto done = waitpid(navigation_switch_pid_, &status, WNOHANG);
+      if (done == 0 || (done < 0 && errno == EINTR)) {return;}
+      navigation_switch_pid_ = 0;
+      if (done < 0 || !WIFEXITED(status)) {
+        failure = "定位切换脚本异常退出";
+      } else if (WEXITSTATUS(status) != 0) {
+        failure = "定位切换脚本退出码 " + std::to_string(WEXITSTATUS(status));
+      } else {
+        navigation_dispatched_ = SteadyClock::now();
+      }
+    }
+    // A zero exit may mean handoff to a separate systemd unit. It is not confirmation.
+    if (failure.empty() && SteadyClock::now() - navigation_dispatched_ >= kSwitchHandoffTimeout) {
+      failure = "未观察到机载服务重启，切换结果未知，请核实当前定位模式";
+    }
+  }
+  // Only this mutually exclusive callback can clear pending. New switches are still refused.
+  std::error_code error;
+  const auto path = switch_result_path();
+  if (std::filesystem::is_regular_file(path, error)) {
+    std::ifstream result(path);
+    std::string detail;
+    if (std::getline(result, detail) && !detail.empty()) {failure = detail;}
+  }
+  if (failure.empty()) {return;}
+  std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
+  navigation_.switch_failed();
+  set_status_message("定位切换失败：" + failure, StatusLogLevel::kError);
+}
+
 /** Validate ground-only authority before spawning the independent restart worker. */
 void OnboardControlNode::on_set_navigation_mode(const std::shared_ptr<SetNavigationMode::Request> request,
   std::shared_ptr<SetNavigationMode::Response> response)
@@ -294,7 +327,7 @@ void OnboardControlNode::on_set_navigation_mode(const std::shared_ptr<SetNavigat
   }
   if (request->mode != "odom" && request->mode != "map") {response->message = "定位模式必须为 odom 或 map"; return;}
   if (fcu_.state().armed || !fresh_on_ground(SteadyClock::now()) ||
-    flight_.task() != ActiveTask::kNone || fcu_session_.active())
+    flight_.task() != ActiveTask::kNone || fcu_session_.active() || origin_confirmation_.active())
   {
     response->message = "仅在落地、解除武装且无任务时允许切换定位模式"; return;
   }
@@ -310,7 +343,8 @@ void OnboardControlNode::on_set_navigation_mode(const std::shared_ptr<SetNavigat
   posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
   posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/tmp/ros2_ardupilot_navigation_switch.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
   posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
-  std::vector<std::string> arguments{"setsid", "--fork", "bash", navigation_switch_script_, request->mode};
+  std::vector<std::string> arguments{
+    "setsid", "--fork", "--wait", "bash", navigation_switch_script_, request->mode};
   std::vector<char *> argv;
   for (auto & argument : arguments) {argv.push_back(argument.data());}
   argv.push_back(nullptr);
@@ -318,8 +352,7 @@ void OnboardControlNode::on_set_navigation_mode(const std::shared_ptr<SetNavigat
   const int result = posix_spawnp(&pid, "setsid", &actions, nullptr, argv.data(), environ);
   posix_spawn_file_actions_destroy(&actions);
   if (result != 0) {response->message = "无法启动定位切换工作进程：" + std::to_string(result); return;}
-  // Reap only our short-lived setsid parent; the detached worker owns its own lifecycle.
-  std::thread([pid]() {while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}}).detach();
+  navigation_switch_pid_ = pid;
   navigation_.switch_started();
   response->accepted = true;
   response->message = "正在重启定位模式为 " + request->mode + "，请等待机载服务重新连接";

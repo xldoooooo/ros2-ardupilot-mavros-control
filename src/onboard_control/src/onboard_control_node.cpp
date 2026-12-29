@@ -1949,6 +1949,7 @@ void OnboardControlNode::status_tick()
   if (!rclcpp::ok()) {
     return;
   }
+  check_navigation_switch();
   const auto graph_started = SteadyClock::now();
   std::size_t publisher_count = 0U;
   try {

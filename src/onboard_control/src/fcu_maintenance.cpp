@@ -266,6 +266,10 @@ void OnboardControlNode::on_set_gps_origin(
     response->message = reason;
     return;
   }
+  if (navigation_.switch_pending()) {
+    response->message = "定位切换期间不能设置 GPS 原点";
+    return;
+  }
   const auto decision = origin_confirmation_.request(
     {request->source_id, request->sequence, "set_gp_origin"}, request->origin,
     origin_height(), fcu_.state().armed, [this] {return origin_publisher_->get_subscription_count() != 0U;});

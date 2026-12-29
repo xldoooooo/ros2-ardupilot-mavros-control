@@ -4,6 +4,7 @@
  */
 #pragma once
 #include <array>
+#include <sys/types.h>
 
 #include <chrono>
 #include <cstdint>
@@ -126,6 +127,8 @@ private:
     const SteadyTime & now, std::string & reason, bool allow_hold_recovery = false) const;
   /** Update map goals, replan changed segments and hold on loss/divergence. */
   void navigation_tick(const SteadyTime & now, double dt_seconds);
+  /** Reap the switch launcher and inspect its failure file outside the control callback. */
+  void check_navigation_switch();
   /** Spawn the restart worker after lease, ground and task-state validation. */
   void on_set_navigation_mode(const std::shared_ptr<SetNavigationMode::Request> request,
     std::shared_ptr<SetNavigationMode::Response> response);
@@ -310,6 +313,8 @@ private:
   // Odin map affects task goals, never the continuous FCU/point-cloud execution world.
   NavigationState navigation_;
   std::string navigation_switch_script_;
+  pid_t navigation_switch_pid_{};  // Wait only for our launcher, never an unrelated process.
+  SteadyTime navigation_dispatched_{};  // A successful systemd dispatch can precede the restart.
   double navigation_hold_timeout_{15.0}, navigation_retarget_distance_{0.05};
   double navigation_retarget_yaw_{0.03490658503988659}, navigation_retarget_interval_{1.0};
   double navigation_retarget_blend_{1.0};

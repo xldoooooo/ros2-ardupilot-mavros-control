@@ -25,12 +25,13 @@ bool OnboardControlNode::fresh_on_ground(const SteadyTime now) const
   return fcu_.fresh_on_ground(now, state_timeout_seconds_, Session::kGroundFreshness);
 }
 
+/** A navigation worker or pending origin owns the ground maintenance slot. */
 void OnboardControlNode::start_fcu_reboot(
   const CommandIdentity & command, std::shared_ptr<FlightCommand::Response> response)
 {
   const auto now = SteadyClock::now();
   if (!fresh_on_ground(now) || flight_.task() != ActiveTask::kNone || flight_.engaged() ||
-    flight_.mode() != FlightMode::kIdle || origin_confirmation_.active())
+    flight_.mode() != FlightMode::kIdle || origin_confirmation_.active() || navigation_.switch_pending())
   {
     response->message = "拒绝重启：飞控须在线、未解锁、新鲜落地状态、待机且无正在执行的任务";
     return;
