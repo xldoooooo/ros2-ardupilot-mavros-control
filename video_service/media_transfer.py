@@ -56,6 +56,7 @@ class UploadQueue:
         for name in ('manifests', 'acks'):
             (self.root / name).mkdir(exist_ok=True)
         self._blocked_sessions = set()
+        self._duplicate_starts = set()
         self._unverified_paths = set()
         self._unverified_ids = set()
         self._legacy_mismatches = {}
@@ -68,8 +69,20 @@ class UploadQueue:
         self._source_ids = {}
         self._registered_sessions = set()
         self._unverified_sessions = set()
+        starts, duplicates = set(), set()
         for record in records:
             self._track_record(record, loading=True)
+            # Each begin() writes one row. Retries update that same ID, while a second
+            # start ID can represent an independent flight in pre-reservation queues.
+            session = record.get('session_id')
+            if (record.get('kind') == 'event' and record.get('event') == 'session_start'
+                    and isinstance(session, str) and self._verified_id(record)):
+                if session in starts:
+                    duplicates.add(session)
+                starts.add(session)
+        if duplicates - self._duplicate_starts:
+            logging.warning('旧媒体队列存在重复开始的航次，已保留原片并暂停这些航次的自动交付和清理')
+        self._duplicate_starts = duplicates
         # Do not hash malformed fields before the legacy reader reports the first bad row.
         foreign = {r['session_id'] for r in records if isinstance(r.get('session_id'), str)
                    and r.get('aircraft_id') not in (None, '', self.aircraft_id)}
@@ -79,18 +92,19 @@ class UploadQueue:
             local = {r['session_id'] for r in records if isinstance(r.get('session_id'), str)
                      and r.get('aircraft_id') == self.aircraft_id and self._verified_id(r)}
             foreign.update(self._registered_sessions - local)
-        if not foreign:
+        blocked = foreign | duplicates
+        if not blocked:
             # A single profile needs no session/path index. Do not pre-empt legacy row errors.
             self._blocked_sessions = set()
             self._blocked_paths = set()
             return
-        if foreign != self._blocked_sessions:
+        if foreign - self._blocked_sessions:
             logging.warning('媒体缓存有外机或归属不明的会话，已暂停这些会话的传输和清理')
-        self._blocked_sessions = foreign
+        self._blocked_sessions = blocked
         # enqueue() stores resolved paths. A new recording may reuse an older profile's
         # filename before that profile's retention timer expires.
         self._blocked_paths = {r['path'] for r in records if isinstance(r.get('session_id'), str)
-                               and r['session_id'] in foreign and isinstance(r.get('path'), str)
+                               and r['session_id'] in blocked and isinstance(r.get('path'), str)
                                and r['path'] and r.get('state') != 'cache_deleted'}
 
     def _track_record(self, record, *, loading=False):
@@ -243,9 +257,12 @@ class UploadQueue:
             self.db.execute('INSERT INTO uploads VALUES (?, ?)', (record['id'], data))
         else:
             self.db.execute('UPDATE uploads SET data=? WHERE id=?', (data, record['id']))
+        # A pre-reservation writer can add a second start even on this connection.
+        recheck_start = (new and record.get('event') == 'session_start'
+                         and record['session_id'] in self._registered_sessions)
         self._track_record(record)
         # A newly labelled sibling can establish ownership for an unlabelled original.
-        if (self._indexable(record)
+        if (not recheck_start and self._indexable(record)
                 and (not self._blocked_sessions or record['session_id'] not in self._blocked_sessions)):
             self._known_changes += 1
 
@@ -255,9 +272,15 @@ class UploadQueue:
             return self._read_records()
         with self.lock:
             rows = self._read_records(check_index=True)
-            return [r for r in rows if self._verified_id(r) and (
-                r.get('aircraft_id') == self.aircraft_id
-                or not r.get('aircraft_id') and r.get('session_id') not in self._foreign_sessions)]
+            notices = []
+            for row in rows:
+                session = row.get('session_id')
+                if not self._verified_id(row) or (isinstance(session, str) and session in self._duplicate_starts):
+                    continue
+                aircraft = row.get('aircraft_id')
+                if aircraft == self.aircraft_id or (not aircraft and session not in self._foreign_sessions):
+                    notices.append(row)
+            return notices
 
     def _read_records(self, *, check_index=False):
         """Verify keys at recovery or after untracked writes, without a second full scan."""
