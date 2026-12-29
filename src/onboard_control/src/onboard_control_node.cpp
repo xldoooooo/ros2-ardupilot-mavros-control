@@ -573,6 +573,7 @@ void OnboardControlNode::warn_clock_jump(double seconds) const
     "地面站本地时间基准发生 %.3f 秒跳变，已按最新租约心跳重新对齐", seconds);
 }
 
+/** Log explicit requests, including refusals and the term that kept authority. */
 void OnboardControlNode::on_acquire_control(
   const std::shared_ptr<AcquireControl::Request> request,
   std::shared_ptr<AcquireControl::Response> response)
@@ -590,20 +591,30 @@ void OnboardControlNode::on_acquire_control(
   }
   response->owner = authority_.owner();
   response->lease_remaining_ms = authority_.remaining_ms();
+  RCLCPP_INFO(get_logger(), "控制权 source=%s seq=%lu owner=%s term=%lu active=%d result=%s",
+    request->source_id.c_str(), request->sequence, response->owner.c_str(),
+    authority_.generation(), authority_.active(), decision.message);
   if (decision.granted && !request->release) {
     response->message = decision.message;
     set_status_message("地面站控制权已授予 " + authority_.owner());
   }
 }
 
+/** Report recovery and rejected late renewals without logging the normal heartbeat stream. */
 void OnboardControlNode::on_heartbeat(
   const guided_interfaces::msg::ControlHeartbeat::SharedPtr message)
 {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  authority_.heartbeat(
+  const bool recovering = !authority_.active() && authority_.owner() == message->source_id;
+  const bool accepted = authority_.heartbeat(
     {message->source_id, message->sequence, message->lease_duration_ms},
     [&message] {return rclcpp::Time(message->header.stamp).nanoseconds();},
     [this](double seconds) {warn_clock_jump(seconds);});
+  if (recovering) {
+    RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000,
+      "到期后续租 source=%s seq=%lu term=%lu active=%d accepted=%d",
+      message->source_id.c_str(), message->sequence, authority_.generation(), authority_.active(), accepted);
+  }
 }
 
 void OnboardControlNode::on_motion_intent(

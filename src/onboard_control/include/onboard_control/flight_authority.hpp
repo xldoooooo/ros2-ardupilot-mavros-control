@@ -84,20 +84,26 @@ public:
     return {true, "控制权已授予"};
   }
 
-  /** Expiry retains the owner. The legacy heartbeat gate checks identity, not the deadline. */
+  /** A fresh heartbeat can recover an expired owner, never a released owner or an old task. */
   template<typename Stamp, typename Warn>
-  void heartbeat(const Envelope & event, Stamp stamp_ns, Warn warn)
+  bool heartbeat(const Envelope & event, Stamp stamp_ns, Warn warn)
   {
-    if (!valid_duration(event.ttl_ms) || owner_ != event.source || field_error(event, stamp_ns) ||
-      !advance(lease_sequences_[event.source], event.sequence))
-    {
-      return;
+    if (!valid_duration(event.ttl_ms) || owner_ != event.source || field_error(event, stamp_ns)) {
+      return false;
     }
     const auto received = Clock::now();
-    // Even a legacy heartbeat accepted after expiry cannot extend the previous term.
-    if (received >= deadline_) {++generation_;}
+    const bool expired = received >= deadline_;
+    if (expired) {
+      // Compare elapsed times before realigning. An old packet must not set its own time base.
+      if (!anchor_.matches(event.source)) {return false;}
+      const auto age = anchor_.receiver_elapsed(received) - anchor_.sender_elapsed(stamp_ns());
+      if (age < -max_clock_skew_seconds_ || age * 1000.0 > event.ttl_ms) {return false;}
+    }
+    if (!advance(lease_sequences_[event.source], event.sequence)) {return false;}
+    if (expired) {++generation_;}
     align(event.source, stamp_ns, warn);
     deadline_ = received + std::chrono::milliseconds(event.ttl_ms);
+    return true;
   }
 
   /** All flight inputs share one per-source sequence, independent of lease traffic. */

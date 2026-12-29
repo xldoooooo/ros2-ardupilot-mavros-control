@@ -98,6 +98,30 @@ TEST(FlightAuthority, OnlyContinuousGrantsKeepDeferredActionsAuthorized)
   EXPECT_TRUE(authority.controls(pilot, authority.generation()));
 }
 
+/** A packet beyond its TTL cannot renew or realign. A new, ordered heartbeat still recovers. */
+TEST(FlightAuthority, ExpiredHeartbeatUsesItsPreviousSenderAnchor)
+{
+  Clock::time = Clock::time_point{} + 10s;
+  Authority authority;
+  ASSERT_TRUE(authority.request({pilot, 100, 1500}, false, stamp, no_jump).granted);
+  const auto old = authority.generation();
+  Clock::time += 1500ms + 1ns;
+  EXPECT_FALSE(authority.heartbeat({pilot, 101, 1500}, stamp, no_jump));
+  EXPECT_FALSE(authority.active());
+  EXPECT_EQ(authority.generation(), old);
+  const auto early = [] {return stamp() + 3'500'000'002;};
+  EXPECT_FALSE(authority.heartbeat({pilot, 102, 1500}, early, no_jump));
+  const auto fresh = [] {return stamp() + 1'500'000'001;};
+  ASSERT_TRUE(authority.heartbeat({pilot, 102, 1500}, fresh, no_jump));
+  EXPECT_TRUE(authority.controls(pilot));
+  EXPECT_FALSE(authority.controls(pilot, old));
+  EXPECT_FALSE(authority.request({pilot, 1, 1500}, false, fresh, no_jump).granted);
+  ASSERT_TRUE(authority.request({pilot, 103, 1500}, true, fresh, no_jump).granted);
+  EXPECT_FALSE(authority.heartbeat({pilot, 104, 1500}, fresh, no_jump));
+  ASSERT_TRUE(authority.request({peer, 1, 1500}, false, fresh, no_jump).granted);
+  EXPECT_FALSE(authority.heartbeat({pilot, 105, 1500}, fresh, no_jump));
+}
+
 TEST(FlightAuthority, RebootAndFieldGatesPrecedeTimestampConversion)
 {
   Clock::time = Clock::time_point{} + 10s;
