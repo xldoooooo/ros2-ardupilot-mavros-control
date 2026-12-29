@@ -1,0 +1,614 @@
+<!doctype html>
+<!-- 双方技术对接用的单文件演示。所有场景、设备和报文均为内存样例。 -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>无人机巡检系统 · 技术对接演示</title>
+<style>
+:root{--ink:#162b47;--sub:#526780;--rule:#d7e1ec;--blue:#215bcc;--teal:#007766;--amber:#a35314;--bg:#f4f7fb;--paper:#fff;--red:#b02f32}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:var(--bg);font:15px/1.55 "Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif}
+button,select{font:inherit;color:inherit;cursor:pointer;border:1px solid var(--rule);background:white;border-radius:8px;padding:8px 14px;line-height:1.45;font-size:14px;font-weight:550}
+button{display:inline-flex;gap:7px;justify-content:center;align-items:center;transition:background .14s,border-color .14s}
+button:hover:not(:disabled),select:hover{background:#edf3ff;border-color:#95b2ea}
+button:focus-visible,select:focus-visible{outline:3px solid #78acee;outline-offset:2px}
+button:disabled{opacity:.55;cursor:default}
+button.primary{background:var(--blue);border-color:var(--blue);color:white}
+button.primary:hover:not(:disabled){background:#1646a6}
+svg{display:block;flex-shrink:0}
+h1,h2,h3,p,pre,ol{margin:0}
+h1{font-size:clamp(26px,2.32vw,38px);line-height:1.32;letter-spacing:-.5px}
+h2{font-size:19px}h3{font-size:16px}
+.mono,code,pre,.count{font-family:"Cascadia Mono",Consolas,"Liberation Mono",monospace;font-variant-numeric:tabular-nums}
+.muted,small{color:var(--sub);font-size:13px}
+.flex,.spaced,.brand,.nav,.switch,.hint,.actions,.group{display:flex;align-items:center;gap:10px}
+.spaced{justify-content:space-between}
+.shell{width:min(1440px,94%);margin:auto}
+.top{background:#fff;border-bottom:1px solid var(--rule)}
+.top .shell{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:18px;min-height:72px}
+.brand{font-size:18px;font-weight:700;letter-spacing:.3px;white-space:nowrap}
+.brand svg{width:36px;height:36px}
+.nav{gap:4px;align-self:stretch}
+.nav button{height:100%;border:0;border-radius:0;padding:0 clamp(10px,1.4vw,25px);background:transparent;position:relative;white-space:nowrap;color:#526781;font-size:15px}
+.nav button[aria-current=page]{color:var(--blue);font-weight:700;background:linear-gradient(#fff,#f3f7ff)}
+.nav button[aria-current=page]::after{content:"";position:absolute;height:3px;bottom:0;left:10px;right:10px;background:var(--blue)}
+.actions{justify-content:flex-end;white-space:nowrap}
+.tag{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;border-radius:5px;padding:3px 8px;background:#eaf0f8;color:#435b75;white-space:nowrap}
+.actions button{padding:8px;border:0}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:currentColor}
+#app{min-height:100svh;display:flex;flex-direction:column}
+main.shell{margin:0 auto;flex:1;display:flex;flex-direction:column}
+.page{display:none}
+.page.active{display:flex;flex-direction:column;flex:1}
+.lead{display:flex;justify-content:space-between;align-items:center;gap:16px;margin:clamp(20px,3.4vh,48px) 0 clamp(18px,2.9vh,38px)}
+.lead p{font-size:clamp(14px,1.11vw,17px);margin-top:7px;color:var(--sub)}
+.switch{border:1px solid var(--rule);border-radius:10px;background:#eaf0f8;padding:4px;gap:2px;flex-shrink:0}
+.switch button{white-space:nowrap;background:none;border-color:transparent;color:var(--sub);padding:7px 16px;border-radius:6px}
+.switch button[aria-pressed=true]{background:#fff;color:var(--blue);box-shadow:0 1px 5px #223d6620;border-color:#dae5f5;font-weight:650}
+.panel{border:1px solid var(--rule);border-radius:15px;background:var(--paper);box-shadow:0 3px 9px #19334b05;overflow:hidden}
+.platform{--tone:#215bcc;--pale:#ebf2ff;--edge:#c5d9fb}
+.station{--tone:#007769;--pale:#e5f6f1;--edge:#b6e2d9}
+.aircraft{--tone:#aa5614;--pale:#fff2df;--edge:#f1d5af}
+.topology{padding:clamp(16px,2.1vw,31px);display:flex;flex-direction:column;flex:1;justify-content:center;max-height:820px;background-color:#fff;background-image:radial-gradient(#d5dfec .7px,transparent .9px);background-size:14px 14px}
+.layer{display:grid;grid-template-columns:26fr 74fr;gap:14px;padding:clamp(12px,1.8vh,26px) clamp(12px,1.55vw,25px);align-items:center;border-radius:11px;border:1px solid var(--edge);background:linear-gradient(100deg,var(--pale) 18%,color-mix(in srgb,var(--pale) 46%,white));flex:1}
+.owner{display:flex;align-items:center;gap:clamp(12px,1.4vw,25px);color:var(--tone)}
+.owner h2{font-size:clamp(19px,1.68vw,27px);letter-spacing:.02em;margin-bottom:4px}
+.owner p{font-size:14px;font-weight:500;white-space:nowrap}
+.illustration{width:36%;height:auto;max-width:116px}
+.pipeline{display:grid;grid-template-columns:1fr 5% 1fr 5% 1fr;align-items:center}
+.node{background:white;min-height:clamp(80px,10vh,125px);height:100%;padding:12px 8px;border:1px solid var(--edge);border-radius:9px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;text-align:center;box-shadow:0 2px 4px #0b356606}
+.node strong{font-size:clamp(16px,1.23vw,21px)}
+.node span{font-size:clamp(13px,1.02vw,17px);color:#475e77}
+.arrow{position:relative;display:block;margin:0 5px;height:1.5px;background:var(--tone,var(--sub));opacity:.7}
+.arrow:after,.stem:after{content:"";position:absolute;right:0;top:50%;transform:translate(0,-50%);border:5px solid transparent;border-left:7px solid var(--tone,var(--sub));border-right:0}
+.exchange{display:grid;grid-template-columns:26fr 74fr;gap:14px;align-items:center;min-height:clamp(55px,7.8vh,90px);padding:0 clamp(12px,1.55vw,25px)}
+.exchange .boundary{display:flex;align-items:center;gap:10px;color:var(--sub);font-size:13px;letter-spacing:.04em;padding-left:10px}
+.boundary:after{content:"";border-top:1px dashed #9cb2c9;flex:1}
+.paths{display:grid;grid-template-columns:30% 40% 30%;align-items:stretch;align-self:stretch;text-align:center}
+.link{position:relative;display:flex;align-items:center;justify-content:center;color:var(--tone);font-weight:600;gap:12px;font-size:clamp(13px,1.05vw,17px)}
+.stem{display:block;position:relative;background:var(--tone);width:2px;align-self:stretch}
+.stem:after{top:auto;bottom:0;left:50%;right:auto;transform:translateX(-50%);border:6px solid transparent;border-bottom:0;border-top:9px solid var(--tone)}
+.up .stem{transform:rotate(180deg)}
+.channel{align-self:center;justify-self:center;display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:8px;padding:4px 10px;background:white;color:var(--sub);font-size:14px}
+.channel b{color:var(--ink)}
+.callout{padding:13px 18px;display:flex;gap:14px;align-items:center;background:#edf3ff;border-radius:10px;color:#2d4d78;margin-top:16px;font-size:14px}
+.callout strong{color:#204fa7;white-space:nowrap}
+.callout span{flex:1}
+footer.shell{margin:18px auto 0;padding:0 0 18px}
+.count{font-size:14px;color:var(--sub);letter-spacing:1px}
+.footer-left{gap:18px}
+.pager .icon{width:16px;height:16px}
+.printlabel{display:none}
+@media screen and (min-width:941px) and (max-height:845px){
+ .top .shell{min-height:56px}.lead{margin:16px 0}.lead p{margin-top:4px}.topology{padding:14px 20px}
+ .layer{padding:10px 18px}.node{min-height:76px}.illustration{max-width:94px}.exchange{min-height:49px}
+ .callout{margin-top:12px;padding:10px 14px}footer.shell{margin:12px auto 0;padding-bottom:12px}
+}
+</style>
+<style>
+/* 绑定关系与现场维护 */
+.mapping{display:grid;grid-template-columns:1fr 5% 1fr 8% 1fr 5% 1fr;align-items:center;padding:23px 26px;gap:0}
+.unit{background:var(--pale);border:1px solid var(--edge);padding:17px 8px;text-align:center;border-radius:10px;color:var(--tone);height:100%;display:grid;gap:4px;justify-items:center}
+.unit .flex{font-weight:600;gap:7px}
+.unit b{font-size:clamp(17px,1.45vw,23px);color:var(--ink)}
+.unit small{font-size:14px}
+.cut{height:100%;position:relative;display:grid;place-items:center}
+.cut:before{content:"";border-left:1px dashed #9bafc5;height:100%;position:absolute}
+.cut span{position:relative;background:#fff;font-size:12px;color:var(--sub);padding:4px}
+.pairing{display:grid;grid-template-columns:1.65fr 1fr;gap:18px;margin-top:18px;flex:1}
+.phead{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:15px 20px;border-bottom:1px solid var(--rule)}
+.phead h2{font-size:17px}
+.phead button{padding:6px 11px}
+.device-row{display:grid;width:100%;grid-template-columns:1.2fr .8fr 1fr 1.05fr;gap:8px;text-align:left;padding:15px 18px;align-items:center;border-radius:0;border:0;border-bottom:1px solid #e5ebf2;font-size:15px;font-weight:500}
+.device-row span:last-child{justify-self:start}
+.device-row.heading{background:#f8fafc;font-size:13px;color:var(--sub);padding-block:9px}
+.device-row[aria-pressed=true]{background:#eef5ff;box-shadow:inset 4px 0 var(--blue)}
+.device-row b{font-weight:550}
+.device-row small{display:block;margin-top:3px}
+.good{background:#e3f6ef;color:#00725d}
+.info{background:#e6effe;color:#2054ba}
+.bad{background:#feeaea;color:var(--red)}
+.warn{background:#fff0d9;color:#914700}
+.decision{padding:17px 21px;display:flex;flex-direction:column;gap:13px}
+.decision h2{font-size:20px}
+.decision p,.device-note{font-size:14px;line-height:1.8;color:var(--sub)}
+.device-note{padding:11px 18px}
+.compact-list{display:grid;gap:9px}
+.compact-list .spaced{font-size:14px}
+.compact-list b{font-weight:550}
+.rule{border-top:1px solid var(--rule);margin:1px 0}
+.decision .actions{flex-wrap:wrap;margin-top:auto}
+.decision .question{background:#fff6e6;border:1px solid #f4d8ae;padding:9px 12px;border-radius:6px;color:#804410}
+.decision .done{color:var(--teal)}
+/* 时序图 */
+.sequence{padding:22px 2.4% 18px;display:flex;flex-direction:column;flex:1}
+.actors{display:grid;grid-template-columns:repeat(3,1fr);gap:0}
+.actors b{background:var(--pale);border:1px solid var(--edge);color:var(--tone);justify-self:center;text-align:center;display:flex;align-items:center;justify-content:center;gap:10px;width:68%;padding:11px 6px;border-radius:8px;font-size:18px}
+.timeline{position:relative;flex:1;display:flex;flex-direction:column;padding:5px 0}
+.timeline:before{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent calc(50% - .6px),#c4d2e3 calc(50% - .6px) calc(50% + .6px),transparent 0);background-size:calc(100% / 3) 100%}
+.signal{display:grid;grid-template-columns:1fr 1fr;align-items:center;position:relative;margin:0 calc(100% / 6);flex:1;min-height:56px}
+.signal .line{color:var(--tone);text-align:center;grid-row:1;grid-column:1;padding:0 0 5px}
+.signal .desc{grid-row:1;grid-column:2;color:var(--sub);font-size:14px;text-align:center;padding:0 18px}
+.signal.inside .line{grid-column:2}
+.signal.inside .desc{grid-column:1}
+.signal strong{font-size:15px;position:relative;display:inline-flex;gap:8px;align-items:center;margin-bottom:4px}
+.signal strong i{font:600 12px/1.7 Consolas,monospace;min-width:23px;background:var(--pale);color:var(--tone);border-radius:4px}
+.signal .arrow{margin:0;height:2px;opacity:.9}
+.signal.reverse .arrow{transform:rotate(180deg)}
+.signal.alert{--tone:var(--red);--pale:#ffe8e8}
+.signal .mono{font-size:13px}
+.sequence .outcome{background:#f4f7fb;border-radius:8px;padding:13px 20px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.outcome .tag{font-size:14px}
+.outcome small{margin-left:auto;font-size:14px}
+/* 消息示例 */
+.samples{display:grid;grid-template-columns:minmax(310px,33%) 1fr;gap:18px}
+.menu{display:flex;flex-direction:column}
+.msg-option{gap:13px;background:#fff;border:none;border-radius:0;border-bottom:1px solid #e4eaf1;justify-content:flex-start;text-align:left;padding:11px 19px;font-weight:500}
+.msg-option[aria-pressed=true]{background:#edf4ff;box-shadow:inset 4px 0 var(--blue);color:var(--blue)}
+.msg-option small{display:block;font-family:Consolas,monospace;font-size:12px;letter-spacing:.035em;margin-top:3px}
+.msg-option .badge{display:grid;place-items:center;border-radius:50%;width:30px;height:30px;background:var(--pale);color:var(--tone)}
+.msg-option strong{font-size:15px}
+.menu .device-note{margin:auto 0}
+.editor{background:#11263a;color:#e4edf8;border:0;min-width:0}
+.editor .phead{border-color:#30455b;padding:11px 18px;flex-wrap:wrap}
+.editor .phead span{font-size:14px;overflow-wrap:anywhere}
+.editor button{background:#213d56;color:#f1f7ff;border-color:#456581;font-size:13px}
+.editor button:hover:not(:disabled){background:#345876}
+.editor pre{font-size:clamp(13px,1.02vw,16px);line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;padding:14px 20px}
+.k{color:#91caff}.v{color:#89e1c6}.num{color:#ffcd83}
+#details{color:#c3d5e7;padding:10px 18px;font-size:14px;background:#1a334a}
+@media screen and (max-width:1100px){
+ .shell{width:96%}.top .shell{gap:10px}.nav button{padding-inline:10px}
+ .brand{font-size:16px}.actions{gap:5px}.owner{gap:8px}.owner p{font-size:13px}.illustration{width:33%}
+ .node{padding:10px 5px}.layer,.exchange{grid-template-columns:24fr 76fr;gap:7px}.exchange .boundary{padding-left:0}
+ .pairing,.samples{gap:12px}.pairing{grid-template-columns:1.48fr 1fr}.device-row{padding:13px 12px;font-size:14px}
+ .mapping{padding:16px}.decision{padding:14px}.signal .desc{font-size:13px}
+ .switch button{padding:7px 11px}.cut span{font-size:11px}.actions .tag{font-size:11px}
+}
+@media screen and (max-width:940px){
+ .top .shell{grid-template-columns:1fr auto;gap:0;padding-top:9px}.nav{grid-row:2;grid-column:1/-1;justify-content:center;min-height:46px}
+ .nav button{flex:1}.shell{width:95%}.lead{align-items:flex-start;flex-direction:column;gap:12px;margin:19px 0 15px}
+ .layer{grid-template-columns:1fr;padding:9px 14px 13px}.owner{gap:12px}.owner>div{display:flex;align-items:center;gap:13px}
+ .owner h2{margin:0;font-size:18px}.illustration{width:57px;max-height:45px}
+ .exchange{grid-template-columns:1fr;min-height:56px;padding:0}.exchange .boundary{display:none}
+ .topology{padding:13px}.paths{grid-template-columns:30fr 40fr 30fr}
+ .node{min-height:67px}.node strong{font-size:15px}.node span{font-size:13px}
+ .pairing{grid-template-columns:1fr}.mapping{padding:12px 9px}.unit small{font-size:12px}
+ .samples{grid-template-columns:1fr}.menu{display:grid;grid-template-columns:repeat(2,1fr)}.menu .phead,.menu .device-note{grid-column:1/-1}
+ .signal{margin-inline:10%}.actors{grid-template-columns:20% 60% 20%}.actors b{width:100%;font-size:15px}.actors b:nth-child(2){width:38%}
+ .timeline{overflow:hidden}.timeline:before{inset:0;background:linear-gradient(90deg,transparent 0 calc(10% - .5px),#ccd9e8 0 calc(10% + .5px),transparent 0 calc(50% - .5px),#ccd9e8 0 calc(50% + .5px),transparent 0 calc(90% - .5px),#ccd9e8 0 calc(90% + .5px),transparent 0)}
+ .signal strong{font-size:14px}.signal .desc{padding:0 8px}.hint,.footer-left{gap:7px}.footer-left .muted{display:none}
+}
+@media screen and (max-width:640px){
+ .shell{width:94%}.nav button{padding:9px 0;font-size:14px}.nav{gap:0}.brand svg{width:29px}
+ .brand{font-size:15px;gap:6px}.top .tag{font-size:11px}.actions button{padding:6px}.actions #print{display:none}
+ .lead h1{font-size:24px}.switch{max-width:100%}.switch button{padding:7px 9px;font-size:13px}
+ .node span{font-size:12px}.node strong{font-size:14px}.node{border-radius:5px}.pipeline{grid-template-columns:1fr 1fr 1fr;gap:4px}
+ .pipeline .arrow{display:none}.layer{padding:7px;gap:7px}.owner p{font-size:12px}.topology{padding:7px}.link{font-size:12px;gap:6px}
+ .paths{grid-template-columns:32% 36% 32%}.channel{padding:2px;gap:0;font-size:12px;flex-direction:column}
+ .exchange{min-height:62px}.callout{flex-wrap:wrap;gap:4px;margin-top:10px;align-items:flex-start;padding:10px 12px}
+ .callout span{flex-basis:100%}.pager button{font-size:13px;padding:8px}.count{font-size:13px}
+ .mapping{grid-template-columns:1fr 22px 1fr;gap:7px 0}.mapping .cut{grid-column:1/-1}.cut:before{border-bottom:1px dashed #889fba;width:100%;height:0}
+ .unit{padding:10px 4px}.unit b{font-size:16px}.unit .flex{font-size:14px}.unit small{font-size:12px}
+ .device-row{font-size:13px;padding:11px 8px;grid-template-columns:1.08fr .76fr 1fr 1.16fr;gap:4px}
+ .device-row .tag{font-size:11px;padding:3px 4px}.device-row.heading{font-size:12px}.device-row small{font-size:11px}
+ .phead{padding:11px;flex-wrap:wrap}.phead h2{font-size:15px}.phead button{padding:5px 7px;font-size:13px}
+ .sequence{padding:12px 6px}.actors b{font-size:13px;gap:2px}.actors svg{display:none}.signal{min-height:78px}
+ .actors{grid-template-columns:25% 50% 25%}.actors b:nth-child(2){width:66%}
+ .signal strong{font-size:12px;gap:3px;line-height:1.5}.signal strong i{min-width:18px;font-size:11px}
+ .signal .desc{font-size:12px;padding:0 4px}.sequence .outcome{gap:7px;padding:10px}.outcome small{margin:0;font-size:13px}
+ .msg-option{padding:9px;gap:5px}.msg-option .badge{display:none}.msg-option strong{font-size:13px}
+ .msg-option small{font-size:10px}.editor pre{font-size:12px;padding:11px}.switch{flex-wrap:wrap}
+}
+@media screen and (max-width:380px){
+ .link{flex-direction:column;font-size:11px;gap:3px}
+ .link .stem{position:absolute;inset:0 auto 0 4px}
+ .link.up .stem{left:auto;right:4px}
+ .paths{grid-template-columns:1fr 1fr 1fr}
+ .channel{font-size:11px}
+ .link.up{padding-right:10px}.link:not(.up){padding-left:10px}
+}
+@media screen and (min-width:941px) and (max-height:1030px){
+ .lead{margin:clamp(12px,calc(5vh - 22px),24px) 0}
+ .lead p{margin-top:4px}
+ .top .shell{min-height:clamp(54px,7vh,68px)}
+ .mapping{padding:clamp(9px,1.5vh,16px) 20px}
+ .unit{padding:clamp(6px,1vh,12px) 6px;gap:2px}
+ .pairing{margin-top:12px}
+ .device-row:not(.heading){padding-block:clamp(7px,1.2vh,12px)}
+ .device-row b{display:flex;align-items:center;gap:9px}
+ .device-row small{margin:0;font-size:12px}
+ .device-row.heading{padding-block:7px}
+ .phead{padding:9px 16px}
+ .decision{gap:9px;padding:14px 17px}
+ .compact-list{gap:5px}
+ .device-note{padding:9px 16px}
+ .sequence{padding-block:12px}
+ .sequence .outcome{padding-block:9px}
+ .actors b{padding-block:8px}
+ .signal{min-height:clamp(36px,calc(5vh - 1px),49px)}
+ .editor pre{font-size:clamp(13px,1.6vh,15px);line-height:1.42;padding:10px 18px}
+ .msg-option{padding-block:clamp(6px,1vh,11px)}
+ footer.shell{margin-top:12px;padding-bottom:12px}
+}
+@media screen and (min-width:941px) and (max-height:815px){
+ .callout{padding:9px 14px;margin-top:10px}.callout button{padding:5px 10px}
+ .lead h1{font-size:28px}.lead p{font-size:14px}
+ .editor .phead{padding-block:7px}.editor pre{font-size:13px;line-height:1.34}
+ .menu .device-note{font-size:13px;line-height:1.5}.msg-option{padding-block:6px}
+ .phead h2{font-size:16px}.device-note{font-size:13px;padding-block:7px}
+ .decision .question{padding:6px 9px}.decision{gap:7px;padding:12px 16px}.decision p{line-height:1.58}
+ .signal{min-height:36px}.sequence{padding-block:8px}.sequence .outcome{padding-block:6px}
+ .signal .line{padding-bottom:0}.signal strong{margin-bottom:2px}
+ .device-row:not(.heading){padding-block:8px}
+}
+@media print{
+ @page{size:1280px 800px;margin:0}
+ body{print-color-adjust:exact;-webkit-print-color-adjust:exact;background:white}
+ #app,main.shell{display:block;width:100%}
+ .top,footer.shell,.switch,button:not(.device-row,.msg-option),.decision .actions,.callout button{display:none!important}
+ .printlabel{display:flex;justify-content:space-between;font-size:15px;color:var(--sub);border-bottom:1px solid var(--rule);padding-bottom:9px}
+ .page,.page.active{display:flex;height:798px;padding:27px 44px 32px;break-after:page;flex:none;flex-direction:column}
+ .page:last-child{break-after:auto}.lead{margin:18px 0}.lead h1{font-size:32px}
+ .signal{min-height:42px}.panel{box-shadow:none}.device-row{padding-block:9px}
+ .device-row b{display:flex;align-items:center;gap:12px}.device-row small{margin:0}
+ .decision{gap:10px}.sequence{padding-block:13px}.unit{padding:10px}.mapping{padding:16px}
+ .node,.layer,.exchange{break-inside:avoid}.editor pre{font-size:14px;line-height:1.43}
+ .msg-option{padding:10px 16px}.topology{padding:18px 22px}
+ .sequence .outcome{padding-block:9px}
+}
+</style>
+</head>
+<body>
+<div id="app">
+ <header class="top">
+  <div class="shell">
+   <div class="brand"><svg viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" fill="#2058c8" rx="11"/><path d="m8 17 12-7 12 7-12 7zM8 23l12 7 12-7" stroke="white" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" fill="none"/><circle cx="20" cy="17" r="2.5" fill="#9df0dc"/></svg>无人机巡检系统</div>
+   <nav class="nav" aria-label="演示章节" id="nav"></nav>
+   <div class="actions">
+    <span class="tag"><i class="dot"></i>离线演示</span>
+    <button id="print" aria-label="打印全部章节" title="打印全部章节" data-icon="print"></button>
+    <button id="full" aria-label="切换全屏" title="切换全屏" data-icon="full"></button>
+   </div>
+  </div>
+ </header>
+ <main class="shell" id="pages"></main>
+ <footer class="shell spaced">
+  <div class="flex footer-left"><b class="count" id="count"></b><span class="muted">技术讨论稿　·　全部数据为示例　·　按 ← → 翻页</span></div>
+  <div class="flex pager"><button id="prev">上一页</button><button class="primary" id="next">下一页</button></div>
+ </footer>
+</div>
+<noscript>请在启用 JavaScript 的浏览器中打开演示，或查看随附的静态版。</noscript>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const icons = {
+  print:'<path d="M6 9V3h12v6M6 18H3V9h18v9h-3M6 14h12v7H6zM17 11.5h1"/>',
+  full:'<path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/>',
+  left:'<path d="m14 5-7 7 7 7"/>', right:'<path d="m10 5 7 7-7 7"/>',
+  copy:'<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V3H4v13h1"/>',
+  download:'<path d="M12 3v12m-5-5 5 5 5-5M4 15v6h16v-6"/>',
+  discover:'<circle cx="12" cy="12" r="2"/><path d="M8 8a6 6 0 0 0 0 8m8 0a6 6 0 0 0 0-8M5 5a10 10 0 0 0 0 14m14 0a10 10 0 0 0 0-14"/>',
+  pin:'<path d="M12 21s7-7 7-12a7 7 0 1 0-14 0c0 5 7 12 7 12z"/><circle cx="12" cy="9" r="2.5"/>',
+  monitor:'<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M6 21h12m-6 0v-4M6 12l4-4 3 3 4-5"/>',
+  base:'<path d="M4 16V5h16v11M2 16h20l-2 4H4zM8 10l4-3 4 3m-6 2 2-1 2 1"/>',
+  endpoint:'<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><path d="M14 6h4v5M6 14v4h5"/>',
+  drone:'<path d="M4 4l16 16M4 20 20 4M9 12h6"/><circle cx="5" cy="5" r="3.5"/><circle cx="19" cy="5" r="3.5"/><circle cx="5" cy="19" r="3.5"/><circle cx="19" cy="19" r="3.5"/>',
+  to:'<path d="M3 12h18m-7-7 7 7-7 7"/>',from:'<path d="M21 12H3m7-7-7 7 7 7"/>'
+};
+const icon = name => `<svg class="icon" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
+for(const b of document.querySelectorAll('[data-icon]')) b.innerHTML = icon(b.dataset.icon);
+
+// 三层插图全部内嵌，离线投影和打印共用。
+function picture(kind) {
+  const drawings = {
+    platform:`<path d="M45 61h18l3 12H41z" fill="#b2cff8"/><path d="M34 74h39" stroke-width="4"/>
+      <rect x="9" y="9" width="90" height="55" rx="5" fill="white"/>
+      <path fill="#dceaff" d="M10 54h88v4q0 5-5 5H15q-5 0-5-5z"/>
+      <path d="M16 16h76v32H16z" fill="#f3f8ff" stroke="none"/>
+      <path d="M22 39l13-13 13 9 15-16" stroke-width="3.5"/>
+      <path d="M74 19h12m-12 8h12m-12 8h8M51 59h6"/>
+      <circle cx="87" cy="53" r="16" fill="white"/><path d="M87 43v10l7 4" stroke-width="3"/>`,
+    station:`<path d="M18 18h70q4 0 4 4v39H14V22q0-4 4-4z" fill="#bee9e0"/>
+      <path fill="white" d="M20 24h66v31H20z"/><path d="M14 61h78l10 10v4H4v-4z" fill="white"/>
+      <path d="M38 72h30M42 61l-4 6h30l-4-6M28 47l9-13 16 10 14-14 10 9"/>
+      <circle cx="37" cy="34" r="3" fill="#00a28b"/><circle cx="53" cy="44" r="3" fill="#00a28b"/>
+      <circle cx="88" cy="19" r="17" fill="#fff"/><path d="M77 17q11-11 22 0m-18 4q7-7 14 0m-10 4q3-3 6 0" stroke-width="2.6"/>`,
+    aircraft:`<path d="M36 48L25 70h11M72 48l11 22H72" stroke-width="3.4"/>
+      <path d="M17 22v11l23 12 28 0 23-12V22" stroke-width="5"/>
+      <path d="M2 20q14-3 30 0m44 0q15-3 30 0" stroke-width="3"/>
+      <path d="M17 28h-5v-5h10v5zM91 28h-5v-5h10v5z" fill="white"/>
+      <path d="M29 34l12-5h26l12 5v10l-13 8H42l-13-8z" fill="white"/>
+      <path d="M29 39h50l-12 12H41z" fill="#ffce8c"/><path d="M46 34h16M54 52v5"/>
+      <rect x="43" y="57" width="22" height="16" rx="4" fill="white"/><circle cx="54" cy="65" r="4"/>
+      <path d="M31 34H15l-4 7M77 34h16l4 7M1 44h20m66 0h20" stroke-width="3"/>`
+  };
+  return `<svg class="illustration" viewBox="0 0 108 82" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">${drawings[kind]}</svg>`;
+}
+const scenes=[
+  {name:'富阳车间 1',id:'FY-W01',station:'ST001',ground:'gcs001',route:'R001',version:3,job:'日常巡检',target:'uav002'},
+  {name:'富阳车间 2',id:'FY-W02',station:'ST002',ground:'gcs002',route:'R002',version:2,job:'重点区域巡检',target:'uav003'}
+];
+const planes=[
+  {id:'uav002',name:'主用机 A',domain:12,bound:'gcs001'},
+  {id:'uav003',name:'主用机 B',domain:13,bound:'gcs002'},
+  {id:'uav004',name:'备用机',domain:14,bound:'gcs001'},
+  {id:'uav001',name:'新机',domain:11,bound:''},
+  {id:'uav005',name:'待核对',domain:16,expected:15,bound:'gcs002'}
+];
+const chapters=['系统分工','设备绑定','任务时序','通信协议'];
+const outcomes=['正常交付','版本不符','媒体失败'];
+let page=0,site=0,branch=0,selected='uav004',step='idle',scanned=false,sample=0;
+const plane = id=>planes.find(p=>p.id===id);
+const arrow='<i class="arrow"></i>';
+const btn=(text,act,value,opts='')=>`<button data-act="${act}" data-value="${value}" ${opts}>${text}</button>`;
+function choose(list,index,act,label){
+  return `<div class="switch" role="group" aria-label="${label}">${list.map((t,i)=>btn(t,act,i,`aria-pressed="${index===i}"`)).join('')}</div>`;
+}
+function heading(index,title,summary,tools) {
+  return `<div class="printlabel"><b>无人机巡检系统　/　技术讨论稿</b><span>示例数据　 ·　 0${index+1}　 /　 ${chapters[index]}</span></div>
+    <div class="lead"><div><h1>${title}</h1><p>${summary}</p></div>${tools}</div>`;
+}
+const sceneButtons=()=>choose(scenes.map(s=>s.name),site,'site','演示场景');
+function layer(kind,name,role,items){
+  return `<div class="layer ${kind}"><div class="owner">${picture(kind)}<div><h2>${name}</h2><p>${role}</p></div></div>
+    <div class="pipeline">${items.map(([label,detail])=>`<div class="node"><strong>${label}</strong><span>${detail}</span></div>`).join(arrow)}</div></div>`;
+}
+function exchange(label,down,link,sub,up,from,to){
+  return `<div class="exchange"><div class="boundary">${label}</div><div class="paths">
+    <div class="link ${from}"><i class="stem"></i>${down}</div><div class="channel"><b>${link}</b>${sub}</div>
+    <div class="link up ${to}">${up}<i class="stem"></i></div></div></div>`;
+}
+function overview(s){
+  return heading(0,'巡检系统架构与职责分工','上位机选择车间、航线和时间。现场系统选择飞机，执行巡检并交付结果。',sceneButtons())+
+    `<div class="topology panel">
+    ${layer('platform','上位机平台','平台方 · 业务层',[
+      ['场景管理',s.name+' · '+s.id],['计划与调度',s.job+' · '+s.route],['任务管理','进度跟踪与结果归档']])}
+    ${exchange('双方对接接口','下发巡检任务','WebSocket','逻辑站 '+s.station,'上报进度与结果','platform','station')}
+    ${layer('station','地面站','现场方 · 执行层',[
+      ['接收任务','主动连接平台转发服务'],['执行前检查','核对航线版本与设备状态'],['执行与交付','调度飞机并汇总结果']])}
+    ${exchange('现场内部接口','申请控制权','ROS 2','独立通信域','回传飞行状态','station','aircraft')}
+    ${layer('aircraft','无人机','现场方 · 机载层',[
+      ['控制授权','核对绑定与独占租约'],['飞行控制','定位、跟踪与失联保护'],['巡检采集','按点拍照与航程录像']])}
+    </div>
+    <div class="callout"><strong>数据边界</strong><span>平台按逻辑站派单，无需知道实体设备编号、IP 或 ROS Domain。照片和录像单独传输，消息中只返回文件引用。</span></div>`;
+}
+
+// 发现只更新列表。机端授权和地面目标分两步确认，互不联动。
+function availability(p,s){
+  if(p.expected)return ['bad','域号不符'];
+  if(!p.bound)return ['warn','尚未绑定'];
+  if(p.bound!==s.ground)return ['','其他站绑定'];
+  if(p.id===s.target)return ['info','当前目标'];
+  return ['good','可切换'];
+}
+function unit(kind,image,label,value,detail){
+  return `<div class="unit ${kind}"><div class="flex">${icon(image)}${label}</div><b>${value}</b><small>${detail}</small></div>`;
+}
+function choice(s,p){
+  const [color,label]=availability(p,s);
+  const pair=!p.bound;
+  const action=(title,id,primary=true)=>btn(title,'maintain',id,primary?'class="primary"':'');
+  let body='',buttons='',extra='';
+  if(p.expected)body='机端通告与登记档案（域 '+p.expected+'）不一致。请先核对编号及配置，禁止自动改域。';
+  else if(p.bound&&!pair&&p.bound!==s.ground)body='此飞机已授权其他地面站。本站仅可查看，售后换绑需在维护窗口撤销原授权。';
+  else if(step==='confirm'){
+    body=pair?'已通过独立维护通道核对机身编号。配对只修改飞机端授权，本站当前目标保持不变。':'原机与目标机均已落地、未解锁，无执行中任务或有效租约。保存只改变地面站的目标配置。';
+    extra=`<p class="question">${pair?'机端授权　未绑定 → '+s.ground:'本站目标　'+s.target+' → '+p.id}</p>`;
+    buttons=action('取消','idle',false)+action(pair?'模拟确认配对':'模拟确认换机','commit');
+  }else if(step==='switched'){
+    body='已切换到 '+p.id+'，现场完成配置核验。平台继续使用 '+s.id+' 和 '+s.station+'，历史记录不变。';
+    extra='<p class="done">模拟换机完成 · 未连接任何实机</p>';
+  }else if(pair){
+    body='首次配对需要机端维护权限。发现通告只提供线索，不能据此修改设备配置。';
+    buttons=action('模拟机端配对','confirm');
+  }else if(step==='checked'){
+    body='已只读核对设备编号、通信域与绑定关系。未申请飞行租约。';
+    extra='<p class="done">核对通过 · 本站已获机端授权</p>';
+    if(p.id!==s.target)buttons=action('设为本站目标','confirm');
+  }else{
+    body=step==='paired'?'机端已回读本站授权。当前目标仍为 '+s.target+'，切换需单独确认。':p.id===s.target?'这架飞机是本站当前目标。维护人员可以只读核对机端配置。':'这架飞机已绑定本站。换机前先核对机身标签，再通过只读连接确认设备信息。';
+    buttons=action('只读核对','checked');
+  }
+  return `<aside class="panel decision" aria-live="polite">
+    <div class="spaced"><h2>${p.id} · ${p.name}</h2><span class="tag ${color}">${label}</span></div>
+    <div class="compact-list"><div class="spaced"><span>本站编号</span><b>${s.ground}</b></div>
+    <div class="spaced"><span>机端授权</span><b>${p.bound||'无'}</b></div>
+    <div class="spaced"><span>ROS Domain</span><b>${p.domain}</b></div></div>
+    <div class="rule"></div><p>${body}</p>${extra}
+    <div class="actions">${buttons}</div></aside>`;
+}
+function bindings(s){
+  const target=plane(s.target);
+  const rows=planes.slice(0,scanned?5:4).map(p=>{
+    const [color,label]=availability(p,s);
+    return btn(`<b>${p.id}<small>${p.name}</small></b><span>${p.domain}</span><span>${p.bound||'—'}</span><span class="tag ${color}">${label}</span>`,
+      'plane',p.id,`class="device-row" aria-pressed="${p.id===selected}"`);
+  }).join('');
+  return heading(1,'换机后，平台仍向原逻辑站派单','平台维护场景与逻辑站的映射。现场维护地面站与飞机的绑定，一站可登记多机，同一时间只控制一架。',sceneButtons())+
+    `<div class="mapping panel">
+      ${unit('platform','pin','业务场景',s.name,s.id)}${arrow}
+      ${unit('platform','endpoint','逻辑巡检站',s.station,'平台消息路由')}
+      <div class="cut"><span>现场内部</span></div>
+      ${unit('station','base','实体地面站',s.ground,'负责设备选择')}${arrow}
+      ${unit('aircraft','drone','当前飞机',target.id,'ROS Domain '+target.domain)}
+    </div>
+    <div class="pairing"><div class="panel">
+      <div class="phead"><h2>现场设备管理　<small>${scanned?5:4} 架示例</small></h2>
+      ${btn(icon('discover')+(scanned?'恢复初始列表':'模拟发现飞机'),'scan','')}</div>
+      <div class="device-row heading"><span>飞机编号</span><span>Domain</span><span>绑定站</span><span>本站可用性</span></div>
+      ${rows}<div class="device-note">${scanned?'新发现 uav005，通告域号与档案有出入，已禁止切换。':'飞机在控制网内发送 UDP 通告。选择设备后可核对，发现过程不申请控制权。'}</div></div>
+      ${choice(s,plane(selected))}
+    </div>
+    <div class="callout"><strong>维护约束</strong><span>配对和换机仅在维护状态下进行。现场确认相关飞机已落地、未解锁、无任务及有效租约，再核对地图、标定与媒体映射。</span></div>`;
+}
+
+// 方案消息均为仿真样例，按分支关联独立任务、命令和回执。
+function frames(s,flow){
+  const rejected=flow===1, fail=flow===2;
+  const n=(s===scenes[0]?10:20)+flow;
+  const ids={version:'3.0',mode:'SIMULATION',stationId:s.station,sceneId:s.id,
+    taskId:'FY-20261229-0'+n,commandId:'45a00c31-e05d-448d-98de-a6076e9354'+n};
+  const time=t=>'2026-12-29T09:'+t+'+08:00';
+  const wrap=(channel,data)=>({type:'PUBLISH',topic:'v3/stations/'+s.station+'/'+channel,data:{...ids,...data}});
+  const out=[];
+  const command=(name,description,data)=>out.push({name,description,frame:wrap('command',data)});
+  function event(name,description,event,t,fields={}){
+    out.push({name,description,frame:wrap('status',{event,seq:out.length,occurredAt:time(t),...fields})});
+  }
+  command('创建巡检任务','平台按场景指定已发布的航线和版本。有效期只限制首次受理。',{
+    action:'CREATE_INSPECTION',issuedAt:time('00:00'),expiresAt:time('00:30'),routeId:s.route,routeVersion:s.version+(rejected?1:0)});
+  if(rejected){
+    event('拒绝任务','现场版本不匹配。没有执行飞行任务，平台核对航线后另建任务。','REJECTED','00:01',
+      {reasonCode:'ROUTE_VERSION_MISMATCH',availableVersion:s.version});
+  }else{
+    event('受理任务','地面站已登记任务并通过受理检查。飞行状态仍需等后续事件。','ACCEPTED','00:01');
+    event('巡检进度','示意一次进度更新。百分比反映巡检进度，不含媒体处理。','PROGRESS','02:00',{progressPct:60});
+    event('飞行完成','现场已确认巡检飞行完成并落地。平台可以更新飞行结果，媒体仍在处理。','FLIGHT_COMPLETED','04:00',{mediaState:'PENDING'});
+    if(fail)event('媒体交付失败','保留已完成的飞行记录，现场排查文件传输。平台不自动重新派飞。','MEDIA_FAILED','06:00',{reasonCode:'UPLOAD_TIMEOUT'});
+    else event('媒体交付完成','文件引用由约定的媒体服务解析，照片和录像不放在 WebSocket 帧内。','MEDIA_READY','05:00',
+      {mediaRefs:[ids.taskId+'/video.mp4',ids.taskId+'/images.json']});
+  }
+  command('确认事件入库','平台每次持久化后确认连续收到的最大序号。此处展示最后一条累计确认。',{
+    action:'EVENT_ACK',ackSeq:out.length-1});
+  return out;
+}
+function sequence(s){
+  const reject=branch===1, fail=branch===2;
+  const steps=[
+    ['platform','提交巡检任务',s.id+' · '+s.route+' v'+(s.version+(reject?1:0))+' → '+s.station],
+    ...(reject?[
+      ['alert','拒绝任务','请求 v'+(s.version+1)+'，现场仅有 v'+s.version,true]
+    ]:[
+      ['station','受理任务','已登记，尚未开始飞行',true],
+      ['station','现场执行','机载端核对绑定与控制租约',false,true],
+      ['aircraft','回传巡检进度','定位、跟踪及按点采集',true,true],
+      ['station','上报进度 60%','平台更新当前任务进度',true],
+      ['aircraft','确认飞行结束','机载回报巡检完成、已落地',true,true],
+      ['station','飞行完成','媒体仍在处理',true],
+      [fail?'alert':'station',fail?'媒体交付失败':'返回媒体引用',fail?'文件上传超时，保留飞行结果':'照片清单与录像可供读取',true]
+    ]),
+    ['platform','累计确认事件','已入库至序号 '+(reject?1:4)]
+  ];
+  const signals=steps.map(([tone,label,note,reverse,inside],i)=>
+    `<div class="signal ${tone} ${reverse?'reverse':''} ${inside?'inside':''}"><div class="line"><strong><i>0${i+1}</i>${label}</strong>${arrow}</div><div class="desc">${note}</div></div>`).join('');
+  return heading(2,'一次巡检的消息往返',s.name+' · '+s.station+'　上位机与地面站通过 WebSocket 服务转发消息，现场控制细节留在本地。',
+    choose(outcomes,branch,'branch','任务分支'))+
+  `<div class="sequence panel">
+    <div class="actors"><b class="platform">${icon('monitor')}上位机</b><b class="station">${icon('base')}地面站</b><b class="aircraft">${icon('drone')}无人机</b></div>
+    <div class="timeline">${signals}</div>
+    <div class="outcome" aria-live="polite"><b>平台记录</b>
+      <span class="tag ${reject?'warn':'good'}">${reject?'任务已拒绝':'飞行已完成'}</span>
+      <span class="tag ${reject?'':fail?'bad':'good'}">${reject?'未执行飞行':fail?'媒体未交付':'媒体已交付'}</span>
+      <small>${reject?'核对版本后提交新任务。':fail?'仅排查媒体交付，避免重复巡检。':'同一任务编号关联飞行结果和媒体。'}</small>
+    </div>
+  </div>
+  <div class="callout"><strong>重连规则</strong><span>断线后按原序号补发未确认事件，平台去重入库。重复请求返回原任务状态，不触发第二次飞行。</span>
+    ${btn('查看对应报文 '+icon('right'),'goto',3)}</div>`;
+}
+function jsonMarkup(frame){
+  return JSON.stringify(frame,null,2).replace(/"[^"]*"(?=:)|"[^"]*"|\b\d+\b/g,(str,pos,raw)=>{
+    const cls=raw[pos+str.length]===':'?'k':str.startsWith('"')?'v':'num';
+    return `<span class="${cls}">${str}</span>`;
+  });
+}
+function protocol(s){
+  const list=frames(s,branch);
+  const item=list[sample];
+  const options=list.map(({name,frame},i)=>{
+    const send=!!frame.data.action;
+    return btn(`<span class="badge ${send?'platform':'station'}">${icon(send?'to':'from')}</span><span><strong>${name}</strong><small>${frame.data.action||frame.data.event}</small></span>`,'sample',i,`class="msg-option" aria-pressed="${sample===i}"`);
+  }).join('');
+  const forward=!!item.frame.data.action;
+  return heading(3,'巡检任务协议 V3.0 · 讨论稿','沿用 V2.2 的主题转发方式，新增独立的 V3 主题。以下展示发送端的 PUBLISH 帧，均为仿真示例。',choose(outcomes,branch,'branch','报文分支'))+
+    `<div class="samples"><div class="panel menu">
+      <div class="phead"><h2>${s.name} · ${s.station}</h2><small>${list.length} 条报文</small></div>
+      ${options}
+      <div class="device-note">转发服务将外层 PUBLISH 改为 BROADCAST，保留 topic 和 data。地面站主动连接，平台和现场分别订阅接收主题。</div>
+    </div>
+    <div class="panel editor">
+      <div class="phead"><span>${forward?'上位机 → 地面站':'地面站 → 上位机'}　·　${item.name}</span>
+       <div class="flex">${btn(icon('copy')+'复制 JSON','copy','')}${btn(icon('download')+'导出本组','download','')}</div></div>
+      <p id="details">${item.description}</p><pre id="json" aria-live="polite">${jsonMarkup(item.frame)}</pre>
+    </div></div>
+    <div class="callout"><strong>双方待确认</strong><span>谁维护航线版本？平台能否按事件序号确认入库？媒体引用由哪一侧提供下载服务？认证方案另议。</span></div>`;
+}
+const views=[overview,bindings,sequence,protocol];
+// 打印时保留当前场景与消息分支，每个章节一页。
+function show(){
+  $('nav').innerHTML=chapters.map((c,i)=>btn(c,'goto',i,i===page?'aria-current="page"':'')).join('');
+  $('pages').innerHTML=views.map((view,i)=>`<section class="page ${page===i?'active':''}" aria-label="${chapters[i]}">${view(scenes[site])}</section>`).join('');
+  $('count').textContent='0'+(page+1)+' / 04';
+  $('prev').disabled=page===0;
+  $('next').innerHTML=(page<3?chapters[page+1]:'回到架构图')+icon('right');
+}
+function go(i){
+  page=(i+4)%4;
+  if(page!==1)step='idle';
+  show();window.scrollTo(0,0);
+}
+function maintain(s,act){
+  const p=plane(selected);
+  if(p.expected||(p.bound&&p.bound!==s.ground))return;
+  if(act==='commit'&&step==='confirm'){
+    if(!p.bound){p.bound=s.ground;step='paired'}
+    else{s.target=p.id;step='switched'}
+  }else step=act;
+}
+async function copyFrame(button){
+  const content=$('json').textContent;
+  try{await navigator.clipboard.writeText(content);button.textContent='已复制'}
+  catch{
+    const range=document.createRange();
+    range.selectNodeContents($('json'));window.getSelection().removeAllRanges();window.getSelection().addRange(range);
+    button.textContent='已选中，请复制';
+  }
+  setTimeout(()=>button.innerHTML=icon('copy')+'复制 JSON',2000);
+}
+function download(s){
+  const a=document.createElement('a');
+  const json=JSON.stringify(frames(s,branch).map(m=>m.frame),null,2);
+  a.href=URL.createObjectURL(new Blob([json],{type:'application/json'}));
+  a.download='V3-'+s.id+'-'+outcomes[branch]+'.json';
+  a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000);
+}
+$('app').addEventListener('click',e=>{
+  const b=e.target.closest('[data-act]');
+  if(!b)return;
+  const {act,value}=b.dataset;
+  const s=scenes[site];
+  switch(act){
+    case 'goto':return go(+value);
+    case 'site':
+      site=+value;selected=scenes[site].target;step='idle';sample=0;break;
+    case 'plane':selected=value;step='idle';break;
+    case 'maintain':maintain(s,value);break;
+    case 'scan':scanned=!scanned;selected=scanned?'uav005':s.target;step='idle';break;
+    case 'branch':branch=+value;sample=0;break;
+    case 'sample':sample=+value;break;
+    case 'copy':return copyFrame(b);
+    case 'download':return download(s);
+  }
+  show();
+  const focus=document.querySelector(`.active [data-act="${act}"][data-value="${value}"]`);
+  if(focus)focus.focus({preventScroll:true});
+});
+$('prev').onclick=()=>go(page-1);
+$('next').onclick=()=>go(page+1);
+$('print').onclick=()=>window.print();
+$('full').onclick=async()=>{
+  try{if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen()}
+  catch{$('full').textContent='请用 F11'}
+};
+document.addEventListener('keydown',e=>{
+  if(e.altKey||e.metaKey||e.ctrlKey||e.shiftKey)return;
+  if(e.key==='ArrowRight'||(page>0&&e.key==='ArrowLeft')){
+    e.preventDefault();go(page+(e.key==='ArrowRight'?1:-1));
+  }
+});
+show();
+</script>
+</body>
+</html>
