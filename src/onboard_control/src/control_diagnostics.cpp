@@ -242,13 +242,14 @@ void OnboardControlNode::flush_control_diagnostics()
           return t == SteadyTime{} ? -1.0 :
                  std::chrono::duration<double, std::milli>(now - t).count();
         };
+      const auto & reference = reference_state_.current();
       fusion = FusionLog{
         std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::system_clock::now().time_since_epoch()).count(),
         navigation_extnav_ ? navigation_extnav_->revision : 0,
-        vehicle_.position, reference_.position, vehicle_.velocity, calibration_external_velocity_,
+        vehicle_.position, reference.position, vehicle_.velocity, calibration_external_velocity_,
         calibration_control_velocity_, calibration_external_pose_.pose,
-        std::chrono::duration<double>(now - calibration_started_).count(), yaw_, reference_.yaw,
+        std::chrono::duration<double>(now - calibration_started_).count(), yaw_, reference.yaw,
         calibration_control_frame_yaw_, calibration_stable_since_ == SteadyTime{} ? 0.0 :
         milliseconds(calibration_stable_since_) / 1000.0,
         {milliseconds(last_pose_time_), milliseconds(last_velocity_time_),

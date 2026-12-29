@@ -180,7 +180,8 @@ void OnboardControlNode::begin_tag_motion(const SteadyTime & now)
   from.head<2>() += s.axis * s.nominal;
   s.target = origin;
   s.target.head<2>() += s.axis * *stop;
-  s.motion->reset(from, reference_.yaw, s.target, reference_.yaw);
+  const double heading = reference_state_.current().yaw;
+  s.motion->reset(from, heading, s.target, heading);
   s.stable = {};
   s.phase = Phase::Moving;
   if (uses_avoidance(waypoint_task_.strategy())) {
@@ -225,7 +226,7 @@ bool OnboardControlNode::update_tag_search(const SteadyTime & now, double dt)
   const bool stopped = vehicle_.velocity.norm() <= std::min(c.stop_speed, waypoint_arrival_speed_tolerance_);
   if (s.phase == Phase::Observe || s.phase == Phase::Recheck) {
     const bool arrived = s.phase == Phase::Observe;
-    if (!stopped || (vehicle_.position - reference_.position).norm() >=
+    if (!stopped || (vehicle_.position - reference_state_.current().position).norm() >=
       (arrived ? waypoint_tolerance_ : c.stop_error))
     {
       s.waiting = now;
@@ -267,7 +268,7 @@ bool OnboardControlNode::update_tag_search(const SteadyTime & now, double dt)
     if (!update_avoidance_reference(now, dt)) {return false;}
   } else {
     const auto sample = s.motion->update(dt);
-    reference_ = sample.control;
+    reference_state_.follow_search(sample);
     active_reference_phase_ = sample.phase;
   }
   const auto sample = s.motion->sample();
@@ -280,14 +281,14 @@ bool OnboardControlNode::update_tag_search(const SteadyTime & now, double dt)
       return false;
     }
   }
-  const bool settled = sample.finished && reference_.velocity.norm() < .003 &&
-    reference_.acceleration.norm() < .01 &&
-    (vehicle_.position - reference_.position).norm() < std::min(c.stop_error, waypoint_tolerance_);
+  const auto & reference = reference_state_.current();
+  const bool settled = sample.finished && reference.velocity.norm() < .003 &&
+    reference.acceleration.norm() < .01 &&
+    (vehicle_.position - reference.position).norm() < std::min(c.stop_error, waypoint_tolerance_);
   if (!settled || !stopped) {s.stable = {}; return false;}
   if (s.stable == SteadyTime{}) {s.stable = now;}
   if (seconds(now, s.stable) < waypoint_hold_seconds_) {return false;}
-  reference_.velocity.setZero();
-  reference_.acceleration.setZero();
+  reference_state_.stop_translation();
   s.phase = Phase::Recheck;
   if (uses_avoidance(waypoint_task_.strategy())) {reset_avoidance();}
   s.waiting = now;

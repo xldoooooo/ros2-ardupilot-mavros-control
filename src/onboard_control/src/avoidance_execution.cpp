@@ -65,11 +65,13 @@ void OnboardControlNode::begin_avoidance_wait(
   if (!avoidance_wait_started_) {
     avoidance_wait_started_ = now;
     // 独立等待不调用enter_hover：保持业务任务、方法锁和航点索引。
-    if (!search_.motion) {reference_.position = vehicle_.position;}
-    else if (avoidance_last_valid_) {reference_.position.head<2>() = vehicle_.position.head<2>();}
-    reference_.velocity.setZero();
-    reference_.acceleration.setZero();
-    avoidance_brake_start_ = reference_;
+    avoidance_brake_start_ = reference_state_.current();
+    if (!search_.motion) {avoidance_brake_start_.position = vehicle_.position;}
+    else if (avoidance_last_valid_) {
+      avoidance_brake_start_.position.head<2>() = vehicle_.position.head<2>();
+    }
+    avoidance_brake_start_.velocity.setZero();
+    avoidance_brake_start_.acceleration.setZero();
     avoidance_brake_acceleration_.setZero();
     if (waypoint_task_.strategy() == 2 && (!search_.motion || avoidance_last_valid_)) {
       // A new search leg awaits CHECK_LINE at the established zero-velocity hold.
@@ -85,11 +87,9 @@ void OnboardControlNode::begin_avoidance_wait(
         avoidance_brake_acceleration_.z() =
           -std::copysign(avoidance_motion_limits_[3], vehicle_.velocity.z());
       }
-      // Tracking-error waits can publish this control cycle before the next braking update.
-      reference_ = avoidance_brake_start_;
-      reference_.acceleration = avoidance_brake_acceleration_;
     }
-    target_yaw_rate_ = 0.0;
+    // Tracking-error waits can publish this control cycle before the next braking update.
+    reference_state_.begin_braking(avoidance_brake_start_, avoidance_brake_acceleration_);
     waypoint_task_.restart_arrival();
     set_status_message("避障制动等待：" + reason, StatusLogLevel::kWarn);
     publish_result(active_command_, guided_interfaces::msg::CommandResult::STATUS_RUNNING,
@@ -354,13 +354,14 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
       avoidance_trajectory_ = std::move(candidate);
       avoidance_trajectory_started_ = now;  // 裁剪后的最近点是零秒，所有消费者共享此时间原点。
     } else {
+      const auto & reference = reference_state_.current();
       if (search_.motion) {
         // A sighting made before the obstacle wait cannot authorize a restart.
         search_.stable = {};
         search_.phase = tag::Phase::Moving;
-        search_.motion->reset(reference_.position, reference_.yaw, search_.target, reference_.yaw);
+        search_.motion->reset(reference.position, reference.yaw, search_.target, reference.yaw);
       } else {
-        reference_generator_->reset(vehicle_.position, reference_.yaw, target,
+        reference_generator_->reset(vehicle_.position, reference.yaw, target,
           normalize_angle(waypoint_task_.current()->yaw));
       }
       navigation_segment_target_ = target;
@@ -405,27 +406,28 @@ bool OnboardControlNode::update_avoidance_reference(const SteadyTime & now, doub
       // Integrate each braking axis only until zero speed, then hold its stopping position.
       // Repeated blocked replies must not restart braking or move this initial state.
       const double elapsed = std::chrono::duration<double>(now - *avoidance_wait_started_).count();
-      reference_ = avoidance_brake_start_;
+      auto braking = avoidance_brake_start_;
       const double acceleration_xy = avoidance_brake_acceleration_.head<2>().norm();
       if (acceleration_xy > 0.0) {
         const double stop_time = avoidance_brake_start_.velocity.head<2>().norm() / acceleration_xy;
         const double time = std::min(elapsed, stop_time);
-        reference_.position.head<2>() += avoidance_brake_start_.velocity.head<2>() * time +
+        braking.position.head<2>() += avoidance_brake_start_.velocity.head<2>() * time +
           0.5 * avoidance_brake_acceleration_.head<2>() * time * time;
-        reference_.velocity.head<2>() += avoidance_brake_acceleration_.head<2>() * time;
+        braking.velocity.head<2>() += avoidance_brake_acceleration_.head<2>() * time;
         if (elapsed < stop_time) {
-          reference_.acceleration.head<2>() = avoidance_brake_acceleration_.head<2>();
+          braking.acceleration.head<2>() = avoidance_brake_acceleration_.head<2>();
         }
       }
       if (std::abs(avoidance_brake_acceleration_.z()) > 0.0) {
         const double stop_time = std::abs(
           avoidance_brake_start_.velocity.z() / avoidance_brake_acceleration_.z());
         const double time = std::min(elapsed, stop_time);
-        reference_.position.z() += avoidance_brake_start_.velocity.z() * time +
+        braking.position.z() += avoidance_brake_start_.velocity.z() * time +
           0.5 * avoidance_brake_acceleration_.z() * time * time;
-        reference_.velocity.z() += avoidance_brake_acceleration_.z() * time;
-        reference_.acceleration.z() = elapsed < stop_time ? avoidance_brake_acceleration_.z() : 0.0;
+        braking.velocity.z() += avoidance_brake_acceleration_.z() * time;
+        braking.acceleration.z() = elapsed < stop_time ? avoidance_brake_acceleration_.z() : 0.0;
       }
+      reference_state_.follow_brake(braking);
     }
     if (std::chrono::duration<double>(now - *avoidance_wait_started_).count() >=
       avoidance_wait_timeout_seconds_)
@@ -440,8 +442,7 @@ bool OnboardControlNode::update_avoidance_reference(const SteadyTime & now, doub
   if (waypoint_task_.strategy() == 2) {
     const auto generated = search_.motion ? search_.motion->update(dt) :
       navigation_reference_join_.update(reference_generator_->update(dt), dt);
-    reference_ = generated.control;
-    target_yaw_rate_ = generated.yaw_rate;
+    reference_state_.sample(generated);
     // A map join may outlast the underlying position/yaw generator.
     active_reference_phase_ = !generated.finished && generated.phase == ReferencePhase::kComplete ?
       ReferencePhase::kCruising : generated.phase;
@@ -460,14 +461,10 @@ bool OnboardControlNode::update_avoidance_reference(const SteadyTime & now, doub
         return false;
       }
     }
-    const double previous_yaw = reference_.yaw;
-    reference_ = avoidance_trajectory_.sample(elapsed);
-    const auto limited_yaw = limit_yaw_reference(
-      previous_yaw, waypoint_task_.current()->yaw, dt, max_yaw_rate_);
-    target_yaw_rate_ = limited_yaw.yaw_rate;
-    reference_.yaw = limited_yaw.yaw;
+    const bool yaw_finished = reference_state_.follow_planner(
+      avoidance_trajectory_.sample(elapsed), waypoint_task_.current()->yaw, dt, max_yaw_rate_);
     active_reference_phase_ = avoidance_trajectory_.reaches_goal() &&
-      elapsed >= avoidance_trajectory_.duration() && limited_yaw.finished ?
+      elapsed >= avoidance_trajectory_.duration() && yaw_finished ?
       ReferencePhase::kComplete : ReferencePhase::kCruising;
   } else {
     begin_avoidance_wait(now, "无完整可执行轨迹");
@@ -475,7 +472,7 @@ bool OnboardControlNode::update_avoidance_reference(const SteadyTime & now, doub
   }
   // Only autonomous trajectories need this deviation guard; obstacle-hover follows straight flight.
   if (waypoint_task_.strategy() == 1 &&
-    (vehicle_.position - reference_.position).norm() > max_reference_error_xy_)
+    (vehicle_.position - reference_state_.current().position).norm() > max_reference_error_xy_)
   {
     begin_avoidance_wait(now, "轨迹跟踪误差超过现有参考误差上限");
     return false;

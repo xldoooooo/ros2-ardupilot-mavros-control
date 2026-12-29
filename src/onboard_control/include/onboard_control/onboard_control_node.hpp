@@ -69,6 +69,7 @@
 
 #include "onboard_control/dob_controller.hpp"
 #include "onboard_control/reference_generator.hpp"
+#include "onboard_control/reference_state.hpp"
 #include "onboard_control/waypoint_task.hpp"
 #include "onboard_control/waypoint_policy.hpp"
 #include "onboard_control/avoidance_trajectory.hpp"
@@ -253,7 +254,6 @@ private:
   void activate_waypoint_execution(const CommandIdentity & command);
   void update_waypoint_executor(const SteadyTime & now, double dt_seconds);
   Mission::Arrival update_waypoint_arrival(const SteadyTime & now, bool reference_finished);
-  void update_motion_reference(double dt_seconds);
   void enforce_safety(const SteadyTime & now);
   void trigger_link_loss_hold(const SteadyTime & now);
   void trigger_failsafe_land(const std::string & reason);
@@ -437,8 +437,7 @@ private:
   // Single onboard control state shared by motion, hover and waypoint execution.
   std::uint8_t control_mode_{guided_interfaces::msg::ControlStatus::MODE_IDLE};
   bool controller_engaged_{false};
-  ControlReference reference_;
-  double target_yaw_rate_{0.0};
+  ReferenceState reference_state_;
   std::string status_message_{"机载控制服务已启动"};
   std::string failsafe_reason_;
   CommandIdentity active_command_;

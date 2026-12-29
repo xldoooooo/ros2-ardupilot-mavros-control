@@ -915,34 +915,23 @@ void OnboardControlNode::on_motion_intent(
     control_mode_ != guided_interfaces::msg::ControlStatus::MODE_MOTION;
   cancel_active_task("航点任务已被新的键盘运动意图覆盖");
   if (entering_motion) {
-    reference_.position = vehicle_.position;
-    reference_.velocity.setZero();
-    reference_.acceleration.setZero();
-    reference_.yaw = yaw_;
-    target_yaw_rate_ = 0.0;
+    reference_state_.hover_at(vehicle_.position, yaw_);
     reset_waypoint_reference_state();
     activate_tracking_controller(TrackingControllerType::kPositionPdDob);
   }
 
-  reference_.velocity += delta;
-  reference_.acceleration.setZero();
-  const double horizontal_speed = reference_.velocity.head<2>().norm();
-  if (horizontal_speed > max_velocity_xy_) {
-    reference_.velocity.head<2>() *= max_velocity_xy_ / horizontal_speed;
-  }
-  reference_.velocity.z() = std::clamp(
-    reference_.velocity.z(), -max_velocity_z_, max_velocity_z_);
-  target_yaw_rate_ = std::clamp(
-    target_yaw_rate_ + message->yaw_rate_delta, -max_yaw_rate_, max_yaw_rate_);
+  reference_state_.add_motion(
+    delta, message->yaw_rate_delta, max_velocity_xy_, max_velocity_z_, max_yaw_rate_);
   active_command_ = command;
   control_mode_ = guided_interfaces::msg::ControlStatus::MODE_MOTION;
   controller_engaged_ = true;
   clear_failsafe_locked();
 
   std::ostringstream stream;
-  stream << "运动意图已接受：V=(" << reference_.velocity.x() << ", "
-         << reference_.velocity.y() << ", " << reference_.velocity.z()
-         << ") m/s, yaw_rate=" << target_yaw_rate_ << " rad/s";
+  const auto & velocity = reference_state_.current().velocity;
+  stream << "运动意图已接受：V=(" << velocity.x() << ", "
+         << velocity.y() << ", " << velocity.z()
+         << ") m/s, yaw_rate=" << reference_state_.yaw_rate() << " rad/s";
   set_status_message(stream.str(), StatusLogLevel::kDebug);
   publish_result(
     command, guided_interfaces::msg::CommandResult::STATUS_SUCCEEDED, true, stream.str());
@@ -1408,11 +1397,7 @@ void OnboardControlNode::start_waypoint_task(
 
       // 平滑生成器先抓取当前位置并制动悬停；速度门控由控制周期持续重判，
       // 不再因起飞终态仍有余速而把整条巡检组合直接判为失败。
-      reference_.position = vehicle_.position;
-      reference_.velocity.setZero();
-      reference_.acceleration.setZero();
-      reference_.yaw = yaw_;
-      target_yaw_rate_ = 0.0;
+      reference_state_.hover_at(vehicle_.position, yaw_);
       activate_tracking_controller(active_tracking_controller_);
       control_mode_ = guided_interfaces::msg::ControlStatus::MODE_HOVER;
       waypoint_task_.await_start();
@@ -1469,11 +1454,7 @@ void OnboardControlNode::activate_waypoint_execution(const CommandIdentity & com
     return;
   }
   waypoint_task_.activate();
-  reference_.position = vehicle_.position;
-  reference_.velocity.setZero();
-  reference_.acceleration.setZero();
-  reference_.yaw = yaw_;
-  target_yaw_rate_ = 0.0;
+  reference_state_.hover_at(vehicle_.position, yaw_);
   activate_tracking_controller(active_tracking_controller_);
   if (waypoint_task_.strategy() == kLineFollow) {
     line_active_ = true;
@@ -1502,9 +1483,7 @@ void OnboardControlNode::start_land(const CommandIdentity & command, const bool 
   active_task_started_ = SteadyClock::now();
   control_mode_ = guided_interfaces::msg::ControlStatus::MODE_LAND;
   controller_engaged_ = false;
-  reference_.velocity.setZero();
-  reference_.acceleration.setZero();
-  target_yaw_rate_ = 0.0;
+  reference_state_.hold_target();
   reset_waypoint_reference_state();
   controller_.reset();
   if (!failsafe) {
@@ -1520,11 +1499,7 @@ void OnboardControlNode::enter_hover(
   const std::string & reason, const std::uint8_t mode,
   const StatusLogLevel log_level)
 {
-  reference_.position = vehicle_.position;
-  reference_.velocity.setZero();
-  reference_.acceleration.setZero();
-  reference_.yaw = yaw_;
-  target_yaw_rate_ = 0.0;
+  reference_state_.hover_at(vehicle_.position, yaw_);
   reset_waypoint_reference_state();
   activate_tracking_controller(TrackingControllerType::kPositionPdDob);
   control_mode_ = mode;
@@ -1579,23 +1554,21 @@ void OnboardControlNode::initialize_waypoint_segment()
   navigation_segment_yaw_ = waypoint.yaw;
   navigation_last_goal_yaw_ = waypoint.yaw;
   navigation_reference_join_.clear();
-  Eigen::Vector3d start = reference_.position;
+  Eigen::Vector3d start = reference_state_.current().position;
   if (search_enabled_ && waypoint.is_calibration) {prepare_tag_search(start);}
   if (line_active_) {
     start.head<2>() = line_reference_.generator_start(line_input(SteadyClock::now()), start.head<2>());
   }
-  reference_generator_->reset(start, reference_.yaw, target, normalize_angle(waypoint.yaw));
+  reference_generator_->reset(
+    start, reference_state_.current().yaw, target, normalize_angle(waypoint.yaw));
   const GeneratedReference generated = reference_generator_->sample();
-  reference_ = generated.control;
-  target_yaw_rate_ = generated.yaw_rate;
+  reference_state_.sample(generated);
   active_reference_phase_ = generated.phase;
   generator_waypoint_index_ = waypoint_task_.index();
   generator_waypoint_initialized_ = true;
   if (uses_avoidance(waypoint_task_.strategy())) {
     reset_avoidance();
-    reference_.position = vehicle_.position;
-    reference_.velocity.setZero();
-    reference_.acceleration.setZero();
+    reference_state_.hold_translation_at(vehicle_.position);
     begin_avoidance_wait(SteadyClock::now(), "等待当前航点的新鲜规划/通道结果");
   }
 }
@@ -1606,9 +1579,7 @@ void OnboardControlNode::release_task_state(const TaskExit exit)
   active_task_ = ActiveTask::kNone;
   waypoint_task_.interrupt(exit);
   if (exit == TaskExit::kDisarmed) {
-    reference_.velocity.setZero();
-    reference_.acceleration.setZero();
-    target_yaw_rate_ = 0.0;
+    reference_state_.hold_target();
     control_mode_ = guided_interfaces::msg::ControlStatus::MODE_IDLE;
   }
   reset_waypoint_reference_state();
@@ -2164,7 +2135,7 @@ void OnboardControlNode::control_tick()
       active_task_ = ActiveTask::kNone;
       enter_hover("起飞完成，机载 PD+DOB 已进入悬停");
       // 起飞服务只负责把飞机送入安全高度，最终请求高度仍由同一 PD+DOB 精确保持。
-      reference_.position.z() = takeoff_target_local_z_;
+      reference_state_.retain_takeoff_height(takeoff_target_local_z_);
       const double elapsed = std::chrono::duration<double>(now - active_task_started_).count();
       if (velocity_valid_ && controller_.start_takeoff_handover(takeoff_window_, elapsed)) {
         RCLCPP_INFO(get_logger(), "起飞推力窗口有效，进入平滑接管");
@@ -2203,7 +2174,8 @@ void OnboardControlNode::control_tick()
     update_waypoint_start(now);
   }
   if (control_mode_ == guided_interfaces::msg::ControlStatus::MODE_MOTION) {
-    update_motion_reference(dt_seconds);
+    reference_state_.integrate_motion(
+      vehicle_.position, dt_seconds, max_reference_error_xy_, max_reference_error_z_);
   } else if (control_mode_ == guided_interfaces::msg::ControlStatus::MODE_WAYPOINT) {
     update_waypoint_executor(now, dt_seconds);
   }
@@ -2216,27 +2188,6 @@ void OnboardControlNode::control_tick()
   const auto finished = SteadyClock::now();
   record_slow_operation("control_publish", reference_finished, finished);
   previous_control_work_ms_ = std::chrono::duration<double, std::milli>(finished - now).count();
-}
-
-void OnboardControlNode::update_motion_reference(const double dt_seconds)
-{
-  reference_.acceleration.setZero();
-  reference_.position += reference_.velocity * dt_seconds;
-  reference_.yaw = normalize_angle(reference_.yaw + target_yaw_rate_ * dt_seconds);
-
-  // 虚拟目标不允许无限跑离机体，以免网络抖动后产生过大的追赶加速度。
-  Eigen::Vector2d horizontal_error =
-    reference_.position.head<2>() - vehicle_.position.head<2>();
-  if (horizontal_error.norm() > max_reference_error_xy_) {
-    horizontal_error *= max_reference_error_xy_ / horizontal_error.norm();
-    reference_.position.x() = vehicle_.position.x() + horizontal_error.x();
-    reference_.position.y() = vehicle_.position.y() + horizontal_error.y();
-  }
-  reference_.position.z() = std::clamp(
-    reference_.position.z(),
-    vehicle_.position.z() - max_reference_error_z_,
-    vehicle_.position.z() + max_reference_error_z_);
-  reference_.position.z() = std::max(reference_.position.z(), 0.1);
 }
 
 /** Advance the current reference, then commit at most one arrival in this control tick. */
@@ -2261,14 +2212,13 @@ void OnboardControlNode::update_waypoint_executor(
     return;
   }
 
-  const double previous_yaw = reference_.yaw;
+  const double previous_yaw = reference_state_.current().yaw;
   bool reference_finished = false;
   if (!uses_avoidance(waypoint_task_.strategy())) {
     // 原直线数值路径保持原样，不依赖规划器、点云、结果年龄或等待状态。
     const GeneratedReference generated = navigation_reference_join_.update(
       reference_generator_->update(dt_seconds), dt_seconds);
-    reference_ = generated.control;
-    target_yaw_rate_ = generated.yaw_rate;
+    reference_state_.sample(generated);
     active_reference_phase_ = generated.phase;
     reference_finished = generated.finished;
     if (line_active_) {
@@ -2284,11 +2234,9 @@ void OnboardControlNode::update_waypoint_executor(
     reference_finished = active_reference_phase_ == ReferencePhase::kComplete;
   }
   // Map joins can add heading motion to a generator already at the yaw rate limit.
-  const auto limited_yaw = limit_yaw_reference(
-    previous_yaw, reference_.yaw, dt_seconds, max_yaw_rate_);
-  reference_.yaw = limited_yaw.yaw;
-  target_yaw_rate_ = limited_yaw.yaw_rate;
-  reference_finished = reference_finished && limited_yaw.finished;
+  const bool yaw_finished = reference_state_.limit_waypoint_yaw(
+    previous_yaw, dt_seconds, max_yaw_rate_);
+  reference_finished = reference_finished && yaw_finished;
   if (!reference_finished && active_reference_phase_ == ReferencePhase::kComplete) {
     active_reference_phase_ = ReferencePhase::kCruising;
   }
@@ -2371,9 +2319,7 @@ void OnboardControlNode::finish_waypoint_task()
   waypoint_task_.retain_final_point();
   stop_line();
   control_mode_ = guided_interfaces::msg::ControlStatus::MODE_HOVER;
-  reference_.velocity.setZero();
-  reference_.acceleration.setZero();
-  target_yaw_rate_ = 0.0;
+  reference_state_.hold_target();
   active_reference_phase_ = ReferencePhase::kComplete;
   // 末点保持沿用本任务增益，避免刚停稳就跳变；显式悬停/降落/解锁会恢复基线。
   set_status_message("航点任务完成，机载端保持末航点");
@@ -2502,7 +2448,7 @@ void OnboardControlNode::publish_attitude_setpoint(
     control_vehicle.velocity.head<2>() = calibration_control_velocity_.head<2>();
   }
   const ControlOutput output = controller_.compute(
-    control_vehicle, reference_, dt_seconds, use_acceleration_feedforward, use_output_jerk);
+    control_vehicle, reference_state_.current(), dt_seconds, use_acceleration_feedforward, use_output_jerk);
   if (!output.valid) {
     trigger_failsafe_land("PD+DOB 产生非有限控制输出");
     return;
@@ -2647,17 +2593,18 @@ void OnboardControlNode::fill_control_status(
   message.control_mode = control_mode_;
   message.control_mode_label = mode_label(control_mode_);
   message.controller_active = controller_engaged_;
-  message.target_position.x = reference_.position.x();
-  message.target_position.y = reference_.position.y();
-  message.target_position.z = reference_.position.z();
-  message.target_velocity.x = reference_.velocity.x();
-  message.target_velocity.y = reference_.velocity.y();
-  message.target_velocity.z = reference_.velocity.z();
-  message.target_acceleration.x = reference_.acceleration.x();
-  message.target_acceleration.y = reference_.acceleration.y();
-  message.target_acceleration.z = reference_.acceleration.z();
-  message.target_yaw = reference_.yaw;
-  message.target_yaw_rate = target_yaw_rate_;
+  const auto & reference = reference_state_.current();
+  message.target_position.x = reference.position.x();
+  message.target_position.y = reference.position.y();
+  message.target_position.z = reference.position.z();
+  message.target_velocity.x = reference.velocity.x();
+  message.target_velocity.y = reference.velocity.y();
+  message.target_velocity.z = reference.velocity.z();
+  message.target_acceleration.x = reference.acceleration.x();
+  message.target_acceleration.y = reference.acceleration.y();
+  message.target_acceleration.z = reference.acceleration.z();
+  message.target_yaw = reference.yaw;
+  message.target_yaw_rate = reference_state_.yaw_rate();
   message.active_reference_generator = static_cast<std::uint8_t>(
     search_.motion && active_reference_generator_ == ReferenceGeneratorType::kStepPosition ?
     ReferenceGeneratorType::kTrapezoidalProfile : active_reference_generator_);

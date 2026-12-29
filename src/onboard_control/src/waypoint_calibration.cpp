@@ -139,21 +139,20 @@ bool OnboardControlNode::update_calibration_hold(const SteadyTime & now, const b
   const Eigen::Rotation2Dd raw_to_fcu(frame_yaw);
   if (!calibration_hold_initialized_) {
     // Preserve the existing hover error, not the vehicle's slightly displaced current position.
+    const auto & reference = reference_state_.current();
     calibration_hold_position_ = raw_position + raw_to_fcu.inverse() *
-      (reference_.position - vehicle_.position).head<2>();
-    calibration_hold_yaw_ = normalize_angle(raw_yaw + reference_.yaw - yaw_);
+      (reference.position - vehicle_.position).head<2>();
+    calibration_hold_yaw_ = normalize_angle(raw_yaw + reference.yaw - yaw_);
     calibration_control_frame_yaw_ = frame_yaw;
     calibration_hold_initialized_ = true;
   }
   if (calibration_follow_fusion_) {
     // Translation/yaw estimator changes move the coordinate representation, never the anchor.
     if (update_reference) {
-      reference_.position.head<2>() = vehicle_.position.head<2>() +
+      const Eigen::Vector2d horizontal = vehicle_.position.head<2>() +
         raw_to_fcu * (calibration_hold_position_ - raw_position);
-      reference_.yaw = normalize_angle(yaw_ + calibration_hold_yaw_ - raw_yaw);
-      reference_.velocity.setZero();
-      reference_.acceleration.setZero();
-      target_yaw_rate_ = 0.0;
+      reference_state_.follow_calibration(
+        horizontal, normalize_angle(yaw_ + calibration_hold_yaw_ - raw_yaw));
     }
     const Eigen::Vector3d raw_velocity = raw_rotation * body_velocity;
     calibration_control_velocity_ = vehicle_.velocity;
@@ -270,7 +269,7 @@ void OnboardControlNode::start_waypoint_calibration(const SteadyTime & now)
   }
   if (search_.id >= 0) {
     search_.phase = tag::Phase::Observe;
-    search_.center = reference_.position;
+    search_.center = reference_state_.current().position;
     search_.target = search_.center;
     search_.started = search_.waiting = now;
     search_.evidence.begin(get_clock()->now().nanoseconds());
@@ -289,9 +288,7 @@ void OnboardControlNode::start_waypoint_calibration(const SteadyTime & now)
   calibration_using_raw_velocity_ = false;
   calibration_application_stamp_ = 0;
   calibration_stable_since_ = SteadyTime{};
-  reference_.velocity.setZero();
-  reference_.acceleration.setZero();
-  target_yaw_rate_ = 0.0;
+  reference_state_.hold_target();
   calibration_detail_ = "航点 " + std::to_string(waypoint_task_.number()) + " 自动校准：申请独占";
   set_status_message(calibration_detail_);
   auto request = std::make_shared<CalibrationOwner::Request>();
@@ -508,7 +505,7 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
   if (!fused) {calibration_stable_since_ = SteadyTime{}; return;}
   if (calibration_stable_since_ == SteadyTime{}) {
     calibration_stable_since_ = now;
-    line_fusion_start_ = reference_.position.head<2>();
+    line_fusion_start_ = reference_state_.current().position.head<2>();
   }
   const double held = std::chrono::duration<double>(now - calibration_stable_since_).count();
   if (held < waypoint_hold_seconds_) {return;}
@@ -519,7 +516,7 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
   const double join_speed = searched ?
     std::min(search_config_.stop_speed, waypoint_arrival_speed_tolerance_) : waypoint_arrival_speed_tolerance_;
   if ((searched || check_join) &&
-    (reference_.position.head<2>() - line_fusion_start_).norm() > join_speed * held)
+    (reference_state_.current().position.head<2>() - line_fusion_start_).norm() > join_speed * held)
   {
     calibration_stable_since_ = SteadyTime{};
     record_line_event("settling");

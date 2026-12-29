@@ -313,13 +313,13 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
     navigation_hold_started_ = now;
     enter_hover("地图定位异常：本地制动悬停，超时后 LAND", guided_interfaces::msg::ControlStatus::MODE_FAILSAFE_HOLD,
       StatusLogLevel::kWarn);
-    navigation_brake_start_ = reference_;
+    navigation_brake_start_ = reference_state_.current();
     navigation_brake_start_.velocity = vehicle_.velocity;
     failsafe_reason_ = reason;
   }
   if (navigation_hold_started_ && armed_) {
     const double elapsed = std::chrono::duration<double>(now - *navigation_hold_started_).count();
-    reference_ = navigation_brake_start_;
+    auto braking = navigation_brake_start_;
     const double horizontal_speed = navigation_brake_start_.velocity.head<2>().norm();
     const double horizontal_deceleration = reference_generator_parameters_.trapezoidal.max_deceleration_xy;
     const double vertical_deceleration = reference_generator_parameters_.trapezoidal.max_deceleration_z;
@@ -328,10 +328,11 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
       const double stopping_time = axis < 2 ? horizontal_speed / horizontal_deceleration : std::abs(speed) / vertical_deceleration;
       const double t = std::min(elapsed, stopping_time);
       const double acceleration = stopping_time > 0.0 ? -speed / stopping_time : 0.0;
-      reference_.position[axis] += speed * t + 0.5 * acceleration * t * t;
-      reference_.velocity[axis] = elapsed < stopping_time ? speed + acceleration * t : 0.0;
-      reference_.acceleration[axis] = elapsed < stopping_time ? acceleration : 0.0;
+      braking.position[axis] += speed * t + 0.5 * acceleration * t * t;
+      braking.velocity[axis] = elapsed < stopping_time ? speed + acceleration * t : 0.0;
+      braking.acceleration[axis] = elapsed < stopping_time ? acceleration : 0.0;
     }
+    reference_state_.follow_brake(braking);
     if (elapsed >= navigation_hold_timeout_) {trigger_failsafe_land("地图定位保护等待超时：" + failsafe_reason_);}
   }
   (void)dt_seconds;
