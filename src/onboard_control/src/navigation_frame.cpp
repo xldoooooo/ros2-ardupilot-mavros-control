@@ -82,6 +82,7 @@ void OnboardControlNode::initialize_navigation()
       std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
       std::lock_guard<std::recursive_mutex> lock(mutex_);
       calibration_evidence_.observe(*message);
+      navigation_.refresh_transform(local_origin(calibration_evidence_.samples().extnav));
       if (navigation_.frame() == "map" && !message->correction_valid &&
         message->final_sample_reference_mode == "local_identity_origin" &&
         std::isfinite(message->lever_arm_x_m) && std::isfinite(message->lever_arm_y_m) &&
@@ -114,6 +115,7 @@ void OnboardControlNode::on_navigation_status(const std_msgs::msg::String::Share
   try {
     navigation_.observe_status(message->data,
       {fcu_.state().armed, fcu_.landing().airborne, flight_.task() != ActiveTask::kNone});
+    navigation_.refresh_transform(local_origin(calibration_evidence_.samples().extnav));
   } catch (const std::exception & error) {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Invalid Odin navigation status: %s", error.what());
   }
@@ -132,6 +134,8 @@ void OnboardControlNode::on_navigation_tf(const tf2_msgs::msg::TFMessage::Shared
       {{q.w, q.x, q.y, q.z}, {p.x, p.y, p.z}}, measurements_.motion().position,
       local_origin(calibration_evidence_.samples().extnav),
       {fcu_.state().armed, fcu_.landing().airborne, flight_.task() != ActiveTask::kNone});
+    // A service may validate a replacement before the next control tick.
+    navigation_.refresh_transform(local_origin(calibration_evidence_.samples().extnav));
   }
 }
 
@@ -175,7 +179,6 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
       set_status_message("定位切换失败：" + failure, StatusLogLevel::kError);
     }
   }
-  navigation_.refresh_transform(local_origin(calibration_evidence_.samples().extnav));
   std::string reason;
   bool ready = navigation_ready(now, reason, true);
   if (ready && navigation_.frame() == "map" && flight_.task() == ActiveTask::kWaypoint &&
