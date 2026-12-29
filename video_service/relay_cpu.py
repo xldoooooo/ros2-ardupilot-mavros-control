@@ -45,8 +45,9 @@ def run_cpu(args, calibration):
         fps_value = Fraction(str(fps)) if fps else None
         source_rate = stream.average_rate or stream.guessed_rate
         rate = fps_value or source_rate or Fraction(30, 1)
-        # An integral number of ticks per source frame needs no quantization correction.
-        exact = source_rate and stream.time_base and (source_rate * stream.time_base).numerator == 1
+        # Gaps change the average, not the capture grid used to quantize timestamps.
+        grid_rate = stream.base_rate or stream.guessed_rate
+        exact = grid_rate and stream.time_base and (grid_rate * stream.time_base).numerator == 1
         last_slot = -1
         # A fine timebase preserves network gaps and VFR instead of manufacturing CFR frames.
         time_base = Fraction(1, 90000)

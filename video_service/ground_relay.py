@@ -47,7 +47,8 @@ def bitrate_value(value):
 def frame_step(args):
     """Return an exact integer sampling ratio without rounding a requested 30 fps down to 25."""
     source, target = getattr(args, 'source_fps', None), getattr(args, 'fps', None)
-    if not source or not target:
+    # A gap or variable cadence can make even an integer average ratio misleading.
+    if not source or not target or getattr(args, 'rate_mismatch', False):
         return None
     ratio = Fraction(str(source)) / Fraction(str(target))
     return int(ratio) if ratio.denominator == 1 and ratio >= 1 else None
@@ -96,11 +97,19 @@ def build_command(args, backend, shader_path, input_url=None, output_url=None, p
             # Unlike select, framestep updates the encoder's rate-control clock as well as dropping frames.
             filters += f',framestep={step}'
         else:
-            # Match relay_cpu: allow less than one input tick only for quantized clocks.
+            # Keep products integral until division: 70*60*TB can round above 7 at 600 Hz.
+            tick = getattr(args, 'source_time_base', None) if source == args.input else None
+            scale = Fraction(str(fps)) * (tick or 1)
+            divisor = str(scale.denominator)
+            if not tick:
+                # The probe fixture may have its own clock. Recover reciprocal integer clocks exactly.
+                clock = 'if(eq(TB,1/round(1/TB)),round(1/TB),1/TB)'
+                divisor = f'({divisor}*{clock})'
+
             def slot(pts):
-                if getattr(args, 'integral_frame_ticks', False):
-                    return f'floor(({pts}-start_pts)*{fps}*TB)'
-                return f'ceil(({pts}-start_pts+1)*{fps}*TB)'
+                if tick and args.integral_frame_ticks:
+                    return f'floor(({pts}-start_pts)*{scale.numerator}/{divisor})'
+                return f'ceil(({pts}-start_pts+1)*{scale.numerator}/{divisor})'
 
             filters += f",select='isnan(prev_selected_pts)+gt({slot('pts')},{slot('prev_selected_pts')})'"
     command += ['-threads', '2', '-i', source, '-map', '0:v:0', '-an', '-vf', filters,
@@ -173,23 +182,24 @@ def validate_source(args, calibration):
     if not streams:
         raise RuntimeError('输入没有视频轨道')
     args.color_range = streams[0].get('color_range', 'auto')
-    args.source_fps = None
-    for name in ('avg_frame_rate', 'r_frame_rate'):
+
+    def positive_fraction(name):
         try:
-            rate = Fraction(streams[0].get(name, '0/1'))
-        except (ValueError, ZeroDivisionError):
-            continue
-        if rate > 0:
-            args.source_fps = rate
-            break
-    try:
-        tick = Fraction(streams[0].get('time_base', '0/1'))
-    except (ValueError, ZeroDivisionError, TypeError):
-        tick = None
-    args.integral_frame_ticks = bool(tick and args.source_fps and (tick * args.source_fps).numerator == 1)
+            value = Fraction(streams[0].get(name, '0/1'))
+        except (ValueError, ZeroDivisionError, TypeError):
+            return None
+        return value if value > 0 else None
+
+    average = positive_fraction('avg_frame_rate')
+    grid = positive_fraction('r_frame_rate')
+    tick = positive_fraction('time_base')
+    args.source_fps = average or grid
+    args.rate_mismatch = bool(average and grid and average != grid)
+    args.source_time_base = tick
+    args.integral_frame_ticks = bool(tick and grid and (tick * grid).numerator == 1)
     if getattr(args, 'fps', None) and frame_step(args) is None:
-        logging.warning('输入帧率 %s 与目标 %s 非整数比例或未知；GPU 使用时间戳抽帧，实际帧率及码率可能偏离目标',
-                        args.source_fps or '未知', args.fps)
+        logging.warning('输入平均帧率 %s、标称帧率 %s、目标 %s；GPU 使用时间戳抽帧，实际帧率及码率可能偏离目标',
+                        average or '未知', grid or '未知', args.fps)
     actual = streams[0]['width'], streams[0]['height']
     if actual != (calibration.width, calibration.height):
         raise ValueError(f'输入尺寸 {actual} 与标定 {calibration.width}×{calibration.height} 不符，请选择对应标定')

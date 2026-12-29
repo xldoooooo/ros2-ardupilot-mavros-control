@@ -1,4 +1,8 @@
-"""验证照片明确失败与乱序、重连、跨轮交付下的巡检终态。"""
+"""验证照片明确失败与乱序、重连、跨轮交付下的巡检终态。
+
+原版按点序遇到首图重试便漏掉后点失败，曾误发 08。到点后已知的同次失败不能被后续
+ready 擦掉。到点前恢复、同一快照有可用备份或迟到回执排除了错误身份时仍允许 08。
+"""
 
 import pytest
 
@@ -280,3 +284,23 @@ def test_usable_alternative_before_capture_still_wins():
     projector.begin_landing(9)
     projector.observe_result(CommandResult(2, 9, "land", True, "完成"))
     assert [p["uavStatus"] for p in sent] == ["09", "07", "08"]
+
+
+@pytest.mark.parametrize(("capture", "expected"), [
+    ("absent", "0D"), ("matching", "0D"), ("different", "08"),
+])
+def test_ready_after_arrival_does_not_erase_same_capture_failure(capture, expected):
+    """后续目录曾把明确失败改成成功。只有抓拍身份不符时才排除该记录。"""
+    sent, log = [], EventLog()
+    projector = UpstreamStatusProjector(lambda: "UAV", lambda p: not sent.append(p), log)
+    _land(projector)
+    metadata = {"source_id": "gui", "sequence": 88 if capture == "different" else 42}
+    failure = _media(2, "missing", metadata=metadata, error="图片丢失")
+    projector.observe_ground_media((_media(1, "retry"), failure))
+    projector.observe_ground_media((_media(1, "retry"), _media(2, metadata=metadata)))
+    if capture != "absent":
+        projector.observe_video_capture(VideoCaptureEvent(1, "gui", 42, True, 2, 8, 2, "2", "", "完成"))
+    projector.observe_ground_media((_media(1), _media(2), _media()))
+    assert [p["uavStatus"] for p in sent] == ["07", "09", "09", expected]
+    expected_errors = 1 if expected == "0D" else 0
+    assert sum("图片丢失" in event.message for event in log.snapshot()) == expected_errors

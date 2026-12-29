@@ -528,9 +528,12 @@ class UpstreamStatusProjector:
                 for record in records:
                     groups.setdefault(self._photo_identity(record), []).append(record)
                 candidates = mission.pending_photo_failures.get(index, {})
+                # 首份失败快照内仍选可用备份。到点后只能由抓拍身份排除先前的失败。
+                accept_backup = not candidates or index > mission.completed_points
                 for key, group in groups.items():
                     candidate = self._select_media(group)
-                    if str(candidate.get("state")) in MEDIA_FAILURE_STATES or processed_download(candidate):
+                    if (str(candidate.get("state")) in MEDIA_FAILURE_STATES
+                            or (accept_backup and processed_download(candidate))):
                         candidates[key] = candidate
                 if any(str(r.get("state")) in MEDIA_FAILURE_STATES for r in candidates.values()):
                     mission.pending_photo_failures[index] = candidates
