@@ -9,6 +9,7 @@ import pytest
 
 from ground_station_core.config import PROJECT_ROOT, SIMULATION_DOMAIN_ID
 from ground_station_core.process_manager import ProcessSupervisor
+from ground_station_core.ros_controller import VEHICLE_POSE_TOPIC
 
 
 @pytest.mark.integration
@@ -93,11 +94,11 @@ finally:
             time.sleep(.02)
         assert closing.exists() and first.running and not first.has_child_argument(window_node)
         with pytest.raises(RuntimeError, match="已在运行"):
-            open_preview("/ground_station/vehicle_pose")
+            open_preview(VEHICLE_POSE_TOPIC)
         hold.unlink()
         assert first.process.wait(timeout=10) == 0
         assert not any(path.exists() for path in markers.values())
-        reopened = open_preview("/ground_station/vehicle_pose")
+        reopened = open_preview(VEHICLE_POSE_TOPIC)
         assert reopened is not first
         markers["rviz2"].unlink()
         assert reopened.process.wait(timeout=10) == 0
