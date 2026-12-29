@@ -62,12 +62,13 @@ def test_missing_original_stops_only_its_own_session(tmp_path, old_ticket, new_t
             assert media.sessions[aircraft]['relay'] is relays[aircraft]
 
 
-def test_explicit_session_failure_does_not_fall_back_to_matching_ticket(tmp_path):
-    """A fully identified failure can precede its notice, even if a ticket was reused."""
+@pytest.mark.parametrize('aircraft', ['uav002', ''], ids=['complete', 'legacy-no-aircraft'])
+def test_explicit_session_failure_does_not_fall_back_to_matching_ticket(tmp_path, aircraft):
+    """Keep the known session even if the legacy GUI has not supplied an aircraft ID."""
     notice = dict(aircraft_id='uav002', session_id='current', source_id='gui', mission_sequence=8)
     with receiver(tmp_path) as media:
         media.session(notice)
-        media.fail_delivery(dict(notice, session_id='old', error='old recording unavailable'))
+        media.fail_delivery(dict(notice, aircraft_id=aircraft, session_id='old', error='old recording unavailable'))
         media.session(dict(notice, session_id='old'))
         assert media.delivery_status('uav002', 'old')['state'] == 'failed'
         assert media.delivery_status('uav002', 'current')['state'] == 'waiting'
