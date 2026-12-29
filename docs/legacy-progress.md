@@ -1,19 +1,20 @@
 <!-- 专项唯一的动态台账。各轮证据保留原基线，不逐份同步状态。 -->
 # 旧链路清理与重构进度
 
-**2026-12-29 · P0 第一批已推送，01、02 待用户确认合并。未部署。** 常规回归复跑发现一处清理前已有的共享相机竞态。查具体改法用[项目路线](legacy-refactoring.md#4-建议工单与先后关系)，查编号用[首轮 A–E、0.1–0.8](legacy-cleanup-plan.md)及[第二轮 F/G/K/L/M/R/T](legacy-audit-evidence.md)，复测见[隔离回放](legacy-replays.md)与[测试指南](../tests/README.md)。
+**2026-12-29 · 用户已确认，P0 第一批 01、02 已合入 main。未部署。** 常规回归复跑发现一处清理前已有的共享相机竞态。查具体改法用[项目路线](legacy-refactoring.md#4-建议工单与先后关系)，查编号用[首轮 A–E、0.1–0.8](legacy-cleanup-plan.md)及[第二轮 F/G/K/L/M/R/T](legacy-audit-evidence.md)，复测见[隔离回放](legacy-replays.md)与[测试指南](../tests/README.md)。
 
 ## 基线和接续
 
 - 清理前附注标签 `legacy-cleanup-baseline-20261229` 已推送并核对，解引用为 `6b7ddea207e791a5721201df2591361524b5c3dc`。当时原工作区干净，`main`、`origin/main` 相同。相对首轮 `8d4eed5` 只有四份审查文档变化。标签覆盖全部 Git 版本文件，不含忽略的主机设置、标定副本、日志和媒体。
-- 当前分支 `codex/cleanup-tests`，工作区为主仓库同级的 `../ros2-ardupilot-sitl-hardware-cleanup-tests`。原目录保留 `main`，不复用已有仿真工作区。新会话在主仓库可用 `git show origin/codex/cleanup-tests:docs/legacy-progress.md` 查看本页。
+- 长期保留上述清理前版本作为旧版回退点，不移动标签、覆盖现场副本或复用其构建目录。第一批阶段标签 `legacy-cleanup-p0-01-02-20261229` 包含合并及本次进度更新。两个标签均不代表新增实飞验收。
+- 第一批 `codex/cleanup-tests` 截止 `59c1e9b`，工作区 `../ros2-ardupilot-sitl-hardware-cleanup-tests`。合并提交 `a7c105b` 的第一父提交为 `6b7ddea`，第二父提交为 `59c1e9b`，合并树与已验分支相同。主仓库保留 `main`。后续工作包合并前用 `git show origin/工作分支:docs/legacy-progress.md` 查分支内进展。
 - 在对应工作区先核对下列只读结果。若有并行改动，按文件区分归属。跨机接续时先抓取远端引用，再从已有工作分支建工作区。每包验收后须经用户确认才合入 `main`，合并和阶段标签另记在本页。
 
 ```bash
 git status --short --branch
 git worktree list
-git rev-parse legacy-cleanup-baseline-20261229^{commit} HEAD origin/main
-git ls-remote origin refs/heads/main refs/heads/codex/cleanup-tests 'refs/tags/legacy-cleanup-baseline-20261229*'
+git rev-parse legacy-cleanup-baseline-20261229^{commit} legacy-cleanup-p0-01-02-20261229^{commit} HEAD origin/main
+git ls-remote origin refs/heads/main 'refs/heads/codex/cleanup-*' 'refs/tags/legacy-cleanup-*'
 git log --oneline --reverse legacy-cleanup-baseline-20261229..HEAD
 git diff --stat origin/main...HEAD
 ```
@@ -24,7 +25,7 @@ git diff --stat origin/main...HEAD
 
 ## 工作包
 
-编号沿用项目路线。01、02 均已完成本地验证，共用上面的工作区和分支，分包验收。其余包尚未开分支、无提交、未合并。
+编号沿用项目路线。01、02 已验证并合入主线，共用第一批工作区。其余包未合并。03 先只做 0.6，单独验收，等待用户再次确认后才能合并。
 
 | 包 | 优先级和目标 | 依赖与下一步 |
 | --- | --- | --- |
@@ -81,7 +82,7 @@ git diff --stat origin/main...HEAD
 
 ## 暂停、回退和下一批
 
-- 保留工作分支和独立工作区，合并前原 `main` 无需回退。临时 Git 索引中逆序撤销本批提交，文件树与标签一致，再正向重放得到原工作树。包 02 可逆序撤回，保留 01。这里只验证版本文件，不涉及本机数据。
+- 第一批在临时 Git 索引中逆序撤销 24 个提交，文件树与清理前标签一致，再正向重放得到原工作树。包 02 可逆序撤回，保留 01。这里只验证版本文件，不涉及本机数据。
 - 局部撤销在短分支用 `git revert <提交>`。先撤回放，再撤共享夹具。单撤 `e3d3584` 时，`tests/impact.py`、`tests/README.md` 的相邻行冲突，保留协议两项。单撤巡线组按 `49d4e52`、`dde5afc`、`a3757ab` 顺序，还要保留 `tests/test_selection.py` 中航线和媒体的跨模块检查。两次独立演练分别通过 89、92 项选择器和协议检查。若一并撤回，先撤 `03a5033`、`e3d3584`，再撤巡线组。
 - 合并后从稳定主线另建回退分支，逆序撤销相关提交。若使用合并提交且已确认第一父提交是稳定主线，可用 `git revert -m 1 <合并提交>`。重建并复验后再申请合并，不重置主线、不强推。持久化变更还须检查旧端可读取且无重复派发。
-- **下一步等用户确认 01、02 合并。** 通过后再从稳定主线开 `codex/cleanup-perf`，先对 0.6 单条上传查询做状态、损坏记录、并发取消、重启及耗时差分。若异常或锁语义变化，先保留证据。P1 首选 M1，另列相机诊断丢失。若触及共享采集所有权，转 P3。近期若计划实飞，A、B、F、K1 等须按实际使用路径单独评审，常规通过不能作为放行依据。
+- **下一步由稳定主线开 `codex/cleanup-perf`。** 先对 0.6 单条上传查询做状态、损坏记录、并发取消、重启及耗时差分。若异常或锁语义变化，先保留证据。P1 首选 M1，另列相机诊断丢失。若触及共享采集所有权，转 P3。近期若计划实飞，A、B、F、K1 等须按实际使用路径单独评审，常规通过不能作为放行依据。
