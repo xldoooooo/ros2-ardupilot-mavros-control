@@ -558,7 +558,8 @@ def test_control_status_preserves_authoritative_calibration_fields() -> None:
 
 @pytest.mark.parametrize("failure", [
     "timeout", "rejected", "mismatch", "new_instance", "revision", "authority", "takeover", "conflict",
-    "missing_fingerprint", "invalid_window", "unsupported_search",
+    "missing_fingerprint", "invalid_window", "unsupported_search", "land_during_encoding",
+    "release_during_encoding",
 ])
 def test_failed_tag_upload_does_not_submit_waypoints(failure):
     """失败、冲突或接管不能续发原航点。只使用内存 future 和 ROS 数据类型。"""
@@ -630,6 +631,19 @@ def test_failed_tag_upload_does_not_submit_waypoints(failure):
         controller._state._snapshot = replace(controller._state._snapshot, control_authority=False)
     elif failure == "takeover":
         controller.request_hover()
+    elif failure in ("land_during_encoding", "release_during_encoding"):
+        from guided_interfaces.msg import Waypoint as RosWaypoint
+        from guided_interfaces.srv import ExecuteWaypoints
+
+        def make_waypoint():
+            """缓存已核对，在航点消息组装与实际发送之间接管或释放。"""
+            if failure == "land_during_encoding":
+                controller.request_land()
+            else:
+                controller.release_control()
+            return RosWaypoint()
+
+        entities.update(ExecuteWaypoints=ExecuteWaypoints, Waypoint=make_waypoint)
     elif failure == "conflict":
         node.count_services = lambda _: 2
     elif failure == "revision":
@@ -645,7 +659,11 @@ def test_failed_tag_upload_does_not_submit_waypoints(failure):
     assert "tag_upload" not in entities and ticket not in pending
     result = controller.results_after(0)[0]
     assert result.final and not result.success and "航点未发送" in result.message
+    if failure in ("land_during_encoding", "release_during_encoding"):
+        assert "Tag 已保存" in result.message
     if failure == "takeover":
         assert len(flights) == 1 and flights[0].command == FlightCommand.Request.COMMAND_HOVER
+    elif failure == "land_during_encoding":
+        assert len(flights) == 1 and flights[0].command == FlightCommand.Request.COMMAND_LAND
     else:
         assert not flights
