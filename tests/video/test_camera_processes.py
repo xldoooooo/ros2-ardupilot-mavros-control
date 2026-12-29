@@ -1,0 +1,134 @@
+"""Exercise camera subprocess ownership through synthetic children and private logs."""
+
+from pathlib import Path
+import subprocess
+from threading import Thread
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from video_service.camera_app.config import CameraConfig
+from video_service.camera_app.controller import CameraController, CameraServiceError
+
+
+@pytest.fixture
+def pipeline(tmp_path, monkeypatch):
+    """Keep real start/stop orchestration, replacing all device, network and child operations."""
+    for key in ('CONFIG', 'RUNTIME_DIR', 'STATE_DIR'):
+        monkeypatch.setenv('VIDEO_SERVICE_' + key, str(tmp_path / key))
+    config = CameraConfig(device='/dev/video-test', video_directory=str(tmp_path),
+                          image_directory=str(tmp_path))
+    camera = CameraController(initial_config=config, persist_config=False,
+                              mediamtx_binary=tmp_path / 'server', ffmpeg_binary='test-ffmpeg')
+    for name in ('_preflight', '_wait_for_rtsp_stream', '_apply_lens_controls'):
+        monkeypatch.setattr(camera, name, Mock())
+    monkeypatch.setattr(camera, '_port_accepting_connections', lambda _port: True)
+    events = []
+    server = Mock(pid=41001)
+    writer = Mock(pid=41002, stdout=None)
+    server.poll.return_value = writer.poll.return_value = None
+
+    def launch(command, **options):
+        assert options['start_new_session'] and options['stdin'] == subprocess.DEVNULL
+        if command[0] == camera.ffmpeg_binary:
+            assert options['stdout'] == subprocess.PIPE
+            writer.log = options['stderr']
+            events.append('writer')
+            return writer
+        assert command == [str(camera.mediamtx_binary), str(camera.paths.mediamtx_config)]
+        assert options['stderr'] == subprocess.STDOUT
+        server.log = options['stdout']
+        events.append('server')
+        return server
+
+    def wait(child, timeout=None):
+        if timeout is None:  # Only the asynchronous monitor makes this call.
+            return 0
+        events.append((child.pid, timeout))
+        if child.stalled or timeout > child.delay:
+            raise subprocess.TimeoutExpired('test process', timeout)
+        child.poll.return_value = 0
+        return 0
+
+    for child in (server, writer):
+        child.stalled = False
+        child.delay = 10
+        child.wait.side_effect = lambda timeout=None, child=child: wait(child, timeout)
+
+    def verify(command, **kwargs):
+        assert command[0] == 'test-ffmpeg' and 'empty_output' in command
+        assert not writer.log.closed and not server.log.closed
+        events.append('verify')
+        return subprocess.CompletedProcess(command, 0)
+
+    spawn = Mock(side_effect=launch)
+    monkeypatch.setattr(subprocess, 'Popen', spawn)
+    monkeypatch.setattr(subprocess, 'run', verify)
+    monkeypatch.setattr('os.killpg', lambda pid, sig: events.append((pid, sig.name)))
+    # Park the monitor before reading stdout. Tests can run its real target explicitly.
+    monitors = []
+    start = Thread.start
+
+    def start_or_park(thread):
+        if thread.name == 'camera-service-ffmpeg-monitor':
+            monitors.append(thread)
+        else:
+            start(thread)
+
+    monkeypatch.setattr(Thread, 'start', start_or_park)
+    try:
+        yield SimpleNamespace(camera=camera, server=server, writer=writer, spawn=spawn, events=events,
+                              monitors=monitors)
+    finally:
+        server.poll.return_value = writer.poll.return_value = 0
+        camera.close()
+
+
+def test_capture_closes_writer_before_verifying_and_stopping_the_server(pipeline):
+    """Keep the exact bounded escalation order and the verification point between owners."""
+    camera, writer, server = pipeline.camera, pipeline.writer, pipeline.server
+    active = camera.start()
+    assert active['ffmpeg_pid'] == writer.pid and active['mediamtx_pid'] == server.pid
+    assert active['running'] and pipeline.monitors[0].name == 'camera-service-ffmpeg-monitor'
+    assert 'command: test-ffmpeg' in camera.paths.ffmpeg_log.read_text()
+    assert 'MediaMTX started' in camera.paths.mediamtx_log.read_text()
+    Path(active['partial_recording_file']).write_bytes(b'fixture')
+    writer.delay = server.delay = 1
+    result = camera.stop()
+    assert result['recording_state'] == 'ready' and camera.stop() == result
+    assert pipeline.events == [
+        'server', 'writer',
+        (writer.pid, 'SIGINT'), (writer.pid, 10), (writer.pid, 'SIGTERM'), (writer.pid, 2),
+        (writer.pid, 'SIGKILL'), (writer.pid, 1), 'verify',
+        (server.pid, 'SIGTERM'), (server.pid, 3), (server.pid, 'SIGTERM'), (server.pid, 2),
+        (server.pid, 'SIGKILL'), (server.pid, 1),
+    ]
+    assert writer.log.closed and server.log.closed
+
+
+@pytest.mark.parametrize('failure', ['server', 'writer', 'probe'])
+def test_start_failure_reaps_only_the_children_that_launched_and_closes_logs(pipeline, failure):
+    """A failed spawn can leave a log before there is any process to signal."""
+    camera = pipeline.camera
+    launch = pipeline.spawn.side_effect
+    opened = []
+
+    def spawn(command, **options):
+        role = 'writer' if command[0] == 'test-ffmpeg' else 'server'
+        opened.append(options['stderr' if role == 'writer' else 'stdout'])
+        if failure == role:
+            raise OSError(f'{role} failed')
+        return launch(command, **options)
+
+    pipeline.spawn.side_effect = spawn
+    if failure == 'probe':
+        camera._wait_for_rtsp_stream.side_effect = OSError('probe failed')
+    with pytest.raises(CameraServiceError, match=f'{failure} failed'):
+        camera.start()
+    status = camera.status()
+    assert status['state'] == 'error' and not status['ffmpeg_pid'] and not status['mediamtx_pid']
+    assert opened and all(log.closed for log in opened)
+    signals = [e[0] for e in pipeline.events if isinstance(e, tuple) and isinstance(e[1], str)]
+    expected = {'server': [], 'writer': [pipeline.server.pid], 'probe': [pipeline.writer.pid, pipeline.server.pid]}
+    assert signals == expected[failure]
