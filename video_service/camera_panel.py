@@ -10,7 +10,7 @@ from pathlib import Path
 
 # 独立脚本的 sys.path 默认只有 video_service/；补入项目根以复用地面端窗口外框。
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
-if str(_PROJECT_ROOT) not in sys.path:
+if not __package__ and str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 
@@ -31,9 +31,9 @@ def main() -> int:
     _configure_wayland_window_decorations()
     from ground_station_core.startup import using_legacy_ui
     if using_legacy_ui():
-        from camera_app import legacy_panel as panel
+        from video_service.camera_app import legacy_panel as panel
     else:
-        from camera_app import panel
+        from video_service.camera_app import panel
     from PySide6.QtWidgets import QApplication
 
     # GNOME Dock 会读取这两个 Qt 字段；使用 ASCII 名称避免桌面编码误判。

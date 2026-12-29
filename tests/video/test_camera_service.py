@@ -22,21 +22,20 @@ from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import QApplication, QLabel
 
 from tests.support.panel_clients import _FakeOnboardVideoClient
-from camera_app import config as config_module
-from camera_app import controller as controller_module
-from camera_app.config import (
+from video_service.camera_app import CameraMode, config as config_module
+from video_service.camera_app import controller as controller_module
+from video_service.camera_app.config import (
     CameraConfig,
-    CameraMode,
     RuntimePaths,
     detect_lan_ipv4,
     load_config,
     parse_v4l2_formats,
     save_config,
 )
-from camera_app.controller import CameraController, CameraServiceError
-from camera_app.ipc import CameraServiceClient, CameraServiceServer
-from camera_app.onboard_config import load_lens_controls, load_onboard_settings
-from camera_app.panel import (
+from video_service.camera_app.controller import CameraController, CameraServiceError
+from video_service.camera_app.ipc import CameraServiceClient, CameraServiceServer
+from video_service.camera_app.onboard_config import load_lens_controls, load_onboard_settings
+from video_service.camera_app.panel import (
     DESKTOP_APPLICATION_NAME,
     CameraPanelWindow,
     NoWheelComboBox,
@@ -184,6 +183,7 @@ def test_parse_v4l2_formats_keeps_native_h264_and_mjpeg_modes() -> None:
 
     modes = parse_v4l2_formats(output)
 
+    assert CameraMode("h264", 1920, 1080, 30.0) in modes
     assert {(item.codec, item.width, item.height, item.fps) for item in modes} == {
         ("h264", 1920, 1080, 30.0),
         ("h264", 1280, 720, 120.0),
@@ -1183,7 +1183,7 @@ def test_small_preview_reserves_controls_with_video_and_media_details(size, monk
     """缩小窗口、原生视频帧和展开状态详情均不能覆盖地址或统计控件。"""
     from PySide6.QtGui import QImage
     from PySide6.QtMultimedia import QVideoFrame
-    from camera_app.media_status import GroundMediaStatus
+    from video_service.camera_app.media_status import GroundMediaStatus
 
     monkeypatch.setattr(GroundMediaStatus, "refresh", lambda self: None)
     application = _application()

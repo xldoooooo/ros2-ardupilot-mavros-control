@@ -18,6 +18,21 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_camera_entry_points_share_types_and_exceptions():
+    """机载节点要能捕获标准包的异常，媒体控制器也应与后台使用同一实现。"""
+    from video_service import camera_service, onboard_video_node
+    from video_service.camera_app import CameraConfig
+    from video_service.camera_app.controller import CameraController, CameraServiceError
+    from video_service.onboard_media import OnboardMedia
+
+    assert onboard_video_node.CameraConfig is CameraConfig
+    assert onboard_video_node.OnboardMedia is OnboardMedia
+    assert camera_service.CameraController is onboard_video_node.CameraController is CameraController
+    with pytest.raises(onboard_video_node.CameraServiceError, match="JSON配置根节点") as error:
+        camera_service._load_json_argument("[]")
+    assert type(error.value) is CameraServiceError
+
+
 class _FakeCameraController:
     """只模拟媒体结果，不打开设备、端口或任何真实飞行链路。"""
 
@@ -48,7 +63,7 @@ class _FakeCameraController:
             self.capture_calls.append((kind, photo_no))
             position = len(self.capture_calls)
         if photo_no == "fail":
-            from camera_app.controller import CameraServiceError
+            from video_service.camera_app.controller import CameraServiceError
 
             raise CameraServiceError("模拟抓拍失败")
         return {"path": f"/home/share/jpg/{kind}-{position}.jpg"}
@@ -78,7 +93,7 @@ class _FakeCameraController:
 @pytest.fixture
 def video_entry(monkeypatch):
     """保留入口的真实信号注册，检查每个出口都恢复原处理器。"""
-    import onboard_video_node as video
+    from video_service import onboard_video_node as video
 
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
     ros, node = Mock(), Mock()
@@ -150,7 +165,7 @@ def test_video_main_has_executor_before_ready_and_reports_cleanup_errors(video_e
 
 def _interrupt_video_cleanup(first_signal):
     """在独立进程使用真实 ROS 信号守卫，仅替换视频节点和设备。"""
-    import onboard_video_node as video
+    from video_service import onboard_video_node as video
 
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
     completed = []
@@ -207,7 +222,7 @@ def test_video_node_process_exits_cleanly_on_sigint(tmp_path) -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("launch", ["script", "bare"])
+@pytest.mark.parametrize("launch", ["script", "bare", "package"])
 def test_video_node_process_exits_cleanly_on_sigterm(tmp_path, launch) -> None:
     """SIGTERM 不应在创建 ROS 等待集的过程中让 context 失效。"""
     _stop_at_ready(tmp_path, signal.SIGTERM, launch)
@@ -232,10 +247,20 @@ def _stop_at_ready(tmp_path, stop_signal, launch="script") -> None:
     environment["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "LOCALHOST"
     environment["PYTHONUNBUFFERED"] = "1"
     video = PROJECT_ROOT / "video_service"
-    args = [video / "onboard_video_node.py"] if launch == "script" else ["-m", "onboard_video_node"]
+    cwd = video
+    if launch == "package":
+        cwd = tmp_path
+        environment["PYTHONPATH"] = os.pathsep.join(
+            filter(None, (str(PROJECT_ROOT), environment.get("PYTHONPATH")))
+        )
+        args = ["-m", "video_service.onboard_video_node"]
+    elif launch == "bare":
+        args = ["-m", "onboard_video_node"]
+    else:
+        args = [video / "onboard_video_node.py"]
     process = subprocess.Popen(
         [sys.executable, *args],
-        cwd=video,
+        cwd=cwd,
         env=environment,
         text=True,
         stdout=subprocess.PIPE,
@@ -270,7 +295,7 @@ def _stop_at_ready(tmp_path, stop_signal, launch="script") -> None:
 def test_video_node_processes_every_capture_and_survives_media_failure() -> None:
     """volatile 抓拍逐条回报，单条失败不结束节点或污染后续命令。"""
     rclpy = pytest.importorskip("rclpy")
-    from onboard_video_node import OnboardVideoNode
+    from video_service.onboard_video_node import OnboardVideoNode
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -534,7 +559,7 @@ def test_onboard_extended_state_is_the_only_onboard_video_state_path() -> None:
 def test_panel_ros_client_discovers_status_and_closes_without_stop_command() -> None:
     """面板独立 context 可自动发现地址；close 只销毁客户端，不发布关闭。"""
     rclpy = pytest.importorskip("rclpy")
-    from camera_app.ros_client import OnboardVideoClient
+    from video_service.camera_app.ros_client import OnboardVideoClient
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy

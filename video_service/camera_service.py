@@ -10,9 +10,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from camera_app.config import RuntimePaths
-from camera_app.controller import CameraController, CameraServiceError
-from camera_app.ipc import CameraServiceClient, CameraServiceServer
+# 本地面板按脚本路径启动，旧命令也会从视频目录执行 -m camera_service。
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if not __package__ and str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from video_service.camera_app.config import RuntimePaths
+from video_service.camera_app.controller import CameraController, CameraServiceError
+from video_service.camera_app.ipc import CameraServiceClient, CameraServiceServer
 
 
 def _serve() -> int:
