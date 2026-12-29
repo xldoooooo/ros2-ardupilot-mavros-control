@@ -7,12 +7,15 @@ import json
 import math
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
 
+from ground_station_core.command_results import CommandResults
 from ground_station_core.event_log import EventLog
 from ground_station_core.models import (
+    CommandRequest,
     CommandResult,
     FlightMode,
     VideoCaptureEvent,
@@ -517,6 +520,24 @@ def test_status_projector_waits_when_video_is_unavailable() -> None:
     assert not any(item["uavStatus"] == "08" for item in sent)
 
 
+def _land_progress(ticket: int, source: str = "station") -> CommandResult:
+    """从实际可靠消息读取入口产生一条非终态回执。"""
+    results = CommandResults(EventLog())
+    results.submitted(CommandRequest(ticket, "land"), source)
+    results.ingest(SimpleNamespace(
+        sequence=ticket, command="land", source_id=source, message="请求 LAND", final=False,
+    ), True)
+    return results.results_after(0)[0]
+
+
+def _landing_snapshot(ticket: int) -> VehicleSnapshot:
+    """准备机载与 FCU 回读一致且本来源持权的快照。"""
+    return replace(
+        _telemetry_snapshot(), active_mode=FlightMode.LAND, active_command_sequence=ticket,
+        autopilot_mode="LAND", control_authority=True, lease_owner="station", lease_active=True,
+    )
+
+
 def test_status_projector_uses_voltage_for_hardware_and_reports_landing_once() -> None:
     """实机 0A 使用电压；06/07 共用一次进入 LAND 的 07 状态。"""
     sent: list[dict[str, object]] = []
@@ -537,10 +558,50 @@ def test_status_projector_uses_voltage_for_hardware_and_reports_landing_once() -
     assert any(payload["uavStatus"] == "0C" for payload in sent)
 
     projector.begin_landing(9)
-    landing = replace(snapshot, active_mode=FlightMode.LAND)
+    landing = _landing_snapshot(9)
     projector.observe_vehicle(landing, "hardware", now=5.1)
+    assert not any(payload["uavStatus"] == "07" for payload in sent)
+    projector.observe_result(_land_progress(9))
+    assert not any(payload["uavStatus"] == "07" for payload in sent)
     projector.observe_vehicle(landing, "hardware", now=5.2)
     assert [payload["uavStatus"] for payload in sent].count("07") == 1
+    projector.observe_vehicle(landing, "hardware", now=5.3)
+    projector.observe_result(CommandResult(2, 9, "land", True, "落地"))
+    assert [payload["uavStatus"] for payload in sent].count("07") == 1
+
+
+@pytest.mark.parametrize("case", ["old", "external", "wrong-source", "requested", "disconnected", "conflict"])
+def test_land_progress_needs_matching_fcu_evidence_before_07(case):
+    """G6：旧状态、同号错源、FCU 未切入及断链均不能把迟到拒绝变成开始降落。"""
+    sent = []
+    projector = UpstreamStatusProjector(lambda: "UAV01001", lambda data: not sent.append(data), EventLog())
+    projector.begin_landing(6, "new")
+    progress = _land_progress(6, "other" if case == "wrong-source" else "station")
+    changes = {
+        "old": dict(active_command_sequence=5), "external": dict(lease_owner="pilot", control_authority=False),
+        "wrong-source": {}, "requested": dict(autopilot_mode="GUIDED"), "disconnected": dict(connected=False),
+        "conflict": dict(endpoint_conflict=True),
+    }
+    projector.observe_result(progress)
+    projector.observe_vehicle(replace(_landing_snapshot(6), **changes[case]), "hardware", now=0)
+    projector.observe_result(CommandResult(2, 6, "land", False, "拒绝"))
+    projector.observe_result(progress)
+    projector.observe_vehicle(_landing_snapshot(6), "hardware", now=0)
+    assert not sent
+
+
+def test_land_rebind_does_not_inherit_previous_progress():
+    """G6：旧票的可靠进度和迟到成功均不能替新票触发 07。"""
+    sent = []
+    projector = UpstreamStatusProjector(lambda: "UAV01001", lambda data: not sent.append(data), EventLog())
+    projector.begin_landing(5, "old")
+    projector.observe_result(_land_progress(5))
+    projector.begin_landing(6, "new")
+    projector.observe_result(CommandResult(2, 5, "land", True, "旧票成功"))
+    projector.observe_vehicle(_landing_snapshot(6), "hardware", now=0)
+    assert not sent
+    projector.observe_result(CommandResult(3, 6, "land", True, "落地"))
+    assert [(item["uavStatus"], item["id"]) for item in sent] == [("07", "new")]
 
 
 def test_connection_configuration_persists_between_service_instances(
@@ -740,14 +801,17 @@ def test_landing_offline_keeps_notification_after_final_result() -> None:
         return online
 
     projector = UpstreamStatusProjector(lambda: 'UAV01001', emit, EventLog())
-    projector.begin_landing(9)
+    projector.begin_landing(9, "old")
     landing = VehicleSnapshot(armed=True, active_mode=FlightMode.LAND)
     projector.observe_vehicle(landing, 'hardware', now=0)
     projector.observe_result(CommandResult(1, 9, 'land', True, 'landed', True))
+    projector.reset_runtime()
+    projector.begin_landing(10, "new")
     online = True
     for _ in range(2):
         projector.observe_vehicle(VehicleSnapshot(), 'hardware', now=.1)
     assert [p['uavStatus'] for p in sent] == ['07']
+    assert sent[0]["id"] == "old"
 
 
 @pytest.mark.parametrize("block_during_abnormal", [False, True])

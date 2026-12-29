@@ -10,6 +10,7 @@ from .models import (
 from .waypoint_io import WaypointCollection
 
 
+# Flight strategy and the reference/tracking pair shown at confirmation.
 Configuration = tuple[WaypointFlightStrategy, WaypointReferenceGenerator, WaypointTrackingController]
 
 
@@ -21,6 +22,25 @@ class WaypointSession:
     domain_id: int | None
     mode: str
     active: bool
+    station: tuple[str, str] | None = None
+    connection_generation: int = 0
+
+    def rejection(
+        self, session: WaypointSession, previous: VehicleSnapshot, snapshot: VehicleSnapshot, *, same_client: bool,
+    ) -> str | None:
+        """起飞和航点共用会话、持权、坐标与当前任务复核，允许正常位姿更新。"""
+        if not same_client or self != session:
+            return "连接会话已改变"
+        if (not snapshot.control_authority or snapshot.lease_owner != previous.lease_owner
+                or snapshot.lease_active != previous.lease_active):
+            return "控制权已改变"
+        if (snapshot.navigation_frame != previous.navigation_frame
+                or snapshot.navigation_map != previous.navigation_map):
+            return "导航坐标系或地图已改变"
+        if (snapshot.active_mode != previous.active_mode
+                or snapshot.active_command_sequence != previous.active_command_sequence):
+            return "当前飞行任务已改变"
+        return None
 
 
 def _onboard_configuration(snapshot: VehicleSnapshot) -> Configuration:
@@ -42,17 +62,8 @@ class ManualConfirmation:
     ) -> str | None:
         """依序检查连接、权限、任务、编辑内容和实时许可。位姿及坐标变换更新不取消确认。"""
         previous = self.snapshot
-        if not same_client or self.session != session:
-            return "连接会话已改变"
-        if (not snapshot.control_authority or snapshot.lease_owner != previous.lease_owner
-                or snapshot.lease_active != previous.lease_active):
-            return "控制权已改变"
-        if (snapshot.navigation_frame != previous.navigation_frame
-                or snapshot.navigation_map != previous.navigation_map):
-            return "导航坐标系或地图已改变"
-        if (snapshot.active_mode != previous.active_mode
-                or snapshot.active_command_sequence != previous.active_command_sequence):
-            return "当前飞行任务已改变"
+        if reason := self.session.rejection(session, previous, snapshot, same_client=same_client):
+            return reason
         if points != self.points:
             return "航点列表已改变"
         onboard = _onboard_configuration(snapshot)

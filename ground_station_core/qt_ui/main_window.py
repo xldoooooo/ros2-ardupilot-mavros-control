@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..command_results import reconcile_gap
 from ..config import (
     AVOIDANCE_BACKEND_SWITCH_TIMEOUT_SECONDS,
     HARDWARE_DOMAIN_ID,
@@ -78,12 +79,13 @@ from ..upstream import (
     UpstreamCommunicationService,
 )
 from ..upstream import admission
-from ..upstream.inspection import Failure
+from ..upstream.inspection import Failure, operator_feedback
+from ..upstream.models import RejectedRoute
 from ..upstream.route_adapter import AdaptedRoute, adapt_route
 from ..upstream.sequence import (
     Abort, Action, Complete, ExecutionPlan, FlightSequence, HangarCheck, Landed, LandingRequest, LinkLanding,
     Notice, RouteInvalidated, RouteStaged, SequenceEnded, StationTask, Submission, TaskSignal, WaypointRequest,
-    WaypointsStopped,
+    UnresolvedCommand, WaypointsStopped,
 )
 from ..waypoint_confirmation import ManualConfirmation, WaypointSession
 from ..waypoint_io import (
@@ -201,6 +203,8 @@ class GroundStationWindow(QMainWindow):
         self._backend_switch_started = 0.0
         self._task = StationTask()
         self._waypoint_confirmation: _WaypointPrompt | None = None
+        # 实机提醒和确认都会进入嵌套事件循环，此时还没有可互锁的起飞票。
+        self._takeoff_confirming = False
         self._upstream_setting_route = False
         self._upstream_countdown: ShadowMessageBox | None = None
         self._hardware_low_power_notice_latched = False
@@ -1247,17 +1251,15 @@ class GroundStationWindow(QMainWindow):
         level = LogLevel.INFO if success else LogLevel.ERROR
         for effect in self._workflow.setup_finished(success):
             if effect is SetupEffect.RESET_EDITOR:
+                if success and self._environment_active:
+                    self._finish_task_session("飞行环境已切换", message)
                 self._hardware_low_power_notice_latched = False
                 self._hardware_abnormal_notice_latched = False
                 self.waypoints.tag_search.setChecked(False)
             elif effect is SetupEffect.MAINTENANCE_FAILED:
                 level = LogLevel.WARN
             elif effect is SetupEffect.SESSION_ENDED:
-                self._apply_task_notices(self._task.session_ended("飞行环境中断", message))
-                try:
-                    self._upstream.reset_runtime()
-                except Exception as exc:
-                    self._events.warn("upstream", f"会话状态重置失败：{exc}")
+                self._finish_task_session("飞行环境中断", message)
         self.activity_banner.set_message(message, level)
         self._refresh()
 
@@ -1346,20 +1348,24 @@ class GroundStationWindow(QMainWindow):
         self._cleanup_thread.start()
         self._refresh()
 
-    def _on_cleanup_done(self, report: CleanupReport) -> None:
-        """显示可审计清理结果并恢复环境入口。"""
-        self._workflow.cleanup_finished()
+    def _finish_task_session(self, summary: str, detail: str) -> None:
+        """先收取已到达的可靠终态，再清退本轮界面关联和未决票。"""
+        self._cancel_waypoint_confirmation(summary)
+        self._consume_results()
         self._navigation_restart.clear()
-        self._task.discard("navigation_mode")
         self._backend_switch_target = None
-        self._task.discard("avoidance_backend")
-        self._apply_task_notices(self._task.session_ended("地面站已断开", "飞行会话清理"))
-        self._hardware_low_power_notice_latched = False
-        self._hardware_abnormal_notice_latched = False
+        self._apply_task_notices(self._task.session_ended(summary, detail))
         try:
             self._upstream.reset_runtime()
         except Exception as exc:
             self._events.warn("upstream", f"会话状态重置失败：{exc}")
+
+    def _on_cleanup_done(self, report: CleanupReport) -> None:
+        """显示可审计清理结果并恢复环境入口。"""
+        self._workflow.cleanup_finished()
+        self._finish_task_session("地面站已断开", "飞行会话清理")
+        self._hardware_low_power_notice_latched = False
+        self._hardware_abnormal_notice_latched = False
         if report.success:
             message = (
                 f"断开完成：终止 {report.managed_stopped} 个受管进程、"
@@ -1374,10 +1380,24 @@ class GroundStationWindow(QMainWindow):
 
     # ---- 飞行动作 ----
 
-    def _handle_upstream_command(self, command: UpstreamCommand) -> None:
+    def _handle_upstream_command(self, command: UpstreamCommand | RejectedRoute) -> None:
         """在 Qt 主线程按当前活动会话把已映射动作交给原有操作入口。"""
+        if isinstance(command, RejectedRoute):
+            if (self._environment_active and self._connection_mode in {"simulation", "hardware"}
+                    and command.origin.flight_type == int(self._connection_mode == "simulation")):
+                self._apply_task_notices(self._task.invalid_replacement(command))
+            return
         if not isinstance(command, UpstreamCommand):
             self._events.warn("upstream", "拒绝无法识别的上位机命令对象")
+            return
+        if command.station_url:
+            current = self._upstream.snapshot()
+            if (command.station_url, command.client_no) != (current.url, current.client_no):
+                self._apply_task_notices(self._task.reject(command, "命令投递期间上位机已切换"))
+                return
+        if (command.action is UpstreamAction.EXECUTE_WAYPOINTS
+                and not self._task.inspection.accepts_execution(command)):
+            self._reject_upstream_command(command, "上位机与航线来源不同，请重新下发 02")
             return
         refusal = admission.before_refresh(
             command, mode=self._connection_mode, active=self._environment_active,
@@ -1413,16 +1433,16 @@ class GroundStationWindow(QMainWindow):
             return
 
         if command.action is UpstreamAction.STAGE_WAYPOINTS:
-            self._apply_task_notices(self._task.replace_route())
             try:
                 route = adapt_route(
                     command.waypoints, command.point_indexes, command.photo_nos,
                     command.raw_payload.get("routId", command.raw_payload.get("routeId", "")),
                 )
             except ValueError as exc:
-                self._apply_task_notices(self._task.adaptation_failed(str(exc)))
+                self._apply_task_notices(self._task.invalid_replacement(RejectedRoute(command.origin, str(exc))))
                 self._reject_upstream_command(command, str(exc))
                 return
+            self._apply_task_notices(self._task.replace_route())
             self.waypoints.replace_waypoints(command.waypoints, "上位机命令 02")
             self._apply_task_notices(self._task.route_staged(command, route))
             self._handle_ignored_upstream_point_fields(command)
@@ -1435,7 +1455,7 @@ class GroundStationWindow(QMainWindow):
                 LogLevel.INFO,
             )
             try:
-                self._upstream.report_waypoints_staged(command.command_id)
+                self._upstream.report_waypoints_staged(command.command_id, origin=command.origin)
             except Exception as exc:
                 self._events.warn("upstream", f"状态 02 上报失败：{exc}")
             self._refresh()
@@ -1455,7 +1475,7 @@ class GroundStationWindow(QMainWindow):
             return
 
         if admission.is_landing(command.action):
-            ticket = self._land(refresh_after_queue=False, upstream=True)
+            ticket = self._land(refresh_after_queue=False, upstream=True, command=command)
             if ticket is None:
                 self._reject_upstream_command(command, "降落操作已取消或未进入发送队列")
                 return
@@ -1512,6 +1532,7 @@ class GroundStationWindow(QMainWindow):
 
         plan = ExecutionPlan.for_inspection(
             self._task.inspection, command, waypoints=values, coordinate_frame=snapshot.navigation_frame,
+            navigation_map=snapshot.navigation_map,
             strategy=self.waypoints.selected_strategy(),
             reference_generator=self.waypoints.selected_reference_generator(),
             tracking_controller=self.waypoints.selected_tracking_controller(),
@@ -1679,7 +1700,7 @@ class GroundStationWindow(QMainWindow):
             self._upstream.begin_mission(
                 ticket, mission_kind, plan.point_indexes,
                 source_id=self._ros.source_id, command_id=plan.command_id,
-                waypoints=plan.waypoints,
+                waypoints=plan.waypoints, origin=plan.origin,
             )
         except Exception as exc:
             self._events.warn("upstream", f"任务状态关联失败：{exc}")
@@ -1747,7 +1768,7 @@ class GroundStationWindow(QMainWindow):
     def _link_landing(self, link: LinkLanding) -> None:
         """保持重发、外部接管与组合降落的错误处理差异。"""
         try:
-            self._upstream.begin_landing(link.ticket, link.command_id)
+            self._upstream.begin_landing(link.ticket, link.command_id, origin=link.origin)
         except Exception as exc:
             reason = "降落状态重绑失败" if link.rebind else "降落状态关联失败"
             self._events.warn("upstream", f"{reason}：{exc}")
@@ -1765,7 +1786,7 @@ class GroundStationWindow(QMainWindow):
             action = "锁定" if blocked else "解锁"
             self._events.warn("upstream", f"待机状态{action}失败：{exc}")
 
-    def _apply_task_notices(self, notices: Iterator[Notice]) -> None:
+    def _apply_task_notices(self, notices: Iterator[Notice], *, snapshot: VehicleSnapshot | None = None) -> None:
         """同步逐项处理。领域层在 0D 尝试上报后才能释放原票与待机锁。"""
         for notice in notices:
             if isinstance(notice, Failure):
@@ -1776,6 +1797,12 @@ class GroundStationWindow(QMainWindow):
                 self.workspace.receive(notice.command, notice.route)
             elif isinstance(notice, WaypointsStopped):
                 self.waypoints.set_result(notice.summary, running=False)
+            elif isinstance(notice, UnresolvedCommand):
+                message = f"{notice.reason}，{notice.command} 结果未知"
+                self._events.warn("command", f"{message} (source_id={self._ros.source_id}, ticket={notice.ticket})")
+                if notice.command == "waypoints":
+                    self.waypoints.reset_progress()
+                    self.waypoints.set_result(message, running=False)
             elif isinstance(notice, LinkLanding):
                 self._link_landing(notice)
             elif isinstance(notice, Landed):
@@ -1792,6 +1819,8 @@ class GroundStationWindow(QMainWindow):
             elif isinstance(notice, SequenceEnded):
                 if notice.aborted:
                     message = f"{notice.kind} 组合已终止：{notice.reason}"
+                    if notice.kind == "inspection":
+                        message = operator_feedback(snapshot or self._ros.snapshot(), notice.reason)
                     self._events.error(
                         "upstream", f"{message} (source_id={self._ros.source_id}, ticket={notice.ticket})"
                     )
@@ -1869,9 +1898,8 @@ class GroundStationWindow(QMainWindow):
             return
         self._backend_switch_target = target
         self._backend_switch_started = time.monotonic()
-        self._task.queued("avoidance_backend")
         self._events.info("avoidance", f"请求切换规划后端至 {target.upper()}")
-        self._ros.request_avoidance_backend(target)
+        self._task.queued("avoidance_backend", self._ros.request_avoidance_backend(target))
         self._refresh()
 
     def _refresh_avoidance_backend(self, snapshot: VehicleSnapshot) -> None:
@@ -1940,12 +1968,11 @@ class GroundStationWindow(QMainWindow):
         if not allowed(snapshot) or (same_mode and snapshot.navigation_frame != target):
             return
         self._navigation_restart.start(target, same_mode=same_mode)
-        self._task.queued("navigation_mode")
         action = "重启机载服务" if same_mode else f"切换到 {target}"
         message = f"正在{action}，等待机载连接和控制权恢复…"
         self._events.warn("navigation", message)
         self.activity_banner.set_message(message, LogLevel.WARN, state="busy")
-        self._ros.request_navigation_mode(target)
+        self._task.queued("navigation_mode", self._ros.request_navigation_mode(target))
         self._refresh()
 
     def _refresh_navigation_restart(self, snapshot: VehicleSnapshot) -> None:
@@ -2030,16 +2057,14 @@ class GroundStationWindow(QMainWindow):
         if not self._can_reboot_fcu(snapshot, self._flight_availability(snapshot)):
             self._refresh()
             return
-        self._task.queued("reboot_fcu")
         self.activity_banner.set_message(
             "正在重启机载飞控，等待恢复确认…", LogLevel.INFO, state="busy"
         )
-        self._ros.request_reboot_fcu()
+        self._task.queued("reboot_fcu", self._ros.request_reboot_fcu())
         self._refresh()
 
-    def _takeoff_preflight_allowed(self) -> bool:
-        """发送起飞前复核连接恢复与落地电压，并提示拒绝原因。"""
-        snapshot = self._ros.snapshot()
+    def _takeoff_preflight_allowed(self, snapshot: VehicleSnapshot, owner: FlightSequence | None) -> bool:
+        """按最新输入重算起飞许可，只排除当前 03 自己的组合互锁。"""
         if self._connection_mode == "hardware" and (
             self._auto_reconnect_required or not snapshot.onboard_available or not snapshot.connected
         ):
@@ -2050,6 +2075,12 @@ class GroundStationWindow(QMainWindow):
             reason = snapshot.strategy_error(self.waypoints.selected_strategy())
         if not reason and self._upstream_sequence and self._upstream_sequence.plan.tag_search:
             reason = snapshot.tag_search_error()
+        if not reason:
+            gates = self._flight_availability(snapshot, takeoff_owner=owner)
+            if not gates.takeoff:
+                reason = gates.flight_reason
+                if snapshot.armed or snapshot.active_mode is not FlightMode.IDLE:
+                    reason = "当前飞行状态不允许起飞"
         if not reason:
             return True
         self._events.warn("takeoff", f"拒绝起飞：{reason}")
@@ -2076,18 +2107,24 @@ class GroundStationWindow(QMainWindow):
         self, *, refresh_after_queue: bool = True, upstream: bool = False
     ) -> int | None:
         """复用起飞入口；实机人工确认，上位机倒计时后执行。"""
-        if not self._takeoff_preflight_allowed():
+        sequence = self._upstream_sequence if upstream else None
+        if self._takeoff_confirming or (sequence and sequence.phase != "takeoff"):
             return None
-        if not upstream:
-            self._warn_waypoint_errors()
+        client = self._ros
+        session = self._waypoint_session(upstream=upstream)
+        snapshot = client.snapshot()
+        if not self._takeoff_preflight_allowed(snapshot, sequence):
+            return None
         altitude = self.operations.takeoff_altitude()
-        strategy = self.waypoints.selected_strategy()
-        snapshot = self._ros.snapshot()
+        settings = self._selected_settings()
+        strategy = settings.strategy
         simulation = self._connection_mode == "simulation"
-        if not simulation:
-            sequence = self._upstream_sequence if upstream else None
+        self._takeoff_confirming = True
+        try:
+            if not upstream:
+                self._warn_waypoint_errors()
             search = sequence and sequence.plan.tag_search
-            if not self._confirm_action(
+            if not simulation and not self._confirm_action(
                 "确认起飞",
                 f"飞行器将尝试切换 GUIDED、武装并起飞至 {snapshot.navigation_frame} 系 Z={altitude:.1f} m。\n"
                 f"本次锁定策略：{strategy.label}；起飞后禁止修改。\n\n"
@@ -2097,14 +2134,27 @@ class GroundStationWindow(QMainWindow):
                 auto_execute=upstream,
             ):
                 return None
-            # 确认/倒计时期间仍在接收遥测，须复核连接恢复状态与落地电压。
-            if not self._takeoff_preflight_allowed():
-                return None
+        finally:
+            self._takeoff_confirming = False
+        if self._upstream_sequence is not sequence:
+            return None
+        current = self._ros.snapshot()
+        reason = session.rejection(
+            self._waypoint_session(upstream=upstream), snapshot, current, same_client=client is self._ros,
+        )
+        if not reason and (settings != self._selected_settings() or altitude != self.operations.takeoff_altitude()):
+            reason = "起飞高度或航点配置已改变"
+        if reason:
+            message = f"已取消起飞：{reason}，请重新确认。"
+            self._events.warn("takeoff", message)
+            self.activity_banner.set_message(message, LogLevel.WARN)
+            return None
+        if not self._takeoff_preflight_allowed(current, sequence):
+            return None
+        if not simulation:
             # 倒计时期间可能首次收到机载标记表，须在起飞入队前复核同一巡检。
             if sequence is not None and sequence.kind == "inspection":
-                if self._upstream_sequence is not sequence:
-                    return None
-                if reason := self._inspection_error(sequence.plan, self._ros.snapshot()):
+                if reason := self._inspection_error(sequence.plan, current):
                     self._abort_upstream_sequence(reason)
                     self.waypoints.set_result(reason, running=False)
                     self._refresh()
@@ -2117,29 +2167,32 @@ class GroundStationWindow(QMainWindow):
         else:
             self._events.info("operator", f"仿真模式请求起飞至 {snapshot.navigation_frame} 系 Z={altitude:.1f} m")
         try:
-            ticket = self._ros.request_takeoff(
-                altitude, strategy, self.waypoints.selected_reference_generator(),
-                self.waypoints.selected_tracking_controller(),
-            )
+            # 独立仿真会话没有硬件确认步骤，保留其原调用方式。
+            options = {}
+            if not simulation:
+                options["confirmed_navigation"] = (snapshot.navigation_frame, snapshot.navigation_map)
+            ticket = self._ros.request_takeoff(altitude, *settings, **options)
         except ValueError as exc:
             self._events.warn("takeoff", f"拒绝起飞：{exc}")
             self.activity_banner.set_message(str(exc), LogLevel.WARN)
             return None
         if not upstream:
             self._apply_task_notices(self._task.interrupt("地面站手动接管", "人工起飞"))
-        self._task.queued("takeoff")
+        self._task.queued("takeoff", ticket)
         self.activity_banner.set_message("起飞请求已发送，等待机载确认…", LogLevel.WARN, state="busy")
         if refresh_after_queue:
             self._refresh()
         return ticket
 
     def _land(
-        self, *, refresh_after_queue: bool = True, upstream: bool = False
+        self, *, refresh_after_queue: bool = True, upstream: bool = False, command: UpstreamCommand | None = None,
     ) -> int | None:
         """复用 LAND 入口；实机人工确认，上位机倒计时后执行。"""
         self._cancel_waypoint_confirmation("已切换到降落操作")
         simulation = self._connection_mode == "simulation"
         if not simulation:
+            # 独立指令绑定收件站。已提交的巡检仍跟随原任务，人工降落不依赖上位机。
+            session = self._waypoint_session(upstream=command is not None)
             if not self._confirm_action(
                 "确认降落",
                 "飞行器将切换 LAND 并开始下降。请确认降落区安全。",
@@ -2147,14 +2200,17 @@ class GroundStationWindow(QMainWindow):
                 auto_execute=upstream,
             ):
                 return None
+            if session != self._waypoint_session(upstream=command is not None):
+                self._events.warn("upstream" if upstream else "operator", "降落确认期间连接会话已改变，旧指令已取消")
+                return None
             actor = "上位机倒计时结束，自动" if upstream else "操作者确认"
             self._events.warn(
                 "upstream" if upstream else "operator", f"{actor}发送 LAND"
             )
         else:
             self._events.info("operator", "仿真模式请求发送 LAND")
-        self._task.queued("land")
         ticket = self._ros.request_land()
+        self._task.queued("land", ticket)
         self._apply_task_notices(self._task.land_queued(ticket, manual=not upstream, rebind=refresh_after_queue))
         self.activity_banner.set_message("降落请求已发送，等待机载确认…", LogLevel.WARN, state="busy")
         if refresh_after_queue:
@@ -2186,11 +2242,21 @@ class GroundStationWindow(QMainWindow):
         self._events.info("operator", "操作者请求悬停")
         self.activity_banner.set_message("悬停请求已发送。", LogLevel.INFO, state="busy")
 
-    def _waypoint_session(self) -> WaypointSession:
+    def _selected_settings(self) -> SubmissionSettings:
+        """锁定本次显示的策略、参考和跟踪配置。"""
+        return SubmissionSettings(
+            self.waypoints.selected_strategy(), self.waypoints.selected_reference_generator(),
+            self.waypoints.selected_tracking_controller(),
+        )
+
+    def _waypoint_session(self, *, upstream: bool = False) -> WaypointSession:
         """读取当前连接身份，按原约定保留未提供 domain_id 时的空值。"""
+        station = self._upstream.snapshot() if upstream else None
         return WaypointSession(
             self._ros.source_id, getattr(self._ros, "domain_id", None),
             self._connection_mode, self._environment_active,
+            (station.url, station.client_no) if station else None,
+            getattr(self._ros, "connection_generation", 0),
         )
 
     def _cancel_waypoint_confirmation(self, reason: str) -> None:
@@ -2212,14 +2278,10 @@ class GroundStationWindow(QMainWindow):
         pending = self._waypoint_confirmation
         if pending is None:
             return
-        selected = (
-            self.waypoints.selected_strategy(), self.waypoints.selected_reference_generator(),
-            self.waypoints.selected_tracking_controller(),
-        )
         reason = pending.intent.rejection(
             snapshot, session=self._waypoint_session(),
             same_client=pending.client is self._ros or pending.client == self._ros,
-            points=self.waypoints.waypoints, selected=selected, waypoint_send=available.waypoint_send,
+            points=self.waypoints.waypoints, selected=self._selected_settings(), waypoint_send=available.waypoint_send,
         )
         if reason is not None:
             self._cancel_waypoint_confirmation(reason)
@@ -2303,6 +2365,18 @@ class GroundStationWindow(QMainWindow):
         )
         snapshot = self._ros.snapshot()
         settings = SubmissionSettings(flight_strategy, generator, controller)
+        if submitting_sequence and submitting_sequence.kind == "inspection":
+            # 03 起飞到提交之间可能已换图，不能在新坐标系重新解释旧执行副本。
+            plan = submitting_sequence.plan
+            if (snapshot.navigation_frame, snapshot.navigation_map) != (plan.coordinate_frame, plan.navigation_map):
+                self._events.warn("waypoints", "巡检坐标系或地图已改变，请重新下发 02")
+                return None
+
+            def read_route() -> Route:
+                """执行副本决定本轮是否写 Tag；实机写入前仍由 options 复核活动表。"""
+                return Route(plan.waypoints, dict(plan.route_tags))
+        else:
+            read_route = self._editor_route
         if reason := settings.refusal(snapshot):
             self.activity_banner.set_message(reason, LogLevel.WARN, state="warning")
             return None
@@ -2310,7 +2384,7 @@ class GroundStationWindow(QMainWindow):
             prepared = prepare_waypoints(
                 values, snapshot, strategy=flight_strategy, local_coordinates=local_coordinates,
                 read_search=lambda: tag_search if upstream else self.waypoints.tag_search.isChecked(),
-                read_route=self._editor_route,
+                read_route=read_route,
             )
         except ValueError as exc:
             message = f"航点提交被拒绝：{exc}"
@@ -2353,9 +2427,24 @@ class GroundStationWindow(QMainWindow):
                 f"{tag_note}任务执行将覆盖当前手动/悬停模式，确认继续吗？",
             ))
         if upstream:
+            client = self._ros
+            session = self._waypoint_session(upstream=True)
+            intent = ManualConfirmation(session, snapshot, values, settings)
             for title, body in prompts:
                 if not self._confirm_action(title, body, critical=True, auto_execute=True):
                     return None
+            current = self._ros.snapshot()
+            gates = self._flight_availability(current)
+            reason = intent.rejection(
+                current, session=self._waypoint_session(upstream=True), same_client=client is self._ros,
+                points=values, selected=settings if allow_running_override else self._selected_settings(),
+                waypoint_send=gates.hover if allow_running_override else gates.waypoint_send,
+            )
+            if reason:
+                message = f"已取消航点提交：{reason}，请重新核对后发送。"
+                self._events.warn("waypoints", message)
+                self.activity_banner.set_message(message, LogLevel.WARN)
+                return None
         elif prompts or not allow_running_override:
             # 仿真免确认时仍需按最新快照核对，不能只信上一次刷新时的按钮状态。
             intent = ManualConfirmation(
@@ -2371,6 +2460,8 @@ class GroundStationWindow(QMainWindow):
                 simulation=simulation, mode=self._connection_mode, read_route=self._editor_route,
                 manual_search=None if upstream else self.waypoints.tag_search.isChecked,
             )
+            if not simulation:
+                coordinate_options["confirmed_navigation"] = (snapshot.navigation_frame, snapshot.navigation_map)
             ticket = self._ros.request_waypoints(
                 values, flight_strategy, generator, controller,
                 tuple(photo_nos) if photo_nos is not None else (),
@@ -2574,7 +2665,9 @@ class GroundStationWindow(QMainWindow):
 
     # ---- 周期刷新与结果 ----
 
-    def _flight_availability(self, snapshot: VehicleSnapshot) -> UiAvailability:
+    def _flight_availability(
+        self, snapshot: VehicleSnapshot, *, takeoff_owner: FlightSequence | None = None,
+    ) -> UiAvailability:
         """显示与确认后复核共用同一套可用性判据。"""
         busy = (
             self._workflow.state.locked
@@ -2583,7 +2676,9 @@ class GroundStationWindow(QMainWindow):
             or (self._cleanup_thread is not None and self._cleanup_thread.is_alive())
             or bool(getattr(self._environment, "busy", False))
         )
-        return derive_availability(
+        # 03 已拥有完整航点副本，编辑器的空表或下轮草稿不参与本轮提交许可。
+        plan = self._upstream_sequence.plan if self._task.inspecting else None
+        gates = derive_availability(
             snapshot,
             ros_ready=bool(self._ros.ready),
             busy=busy,
@@ -2592,11 +2687,17 @@ class GroundStationWindow(QMainWindow):
             connection_mode=self._connection_mode,
             pending_mode=self._workflow.state.pending_mode,
             connection_recovery_pending=self._workflow.state.recovery_pending,
-            waypoint_count=len(self.waypoints.waypoints),
+            waypoint_count=len(plan.waypoints if plan else self.waypoints.waypoints),
             waypoint_running=self._waypoint_running,
-            flight_sequence_active=self._upstream_sequence is not None,
-            selected_strategy=self.waypoints.selected_strategy(),
+            flight_sequence_active=(
+                self._upstream_sequence is not None and self._upstream_sequence is not takeoff_owner
+            ),
+            selected_strategy=plan.strategy if plan else self.waypoints.selected_strategy(),
         )
+        # 01 和 03 都要复用人工按钮的未决起飞互锁，包括没有 UUID 的旧工具。
+        if gates.takeoff and (self._takeoff_confirming or "takeoff" in self._pending_commands):
+            return replace(gates, takeoff=False, flight_reason="起飞请求尚未终结")
+        return gates
 
     def _refresh(self) -> None:
         """统一刷新快照、按钮状态、命令结果和日志，不跨线程触碰 Qt。"""
@@ -2615,8 +2716,8 @@ class GroundStationWindow(QMainWindow):
         self.operations.update_snapshot(snapshot, self._connection_mode)
         self.waypoints.update_current_pose(snapshot)
         self._consume_video_results()
-        self._consume_results()
-        self._apply_task_notices(self._task.observe(snapshot))
+        self._consume_results(snapshot)
+        self._apply_task_notices(self._task.observe(snapshot), snapshot=snapshot)
         selected = self.waypoints.selected_strategy()
         self.waypoints.update_progress(snapshot)
         if selected != self.waypoints.selected_strategy():
@@ -2740,31 +2841,40 @@ class GroundStationWindow(QMainWindow):
         set_text_if_changed(self.interface_label, status_message)
         set_tooltip_if_changed(self.interface_label, status_message)
 
-    def _consume_results(self) -> None:
+    def _consume_results(self, snapshot: VehicleSnapshot | None = None) -> None:
         """增量显示可靠命令结果；日志等级已由 ROS 源端同步生成。"""
-        for result in self._ros.results_after(self._last_result_sequence):
-            stale_waypoint_result = not self._task.receive(result)
-            if result.command == "navigation_mode" and not result.success:
+        cursor = self._last_result_sequence
+        gap, results = reconcile_gap(
+            cursor, self._ros.results_after(cursor), self._task.pending_tickets,
+            getattr(self._ros, "wait_for_result", None),
+        )
+        if gap:
+            self._events.warn("command", f"命令结果增量缺失 {gap.start}–{gap.stop - 1}，未查到的票仍待确认")
+        for result in results:
+            current = self._task.receive(result)
+            if current and result.command == "navigation_mode" and result.final and not result.success:
                 self._navigation_restart.clear()
-            if result.command == "avoidance_backend" and not result.success:
+            if current and result.command == "avoidance_backend" and result.final and not result.success:
                 self._backend_switch_target = None
-            level = LogLevel.INFO if result.success else LogLevel.ERROR
+            level = LogLevel.INFO if result.success else LogLevel.ERROR if result.final else LogLevel.WARN
             # 常规航点推进由同一帧的目标、校准和避障状态显示，避免旧回执遮住实时阶段。
             advancing = result.command == "waypoints" and not result.final and result.success
-            if not stale_waypoint_result and not advancing:
-                self.activity_banner.set_message(
-                    result.message, level,
-                    state=("error" if not result.success else
-                           "busy" if result.command == "navigation_mode" else
-                           "success" if result.final else "busy"),
-                )
+            if current and not advancing:
+                message = result.message
+                if not result.success:
+                    state = "error" if result.final else "warning"
+                    if not result.final and self._task.inspecting and result.ticket == self._upstream_sequence.ticket:
+                        message = operator_feedback(snapshot or self._ros.snapshot(), message, pending=True)
+                else:
+                    state = "busy" if not result.final or result.command == "navigation_mode" else "success"
+                self.activity_banner.set_message(message, level, state=state)
             try:
                 self._upstream.observe_result(result)
             except Exception as exc:
                 self._events.warn("upstream", f"命令结果投影异常：{exc}")
-            self._apply_task_notices(self._task.sequence_result(result))
-            if result.command == "waypoints" and not stale_waypoint_result:
-                running = result.success and not result.final
+            self._apply_task_notices(self._task.sequence_result(result), snapshot=snapshot)
+            if result.command == "waypoints" and current:
+                running = not result.final
                 if result.final:
                     completed_current_task = self._task.finish_waypoints(result.ticket)
                     if result.success and completed_current_task:

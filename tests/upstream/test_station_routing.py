@@ -1,0 +1,345 @@
+"""C、D、G1 的回归。真实收件、V5 主窗和投影器仅接收内存报文及替身回执。"""
+
+import asyncio
+import json
+from dataclasses import replace
+from uuid import uuid4
+
+import pytest
+
+from ground_station_core.models import CommandResult, FlightMode
+from ground_station_core.upstream.service import UpstreamCommunicationService
+from tests.support.qt import _close_window, _operational_snapshot, _window, _window_factory
+
+
+# 将站点地址与编号分别改变，避免单独遗漏其中一项。
+STATION_A = ("ws://a.invalid/ws", "UAV01001")
+STATION_B = ("ws://b.invalid/ws", "UAV02002")
+
+
+def _switch(service, station):
+    """沿用正式切站入口，握手完成由替身通知。"""
+    service.connect(*station)
+    service._set_state("已连接", "离线回放", connected=True)
+    snapshot = service.snapshot()
+    assert (snapshot.url, snapshot.client_no) == station
+
+
+def _events(service):
+    """读取尚未发出的事件，保留顺序、目标和命令身份。"""
+    events = []
+    for url, envelope in service._pending_events:
+        data = envelope["data"]
+        assert data["type"] == 0
+        assert envelope["topic"] == f"drone/{data['clientNo']}/status"
+        events.append((data["uavStatus"], url, data["clientNo"], data.get("id")))
+    return events
+
+
+@pytest.fixture
+def staged(tmp_path, monkeypatch):
+    """在 A 站接收完整 02，确认可执行副本已包含原业务点号。"""
+    window, ros = _window(_operational_snapshot(armed=False), factory=_window_factory(tmp_path))
+    inbox = []
+    service = UpstreamCommunicationService(
+        event_log=window.event_log, on_command=inbox.append,
+        auto_connect=False, config_path=tmp_path / "server.json",
+    )
+    monkeypatch.setattr(service, "start", lambda: None)
+    window._upstream = service
+    window._timer.stop()
+    window._environment_active = True
+    window._connection_mode = "hardware"
+    window._confirm_action = lambda *args, **kwargs: True
+
+    def receive(number, before_delivery=None, **fields):
+        """先跑真实解析，再同步投递到窗口，避免网络线程吞掉窗口异常。"""
+        client = service.snapshot().client_no
+        uid = fields.pop("id", str(uuid4()))
+        data = dict(commandNo=number, clientNo=client, **fields)
+        if uid is not None:
+            data["id"] = uid
+
+        async def incoming():
+            """保留正式收件和事件投递顺序。"""
+            yield json.dumps({"type": "BROADCAST", "topic": f"drone/{client}/command", "data": data})
+
+        service._outbound = asyncio.Queue()
+        asyncio.run(service._reader(incoming(), client))
+        if number in {"01", "03", "06"}:
+            # 必须确认收到了执行命令，丢包不能算作正确拒绝。
+            ack = service._outbound.get_nowait()["data"]
+            assert ack["commandNo"] == number
+            if uid is None:
+                assert "id" not in ack
+            else:
+                assert ack["id"] == uid
+        if before_delivery:
+            before_delivery()
+        for command in inbox:
+            window._handle_upstream_command(command)
+        inbox.clear()
+        return uid
+
+    try:
+        _switch(service, STATION_A)
+        window._refresh()
+        receive("02", taskPoints=[
+            dict(index=23, x=1, y=0, z=1, forwardAngle=0, cameraAngle=0, photoNo="23"),
+        ])
+        assert window._upstream_route.point_indexes == (23, 0, 0)
+        assert not ros.calls
+        yield window, ros, service, receive
+    finally:
+        _close_window(window)
+
+
+def test_invalid_replacement_prevents_stale_execution(staged):
+    """C：同源新 UUID 的 02 在解析时失败，后续 03 不得回退到旧副本或表格。"""
+    window, ros, service, receive = staged
+    previous = window._task.inspection.command
+    displayed = window.waypoints.waypoints
+    rejected = receive("02", taskPoints=[])
+    # 被替换的上一轮是否另行终结，不影响本次无效 02 自身的唯一回执。
+    reports = [event for event in _events(service) if event[-1] == rejected]
+    assert reports == [("0D", *STATION_A, rejected)]
+    receive("03")
+    assert not ros.calls, window._upstream_sequence
+    assert window._upstream_sequence is None
+    assert window._upstream_route is None and window.waypoints.waypoints == displayed
+    assert "重新下发 02" in window.activity_banner.message_label.text()
+    assert [event[-1] for event in _events(service)].count(previous.command_id) == 1
+    receive("02", taskPoints=previous.raw_payload["taskPoints"])
+    receive("03")
+    assert [name for name, _ in ros.calls] == ["takeoff"]
+
+
+@pytest.mark.parametrize("case", ["duplicate", "metadata", "mode", "other-station", "in-flight"])
+def test_invalid_replacement_preserves_unrelated_or_running_route(staged, case):
+    """C：无关报文、重传和在途巡检不属于待替换的同源 02。"""
+    window, ros, service, receive = staged
+    previous = window._task.inspection.command
+    fields = {}
+    if case == "duplicate":
+        fields["id"] = previous.command_id.upper()
+    elif case == "metadata":
+        fields["id"] = "invalid"
+    elif case == "mode":
+        fields["type"] = 1
+    elif case == "other-station":
+        _switch(service, (STATION_B[0], STATION_A[1]))
+    else:
+        receive("03")
+    rejected = receive("02", taskPoints=[], **fields)
+    if case == "other-station":
+        _switch(service, STATION_A)
+    if case != "in-flight":
+        receive("03")
+    assert [name for name, _ in ros.calls] == ["takeoff"]
+    assert window._upstream_sequence.ticket == 1
+    assert window._upstream_sequence.plan.staged_command_id == previous.command_id
+    expected = [rejected] if case in {"other-station", "in-flight"} else []
+    assert [event[-1] for event in _events(service)] == expected
+
+
+@pytest.mark.parametrize("station", [
+    (STATION_B[0], STATION_A[1]), (STATION_A[0], STATION_B[1]), STATION_B,
+], ids=["url", "client", "both"])
+def test_other_station_cannot_launch_staged_route(staged, station):
+    """G1：新站的 03 不能使用上一站的 02。"""
+    window, ros, service, receive = staged
+    _switch(service, station)
+    receive("03")
+    assert not ros.calls, window._upstream_sequence
+    assert window._upstream_sequence is None
+    assert not _events(service)
+    _switch(service, STATION_A)
+    receive("03")
+    assert [name for name, _ in ros.calls] == ["takeoff"]
+
+
+def test_same_uuid_at_another_address_has_independent_delivery(staged):
+    """G1：同编号的另一地址可独立使用相同 UUID，晚到失败不能改投新站。"""
+    window, ros, service, receive = staged
+    previous = window._task.inspection.command
+    other = STATION_B[0], STATION_A[1]
+    _switch(service, other)
+    receive("02", id=previous.command_id, taskPoints=previous.raw_payload["taskPoints"])
+    uid = receive("03")
+    assert [name for name, _ in ros.calls] == ["takeoff"]
+    _switch(service, STATION_A)
+    ros.results.append(CommandResult(1, 1, "takeoff", False, "未受理"))
+    window._refresh()
+    assert _events(service) == [("0D", *STATION_A, previous.command_id), ("0D", *other, uid)]
+
+
+def test_switch_after_receipt_before_delivery_cannot_launch(staged):
+    """G1：已确认收到的旧站 03 在 Qt 排队时切站，只能向原站报告未执行。"""
+    window, ros, service, receive = staged
+    uid = receive("03", before_delivery=lambda: _switch(service, STATION_B))
+    assert not ros.calls and window._upstream_sequence is None
+    assert _events(service) == [("0D", *STATION_A, uid)]
+
+
+@pytest.mark.parametrize("number", ["01", "03", "06"])
+def test_switch_during_upstream_countdown_cancels_unsent_command(staged, number):
+    """G3：收件后进入倒计时的动作在切站时取消，已经提交的动作另按 G1 追踪。"""
+    window, ros, service, receive = staged
+    ros.current_snapshot = _operational_snapshot(armed=number == "06")
+
+    def switch(*args, **kwargs):
+        """模拟倒计时中由面板切换连接。"""
+        _switch(service, STATION_B)
+        return True
+
+    window._confirm_action = switch
+    uid = receive(number)
+    assert not ros.calls and window._upstream_sequence is None
+    assert _events(service) == ([("0D", *STATION_A, uid)] if number == "03" else [])
+
+
+@pytest.mark.parametrize("kind", ["same-id", "new-id", "legacy"])
+def test_takeoff_acknowledges_duplicates_without_reentry(staged, kind):
+    """G2：每帧均确认，未决票禁止重入，落地后仅接受新指令。"""
+    window, ros, _, receive = staged
+    uid = None if kind == "legacy" else str(uuid4())
+    repeated = str(uuid4()) if kind == "new-id" else uid
+    prompts = []
+    window._confirm_action = lambda title, *args, **kwargs: not prompts.append(title)
+    receive("01", id=uid)
+    receive("01", id=repeated)
+    assert prompts == ["确认起飞"]
+    assert [name for name, _ in ros.calls] == ["takeoff"]
+    ros.current_snapshot = _operational_snapshot(armed=True)
+    ros.results.append(CommandResult(1, 1, "takeoff", True, "起飞完成"))
+    window._refresh()
+    receive("06")
+    receive("06")
+    assert [name for name, _ in ros.calls] == ["takeoff", "land", "land"]
+    ros.current_snapshot = _operational_snapshot(armed=False)
+    ros.results.append(CommandResult(2, 3, "land", True, "降落完成"))
+    window._refresh()
+    receive("01", id=str(uuid4()) if kind == "new-id" else uid)
+    expected = 1 if kind == "same-id" else 2
+    assert prompts.count("确认起飞") == expected
+    assert [name for name, _ in ros.calls].count("takeoff") == expected
+
+
+def test_unusable_replacement_from_other_station_does_not_revoke_route(staged, monkeypatch):
+    """G1：不同来源的 02 通过字段检查后仍可能在适配阶段失败。"""
+    window, ros, service, receive = staged
+    previous = window._task.inspection.command
+    _switch(service, STATION_B)
+
+    def reject(*args):
+        """模拟缺少原始点号。"""
+        raise ValueError("无法适配")
+
+    monkeypatch.setattr("ground_station_core.qt_ui.main_window.adapt_route", reject)
+    uid = receive("02", taskPoints=previous.raw_payload["taskPoints"])
+    _switch(service, STATION_A)
+    receive("03")
+    assert [name for name, _ in ros.calls] == ["takeoff"]
+    assert _events(service) == [("0D", *STATION_B, uid)]
+
+
+@pytest.fixture
+def launched(staged, request):
+    """正对照：同源 03 必须走到替身起飞请求，后续复用同一票据。"""
+    window, ros, service, receive = staged
+    uid = receive("03") if getattr(request, "param", True) else receive("03", id=None)
+    assert [name for name, _ in ros.calls] == ["takeoff"]
+    ros.current_snapshot = _operational_snapshot(armed=True)
+    ros.results.append(CommandResult(1, 1, "takeoff", True, "起飞完成"))
+    return window, ros, service, uid
+
+
+def test_rejected_waypoints_keep_airborne_state_and_manual_land_visible(launched):
+    """D：业务失败与悬停同时可见，人工降落仍可用。是否自动降落另行决策。"""
+    window, ros, service, uid = launched
+    window._refresh()
+    assert [name for name, _ in ros.calls] == ["takeoff", "waypoints"]
+    ros.results.append(CommandResult(2, 2, "waypoints", False, "校准服务不可用"))
+    for _ in range(5):
+        window._refresh()
+    assert _events(service) == [("0D", *STATION_A, uid)]
+    assert [name for name, _ in ros.calls].count("waypoints") == 1
+    assert "校准服务不可用" in window.activity_banner.message_label.text()
+    assert "请人工核对" in window.activity_banner.message_label.text()
+    assert f"持权 {ros.source_id}" in window.activity_banner.message_label.text()
+    assert window.mode_badge.value_label.text() == FlightMode.HOVER.value
+    assert window.operations.land_button.isVisible() and window.operations.land_button.isEnabled()
+    before = len(ros.calls)
+    window.operations.land_button.click()
+    assert ros.calls[before:] == [("land", None)]
+
+
+def test_uncertain_waypoint_submission_waits_for_authoritative_result(launched):
+    """D：服务超时只提示待核对，原票保留，迟到拒绝才产生唯一 0D。"""
+    window, ros, service, uid = launched
+    window._refresh()
+    ros.results.append(CommandResult(2, 2, "waypoints", False, "服务超时，结果未知", False))
+    for _ in range(3):
+        window._refresh()
+    assert not _events(service)
+    assert window._upstream_sequence.ticket == 2
+    assert window._waypoint_running and window._pending_commands == {"waypoints"}
+    assert not window.waypoints.send_button.isEnabled() and window.operations.land_button.isEnabled()
+    banner = window.activity_banner.message_label.text()
+    assert "结果未知" in banner and "核对机载进度" in banner
+    assert FlightMode.HOVER.value in banner and f"持权 {ros.source_id}" in banner
+    ros.results.append(CommandResult(3, 2, "waypoints", False, "已拒绝"))
+    window._refresh()
+    assert _events(service) == [("0D", *STATION_A, uid)]
+    assert [name for name, _ in ros.calls] == ["takeoff", "waypoints"]
+    assert not window._waypoint_running
+
+
+@pytest.mark.parametrize(("mode", "owner", "hint"), [
+    (FlightMode.FAILSAFE, "qt-test", "核对机载保护"),
+    (FlightMode.IDLE, "qt-test", "核对人工接管"),
+    (FlightMode.KEYBOARD, "qt-test", "核对人工接管"),
+    (FlightMode.HOVER, "other", "确认接管方"),
+])
+def test_airborne_interruption_shows_current_authority_without_sending_land(launched, mode, owner, hint):
+    """D：保护、外部切模、手动飞行和失权分别显示核对事项，迟到回执不夺回控制。"""
+    window, ros, service, uid = launched
+    window._refresh()
+    ros.current_snapshot = replace(
+        ros.current_snapshot, active_mode=mode, lease_owner=owner, control_authority=owner == ros.source_id,
+        failsafe_reason="飞控模式被外部切换" if mode is FlightMode.IDLE else "",
+    )
+    window._refresh()
+    ros.results.append(CommandResult(2, 2, "waypoints", True, "迟到成功"))
+    window._refresh()
+    assert _events(service) == [("0D", *STATION_A, uid)]
+    assert [name for name, _ in ros.calls] == ["takeoff", "waypoints"]
+    assert not window._waypoint_running and window._upstream_sequence is None
+    banner = window.activity_banner.message_label.text()
+    assert mode.value in banner and f"持权 {owner}" in banner and hint in banner
+
+
+@pytest.mark.parametrize("switch_at", ["reconnect", "before_waypoints", "before_landing_result"])
+@pytest.mark.parametrize("launched", [True, False], indirect=True, ids=["uuid", "legacy"])
+def test_late_events_keep_the_executing_station(launched, switch_at):
+    """G1：07 与迟到的 09/08 须归属接收 03 的站，含同址重连对照。"""
+    window, ros, service, uid = launched
+    if switch_at == "reconnect":
+        _switch(service, STATION_A)
+    elif switch_at == "before_waypoints":
+        _switch(service, STATION_B)
+    window._refresh()
+    ros.results.append(CommandResult(2, 2, "waypoints", True, "巡检完成"))
+    window._refresh()
+    assert [name for name, _ in ros.calls] == ["takeoff", "waypoints", "land"]
+    if switch_at == "before_landing_result":
+        _switch(service, STATION_B)
+    ros.current_snapshot = _operational_snapshot(armed=False)
+    ros.results.append(CommandResult(3, 3, "land", True, "降落完成"))
+    window._refresh()
+    media = dict(mission_sequence=2, metadata={"source_id": ros.source_id}, state="ready", variant="experiment")
+    service._observe_ground_media((
+        dict(media, kind="image", waypoint_index=1, photo_no="23", ftp_path="/round/23.jpg"),
+        dict(media, kind="video", ftp_path="/round/mission.mp4"),
+    ), "")
+    assert _events(service) == [(status, *STATION_A, uid) for status in ("07", "09", "08")]

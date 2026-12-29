@@ -391,5 +391,5 @@ def test_manual_tags_are_rechecked_before_search_after_confirmation(manual_windo
     else:
         assert ticket == 7 and len(sent) == 1
         assert sent[0][0][0] == points
-        assert sent[0][1] == {"route_tags": tags, "tag_search": True}
+        assert sent[0][1] == {"route_tags": tags, "tag_search": True, "confirmed_navigation": ("odom", "")}
         assert not panel.tag_search.isChecked()

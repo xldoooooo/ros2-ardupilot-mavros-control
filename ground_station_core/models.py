@@ -267,6 +267,12 @@ class CommandRequest:
     ticket: int
     name: str
     argument: object = None
+    # 仅本地核对确认时的坐标系和地图，不扩展 ROS 线协议。
+    confirmed_navigation: tuple[str, str] | None = None
+    # 命令可能在重连清队列之后才完成投递，仍须拒绝旧代次。
+    connection_generation: int = 0
+    # 仅测量本地排队，网络时间戳仍由发送端现场取得。
+    queued_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -281,6 +287,8 @@ class CommandResult:
     final: bool = True
     waypoint_index: int = 0
     waypoint_count: int = 0
+    # 仅机载可靠回执带来源，供 LAND 等状态与遥测交叉核对。
+    source_id: str = ""
 
 
 @dataclass(frozen=True)

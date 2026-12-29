@@ -6,6 +6,7 @@ from uuid import UUID
 import pytest
 
 from ground_station_core.models import CommandResult
+from ground_station_core.process_manager import CleanupReport
 from ground_station_core.upstream.mapping import parse_command
 from ground_station_core.waypoint_io import RouteTag, Waypoint
 from tests.support.qt import _close_window, _operational_snapshot
@@ -40,6 +41,87 @@ def _state(window):
         tuple(sorted(window._pending_commands)), window._waypoint_running,
         window._active_waypoint_ticket, window.waypoints.import_button.isEnabled(),
     )
+
+
+@pytest.mark.parametrize("inspection", [False, True], ids=["manual", "inspection"])
+@pytest.mark.parametrize("end", ["cleanup", "offline-first", "setup-failed"])
+def test_session_exit_releases_only_old_local_tickets(station, inspection, end):
+    """G5：手动与巡检分别先掉线、先清理、环境失败，重连后只追踪新票。"""
+    window, ros, service = station
+    if inspection:
+        window._handle_upstream_command(_command("02"))
+        window._handle_upstream_command(_command("03"))
+        ros.results.append(CommandResult(1, 1, "takeoff", True, "起飞完成"))
+    else:
+        window.waypoints.replace_waypoints((Waypoint(1., 2., 1., 0.),), "人工草稿")
+    ros.current_snapshot = _operational_snapshot(armed=True)
+    window._refresh()
+    if not inspection:
+        window._send_waypoints(window.waypoints.waypoints)
+    ticket = window._active_waypoint_ticket
+    assert ticket == (2 if inspection else 1)
+    ros.results.append(CommandResult(ticket, ticket, "waypoints", True, "执行中", False))
+    window._refresh()
+    assert window._waypoint_running and window._pending_commands == {"waypoints"}
+    if end == "offline-first":
+        ros.current_snapshot = replace(ros.current_snapshot, onboard_available=False, connected=False)
+        window._refresh()
+        if not inspection:
+            assert window._waypoint_running
+    if end == "setup-failed":
+        window._on_environment_done(False, "连接中断")
+    else:
+        window._on_cleanup_done(CleanupReport())
+    assert window._last_result_sequence == ticket
+    assert not window._pending_commands and not window._waypoint_running
+    assert window._active_waypoint_ticket is None and window._upstream_sequence is None
+    assert window.waypoints._progress_ticket is None
+    archived = [entry.message for entry in ros.event_log.snapshot()
+                if "结果未知" in entry.message and f"ticket={ticket}" in entry.message]
+    assert len(archived) == 1 and "waypoints" in archived[0] and ros.source_id in archived[0]
+    assert len([name for name, _ in service.calls if name == "failure"]) == int(inspection)
+    assert all(name != "land" for name, _ in ros.calls)
+
+    ros.current_snapshot = _operational_snapshot(armed=True)
+    window._workflow.setup_started("hardware")
+    window._on_environment_done(True, "已重连")
+    assert window.waypoints.import_button.isEnabled() and window.waypoints.send_button.isEnabled()
+    current = window._send_waypoints(window.waypoints.waypoints)
+    assert current == ticket + 1
+    ros.results.append(CommandResult(ticket + 1, ticket, "waypoints", True, "旧票完成"))
+    window._refresh()
+    assert window._active_waypoint_ticket == current and window._waypoint_running
+    assert window.waypoints._progress_ticket == current
+    ros.results.append(CommandResult(ticket + 2, current, "waypoints", True, "新票完成"))
+    window._refresh()
+    assert not window._pending_commands and not window._waypoint_running
+    assert len([name for name, _ in service.calls if name == "failure"]) == int(inspection)
+
+
+@pytest.mark.parametrize("end", ["known-before-cleanup", "late", "switch"])
+def test_land_at_session_boundary_prefers_known_terminal_and_discards_late_banner(station, end):
+    """已有终态先消费，未决票只清本地。迟到结果不能盖掉新会话的提示。"""
+    window, ros, _ = station
+    ros.current_snapshot = _operational_snapshot(armed=True)
+    window._refresh()
+    assert window._land() == 1
+    result = CommandResult(1, 1, "land", False, "旧票拒绝")
+    if end == "known-before-cleanup":
+        ros.results.append(result)
+    if end == "switch":
+        window._workflow.setup_started("simulation")
+        window._on_environment_done(True, "环境已切换")
+    else:
+        window._on_cleanup_done(CleanupReport())
+    assert not window._pending_commands
+    unknown = [entry.message for entry in ros.event_log.snapshot() if "land 结果未知" in entry.message]
+    assert len(unknown) == int(end != "known-before-cleanup")
+    if end != "known-before-cleanup":
+        ros.results.append(result)
+    window._refresh()
+    assert window._last_result_sequence == 1
+    assert "旧票拒绝" not in window.activity_banner.message_label.text()
+    assert ros.calls == [("land", None)]
 
 
 def test_inspection_submission_and_feedback_order(station):
@@ -82,8 +164,8 @@ def test_inspection_submission_and_feedback_order(station):
     assert _state(window) == ("land", 4, ("land",), False, None, False)
     ros.results.append(CommandResult(4, 3, "land", False, "旧票"))
     window._refresh()
-    # 原有待办按命令名移除，组合阶段另按票据认领。策略差异留给后续专项。
-    assert _state(window) == ("land", 4, (), False, None, False)
+    # G9：旧票的拒绝不能解锁重发后尚未终结的新票。
+    assert _state(window) == ("land", 4, ("land",), False, None, False)
     ros.current_snapshot = _operational_snapshot(armed=False)
     ros.results.append(CommandResult(5, 4, "land", True, "落地"))
     window._refresh()
