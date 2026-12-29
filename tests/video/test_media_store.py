@@ -125,8 +125,7 @@ def test_retry_restart_and_duplicate_ingestion(tmp_path, monkeypatch):
     record = queue.records()[0]
     assert record['state'] == 'retry' and 'offline' in record['error']
     assert source.exists()
-    record.update(state='uploading', retry_at=0)
-    queue._save(record)
+    queue._save(record, state='uploading', retry_at=0)
     queue.close()
     queue = LocalQueue(cache, 'new', 'local', str(ground), 3600, 0)
     assert queue.records()[0]['state'] == 'retry'
@@ -416,8 +415,7 @@ def test_ack_loss_republishes_manifest(tmp_path):
     manifest = ground / 'inbox' / 'refresh' / (record_id + '.json')
     manifest.unlink()
     record = queue.records()[0]
-    record['retry_at'] = 0
-    queue._save(record)
+    queue._save(record, retry_at=0)
     queue.tick()
     assert manifest.exists() and source.exists()
     assert file_hash(source) == queue.records()[0]['sha256']
@@ -438,8 +436,7 @@ def test_retry_repairs_same_size_corrupt_payload(tmp_path):
     payload.write_bytes(b'x' * source.stat().st_size)
     assert store.ingest_pending()[0]['state'] == 'error'
     record = queue.records()[0]
-    record['retry_at'] = 0
-    queue._save(record)
+    queue._save(record, retry_at=0)
     queue.tick()
     assert store.ingest_pending()[0]['state'] == 'ingested'
     assert file_hash(Path(store.get(record_id)['original_path'])) == file_hash(source)
@@ -469,8 +466,7 @@ def test_eviction_before_ack_restores_original_without_stale_receipt(tmp_path):
     queue.tick()
     assert source.exists() and queue.records()[0]['state'] == 'awaiting_ack'
     record = queue.records()[0]
-    record['retry_at'] = 0
-    queue._save(record)
+    queue._save(record, retry_at=0)
     queue.tick()
     assert store.ingest_pending()[0]['state'] == 'ingested'
     restored = store.get(record_id)

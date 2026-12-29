@@ -1,5 +1,6 @@
 """Persistent aircraft uploads with resumable SSH transfer and ground-confirmed retention."""
 
+from contextlib import contextmanager
 import errno
 import json
 import logging
@@ -17,6 +18,9 @@ from .media_store import atomic_json, file_hash, safe_component, safe_media_file
 
 # A legacy pathname alone cannot establish which original now occupies it.
 UNVERIFIED_SOURCE = '旧版缓存缺少原片校验信息或校验不符，已保留文件，请人工核对'
+# Progress updates may never substitute another session, aircraft or payload identity.
+PROGRESS_FIELDS = {'state', 'attempts', 'retry_at', 'error', 'acknowledged_at', 'size', 'sha256',
+                   'source_mtime_ns', 'source_identity'}
 
 
 class UploadQueue:
@@ -43,6 +47,7 @@ class UploadQueue:
         self.worker = None
         self.current_process = None
         self._active_record_id = None
+        self._active_upload = None
         self.db = sqlite3.connect(self.root / 'uploads.sqlite3', check_same_thread=False)
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.execute('CREATE TABLE IF NOT EXISTS uploads (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
@@ -56,7 +61,7 @@ class UploadQueue:
         self._legacy_mismatches = {}
         for record in self._read_records(check_index=True):
             if record['state'] == 'uploading' and self._can_process(record):
-                self._save(dict(record, state='retry', retry_at=0), recovering=record)
+                self._save(record, state='retry', retry_at=0, recovering=True)
 
     def _identify_owners(self, records):
         """Reuse the verified queue scan. The decision table is keyed only by session."""
@@ -162,8 +167,9 @@ class UploadQueue:
         return (isinstance(record, dict) and isinstance(record.get('id'), str)
                 and record['id'].isascii() and isinstance(record.get('created_at'), (int, float)))
 
-    def _save(self, record, *, recovering=None, from_event=None, claim_session=False):
-        """Resolve ownership and delivery under the same write lock as the new state."""
+    @contextmanager
+    def _writer(self):
+        """Keep identity and delivery checks in the same short transaction as the write."""
         with self.lock:
             if self.db.in_transaction:
                 raise RuntimeError('Cannot save an upload in an open transaction')
@@ -171,30 +177,47 @@ class UploadQueue:
                 self._refresh_owners()
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
-                if claim_session:
-                    # Take the same writer lock for the final ID check and the session_start row.
-                    if record['session_id'] in self.reserved_sessions():
-                        return False
-                elif from_event is None:
-                    self._refresh_owners()
-                elif from_event['session_id'] != record['session_id'] or not self.owns_event(from_event):
-                    # A derived landing must not become its own proof after another writer's change.
-                    return False
-                if not self._verified_id(record):
-                    # Recovery may reset only a matching SQL row still equal to the exact
-                    # pre-restart snapshot. A duplicate's embedded ID grants no write access.
-                    if recovering is None or not isinstance(record.get('id'), str):
-                        return False
-                    row = self.db.execute('SELECT data FROM uploads WHERE id=?', (record['id'],)).fetchone()
-                    if not row or json.loads(row[0]) != recovering:
-                        return False
-                if (not self._can_process(record)
-                        and self.db.execute('SELECT 1 FROM uploads WHERE id=?', (record['id'],)).fetchone()):
-                    # Keep new registrations, but never overwrite blocked history with a late ACK.
-                    return False
-                self._apply_delivery(record)
-                self._write_record(record)
-                return True
+                self._refresh_owners()
+                yield
+
+    def _insert(self, record, *, from_event=None, claim_session=False):
+        """Register a new ID without replacing any earlier upload or reviving a reserved round."""
+        with self._writer():
+            if claim_session and record['session_id'] in self.reserved_sessions():
+                return False
+            if from_event is not None and (
+                    from_event['session_id'] != record['session_id'] or not self.owns_event(from_event)):
+                return False
+            if not self._verified_id(record):
+                raise sqlite3.IntegrityError('Ambiguous media record ID')
+            self._apply_delivery(record)
+            self._write_record(record, new=True)
+            return True
+
+    def _matches_snapshot(self, record):
+        """Verify the exact attempt, accepting different JSON formatting from older writers."""
+        row = self.db.execute('SELECT data FROM uploads WHERE id=?', (record['id'],)).fetchone()
+        return row is not None and (row[0] == json.dumps(record, ensure_ascii=False)
+                                    or json.loads(row[0]) == record)
+
+    def _save(self, record, *, recovering=False, **changes):
+        """Only advance the snapshot that was read before the transfer, ACK or decision."""
+        if changes.keys() - PROGRESS_FIELDS:
+            raise ValueError('Cannot change an upload identity')
+        with self._writer():
+            # A restart may reset a canonical uploading row with an ambiguous duplicate,
+            # but only when its SQL target still matches the complete original snapshot.
+            if not self._authorized(record) and not (
+                    recovering and self._can_process(record) and isinstance(record.get('id'), str)):
+                return False
+            if not self._matches_snapshot(record):
+                logging.warning('媒体队列记录已变化，已忽略过期写入：%s', record['id'])
+                return False
+            updated = dict(record, **changes)
+            self._apply_delivery(updated)
+            self._write_record(updated)
+        record.update(updated)
+        return True
 
     def _apply_delivery(self, record):
         """Let the latest terminal decision override any stale worker snapshot."""
@@ -213,10 +236,13 @@ class UploadQueue:
                           acknowledged_at=record.get('acknowledged_at') or time.time())
         return delivery[0]
 
-    def _write_record(self, record):
+    def _write_record(self, record, *, new=False):
         """Write inside the caller's locked transaction, without an implicit intermediate commit."""
-        self.db.execute('INSERT OR REPLACE INTO uploads VALUES (?, ?)',
-                        (record['id'], json.dumps(record, ensure_ascii=False)))
+        data = json.dumps(record, ensure_ascii=False)
+        if new:
+            self.db.execute('INSERT INTO uploads VALUES (?, ?)', (record['id'], data))
+        else:
+            self.db.execute('UPDATE uploads SET data=? WHERE id=?', (data, record['id']))
         self._track_record(record)
         # A newly labelled sibling can establish ownership for an unlabelled original.
         if (self._indexable(record)
@@ -328,11 +354,11 @@ class UploadQueue:
             if str(path) in self._blocked_paths:
                 logging.warning('媒体路径与其他飞机的记录冲突，暂停该文件的传输和清理：%s', path)
             record_id = uuid.uuid4().hex
-            self._save(dict(id=record_id, aircraft_id=self.aircraft_id, session_id=session_id,
-                            kind=kind, path=str(path), metadata=metadata or {}, state='held' if held else 'queued',
-                            created_at=time.time(), attempts=0, retry_at=0, error='',
-                            size=source.st_size, source_mtime_ns=source.st_mtime_ns,
-                            source_identity=self._source_identity(source), sha256='', acknowledged_at=None))
+            self._insert(dict(id=record_id, aircraft_id=self.aircraft_id, session_id=session_id,
+                              kind=kind, path=str(path), metadata=metadata or {}, state='held' if held else 'queued',
+                              created_at=time.time(), attempts=0, retry_at=0, error='',
+                              size=source.st_size, source_mtime_ns=source.st_mtime_ns,
+                              source_identity=self._source_identity(source), sha256='', acknowledged_at=None))
         self.wake.set()
         return record_id
 
@@ -340,15 +366,14 @@ class UploadQueue:
         """Require a fresh ground decision for originals recovered by the onboard service."""
         for record in self._work_records():
             if record['kind'] == 'video' and record['state'] in {'queued', 'retry', 'uploading', 'awaiting_ack'}:
-                record.update(state='held', retry_at=0)
-                self._save(record)
+                self._save(record, state='held', retry_at=0)
 
     def unavailable_video(self, session_id, metadata=None):
         """Persist a missing-source placeholder until ground decides whether fallback is needed."""
-        self._save(dict(id=uuid.uuid4().hex, aircraft_id=self.aircraft_id,
-                        session_id=safe_component(session_id), kind='video', path='',
-                        metadata=metadata or {}, state='held', created_at=time.time(),
-                        attempts=0, retry_at=0, error='', size=0, sha256='', acknowledged_at=None))
+        self._insert(dict(id=uuid.uuid4().hex, aircraft_id=self.aircraft_id,
+                          session_id=safe_component(session_id), kind='video', path='',
+                          metadata=metadata or {}, state='held', created_at=time.time(),
+                          attempts=0, retry_at=0, error='', size=0, sha256='', acknowledged_at=None))
 
     def reserved_sessions(self):
         """Keep new rounds distinct from uploads and any unbound legacy decisions."""
@@ -373,7 +398,7 @@ class UploadQueue:
                     pending[record['session_id']] = record['created_at']
         return sorted(pending, key=pending.get, reverse=True)
 
-    def set_delivery(self, session_id, state, reason=''):
+    def set_delivery(self, session_id, state, reason='', *, failed_upload=None):
         """Persist delivery decisions and stop only the affected session's active transfer."""
         # Ground FTP publication is pending. Only fallback releases a held original.
         if state not in {'waiting', 'fallback', 'uploading', 'ready', 'failed'}:
@@ -390,6 +415,10 @@ class UploadQueue:
                 if previous and previous[0] in {'ready', 'failed'}:
                     return
                 self._refresh_owners()
+                if failed_upload is not None and (
+                        failed_upload['session_id'] != session_id or not self._authorized(failed_upload)
+                        or not self._matches_snapshot(failed_upload)):
+                    return
                 if session_id in self._blocked_sessions:
                     return
                 if session_id not in self._registered_sessions:
@@ -404,8 +433,9 @@ class UploadQueue:
                 if record['session_id'] != session_id or record['kind'] == 'event':
                     continue
                 if state == 'fallback' and record['kind'] == 'video' and record['state'] == 'held':
-                    record.update(state='queued', retry_at=0)
-                self._save(record)
+                    self._save(record, state='queued', retry_at=0)
+                else:
+                    self._save(record)
             active = self._active_record()
             should_stop = (active and self._authorized(active)
                            and active['session_id'] == session_id and
@@ -426,6 +456,8 @@ class UploadQueue:
                 raise RuntimeError('Media upload blocked by ambiguous storage key')
             if active and not self._can_process(active):
                 raise RuntimeError('Active media does not belong exclusively to this aircraft')
+            if transferring and self._active_upload is not None and active != self._active_upload:
+                raise RuntimeError('Media upload changed during transfer')
 
     @staticmethod
     def _needs_attention(error):
@@ -447,7 +479,7 @@ class UploadQueue:
                       session_id=safe_component(session_id), kind='event', event=str(event),
                       path='', metadata=metadata or {}, state='queued', created_at=time.time(),
                       attempts=0, retry_at=0, error='', size=0, sha256='', acknowledged_at=None)
-        if not self._save(record, from_event=from_event, claim_session=claim_session):
+        if not self._insert(record, from_event=from_event, claim_session=claim_session):
             return None
         self.wake.set()
         return record_id
@@ -536,16 +568,15 @@ class UploadQueue:
         """Copy the complete payload first and publish its manifest with remote rename."""
         if not self._authorized(record):
             raise RuntimeError('Media does not belong exclusively to this aircraft')
-        record.update(state='uploading', attempts=record['attempts'] + 1, error='')
-        self._save(record)
+        if not self._save(record, state='uploading', attempts=record['attempts'] + 1, error=''):
+            return
         self._check_active(transferring=True)
         if record['kind'] != 'event':
             if not record['path'] or not Path(record['path']).is_file():
                 raise FileNotFoundError(errno.ENOENT, 'Aircraft original/source is unavailable', record['path'])
             identity = self._expected_source(record)
             if not identity:
-                record.update(state='needs_attention', error=UNVERIFIED_SOURCE, retry_at=0)
-                self._save(record)
+                self._save(record, state='needs_attention', error=UNVERIFIED_SOURCE, retry_at=0)
                 return
         inbox = self._remote('inbox', self.aircraft_id)
         ack = self._remote('ack', self.aircraft_id)
@@ -567,9 +598,9 @@ class UploadQueue:
                 raise OSError('Media changed while hashing; enqueue only finalized files')
             filename = record['id'] + source.suffix.lower()
             safe_component(filename)
-            record.update(size=after.st_size, sha256=sha256, source_mtime_ns=after.st_mtime_ns,
-                          source_identity=identity)
-            self._save(record)
+            if not self._save(record, size=after.st_size, sha256=sha256,
+                              source_mtime_ns=after.st_mtime_ns, source_identity=identity):
+                return
             manifest.update(size=record['size'], sha256=sha256, filename=filename,
                             original_filename=safe_media_filename(source.name))
             self._rsync(source, f'{self.ssh_target}:{inbox}/{filename}')
@@ -583,8 +614,7 @@ class UploadQueue:
         remote = f'{inbox}/{record["id"]}.json'
         self._rsync(local, f'{self.ssh_target}:{remote}.tmp')
         self._ssh(f'mv -f -- {shlex.quote(remote + ".tmp")} {shlex.quote(remote)}')
-        record.update(state='awaiting_ack', error='', retry_at=time.time() + 30)
-        self._save(record)
+        self._save(record, state='awaiting_ack', error='', retry_at=time.time() + 30)
 
     def _read_acks(self):
         """Pull small ground receipts and start retention only after a matching ACK."""
@@ -599,8 +629,7 @@ class UploadQueue:
             self._rsync(f'{self.ssh_target}:{remote}', str(self.root / 'acks') + '/')
         except (OSError, RuntimeError) as error:
             for record in waiting:
-                record['error'] = f'Ground acknowledgement unavailable: {error}'
-                self._save(record)
+                self._save(record, error=f'Ground acknowledgement unavailable: {error}')
             return
         for record in waiting:
             path = self.root / 'acks' / (record['id'] + '.json')
@@ -609,13 +638,11 @@ class UploadQueue:
                 if (ack['id'] != record['id'] or ack.get('sha256', '') != record['sha256']
                         or int(ack.get('size', 0)) != record['size']):
                     raise ValueError('Ground acknowledgement does not match original')
-                record.update(state='acknowledged', acknowledged_at=time.time(), error='')
-                self._save(record)
+                self._save(record, state='acknowledged', acknowledged_at=time.time(), error='')
             except FileNotFoundError:
                 continue
             except (ValueError, KeyError, TypeError, OSError) as error:
-                record['error'] = str(error)
-                self._save(record)
+                self._save(record, error=str(error))
 
     def _cleanup(self):
         """Delete originals only after ground delivery or upload ACK and configured retention."""
@@ -691,8 +718,7 @@ class UploadQueue:
             self._cleanup()
             for record in self._work_records():
                 if record['state'] == 'awaiting_ack' and record['retry_at'] <= time.time():
-                    record.update(state='retry', retry_at=0)
-                    self._save(record)
+                    self._save(record, state='retry', retry_at=0)
             ready = [row for row in self._work_records() if row['state'] in {'queued', 'retry'}
                      and row['retry_at'] <= time.time()]
             ready.sort(key=lambda row: (0 if row['kind'] == 'event' else 1 if row['kind'] in {'image', 'photo'} else 2,
@@ -700,19 +726,20 @@ class UploadQueue:
             if ready and not self.stop.is_set():
                 record = ready[0]
                 self._active_record_id = record['id']
+                self._active_upload = record
                 try:
                     self._upload(record)
                 except (OSError, ValueError, RuntimeError) as error:
                     if not self._can_process(record):
                         return
                     if record['kind'] != 'event' and self._needs_attention(error):
-                        self.set_delivery(record['session_id'], 'failed', str(error))
+                        self.set_delivery(record['session_id'], 'failed', str(error), failed_upload=record)
                     else:
-                        record.update(state='retry', error=str(error),
-                                      retry_at=time.time() + min(300, 2 ** min(record['attempts'], 8)))
-                        self._save(record)
+                        self._save(record, state='retry', error=str(error),
+                                   retry_at=time.time() + min(300, 2 ** min(record['attempts'], 8)))
                 finally:
                     self._active_record_id = None
+                    self._active_upload = None
         finally:
             self.tick_lock.release()
 

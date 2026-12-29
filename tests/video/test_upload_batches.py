@@ -13,7 +13,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from tests.video.support import calibration_file
+from tests.video.support import calibration_file, replace_upload
 from video_service.ground_media import GroundMedia, MediaHandler
 from video_service.media_store import file_hash
 from video_service.media_transfer import UploadQueue
@@ -182,9 +182,9 @@ def sync_history(service, send=urlopen):
 def seed_history(queue):
     """Reproduce the oversized photo history with real summary fields and UTF-8 text."""
     for number in range(4096):
-        queue._save(upload(f'{number:032x}', state='cache_deleted', created_at=number,
-                           size=1000, sha256='f' * 64, metadata={'photo_no': f'拍照"{number}\n'},
-                           path='', acknowledged_at=number + 1))
+        queue._insert(upload(f'{number:032x}', state='cache_deleted', created_at=number,
+                             size=1000, sha256='f' * 64, metadata={'photo_no': f'拍照"{number}\n'},
+                             path='', acknowledged_at=number + 1))
 
 
 @pytest.mark.integration
@@ -234,8 +234,8 @@ def test_single_oversize_record_does_not_hide_later_original_loss(tmp_path):
     with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
         post(url, dict(aircraft_id='uav002', session_id='old', action='end'))
         service.begin('gui')
-        service.queue._save(upload('huge', state='cache_deleted', metadata={'text': '图' * 400000}))
-        service.queue._save(upload('later', kind='video', state='cache_deleted', created_at=2))
+        service.queue._insert(upload('huge', state='cache_deleted', metadata={'text': '图' * 400000}))
+        service.queue._insert(upload('later', kind='video', state='cache_deleted', created_at=2))
         requests = sync_history(service)
         assert all(len(request.data) <= 1024 * 1024 for request in requests)
         assert 'huge' in service.error
@@ -327,14 +327,14 @@ def test_exact_one_mib_legacy_body_fits_then_one_more_byte_negotiates_batches(tm
     with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
         service.begin('gui')
         row = upload('padded', state='cache_deleted', metadata={'text': '图"\n'})
-        service.queue._save(row)
+        service.queue._insert(row)
         initial, = sync_history(service)
         row['metadata']['text'] += 'x' * (1024 * 1024 - len(initial.data))
-        service.queue._save(row)
+        replace_upload(service.queue, row)
         full, = sync_history(service)
         assert len(full.data) == 1024 * 1024 and full.selector == '/api/session'
         row['metadata']['text'] += 'x'
-        service.queue._save(row)
+        replace_upload(service.queue, row)
         requests = sync_history(service)
         assert [r.selector for r in requests] == ['/api/session', '/api/uploads']
         assert all(len(r.data) <= 1024 * 1024 for r in requests)
@@ -360,14 +360,14 @@ def test_previous_delivery_failure_cannot_hide_current_history_warnings(tmp_path
                 assert '分批' in service.error and service.error.count('上一轮缺片') == 1
         assert sum('分批' in message for message in caplog.messages) == 1
 
-        service.queue._save(upload('huge', state='cache_deleted', metadata={'text': '图' * 400000}))
+        service.queue._insert(upload('huge', state='cache_deleted', metadata={'text': '图' * 400000}))
         for _ in range(3):
             sync_history(service)
             assert 'huge' in service.error and '分批' not in service.error
             assert service.error.count('上一轮缺片') == 1
         assert sum('huge' in message for message in caplog.messages) == 1
 
-        service.queue._save(upload('huge', state='cache_deleted'))
+        replace_upload(service.queue, upload('huge', state='cache_deleted'))
         sync_history(service)
         assert service.error == '上一轮缺片'
         with patch.object(media, 'notify_session', side_effect=legacy):
@@ -396,7 +396,7 @@ def test_shared_cache_never_advertises_foreign_rows_or_blocks_local_video_loss(t
             service.queue.enqueue(image, 'image', session, {'note': 'x' * 32768})
         legacy = upload('legacy', state='cache_deleted', session_id='older')
         legacy.pop('aircraft_id')
-        service.queue._save(legacy)
+        service.queue._insert(legacy)
         service.queue.unavailable_video('old')
         requests = sync_history(service)
         media._finalize_uploaded_videos()
@@ -453,7 +453,7 @@ def test_unlabelled_lifecycle_never_creates_a_round_from_archive_metadata(tmp_pa
         key = previous.enqueue(photo, 'image', 'old')
         for row in previous.records():
             row.pop('aircraft_id')
-            previous._save(row)
+            replace_upload(previous, row)
 
     with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
         assert service._last_session is None
@@ -476,7 +476,7 @@ def test_restart_uses_latest_recoverable_session(tmp_path, witness):
         previous.enqueue_event('session_start', 'later', {'started_at': 2})
         event = previous.records()[-1]
         event.pop('aircraft_id')
-        previous._save(event)
+        replace_upload(previous, event)
         if witness:
             photo = tmp_path / 'later.jpg'
             photo.write_bytes(b'local image')
@@ -500,16 +500,16 @@ def test_landing_after_recovery_cannot_grant_ownership_to_a_damaged_round(tmp_pa
         original, = old.records()
         original.pop('aircraft_id')
         original.pop('source_identity')
-        old._save(dict(original, sha256=file_hash(path)))
+        replace_upload(old, dict(original, sha256=file_hash(path)))
         metadata = dict(source_id='gui', started_at=1, ended_at=2, mission_sequence=9)
         witness = old.enqueue_event('session_end', 'old', metadata)
         if damaged == 'witness':
             event = old.records()[-1]
             event.pop('aircraft_id')
-            old._save(event)
+            replace_upload(old, event)
             old.unavailable_video('old')
             extra = old.records()[-1]
-            old._save(dict(extra, error='untrusted row'))
+            old._save(extra, error='untrusted row')
             witness = extra['id']
         if damaged in {'event', 'witness'}:
             with old.db:
@@ -623,7 +623,7 @@ def test_start_claim_observes_another_writer_at_the_transaction_boundary(tmp_pat
                 row, = other.records()
                 row.pop('aircraft_id')
                 row.pop('source_identity')
-                other._save(dict(row, sha256=file_hash(path)))
+                replace_upload(other, dict(row, sha256=file_hash(path)))
             else:
                 with other.db:
                     other.db.execute('INSERT INTO delivery VALUES (?, ?, ?)', (candidate, 'ready', ''))

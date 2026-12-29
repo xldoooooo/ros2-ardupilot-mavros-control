@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests.video.support import LocalQueue, calibration_file
+from tests.video.support import LocalQueue, calibration_file, replace_upload
 from video_service.media_store import MediaStore
 from video_service.media_transfer import UploadQueue
 
@@ -38,7 +38,7 @@ def test_recovery_and_hold_do_not_relabel_foreign_video(tmp_path, state):
     original = source(tmp_path, 'sim/video.mp4')
     with closing(queue(tmp_path, 'simulation')) as old:
         key = old.enqueue(original, 'video', 'sim-round')
-        old._save(dict(old.records()[0], state=state))
+        old._save(old.records()[0], state=state)
         baseline = stored(old)
     with closing(queue(tmp_path, 'uav001')) as current:
         assert stored(current) == baseline
@@ -60,7 +60,7 @@ def test_foreign_receipts_retries_and_expired_files_are_untouched(tmp_path, stat
     path = source(tmp_path, 'sim/original.jpg')
     with closing(queue(tmp_path, 'simulation')) as old:
         key = old.enqueue(path, 'image', 'archive')
-        old._save(dict(old.records()[0], state=state, acknowledged_at=1, retry_at=0))
+        old._save(old.records()[0], state=state, acknowledged_at=1, retry_at=0)
         baseline = stored(old)
         receipt = old.root / 'acks' / (key + '.json')
         receipt.write_bytes(b'foreign receipt')
@@ -156,7 +156,7 @@ def test_unlabelled_legacy_transfer_requires_same_session_evidence(tmp_path, cap
         old.enqueue(source(tmp_path, 'legacy.jpg'), 'image', 'legacy')
         record, = old.records()
         record.pop('aircraft_id')
-        old._save(record)
+        replace_upload(old, record)
         old.unavailable_video('legacy')
     with closing(queue(tmp_path, 'simulation', local=True)) as current:
         current.tick()
@@ -320,13 +320,12 @@ def test_cleanup_rechecks_current_row_even_for_known_writes(tmp_path, change):
     with closing(queue(tmp_path, 'simulation', retain=0)) as current:
         current.enqueue(path, 'image', 'archived')
         row, = current.records()
-        row.update(state='acknowledged', acknowledged_at=1)
-        current._save(row)
+        current._save(row, state='acknowledged', acknowledged_at=1)
         replacement = source(tmp_path, 'replacement.jpg')
         changed = dict(row, **({'state': 'held'} if change == 'state' else {'path': str(replacement)}))
 
         def stale_read():
-            current._save(changed)
+            replace_upload(current, changed)
             return [row]
 
         current._work_records = stale_read
@@ -418,7 +417,7 @@ def test_unlabelled_original_alone_never_authorizes_a_profile_switch(tmp_path, s
         old.enqueue(path, 'image', 'legacy')
         row, = old.records()
         row.pop('aircraft_id')
-        old._save(dict(row, state=state, acknowledged_at=1))
+        replace_upload(old, dict(row, state=state, acknowledged_at=1))
         baseline = stored(old)
     with closing(queue(tmp_path, 'uav001', retain=0)) as current:
         current._ssh = Mock()
@@ -486,7 +485,7 @@ def test_new_local_witness_rechecks_an_unlabelled_original_without_restart(tmp_p
         previous.enqueue(source(tmp_path, 'legacy.mp4'), 'video', 'legacy', held=True)
         record, = previous.records()
         record.pop('aircraft_id')
-        previous._save(record)
+        replace_upload(previous, record)
     with closing(queue(tmp_path, 'simulation')) as current:
         assert not current.delivery_sessions()
         current.enqueue_event('session_start', 'legacy')

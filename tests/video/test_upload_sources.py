@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from tests.video.support import replace_upload
 from video_service.media_store import file_hash
 from video_service.media_transfer import UploadQueue
 
@@ -61,7 +62,7 @@ def test_original_recovery_requires_old_queue_evidence(tmp_path, operation, hist
             row['size'] = 0
         else:
             row.update(attempts=1, sha256=file_hash(path))
-        old._save(row)
+        replace_upload(old, row)
         if operation == 'cleanup':
             old.set_delivery('old', 'ready')
 
@@ -116,7 +117,7 @@ def test_unverifiable_legacy_source_does_not_disable_sibling(tmp_path):
         row, = old.records()
         row.pop('source_identity')
         row.pop('source_mtime_ns')
-        old._save(dict(row, size=0))
+        replace_upload(old, dict(row, size=0))
     with closing(queue(tmp_path)) as current:
         other = tmp_path / 'next.jpg'
         other.write_bytes(b'next')
