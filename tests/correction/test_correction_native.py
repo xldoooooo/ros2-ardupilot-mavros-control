@@ -179,6 +179,62 @@ def test_native_single_bad_header_does_not_latch_a_foreign_clock():
     assert receiver.match(now) == (data, 0., "header")
 
 
+@pytest.mark.parametrize("rollback", [0, 1, 30_000_000, 100_000_000, 250_000_000, 250_000_001])
+def test_native_host_rewind_does_not_match_a_previous_pass_through_the_same_time(rollback):
+    """Retire rewound arrivals immediately. Only a jump beyond 250 ms faults the local session."""
+    receiver = capture()
+    host, device, step = 100_000_000_000, 10_000_000_000, 2_500_000
+    for i in range(401):
+        previous = serialize_message(raw(device+i*step, i*.00075))
+        receiver.add(previous, host+i*step, 1.+i*.0025)
+    initial = receiver.snapshot()
+    arrival = initial.arrival - rollback
+    current = serialize_message(raw(device+401*step, 401*.00075))
+    receiver.add(current, arrival, 2.0025)
+    state = receiver.snapshot()
+    restarted = rollback > 250_000_000
+    assert state.valid and state.header == device+401*step and state.arrival == arrival
+    assert (state.session != initial.session) == restarted
+    assert receiver.faults() == ([("主机 ROS 时钟回退", True)] if restarted else [])
+    # Exact ties on a non-rewinding clock still use the oldest equally close observation.
+    assert receiver.match(arrival) == (current if rollback else previous, 0., "arrival_history")
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+def test_native_host_rewind_discards_history_even_when_source_repeats(repeat):
+    """Small repeated clock steps must not revive an old trajectory or advance a duplicate."""
+    receiver = capture()
+    host, device, step = 100_000_000_000, 10_000_000_000, 2_500_000
+    for i in range(401):
+        receiver.add(serialize_message(raw(device+i*step, i*.00075)), host+i*step, 1.+i*.0025)
+    initial = receiver.snapshot()
+    for i in range(1, 4):
+        arrival = initial.arrival-i*100_000_000
+        header = initial.header if repeat else initial.header+i*step
+        packet = serialize_message(raw(header, (400+i)*.00075))
+        receiver.add(packet, arrival, 2.+i*.0025)
+        assert receiver.match(arrival) == (None if repeat else (packet, 0., "arrival_history"))
+        assert receiver.snapshot().received == (initial.received if repeat else 2.+i*.0025)
+    current = serialize_message(raw(initial.header+4*step, 404*.00075))
+    receiver.add(current, arrival+step, 2.01)
+    assert receiver.match(arrival+step) == (current, 0., "arrival_history")
+    assert receiver.snapshot().session == initial.session and not receiver.faults()
+
+
+@pytest.mark.parametrize("rollback", [100_000_000, 250_000_001])
+def test_native_host_rewind_does_not_reclassify_a_single_bad_header(rollback):
+    """A rejected duplicate clears old history without changing the established clock domain."""
+    receiver = capture()
+    first = 100_000_000_000
+    packet = serialize_message(raw(first))
+    receiver.add(packet, first, 1.)
+    receiver.add(packet, first-rollback, 1.0025)
+    resumed = first-rollback+2_500_000
+    receiver.add(serialize_message(raw(first+10_000_000_000)), resumed, 1.005)
+    assert receiver.match(resumed) is None
+    assert receiver.faults() == ([("主机 ROS 时钟回退", True)] if rollback > 250_000_000 else [])
+
+
 def test_native_same_epoch_rejection_and_explicit_epoch_fallback():
     """A bad same-epoch header cannot hide behind a close arrival timestamp."""
     receiver = capture()
