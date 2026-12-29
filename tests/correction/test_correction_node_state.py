@@ -390,6 +390,98 @@ def test_first_frozen_candidate_preserves_task27_aggregated_c_full_projection(
     assert candidate.registration.residuals_m == (0.0,)
 
 
+def test_next_candidate_rejections_precede_raw_refresh_and_keep_window(
+    correction_node, tmp_path, monkeypatch,
+):
+    """旧模型残差、配准和应用门依次生效，只有完成冻结才写候选审计。"""
+    from correction_interfaces.msg import CorrectionStatus
+
+    node = correction_node
+    prior = replace(_candidate(node, saved=True), yaw_rad=0.)
+    _seed_window(node, keyframes=prior.keyframes, saved=prior)
+    original = node._window.snapshot()
+    job = _job(node, tmp_path, prior)
+    job.operation = CorrectionStatus.OPERATION_NEXT
+    job.expected_tag_id = 1
+    job.samples_accepted, job.samples_rejected = 24, 2
+    events = []
+    job.journal.write = lambda event, **fields: events.append((event, fields))
+    monkeypatch.setattr(node, "_refresh_odometry_locked", lambda: events.append(("raw", {})))
+    stamps = iter(range(101, 110))
+    clock = SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=next(stamps)))
+    monkeypatch.setattr(node, "get_clock", lambda: clock)
+
+    def freeze(odin_y: float, *, apply: bool = False):
+        events.clear()
+        job.application = ApplicationAttempt.sampling(apply)
+        job.apply_requested = apply
+        job.sampling.publish_quality(QualitySnapshot(
+            odin_tag_x_m=-.1, odin_tag_y_m=odin_y, effective_position_sigma_m=.012,
+            position_std_m=.004, odom_time_source="header", converged=True,
+        ))
+        with node._lock:
+            node._freeze_candidate_locked(job)
+
+    with pytest.raises(RuntimeError, match="旧模型下残差明显超限；保留旧窗口"):
+        freeze(2.6)
+    (event, rejection), = events
+    assert event == "window_candidate_rejected" and job.application.snapshot().candidate is None
+    assert rejection["prior_model_residual_m"] == pytest.approx(.6)
+    assert rejection["threshold_m"] == node.config.window.max_prior_model_residual_m
+    assert rejection["new_keyframe"]["tag_id"] == 1
+    assert rejection["window_before"][0]["tag_id"] == 0
+    with pytest.raises(RuntimeError, match="基线长度不一致"):
+        freeze(1.65)
+    (event, rejection), = events
+    assert event == "window_candidate_rejected" and job.application.snapshot().candidate is None
+    assert rejection["pre_eviction_registration"]["reason"] == rejection["reason"]
+    assert not rejection["pre_eviction_registration"]["valid"]
+
+    node._extnav.received_monotonic = time.monotonic()
+    with pytest.raises(RuntimeError, match="没有新鲜 raw"):
+        freeze(2., apply=True)
+    assert events == [("raw", {})] and job.application.snapshot().candidate is None
+    freeze(2.)
+    assert [event for event, _ in events] == ["raw", "candidate_frozen"]
+    audit = events[-1][1]
+    candidate = job.application.snapshot().require_candidate()
+    assert candidate.keyframes[-1].created_ros_ns == 105 and candidate.created_ros_ns == 106
+    assert not candidate.can_apply and "没有新鲜 raw" in candidate.apply_reason
+    assert (candidate.x_m, candidate.y_m) == pytest.approx((.1, -.2))
+    assert candidate.application_job_id == f"{job.job_id}-apply"
+    assert audit["pre_eviction_registration"]["two_point_limited"]
+    assert [item["tag_id"] for item in audit["temporary_window"]] == [0, 1]
+    assert node._window.snapshot() is original
+
+
+def test_apply_preflight_preserves_refusal_order_and_measured_jump(correction_node):
+    """预检先拒绝过期证据，物理门限拒绝仍展示实算跳变，原候选始终不变。"""
+    node = correction_node
+    original = _candidate(node)
+    candidate = replace(original, odom_time_source="mixed", x_m=2., yaw_rad=math.pi / 2)
+    node._extnav.received_monotonic = time.monotonic()
+    node._extnav.revision += 1
+    with node._lock:
+        evaluated = node._evaluate_candidate_apply_locked(candidate)
+        assert "revision 已改变" in evaluated.apply_reason
+        node._extnav.revision -= 1
+        evaluated = node._evaluate_candidate_apply_locked(candidate)
+        assert "没有新鲜 raw" in evaluated.apply_reason and math.isnan(evaluated.expected_position_jump_m)
+        node._raw_received_monotonic = time.monotonic()
+        node._latest_raw_transform = np.eye(4)
+        evaluated = node._evaluate_candidate_apply_locked(candidate)
+        assert "混用了时间轴" in evaluated.apply_reason and not evaluated.can_apply
+        assert evaluated.expected_position_jump_m > node.config.window.max_apply_position_jump_m
+        assert evaluated.expected_yaw_jump_rad == pytest.approx(math.pi / 2)
+        candidate = replace(candidate, odom_time_source="header")
+        evaluated = node._evaluate_candidate_apply_locked(candidate)
+        assert "水平跳变超限" in evaluated.apply_reason and not evaluated.can_apply
+        evaluated = node._evaluate_candidate_apply_locked(replace(candidate, x_m=.1))
+        assert "yaw 跳变超限" in evaluated.apply_reason and not evaluated.can_apply
+        assert node._evaluate_candidate_apply_locked(original).can_apply
+    assert math.isnan(candidate.expected_position_jump_m) and math.isnan(candidate.delta_yaw_rad)
+
+
 def test_stale_service_instance_and_window_revision_are_rejected(
     correction_node,
 ) -> None:
