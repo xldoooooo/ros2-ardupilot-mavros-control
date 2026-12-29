@@ -184,6 +184,30 @@ def test_inspection_submission_and_feedback_order(station):
     ]
 
 
+@pytest.mark.parametrize("number", ["06", "07"])
+def test_upstream_land_takeover_preserves_the_new_pending_ticket(station, number):
+    """G9：巡检已在等 LAND 时，终结旧巡检不能释放刚下发的接管票。"""
+    window, ros, service = station
+    window._handle_upstream_command(_command("02"))
+    window._handle_upstream_command(_command("03"))
+    ros.current_snapshot = _operational_snapshot(armed=True)
+    ros.results.append(CommandResult(1, 1, "takeoff", True, "起飞完成"))
+    window._refresh()
+    ros.results.append(CommandResult(2, 2, "waypoints", True, "航点完成"))
+    window._refresh()
+    assert window._task.pending_tickets == (3,)
+    window._handle_upstream_command(_command(number))
+    assert [name for name, _ in ros.calls] == ["takeoff", "waypoints", "land", "land"]
+    assert window._task.pending_tickets == (4,)
+    ros.results.append(CommandResult(3, 3, "land", False, "旧票取消"))
+    window._refresh()
+    assert window._pending_commands == {"land"} and window._task.pending_tickets == (4,)
+    ros.results.append(CommandResult(4, 4, "land", False, "本票拒绝"))
+    window._refresh()
+    assert not window._pending_commands and not window._task.pending_tickets
+    assert len([name for name, _ in service.calls if name == "failure"]) == 1
+
+
 def test_feedback_consumed_before_report_and_interruption_after_report(station):
     """上报 0D 时仍能诊断旧票，异常也只释放一次；后续掉线不再认领。"""
     window, ros, service = station
