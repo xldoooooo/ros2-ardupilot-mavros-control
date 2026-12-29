@@ -473,6 +473,9 @@ class UpstreamStatusProjector:
 
     def _report_points(self, mission: _MissionState) -> None:
         """处理图可下载后按顺序发送旧协议09；明确失败仅保留本地日志。"""
+        # 航点索引不变时仍可能等照片或重试09，只在没有待报点时跳过目录扫描。
+        if mission.reported_points >= mission.completed_points:
+            return
         if mission.delivery_failed or any(
             record.get("kind") == "delivery" and record.get("state") == "failed"
             for record in self._mission_records(mission)
