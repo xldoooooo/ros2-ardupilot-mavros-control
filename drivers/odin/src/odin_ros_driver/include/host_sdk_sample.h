@@ -1496,7 +1496,7 @@ void publishRgb(capture_Image_List_t *stream) {
             //RCLCPP_INFO(rclcpp::get_logger("device_cb"), "odom %ld",odom_data->timestamp_ns);
 
             uint32_t data_len = stream->imageList[0].length;
-            // Host-time and PTP conversion must not make one repeated SDK sample look new.
+            // Map TF checks the device stamp even when the ROS header uses host time or PTP.
             std::uint64_t source_ns;
             if (data_len == sizeof(ros_odom_convert_complete_t)) {
 
