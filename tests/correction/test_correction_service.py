@@ -171,7 +171,7 @@ def test_tag_writers_cannot_both_replace_the_same_snapshot(tmp_path, monkeypatch
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
-    from correction_service.config import format_tag_csv
+    from correction_service.config import format_tag_csv, parse_tag_csv
 
     root = tmp_path / "correction"
     shutil.copytree(CONFIG_DIR, root)
@@ -180,7 +180,11 @@ def test_tag_writers_cannot_both_replace_the_same_snapshot(tmp_path, monkeypatch
     original = "tag_id,x,y,z,yaw_deg,size_m\n4,1,0,0,1.5,0.2\n"
     path.write_text(original)
     config = load_config(root)
-    assert save_tag_config(config, format_tag_csv(config.tags)) is config
+    # 编辑器读取及提交时各规范化一次。
+    display = format_tag_csv(config.tags)
+    assert save_tag_config(config, display) is config
+    submit = format_tag_csv(parse_tag_csv(display))
+    assert save_tag_config(config, submit) is config
     assert path.read_text() == original
     ready = threading.Barrier(2, timeout=5.)
     sync = os.fsync
