@@ -88,6 +88,16 @@ def test_restart_uses_first_embedded_id_in_creation_order(queue):
             reopened._check_active()
 
 
+@pytest.mark.parametrize('key', ["CAST(x'ff' AS TEXT)", 'CAST(id AS BLOB)', 'NULL'])
+def test_damaged_sql_key_still_uses_embedded_id(queue, key):
+    """The old reader only needed the JSON column, even if the primary key was unreadable."""
+    queue.set_delivery('active', 'ready')
+    with queue.db:
+        queue.db.execute(f'UPDATE uploads SET id={key} WHERE id=?', (queue._active_record_id,))
+    with pytest.raises(RuntimeError, match='stopped by delivery decision'):
+        queue._check_active()
+
+
 @pytest.mark.parametrize('kind, decision, stop', [
     ('video', 'ready', True), ('image', 'ready', False), ('event', 'ready', False),
     ('video', 'failed', True), ('image', 'failed', True), ('event', 'failed', True),
