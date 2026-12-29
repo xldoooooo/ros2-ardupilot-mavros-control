@@ -68,7 +68,7 @@ line::Input OnboardControlNode::line_input(const SteadyTime & now) const
 }
 
 /** This runs after the ordinary generator, before yaw and mapped-goal arrival checks. */
-bool OnboardControlNode::adjust_line_reference(const SteadyTime & now, double dt)
+OnboardControlNode::LineStep OnboardControlNode::adjust_line_reference(const SteadyTime & now, double dt)
 {
   auto input = line_input(now);
   const bool waiting = line_wait_tag_;
@@ -113,10 +113,9 @@ bool OnboardControlNode::adjust_line_reference(const SteadyTime & now, double dt
   }
   if (line_adjustment_.guard) {
     record_line_event("guard");
-    fail_active_task("巡线保护，停止任务并悬停：" + line_adjustment_.reason, false);
-    return false;
+    return {false, "巡线保护，停止任务并悬停：" + line_adjustment_.reason};
   }
-  return line_adjustment_.settled;
+  return {line_adjustment_.settled, {}};
 }
 
 /** Do not let a command cancellation, mode change or last waypoint retain a camera or geometry. */

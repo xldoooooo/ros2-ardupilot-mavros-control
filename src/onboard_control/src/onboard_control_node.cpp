@@ -2336,9 +2336,12 @@ void OnboardControlNode::update_waypoint_executor(
     active_reference_phase_ = generated.phase;
     reference_finished = generated.finished;
     if (line_active_) {
-      const bool settled = adjust_line_reference(now, dt_seconds);
-      if (active_task_ != ActiveTask::kWaypoint) {return;}  // A line guard can cancel and clear the task.
-      reference_finished = reference_finished && settled;
+      const auto step = adjust_line_reference(now, dt_seconds);
+      if (!step.failure.empty()) {
+        fail_active_task(step.failure, false);
+        return;
+      }
+      reference_finished = reference_finished && step.settled;
     }
   } else {
     if (!update_avoidance_reference(now, dt_seconds)) {return;}

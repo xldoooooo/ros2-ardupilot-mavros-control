@@ -274,8 +274,11 @@ bool OnboardControlNode::update_tag_search(const SteadyTime & now, double dt)
   const auto origin = line_active_ ? xyz(waypoints_[waypoint_index_]) : s.center;
   s.nominal = s.axis.dot((sample.control.position - origin).head<2>());
   if (line_active_) {
-    adjust_line_reference(now, dt);
-    if (active_task_ != ActiveTask::kWaypoint) {return false;}
+    const auto step = adjust_line_reference(now, dt);
+    if (!step.failure.empty()) {
+      fail_active_task(step.failure, false);
+      return false;
+    }
   }
   const bool settled = sample.finished && reference_.velocity.norm() < .003 &&
     reference_.acceleration.norm() < .01 &&

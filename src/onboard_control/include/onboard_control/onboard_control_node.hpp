@@ -487,7 +487,13 @@ private:
   };
   RawObservation raw_observation(const SteadyTime & now) const;
   line::Input line_input(const SteadyTime & now) const;
-  bool adjust_line_reference(const SteadyTime & now, double dt);
+  /** A guard owns its message because failing the task clears the line adjustment. */
+  struct LineStep
+  {
+    bool settled;
+    std::string failure;
+  };
+  LineStep adjust_line_reference(const SteadyTime & now, double dt);
   std::string line_detail(const SteadyTime & now) const;
   void stop_line();
   void record_line_event(const char * event, std::int64_t frame_ns = 0);
