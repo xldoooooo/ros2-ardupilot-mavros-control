@@ -712,7 +712,9 @@ class CameraController:
                 key, separator, value = line.strip().partition("=")
                 if separator and key:
                     with self._state_lock:
-                        self._capture.progress.observe(key, value, time.monotonic)
+                        # 限时等待后旧线程仍需读完管道，但不能改写新一轮或已清空的进度。
+                        if process is self._ffmpeg:
+                            self._capture.progress.observe(key, value, time.monotonic)
         return_code = process.wait()
         with self._state_lock:
             if process is self._ffmpeg and self._capture.unexpected_exit:
