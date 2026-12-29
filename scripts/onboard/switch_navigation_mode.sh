@@ -93,7 +93,7 @@ selection=odom
 [[ "${requested_mode}" == map ]] && selection=reloc
 switch_step="validating the navigation configuration"
 # The restarted stack sources this file. Detect failures before stopping anything.
-if ! load_error="$(runtime_source_environment_file "${navigation_env}" 2>&1)"; then
+if ! load_error="$(odin_load_navigation_env "${navigation_env}" 2>&1)"; then
   switch_error="${load_error}"
   exit 1
 fi

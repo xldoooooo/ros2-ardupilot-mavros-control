@@ -23,11 +23,22 @@ odin_parse_options() {
   done
 }
 
+# A conditional source can report success after a malformed mode line and a valid assignment.
+odin_load_navigation_env() {
+  local file="$1"
+  if [[ -f "${file}" && -r "${file}" ]] &&
+     grep -Eq '^[[:space:]]*(export[[:space:]]+)?NAVIGATION_MODE[[:space:]]+=' -- "${file}"; then
+    runtime_die "Invalid assignment in ${file}: use NAVIGATION_MODE=odom or NAVIGATION_MODE=map"
+    return 1
+  fi
+  runtime_source_environment_file "${file}"
+}
+
 # Persisted ground switches apply to both manual starts and the systemd service.
 odin_default_selection() {
   [[ -z "${odin_config_selection}" ]] || return 0
   local navigation_env="${NAVIGATION_ENV_FILE:-${ONBOARD_WORKSPACE}/config/aircraft/simulation/navigation.env}"
-  runtime_source_environment_file "${navigation_env}" || return
+  odin_load_navigation_env "${navigation_env}" || return
   case "${NAVIGATION_MODE-odom}" in
     odom) odin_config_selection=odom ;;
     map) odin_config_selection=reloc ;;
