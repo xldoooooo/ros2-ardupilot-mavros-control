@@ -2167,11 +2167,7 @@ class GroundStationWindow(QMainWindow):
         else:
             self._events.info("operator", f"仿真模式请求起飞至 {snapshot.navigation_frame} 系 Z={altitude:.1f} m")
         try:
-            # 独立仿真会话没有硬件确认步骤，保留其原调用方式。
-            options = {}
-            if not simulation:
-                options["confirmed_navigation"] = (snapshot.navigation_frame, snapshot.navigation_map)
-            ticket = self._ros.request_takeoff(altitude, *settings, **options)
+            ticket = client.request_takeoff(altitude, *settings, **session.confirmed_options(snapshot))
         except ValueError as exc:
             self._events.warn("takeoff", f"拒绝起飞：{exc}")
             self.activity_banner.set_message(str(exc), LogLevel.WARN)
@@ -2189,6 +2185,8 @@ class GroundStationWindow(QMainWindow):
     ) -> int | None:
         """复用 LAND 入口；实机人工确认，上位机倒计时后执行。"""
         self._cancel_waypoint_confirmation("已切换到降落操作")
+        client = self._ros
+        options = {}
         simulation = self._connection_mode == "simulation"
         if not simulation:
             # 独立指令绑定收件站。已提交的巡检仍跟随原任务，人工降落不依赖上位机。
@@ -2200,16 +2198,17 @@ class GroundStationWindow(QMainWindow):
                 auto_execute=upstream,
             ):
                 return None
-            if session != self._waypoint_session(upstream=command is not None):
+            if client is not self._ros or session != self._waypoint_session(upstream=command is not None):
                 self._events.warn("upstream" if upstream else "operator", "降落确认期间连接会话已改变，旧指令已取消")
                 return None
+            options = session.confirmed_options()
             actor = "上位机倒计时结束，自动" if upstream else "操作者确认"
             self._events.warn(
                 "upstream" if upstream else "operator", f"{actor}发送 LAND"
             )
         else:
             self._events.info("operator", "仿真模式请求发送 LAND")
-        ticket = self._ros.request_land()
+        ticket = client.request_land(**options)
         self._task.queued("land", ticket)
         self._apply_task_notices(self._task.land_queued(ticket, manual=not upstream, rebind=refresh_after_queue))
         self.activity_banner.set_message("降落请求已发送，等待机载确认…", LogLevel.WARN, state="busy")
@@ -2256,7 +2255,7 @@ class GroundStationWindow(QMainWindow):
             self._ros.source_id, getattr(self._ros, "domain_id", None),
             self._connection_mode, self._environment_active,
             (station.url, station.client_no) if station else None,
-            getattr(self._ros, "connection_generation", 0),
+            getattr(self._ros, "connection_generation", None),
         )
 
     def _cancel_waypoint_confirmation(self, reason: str) -> None:
@@ -2330,6 +2329,8 @@ class GroundStationWindow(QMainWindow):
         tag_search: bool = False,
     ) -> int | None:
         """确认组合语义后原子上传航点与三项飞行前锁定配置。"""
+        client = self._ros
+        session = self._waypoint_session(upstream=upstream)
         values = tuple(waypoints)
         permitted = (
             self._availability.hover
@@ -2363,7 +2364,7 @@ class GroundStationWindow(QMainWindow):
             WaypointReferenceGenerator.PLANNER_TRAJECTORY.label
             if flight_strategy is WaypointFlightStrategy.AVOID else generator.label
         )
-        snapshot = self._ros.snapshot()
+        snapshot = client.snapshot()
         settings = SubmissionSettings(flight_strategy, generator, controller)
         if submitting_sequence and submitting_sequence.kind == "inspection":
             # 03 起飞到提交之间可能已换图，不能在新坐标系重新解释旧执行副本。
@@ -2427,8 +2428,6 @@ class GroundStationWindow(QMainWindow):
                 f"{tag_note}任务执行将覆盖当前手动/悬停模式，确认继续吗？",
             ))
         if upstream:
-            client = self._ros
-            session = self._waypoint_session(upstream=True)
             intent = ManualConfirmation(session, snapshot, values, settings)
             for title, body in prompts:
                 if not self._confirm_action(title, body, critical=True, auto_execute=True):
@@ -2447,9 +2446,7 @@ class GroundStationWindow(QMainWindow):
                 return None
         elif prompts or not allow_running_override:
             # 仿真免确认时仍需按最新快照核对，不能只信上一次刷新时的按钮状态。
-            intent = ManualConfirmation(
-                self._waypoint_session(), snapshot, values, settings
-            )
+            intent = ManualConfirmation(session, snapshot, values, settings)
             if not self._confirm_manual_waypoints(intent, prompts):
                 return None
         # 确认期间旧巡检可能已因离线或接管终止，不能再把它交给 ROS。
@@ -2460,9 +2457,8 @@ class GroundStationWindow(QMainWindow):
                 simulation=simulation, mode=self._connection_mode, read_route=self._editor_route,
                 manual_search=None if upstream else self.waypoints.tag_search.isChecked,
             )
-            if not simulation:
-                coordinate_options["confirmed_navigation"] = (snapshot.navigation_frame, snapshot.navigation_map)
-            ticket = self._ros.request_waypoints(
+            coordinate_options.update(session.confirmed_options(snapshot))
+            ticket = client.request_waypoints(
                 values, flight_strategy, generator, controller,
                 tuple(photo_nos) if photo_nos is not None else (),
                 **coordinate_options,

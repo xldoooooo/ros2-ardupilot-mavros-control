@@ -23,7 +23,18 @@ class WaypointSession:
     mode: str
     active: bool
     station: tuple[str, str] | None = None
-    connection_generation: int = 0
+    # 老客户端没有连接代次；真实客户端首次启动前的代次 0 仍须保留。
+    connection_generation: int | None = None
+
+    def confirmed_options(self, snapshot: VehicleSnapshot | None = None) -> dict:
+        """只传递实机确认时的值，独立仿真仍沿用原调用方式。"""
+        options = {}
+        if self.mode != "simulation":
+            if self.connection_generation is not None:
+                options["confirmed_generation"] = self.connection_generation
+            if snapshot is not None:
+                options["confirmed_navigation"] = (snapshot.navigation_frame, snapshot.navigation_map)
+        return options
 
     def rejection(
         self, session: WaypointSession, previous: VehicleSnapshot, snapshot: VehicleSnapshot, *, same_client: bool,

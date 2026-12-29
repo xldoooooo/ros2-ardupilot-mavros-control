@@ -100,8 +100,8 @@ class CommandTransport:
         self._pending: command_results.PendingServices = {}
         self._tags = RouteTagTransfer(endpoints.node, tag_source, events, results)
 
-    def pending_deadlines(self) -> dict[int, float]:
-        """只读诊断不暴露可被取消或替换的 future。"""
+    def pending_deadlines(self) -> dict[int, float | None]:
+        """只读诊断中已提示超时的票保留至真实回执或断开，截止时间置空。"""
         return {ticket: deadline for ticket, (_, _, deadline) in self._pending.items()}
 
     @property
@@ -125,7 +125,7 @@ class CommandTransport:
 
     def poll_services(self) -> None:
         """服务回执与先到的话题按票合并。"""
-        command_results.poll_services(self._pending, self._results.service_result)
+        command_results.poll_services(self._pending, self._results.service_result, is_active=self._results.is_active)
 
     def send_one(self) -> None:
         """新命令先抢占正在核对的 Tag，发送前始终重读权威快照。"""
