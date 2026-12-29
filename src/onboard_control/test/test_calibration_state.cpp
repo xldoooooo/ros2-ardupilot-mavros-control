@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include "onboard_control/calibration_run.hpp"
+#include "onboard_control/calibration_evidence.hpp"
 
 namespace onboard_control
 {
@@ -125,6 +126,156 @@ TEST(CalibrationRun, SimulatedArrivalKeepsFiveSecondBoundaryWithoutSavingAWindow
   EXPECT_TRUE(run.finish_simulation(t0 + 5s));
   EXPECT_FALSE(run.active());
   EXPECT_FALSE(run.continues(true));
+}
+
+TEST(CalibrationEvidence, ClaimAndReleaseRequireFreshMatchingIdentities)
+{
+  CalibrationEvidence evidence;
+  CalibrationEvidence::Status status;
+  CalibrationEvidence::Extnav extnav;
+  status.service_available = true;
+  status.service_instance_id = "service";
+  status.tag_search_protocol = 1;
+  evidence.observe(status);
+  const auto & samples = evidence.samples();
+  const auto heartbeat = samples.status_time;
+  EXPECT_TRUE(evidence.available(heartbeat + 3s));
+  EXPECT_FALSE(evidence.available(heartbeat + 3s + 1ns));
+  EXPECT_FALSE(evidence.can_claim(heartbeat, false, 1));
+  extnav.service_available = extnav.odin_available = true;
+  extnav.odin_session_id = "session";
+  evidence.observe(extnav);
+  EXPECT_TRUE(evidence.can_claim(heartbeat + 3s, true, 1));
+  EXPECT_FALSE(evidence.can_claim(heartbeat + 3s, true, 2));
+  EXPECT_FALSE(evidence.current(heartbeat + 3s + 1ns));
+  CalibrationRun run;
+  run.begin(t0, {"service", "session", 1}, 4, 15, 1);
+  EXPECT_TRUE(evidence.same_session(run.state()));
+  extnav.odin_session_id = "another";
+  evidence.observe(extnav);
+  EXPECT_FALSE(evidence.same_session(run.state()));
+  run.started("job");
+  status.resources_released = true;
+  status.job_id = "job";
+  status.automatic_owner_releasing = true;
+  evidence.observe(status);
+  EXPECT_FALSE(evidence.released(run.state(), samples.status_time - 1ns));
+  status.automatic_owner_releasing = false;
+  evidence.observe(status);
+  EXPECT_FALSE(evidence.released(run.state(), samples.status_time));
+  EXPECT_TRUE(evidence.released(run.state(), samples.status_time - 1ns));
+  status.job_id = "other";
+  evidence.observe(status);
+  EXPECT_FALSE(evidence.released(run.state(), samples.status_time - 1ns));
+}
+
+TEST(CalibrationEvidence, FrozenJobRequiresServiceAndFinalBridgeAgreement)
+{
+  CalibrationEvidence evidence;
+  CalibrationEvidence::Status status;
+  CalibrationEvidence::Extnav extnav;
+  CalibrationRun run;
+  run.begin(t0, {"service", "session", 1}, 4, 15, 1);
+  run.started("job");
+  status.job_id = "job";
+  status.state = status.STATE_SUCCEEDED;
+  status.application_state = status.APPLICATION_APPLIED_ACK;
+  status.resources_released = status.window_saved = status.extnav_applied = true;
+  status.extnav_revision = 5;
+  extnav.correction_valid = extnav.final_sample_available = extnav.final_sample_correction_valid = true;
+  extnav.applied_job_id = status.job_id;
+  extnav.revision = extnav.final_sample_revision = status.extnav_revision;
+  extnav.final_sample_odin_session_id = "session";
+  evidence.observe(status);
+  EXPECT_FALSE(evidence.applied(run.state()));
+  evidence.observe(extnav);
+  ASSERT_TRUE(evidence.applied(run.state()));
+  status.application_state = status.APPLICATION_APPLIED_STATUS;
+  evidence.observe(status);
+  EXPECT_TRUE(evidence.applied(run.state()));
+  for (auto flag : {&status.resources_released, &status.window_saved, &status.extnav_applied,
+      &extnav.correction_valid, &extnav.final_sample_available, &extnav.final_sample_correction_valid})
+  {
+    *flag = false;
+    evidence.observe(status);
+    evidence.observe(extnav);
+    EXPECT_FALSE(evidence.applied(run.state()));
+    *flag = true;
+  }
+  // Matching the current bridge is insufficient if no newer revision was applied.
+  extnav.revision = extnav.final_sample_revision = status.extnav_revision = 4;
+  evidence.observe(status);
+  evidence.observe(extnav);
+  EXPECT_FALSE(evidence.applied(run.state()));
+}
+
+TEST(CalibrationEvidence, FusionKeepsDistinctAcquisitionAndReceiptBoundaries)
+{
+  CalibrationEvidence evidence;
+  geometry_msgs::msg::PoseStamped pose;
+  geometry_msgs::msg::TwistStamped velocity;
+  pose.pose.orientation.w = 1.;
+  pose.header.stamp.nanosec = 100;
+  velocity.header.stamp.nanosec = 101;
+  evidence.observe(pose);
+  evidence.observe(velocity);
+  const auto & samples = evidence.samples();
+  EXPECT_TRUE(evidence.velocity_ready(samples.velocity_time + 1s, 1.));
+  EXPECT_FALSE(evidence.velocity_ready(samples.velocity_time + 1s + 1ns, 1.));
+  CalibrationRun run;
+  run.begin(t0, {"service", "session", 1}, 4, 15, 1);
+  run.applied(100);
+  VehicleKinematics vehicle;
+  vehicle.position.x() = .25;
+  vehicle.velocity.x() = .125;
+  CalibrationEvidence::Fcu fcu{vehicle, 0., t0 + 1ns, t0 + 1ns, true, true};
+  const auto fused = [&](auto age) {
+      return evidence.fused(samples.pose_time + age, run.state(), fcu, 1., .25, .125);
+    };
+  EXPECT_FALSE(fused(1ns));
+  pose.header.stamp.nanosec = 101;
+  velocity.header.stamp.nanosec = 100;
+  evidence.observe(pose);
+  evidence.observe(velocity);
+  EXPECT_FALSE(fused(1ns));
+  velocity.header.stamp.nanosec = 101;
+  evidence.observe(velocity);
+  EXPECT_TRUE(fused(1s - 1ns));
+  EXPECT_FALSE(fused(1s));
+  fcu.pose_time = t0;
+  EXPECT_FALSE(fused(1ns));
+  fcu.pose_time = t0 + 1ns;
+  fcu.velocity_time = t0;
+  EXPECT_FALSE(fused(1ns));
+  fcu.velocity_time = t0 + 1ns;
+  velocity.twist.linear.x = -.125;
+  evidence.observe(velocity);
+  EXPECT_FALSE(fused(1ns));
+}
+
+TEST(CalibrationEvidence, RawClockAndBasisPreserveIndependentLimits)
+{
+  CalibrationEvidence evidence;
+  CalibrationEvidence::Extnav extnav;
+  extnav.interface_version = "2.0";
+  extnav.service_available = extnav.odin_available = extnav.final_sample_available = true;
+  extnav.odin_session_id = extnav.final_sample_odin_session_id = "session";
+  extnav.final_sample_reference_mode = extnav.horizontal_reference_mode = "local_identity_origin";
+  evidence.observe(extnav);
+  auto raw = std::make_shared<nav_msgs::msg::Odometry>();
+  raw->header.frame_id = "odom";
+  raw->child_frame_id = "fcu";
+  raw->header.stamp.sec = 1;
+  evidence.observe(raw, 12'000'000'000);
+  const auto & samples = evidence.samples();
+  const auto in = evidence.raw_observation(samples.raw_time + 1s, 12'000'000'000, 1.);
+  EXPECT_TRUE(in.raw_valid);
+  EXPECT_TRUE(in.basis.known);
+  EXPECT_EQ(in.raw_ns, 1'000'000'000);
+  EXPECT_EQ(in.raw_arrival_ns, 12'000'000'000);
+  EXPECT_FALSE(evidence.raw_observation(samples.raw_time + 1s + 1ns, 12'000'000'000, 1.).raw_valid);
+  EXPECT_FALSE(evidence.raw_observation(samples.raw_time, 6'000'000'000, 1.).raw_valid);
+  EXPECT_FALSE(evidence.raw_observation(samples.extnav_time + 3s + 1ns, 12'000'000'000, 1.).basis.known);
 }
 }  // namespace
 }  // namespace onboard_control

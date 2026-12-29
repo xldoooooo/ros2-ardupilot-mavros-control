@@ -5,36 +5,12 @@
 
 #include <algorithm>
 #include <cmath>
-#include <sstream>
-#include <tf2/LinearMath/Matrix3x3.h>
-#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 
 namespace onboard_control
 {
 namespace
 {
 using Status = correction_interfaces::msg::CorrectionStatus;
-
-// Service/pose observations may miss a few messages, but never reuse an offline history.
-constexpr double kCalibrationStatusTimeout = 3.0;
-// A yaw mismatch above five degrees cannot certify that FCU fusion has settled.
-constexpr double kFusionYawTolerance = 5.0 * 3.14159265358979323846 / 180.0;
-
-/** A successful job permits fusion only after extnav confirms its exact applied sample. */
-bool applied_sample_matches(
-  const Status & status, const correction_interfaces::msg::ExtnavCorrectionStatus & extnav,
-  const std::string & job, std::uint64_t base_revision, const std::string & session)
-{
-  return status.state == Status::STATE_SUCCEEDED && status.resources_released &&
-    status.window_saved && status.extnav_applied &&
-    (status.application_state == Status::APPLICATION_APPLIED_ACK ||
-    status.application_state == Status::APPLICATION_APPLIED_STATUS) &&
-    extnav.correction_valid && extnav.applied_job_id == job &&
-    extnav.revision == status.extnav_revision && extnav.revision > base_revision &&
-    extnav.final_sample_available && extnav.final_sample_correction_valid &&
-    extnav.final_sample_revision == extnav.revision &&
-    extnav.final_sample_odin_session_id == session;
-}
 
 /** Inspect an asynchronous response without blocking the 100 Hz control thread. */
 template<typename Future>
@@ -62,10 +38,9 @@ void OnboardControlNode::initialize_calibration()
       const auto arrival_ns = get_clock()->now().nanoseconds();
       std::lock_guard<std::recursive_mutex> lock(mutex_);
       const auto acquired = SteadyClock::now();
-      calibration_odometry_ = std::move(message);
-      calibration_odometry_arrival_ns_ = arrival_ns;
-      calibration_odometry_time_ = SteadyClock::now();
-      record_receive(raw_diagnostic_, info, calibration_odometry_->header.stamp, entered, acquired);
+      calibration_evidence_.observe(std::move(message), arrival_ns);
+      record_receive(raw_diagnostic_, info, calibration_evidence_.samples().raw->header.stamp,
+        entered, acquired);
       if (raw_fault_event_ns_ != 0 && !post_fault_raw_) {post_fault_raw_ = raw_diagnostic_;}
     }, telemetry_subscription_options_);
   calibration_owner_client_ = create_client<CalibrationOwner>("/correction_service/set_calibration_owner");
@@ -76,42 +51,37 @@ void OnboardControlNode::initialize_calibration()
     "/correction_service/status", rclcpp::QoS(10),
     [this](correction_interfaces::msg::CorrectionStatus::SharedPtr message) {
       std::lock_guard<std::recursive_mutex> lock(mutex_);
-      calibration_status_ = *message;
-      calibration_status_time_ = SteadyClock::now();
+      calibration_evidence_.observe(*message);
     }, telemetry_subscription_options_);
   calibration_pose_subscription_ = create_subscription<geometry_msgs::msg::PoseStamped>(
     "/extnav/pose_fcu", rclcpp::QoS(10),
     [this](geometry_msgs::msg::PoseStamped::SharedPtr message) {
       std::lock_guard<std::recursive_mutex> lock(mutex_);
-      calibration_external_pose_ = *message;
-      calibration_pose_time_ = SteadyClock::now();
-      calibration_pose_stamp_ = rclcpp::Time(message->header.stamp).nanoseconds();
+      calibration_evidence_.observe(*message);
     }, telemetry_subscription_options_);
   calibration_velocity_subscription_ = create_subscription<geometry_msgs::msg::TwistStamped>(
     "/extnav/velocity_fcu", rclcpp::QoS(10),
     [this](geometry_msgs::msg::TwistStamped::SharedPtr message) {
       std::lock_guard<std::recursive_mutex> lock(mutex_);
-      const auto & velocity = message->twist.linear;
-      calibration_external_velocity_ = {velocity.x, velocity.y, velocity.z};
-      calibration_velocity_time_ = SteadyClock::now();
-      calibration_velocity_stamp_ = rclcpp::Time(message->header.stamp).nanoseconds();
+      calibration_evidence_.observe(*message);
     }, telemetry_subscription_options_);
 }
 
 /** Preserve physical error in raw Odin, then rotate it into the FCU's evolving local frame. */
 bool OnboardControlNode::update_calibration_hold(const SteadyTime & now, const bool update_reference)
 {
+  const auto & samples = calibration_evidence_.samples();
   // Keep the original checks and order; retain the reason only for a terminal failure snapshot.
   const auto invalid = [this](const char * reason) {
       calibration_hold_failure_ = reason;
       return false;
     };
   if (!pose_valid_ || !std::isfinite(yaw_)) {return invalid("calibration_fcu_pose_invalid");}
-  if (!calibration_odometry_) {return invalid("calibration_raw_missing");}
-  if (std::chrono::duration<double>(now - calibration_odometry_time_).count() > pose_timeout_seconds_) {
+  if (!samples.raw) {return invalid("calibration_raw_missing");}
+  if (std::chrono::duration<double>(now - samples.raw_time).count() > pose_timeout_seconds_) {
     return invalid("calibration_raw_stale");
   }
-  const auto & odometry = *calibration_odometry_;
+  const auto & odometry = *samples.raw;
   if (odometry.header.frame_id != "odom" || odometry.child_frame_id != "fcu") {
     return invalid("calibration_raw_frame");
   }
@@ -189,14 +159,13 @@ bool OnboardControlNode::validate_calibration_task(
     return false;
   }
   if (simulation_calibration_) {return true;}
-  if (!calibration_status_ || !calibration_status_->service_available ||
-    std::chrono::duration<double>(now - calibration_status_time_).count() > kCalibrationStatusTimeout ||
+  if (!calibration_evidence_.available(now) ||
     !calibration_owner_client_->service_is_ready() || !calibration_start_client_->service_is_ready() ||
     !calibration_clear_client_->service_is_ready())
   {
     reason = "校准服务或新版自动校准接口不可用"; return false;
   }
-  const auto & status = *calibration_status_;
+  const auto & status = *calibration_evidence_.samples().status;
   if (request.tag_search_protocol && status.tag_search_protocol != request.TAG_SEARCH_PROTOCOL) {
     reason = "校准服务不支持共享下视自动寻码，请同步升级"; return false;
   }
@@ -236,24 +205,20 @@ void OnboardControlNode::start_waypoint_calibration(const SteadyTime & now)
     set_status_message(calibration_.state().detail);
     return;
   }
-  if (!calibration_status_ || !navigation_extnav_) {
+  const auto & samples = calibration_evidence_.samples();
+  if (!samples.status || !samples.extnav) {
     fail_active_task("自动校准缺少权威服务/extnav状态", true); return;
   }
   const auto & waypoint = *waypoint_task_.current();
-  const auto & status = *calibration_status_;
-  const auto & extnav = *navigation_extnav_;
+  const auto & status = *samples.status;
+  const auto & extnav = *samples.extnav;
   const bool next = calibration_.continues(waypoint.continue_window);
   if (next && !calibration_.matches_previous(status.service_instance_id, extnav.odin_session_id,
     status.window_revision, status.window_count != 0, status.window_state == "application_unknown"))
   {
     fail_active_task("自动校准必需窗口已失效/被修改，不能静默改为首次校准", true); return;
   }
-  if (!status.service_available || status.active ||
-    status.application_state == status.APPLICATION_UNKNOWN ||
-    (search_.id >= 0 && status.tag_search_protocol != ExecuteWaypoints::Request::TAG_SEARCH_PROTOCOL) ||
-    std::chrono::duration<double>(now - calibration_status_time_).count() > kCalibrationStatusTimeout ||
-    !extnav.service_available || !extnav.odin_available || extnav.odin_session_id.empty() ||
-    std::chrono::duration<double>(now - navigation_extnav_time_).count() > kCalibrationStatusTimeout ||
+  if (!calibration_evidence_.can_claim(now, search_.id >= 0, ExecuteWaypoints::Request::TAG_SEARCH_PROTOCOL) ||
     !calibration_owner_client_->service_is_ready())
   {
     fail_active_task("自动校准服务/extnav不可用或存在并发操作", true); return;
@@ -301,20 +266,16 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
   if (calibration_.timed_out(now, calibration_timeout_seconds_)) {
     fail("阶段总体超时（含应用与飞控融合确认）"); return;
   }
-  if (!calibration_status_ || !navigation_extnav_ ||
-    std::chrono::duration<double>(now - calibration_status_time_).count() > kCalibrationStatusTimeout ||
-    std::chrono::duration<double>(now - navigation_extnav_time_).count() > kCalibrationStatusTimeout)
-  {
+  if (!calibration_evidence_.current(now)) {
     fail("校准服务/extnav掉线"); return;
   }
-  const auto & status = *calibration_status_;
-  const auto & extnav = *navigation_extnav_;
-  if (!status.service_available || status.service_instance_id != run.instance ||
-    !extnav.service_available || !extnav.odin_available || extnav.odin_session_id != run.session)
-  {
+  if (!calibration_evidence_.same_session(run)) {
     fail("服务重启或Odin session失效"); return;
   }
-  if (calibration_.owner_lost(status.automatic_owner, calibration_status_time_)) {
+  const auto & samples = calibration_evidence_.samples();
+  const auto & status = *samples.status;
+  const auto & extnav = *samples.extnav;
+  if (calibration_.owner_lost(status.automatic_owner, samples.status_time)) {
     fail("自动校准独占权丢失"); return;
   }
   if (ready(calibration_renew_future_)) {
@@ -380,7 +341,7 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     if (run.stage == CalibrationStage::kStart && !calibration_start_future_.valid()) {
       // Capture the raw-frame anchor before any service can apply a correction.
       if (!update_calibration_hold(now)) {
-        if (calibration_.timed_out(now, kCalibrationStatusTimeout)) {
+        if (calibration_.timed_out(now, CalibrationEvidence::kStatusTimeout)) {
           record_control_diagnostic(calibration_hold_failure_, true, now);
           fail("原始Odin位姿/速度不可用，无法固定校准悬停点");
         }
@@ -425,21 +386,14 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     fail(status.last_error.empty() ? status.message : status.last_error); return;
   }
   calibration_.observe_application(status.state == Status::STATE_APPLYING, extnav.revision);
-  if (run.follow_fusion) {
-    if (calibration_velocity_time_ == SteadyTime{} ||
-      std::chrono::duration<double>(now - calibration_velocity_time_).count() > pose_timeout_seconds_ ||
-      !calibration_external_velocity_.allFinite())
-    {
-      fail("修正后 extnav 速度不可用，无法安全衔接飞控融合"); return;
-    }
+  if (run.follow_fusion && !calibration_evidence_.velocity_ready(now, pose_timeout_seconds_)) {
+    fail("修正后 extnav 速度不可用，无法安全衔接飞控融合"); return;
   }
   if (!update_calibration_hold(now)) {
     record_control_diagnostic(calibration_hold_failure_, true, now);
     fail("原始Odin位姿/速度无效或超时，无法保持校准悬停点"); return;
   }
-  if (!applied_sample_matches(status, extnav, run.job, run.base_revision, run.session)) {
-    return;
-  }
+  if (!calibration_evidence_.applied(run)) {return;}
   if (run.stage != CalibrationStage::kFusion) {
     calibration_.applied(get_clock()->now().nanoseconds());
     record_line_event("applied");
@@ -447,28 +401,14 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     if (line_active_ && waypoint_task_.next() != nullptr) {line_worker_.prime();}
     set_status_message(run.detail);
   }
-  const auto & pose = calibration_external_pose_.pose;
-  tf2::Quaternion attitude;
-  tf2::fromMsg(pose.orientation, attitude);
-  double roll, pitch, yaw;
-  tf2::Matrix3x3(attitude).getRPY(roll, pitch, yaw);
-  const double distance = std::hypot(vehicle_.position.x() - pose.position.x,
-    vehicle_.position.y() - pose.position.y);
   // A search can recover large longitudinal drift. A 30 cm arrival tolerance
   // alone can accept an EKF that is still changing coordinates under a stationary body.
   const bool searched = search_.phase == tag::Phase::Sampling && search_.direction != 0;
   const double fusion_tolerance = searched ?
     std::min(waypoint_tolerance_, search_config_.stop_error) : waypoint_tolerance_;
-  const bool fused = calibration_pose_stamp_ > run.application_stamp &&
-    calibration_velocity_stamp_ > run.application_stamp &&
-    last_pose_time_ > run.started && last_velocity_time_ > run.started &&
-    std::chrono::duration<double>(now - calibration_pose_time_).count() < pose_timeout_seconds_ &&
-    pose_valid_ && velocity_valid_ && std::isfinite(distance) &&
-    distance <= fusion_tolerance && std::abs(normalize_angle(yaw_ - yaw)) <= kFusionYawTolerance &&
-    vehicle_.velocity.norm() <= waypoint_arrival_speed_tolerance_ &&
-    calibration_external_velocity_.head<2>().norm() <= waypoint_arrival_speed_tolerance_ &&
-    (vehicle_.velocity - calibration_external_velocity_).head<2>().norm() <=
-    waypoint_arrival_speed_tolerance_;
+  const bool fused = calibration_evidence_.fused(now, run,
+    {vehicle_, yaw_, last_pose_time_, last_velocity_time_, pose_valid_, velocity_valid_},
+    pose_timeout_seconds_, fusion_tolerance, waypoint_arrival_speed_tolerance_);
   const bool check_join = line_active_ && line_reference_.history() && waypoint_task_.next() != nullptr;
   const double join_speed = searched ?
     std::min(search_config_.stop_speed, waypoint_arrival_speed_tolerance_) : waypoint_arrival_speed_tolerance_;

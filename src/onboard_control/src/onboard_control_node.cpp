@@ -2772,8 +2772,9 @@ void OnboardControlNode::publish_waypoint_capture(
 bool OnboardControlNode::origin_height_ready(SteadyTime now, std::string & reason)
 {
   if (origin_height_tolerance_m_ == 0.0) {return true;}
-  const auto oldest = std::min(last_pose_time_, calibration_pose_time_);
-  const double external_z = calibration_external_pose_.pose.position.z;
+  const auto & samples = calibration_evidence_.samples();
+  const auto oldest = std::min(last_pose_time_, samples.pose_time);
+  const double external_z = samples.pose.pose.position.z;
   if (!fcu_connected_ || !pose_valid_ || oldest == SteadyTime{} || !std::isfinite(external_z) ||
     std::chrono::duration<double>(now - oldest).count() > pose_timeout_seconds_)
   {

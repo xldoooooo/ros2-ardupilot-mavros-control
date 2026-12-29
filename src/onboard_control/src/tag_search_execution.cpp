@@ -110,13 +110,14 @@ void OnboardControlNode::update_tag_watch(const SteadyTime & now)
   }
   if (s.phase == Phase::Sampling) {return;}
   const auto in = raw_observation(now);
+  const auto & samples = calibration_evidence_.samples();
   bool valid_motion = in.raw_valid;
-  if (calibration_odometry_) {
-    const auto & v = calibration_odometry_->twist.twist.linear;
+  if (samples.raw) {
+    const auto & v = samples.raw->twist.twist.linear;
     valid_motion = valid_motion && Eigen::Vector3d(v.x, v.y, v.z).allFinite();
   }
   const auto & b = in.basis;
-  const auto instance = calibration_status_ ? calibration_status_->service_instance_id : "";
+  const auto instance = samples.status ? samples.status->service_instance_id : "";
   if ((!s.session.empty() && (s.session != b.session || s.revision != b.revision ||
     s.instance != instance)) || !valid_motion || !s.evidence.append(in))
   {
@@ -301,15 +302,17 @@ bool OnboardControlNode::update_tag_search(const SteadyTime & now, double dt)
 void OnboardControlNode::fill_tag_search(guided_interfaces::msg::ControlStatus & msg) const
 {
   const auto & s = search_;
-  msg.tag_search_protocol = search_config_valid_ && !simulation_calibration_ && calibration_status_ &&
-    calibration_status_->service_available && calibration_status_->tag_search_protocol == msg.TAG_SEARCH_PROTOCOL &&
-    seconds(SteadyClock::now(), calibration_status_time_) <= 3. ? msg.TAG_SEARCH_PROTOCOL : 0;
+  const auto & samples = calibration_evidence_.samples();
+  const auto & run = calibration_.state();
+  msg.tag_search_protocol = search_config_valid_ && !simulation_calibration_ && samples.status &&
+    samples.status->service_available && samples.status->tag_search_protocol == msg.TAG_SEARCH_PROTOCOL &&
+    seconds(SteadyClock::now(), samples.status_time) <= CalibrationEvidence::kStatusTimeout ? msg.TAG_SEARCH_PROTOCOL : 0;
   msg.tag_search_id = s.id;
   msg.tag_search_seen = s.evidence.seen_enroute;
   msg.tag_search_offset_m = s.offset;
   msg.tag_search_limit_m = s.direction == 0 ? search_config_.limit :
     (s.direction > 0 ? s.forward : s.backward);
-  msg.tag_search_detail = calibration_.state().detail;
+  msg.tag_search_detail = run.detail;
   switch (s.phase) {
     case Phase::Idle:
       msg.tag_search_phase = search_failure_.empty() ? "idle" : "failed";
@@ -328,11 +331,11 @@ void OnboardControlNode::fill_tag_search(guided_interfaces::msg::ControlStatus &
     case Phase::Braking: msg.tag_search_phase = "braking"; break;
     case Phase::Recheck: msg.tag_search_phase = "recheck"; break;
     case Phase::Sampling:
-      msg.tag_search_phase = calibration_.state().stage == CalibrationStage::kFusion ? "fusion" : "sampling";
-      if (calibration_.state().stage == CalibrationStage::kRun && calibration_status_ &&
-        calibration_status_->job_id == calibration_.state().job)
+      msg.tag_search_phase = run.stage == CalibrationStage::kFusion ? "fusion" : "sampling";
+      if (run.stage == CalibrationStage::kRun && samples.status &&
+        samples.status->job_id == run.job)
       {
-        const auto & job = *calibration_status_;
+        const auto & job = *samples.status;
         // APPLICATION_PENDING is already set when a request with apply=true is accepted.
         if (job.state == job.STATE_APPLYING) {
           msg.tag_search_detail = "采样已收敛，正在应用修正";

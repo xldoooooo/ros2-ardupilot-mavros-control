@@ -43,7 +43,7 @@
 #include <correction_interfaces/msg/tag_watch.hpp>
 #include <correction_interfaces/msg/tag_observation.hpp>
 #include "onboard_control/tag_search.hpp"
-#include "onboard_control/calibration_run.hpp"
+#include "onboard_control/calibration_evidence.hpp"
 #include <correction_interfaces/srv/clear_window.hpp>
 #include <correction_interfaces/srv/start_correction.hpp>
 #include <correction_interfaces/srv/stop_correction.hpp>
@@ -335,8 +335,7 @@ private:
   bool navigation_line_retarget_pending_{false};  // Apply a corrected line endpoint only after CHECK_LINE.
   std::optional<std::string> armed_navigation_identity_;
   NavigationTransform odom_from_map_, task_to_local_;
-  std::optional<correction_interfaces::msg::ExtnavCorrectionStatus> navigation_extnav_;
-  SteadyTime navigation_driver_time_{}, navigation_tf_time_{}, navigation_extnav_time_{};
+  SteadyTime navigation_driver_time_{}, navigation_tf_time_{};
   SteadyTime navigation_last_retarget_{};
   double navigation_driver_tf_age_{0.0};
   double navigation_status_timeout_{3.0}, navigation_tf_timeout_{5.0};
@@ -491,14 +490,7 @@ private:
   using CalibrationClear = correction_interfaces::srv::ClearWindow;
   using CalibrationStart = correction_interfaces::srv::StartCorrection;
   using CalibrationStop = correction_interfaces::srv::StopCorrection;
-  std::optional<correction_interfaces::msg::CorrectionStatus> calibration_status_;
-  SteadyTime calibration_status_time_{}, calibration_pose_time_{};
-  std::int64_t calibration_pose_stamp_{};
-  geometry_msgs::msg::PoseStamped calibration_external_pose_;
-  // Raw odometry does not jump when Tag corrections change the external world frame.
-  nav_msgs::msg::Odometry::ConstSharedPtr calibration_odometry_;
-  SteadyTime calibration_odometry_time_{};
-  std::int64_t calibration_odometry_arrival_ns_{};
+  CalibrationEvidence calibration_evidence_;
   Eigen::Vector2d calibration_hold_position_{Eigen::Vector2d::Zero()};
   Eigen::Vector3d calibration_control_velocity_{Eigen::Vector3d::Zero()};
   double calibration_hold_yaw_{0.0}, calibration_control_frame_yaw_{0.0};
@@ -510,9 +502,6 @@ private:
   rclcpp::Subscription<correction_interfaces::msg::CorrectionStatus>::SharedPtr calibration_subscription_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr calibration_pose_subscription_;
   rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr calibration_velocity_subscription_;
-  Eigen::Vector3d calibration_external_velocity_{Eigen::Vector3d::Zero()};
-  SteadyTime calibration_velocity_time_{};
-  std::int64_t calibration_velocity_stamp_{0};
   rclcpp::Client<CalibrationOwner>::SharedPtr calibration_owner_client_;
   rclcpp::Client<CalibrationClear>::SharedPtr calibration_clear_client_;
   rclcpp::Client<CalibrationStart>::SharedPtr calibration_start_client_;

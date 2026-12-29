@@ -80,8 +80,7 @@ void OnboardControlNode::initialize_navigation()
     [this](correction_interfaces::msg::ExtnavCorrectionStatus::SharedPtr message) {
       std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
       std::lock_guard<std::recursive_mutex> lock(mutex_);
-      navigation_extnav_ = *message;
-      navigation_extnav_time_ = SteadyClock::now();
+      calibration_evidence_.observe(*message);
       if (navigation_frame_ == "map" && !message->correction_valid &&
         message->final_sample_reference_mode == "local_identity_origin" &&
         std::isfinite(message->lever_arm_x_m) && std::isfinite(message->lever_arm_y_m) &&
@@ -171,9 +170,10 @@ void OnboardControlNode::on_navigation_tf(const tf2_msgs::msg::TFMessage::Shared
     // An invalid/interrupted observation must not erase the airborne jump baseline.
     if (navigation_tf_valid_ || (armed_ && navigation_tf_time_ != SteadyTime{})) {
       Eigen::Vector3d local_origin = Eigen::Vector3d::Zero();
-      if (navigation_extnav_) {
-        local_origin = {navigation_extnav_->lever_arm_x_m, navigation_extnav_->lever_arm_y_m,
-          navigation_extnav_->lever_arm_z_m};
+      const auto & extnav = calibration_evidence_.samples().extnav;
+      if (extnav) {
+        local_origin = {extnav->lever_arm_x_m, extnav->lever_arm_y_m,
+          extnav->lever_arm_z_m};
       }
       const Eigen::Vector3d odom_position = vehicle_.position - local_origin;
       if (candidate.exceeds_jump_limits(
@@ -213,19 +213,20 @@ bool OnboardControlNode::navigation_ready(
     reason = "Odin 地图定位关系无效或超时"; return false;
   }
   // TODO(odom-map-tag): compose Tag correction and revalidate map/avoidance before enabling it.
-  if (!navigation_extnav_ || age(navigation_extnav_time_) > kExtnavStatusTimeout ||
-    navigation_extnav_->interface_version != "2.0" || !navigation_extnav_->service_available ||
-    !navigation_extnav_->odin_available || navigation_extnav_->odin_session_id.empty() ||
-    !navigation_extnav_->final_sample_available || navigation_extnav_->correction_valid ||
-    navigation_extnav_->final_sample_correction_valid ||
-    navigation_extnav_->final_sample_revision != navigation_extnav_->revision ||
-    navigation_extnav_->final_sample_odin_session_id != navigation_extnav_->odin_session_id ||
-    navigation_extnav_->final_sample_reference_mode != "local_identity_origin")
+  const auto & extnav = calibration_evidence_.samples().extnav;
+  if (!extnav || age(calibration_evidence_.samples().extnav_time) > kExtnavStatusTimeout ||
+    extnav->interface_version != "2.0" || !extnav->service_available ||
+    !extnav->odin_available || extnav->odin_session_id.empty() ||
+    !extnav->final_sample_available || extnav->correction_valid ||
+    extnav->final_sample_correction_valid ||
+    extnav->final_sample_revision != extnav->revision ||
+    extnav->final_sample_odin_session_id != extnav->odin_session_id ||
+    extnav->final_sample_reference_mode != "local_identity_origin")
   {
     reason = "map 需要有效的原始 extnav 坐标；本次尚不支持 Odin-Tag 修正"; return false;
   }
-  for (double value : {navigation_extnav_->lever_arm_x_m, navigation_extnav_->lever_arm_y_m,
-    navigation_extnav_->lever_arm_z_m})
+  for (double value : {extnav->lever_arm_x_m, extnav->lever_arm_y_m,
+    extnav->lever_arm_z_m})
   {
     if (!std::isfinite(value)) {reason = "Odin 外参原点平移无效"; return false;}
   }
@@ -245,11 +246,12 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
     }
   }
   task_to_local_ = NavigationTransform{};
-  if (navigation_frame_ == "map" && navigation_tf_valid_ && navigation_extnav_) {
+  const auto & extnav = calibration_evidence_.samples().extnav;
+  if (navigation_frame_ == "map" && navigation_tf_valid_ && extnav) {
     task_to_local_ = odom_from_map_;
     // b=T_FI is the existing local origin offset, not the current rotated physical lever arm.
-    task_to_local_.translation += Eigen::Vector3d(navigation_extnav_->lever_arm_x_m,
-      navigation_extnav_->lever_arm_y_m, navigation_extnav_->lever_arm_z_m);
+    task_to_local_.translation += Eigen::Vector3d(extnav->lever_arm_x_m,
+      extnav->lever_arm_y_m, extnav->lever_arm_z_m);
   }
   std::string reason;
   bool ready = navigation_ready(now, reason, true);
