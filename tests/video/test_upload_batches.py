@@ -336,3 +336,38 @@ def test_exact_one_mib_legacy_body_fits_then_one_more_byte_negotiates_batches(tm
         assert [r.selector for r in requests] == ['/api/session', '/api/uploads']
         assert all(len(r.data) <= 1024 * 1024 for r in requests)
         assert not service.error and media.inventory()['records'][0]['metadata'] == row['metadata']
+
+
+@pytest.mark.integration
+def test_previous_delivery_failure_cannot_hide_current_history_warnings(tmp_path, caplog):
+    """Report a changed notice once, keep both causes visible and recover independently."""
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
+        service.queue.unavailable_video('previous')
+        service.queue.set_delivery('previous', 'failed', '上一轮缺片')
+        seed_history(service.queue)
+        service.begin('current')
+        caplog.clear()
+
+        def legacy(data, batches):
+            return media.session(data)
+
+        with patch.object(media, 'notify_session', side_effect=legacy):
+            for _ in range(3):
+                sync_history(service)
+                assert '分批' in service.error and service.error.count('上一轮缺片') == 1
+        assert sum('分批' in message for message in caplog.messages) == 1
+
+        service.queue._save(upload('huge', state='cache_deleted', metadata={'text': '图' * 400000}))
+        for _ in range(3):
+            sync_history(service)
+            assert 'huge' in service.error and '分批' not in service.error
+            assert service.error.count('上一轮缺片') == 1
+        assert sum('huge' in message for message in caplog.messages) == 1
+
+        service.queue._save(upload('huge', state='cache_deleted'))
+        sync_history(service)
+        assert service.error == '上一轮缺片'
+        with patch.object(media, 'notify_session', side_effect=legacy):
+            sync_history(service)
+        assert sum('分批' in message for message in caplog.messages) == 2
+        assert '分批' in service.error and '上一轮缺片' in service.error
