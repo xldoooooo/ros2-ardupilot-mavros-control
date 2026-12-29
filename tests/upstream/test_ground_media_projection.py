@@ -602,3 +602,30 @@ def test_combined_capture_media_and_calibration_callbacks_report_once_concurrent
         callback()
     assert projector._mission is None
     assert [item["uavStatus"] for item in sent] == ["03", "09"]
+
+
+def test_idle_vehicle_updates_do_not_rescan_media() -> None:
+    """首点前和已报点后的空轮询不遍历媒体目录，用遍历次数代替耗时门限。"""
+    class Catalog(tuple):
+        scans = 0
+
+        def __iter__(self):
+            self.scans += 1
+            return super().__iter__()
+
+    sent = []
+    projector = _projector(sent)
+    catalog = Catalog((_record(),))
+    projector.observe_ground_media(catalog)
+    snapshot = VehicleSnapshot(
+        active_mode=FlightMode.WAYPOINT, active_command_sequence=8,
+        waypoint_index=1, waypoint_count=1,
+    )
+    scans = catalog.scans
+    projector.observe_vehicle(snapshot, "hardware", now=0)
+    assert catalog.scans == scans
+    projector.observe_video_capture(VideoCaptureEvent(1, "gui-one", 42, True, 2, 8, 1, "-3", "", "完成"))
+    assert [item["uavStatus"] for item in sent] == ["03", "09"]
+    scans = catalog.scans
+    projector.observe_vehicle(snapshot, "hardware", now=0)
+    assert catalog.scans == scans
