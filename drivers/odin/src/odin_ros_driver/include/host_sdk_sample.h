@@ -1481,7 +1481,8 @@ void publishRgb(capture_Image_List_t *stream) {
     /** Publish FCU odometry while preserving native map and physical sensor transforms. */
     bool publishOdometry(capture_Image_List_t* stream, OdometryType odom_type, bool show_path,
                          bool show_camerapose, std::uintptr_t connection = 0) {
-            if (!stream || !stream->imageList[0].pAddr) return false;
+            // All three odometry types require exactly one slot. An unused slot may retain data.
+            if (!stream || stream->imageCount != 1 || !stream->imageList[0].pAddr) return false;
         
 #ifdef ROS2
             auto msg = nav_msgs::msg::Odometry();
@@ -2054,7 +2055,7 @@ void publishRgb(capture_Image_List_t *stream) {
     }
 
 private:
-    // Serialize only map emissions, leaving connection changes and status reads independent of DDS.
+    // Serialize map emissions without blocking other odometry channels or status reads.
     std::mutex map_tf_mutex_;
     // A genuine reconnect can restart device time even if the vendor reuses a device handle.
     std::uintptr_t map_connection_ = 0;

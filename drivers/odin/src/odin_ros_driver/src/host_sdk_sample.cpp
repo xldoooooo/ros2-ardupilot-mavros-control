@@ -24,6 +24,7 @@ limitations under the License.
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <shared_mutex>
 #include <memory>
 #include <opencv2/opencv.hpp>
 #include <deque> 
@@ -191,6 +192,8 @@ char driver_start_time[32];
 #ifdef ROS2
 // Navigation evidence belongs to one driver process and one hardware connection.
 static std::mutex navigation_mutex;
+// Change connections between odometry publications without serializing the streams against each other.
+static std::shared_mutex odometry_connection_mutex;
 // The SDK can recycle a handle; the callback cookie identifies the registration instead.
 static std::atomic<std::uintptr_t> navigation_connection{0};
 // Only a successful device map_mode command can establish a supported runtime mode.
@@ -219,7 +222,9 @@ static std::string navigation_json_string(const std::string& value) {
 
 // A reconnect invalidates previous localization evidence even in the same process.
 static void reset_navigation_connection() {
+    std::unique_lock<std::shared_mutex> outputs(odometry_connection_mutex);
     std::lock_guard<std::mutex> lock(navigation_mutex);
+    deviceConnected = false;
     ++navigation_connection;
     navigation_last_tf = {};
     navigation_device_mode.store(-1);
@@ -972,6 +977,13 @@ static void lidar_data_callback(const lidar_data_t *data, void *user_data)
     #ifdef ROS2
     const auto connection = reinterpret_cast<std::uintptr_t>(user_data);
     if (connection != navigation_connection.load()) return;
+    std::shared_lock<std::shared_mutex> output(odometry_connection_mutex, std::defer_lock);
+    if (data->type == LIDAR_DT_SLAM_ODOMETRY || data->type == LIDAR_DT_SLAM_ODOMETRY_HIGHFREQ ||
+        data->type == LIDAR_DT_SLAM_ODOMETRY_TF) {
+        // An admitted callback may have been suspended across a full detach/attach cycle.
+        output.lock();
+        if (!deviceConnected || connection != navigation_connection.load()) return;
+    }
     #endif
     imu_convert_data_t *imudata = nullptr;
     lidar_device_status_t *dev_info_data;
@@ -2000,13 +2012,14 @@ try
             ROS_INFO("Device detaching...");
         #endif
 
+        #ifdef ROS2
+        reset_navigation_connection();
+        #else
         deviceConnected = false;
+        #endif
         deviceDisconnected = true;
         // Forget only this detached handle. A failed reattach can still own a new one.
         odinDevice = nullptr;
-        #ifdef ROS2
-        reset_navigation_connection();
-        #endif
         
         stop_device_workers();
         clear_all_queues();
