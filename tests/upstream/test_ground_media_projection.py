@@ -70,6 +70,53 @@ def test_finished_flight_waits_for_media_and_reports_completion_only_once() -> N
     assert not projector._completed_missions
 
 
+def test_late_capture_binds_landed_round_while_new_source_reuses_ticket() -> None:
+    """旧轮起初缺抓拍源。落地后复用票号、切换站号和模式，迟到媒体仍归原轮。"""
+    sent = []
+    client = "UAV01001"
+    projector = UpstreamStatusProjector(lambda: client, lambda payload: not sent.append(payload), EventLog())
+    projector.begin_mission(8, "inspection", (10,), aircraft_id="refresh", command_id="old")
+    projector.observe_result(CommandResult(1, 8, "waypoints", True, "完成"))
+    projector.begin_landing(9, "old")
+    projector.begin_landing(10, "old")
+    projector.observe_result(CommandResult(2, 9, "land", True, "旧票"))
+    assert sent == []
+    projector.observe_result(CommandResult(3, 10, "land", True, "完成"))
+
+    client = "UAV01002"
+    projector.observe_vehicle(VehicleSnapshot(), "simulation", now=0)
+    projector.begin_mission(8, "inspection", (20,), source_id="gui-two", aircraft_id="new", command_id="new")
+    projector.observe_video_capture(VideoCaptureEvent(1, "gui-one", 42, True, 2, 8, 1, "-3", "", ""))
+    projector.observe_ground_media((_record(), _record("video")))
+    projector.observe_vehicle(
+        VehicleSnapshot(active_mode=FlightMode.WAYPOINT, active_command_sequence=8), "simulation", now=0,
+    )
+    assert [(p["uavStatus"], p["id"], p["clientNo"], p["type"]) for p in sent] == [
+        ("07", "old", "UAV01001", 0),
+        ("09", "old", "UAV01001", 0),
+        ("08", "old", "UAV01001", 0),
+        ("03", "new", "UAV01002", 1),
+    ]
+    assert sent[1]["data"]["pointNo"] == "10"
+
+
+def test_landing_retry_keeps_command_and_mode_after_ticket_retirement() -> None:
+    """同站重连后内存补发一次 07，仍使用发起降落时的模式和命令编号。"""
+    attempts = []
+
+    def emit(payload):
+        attempts.append(payload)
+        return len(attempts) > 1
+
+    projector = UpstreamStatusProjector(lambda: "UAV01001", emit, EventLog())
+    projector.begin_landing(9, "original")
+    projector.observe_result(CommandResult(1, 9, "land", True, "完成"))
+    projector.connection_restored()
+    projector.observe_vehicle(VehicleSnapshot(), "simulation", now=0)
+    projector.observe_ground_media(())
+    assert [(p["uavStatus"], p["id"], p["type"]) for p in attempts] == [("07", "original", 0)] * 2
+
+
 def test_media_identity_rejects_other_aircraft_source_task_and_photo() -> None:
     """相同任务序号或photoNo不得冒充本轮，HTTP路径也不能交给FTP客户端。"""
     sent = []
