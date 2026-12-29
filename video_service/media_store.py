@@ -225,8 +225,9 @@ class MediaStore:
         return destination
 
     @contextmanager
-    def _publication_source(self, source):
-        """Stage cross-device inputs privately before taking the catalog write lock."""
+    def publication_source(self, source):
+        """Prepare a local input outside the locks and remove its original only after consumption."""
+        source = Path(source)
         public = (self.root / 'public').resolve()
         device = public.stat().st_dev
         if source.stat().st_dev == device:
@@ -240,6 +241,9 @@ class MediaStore:
             with staged.open('xb') as output:
                 shutil.copyfileobj(original, output)
             yield staged
+            # A cancelled delivery returns normally without moving the private copy.
+            if os.path.lexists(staged):
+                return
             try:
                 if _owns_file(original, source):
                     source.unlink()
@@ -259,14 +263,15 @@ class MediaStore:
                 shutil.copyfileobj(clip, restored)
 
     def register_processed(self, path, aircraft_id, session_id, metadata=None, kind='video',
-                           record_id=None):
+                           record_id=None, *, prepared=False):
         """Retain the source until the completed file and its catalog entry both succeed."""
         source = Path(path).resolve()
         suffix = source.suffix.lower()
         if suffix not in {'.mp4', '.mkv', '.avi', '.mov', '.ts', '.jpg', '.jpeg', '.png'}:
             raise ValueError('Finalized media needs its real media extension')
         published = None
-        with self._publication_source(source) as staged, staged.open('rb') as clip:
+        inputs = nullcontext(source) if prepared else self.publication_source(source)
+        with inputs as staged, staged.open('rb') as clip:
             try:
                 with self.lock:
                     with self._recording_transaction():
