@@ -557,8 +557,16 @@ class UploadQueue:
                 row = self.db.execute('SELECT data FROM uploads WHERE id=?', (record['id'],)).fetchone()
                 if not row or json.loads(row[0]) != record:
                     return False
+                previous_error = record.get('error')
                 try:
                     if record['path']:
+                        # Earlier releases could persist an ACK after a terminal failure.
+                        decision = self._apply_delivery(record)
+                        if decision == 'failed':
+                            self._write_record(record)
+                            return False
+                        if record['state'] == 'retained' and decision != 'ready':
+                            raise OSError('缺少有效的地面交付确认，已保留原片')
                         if len(self._source_ids.get(record['path'], ())) > 1:
                             raise OSError('另有媒体记录引用同一路径，已保留原片')
                         source = Path(record['path'])
@@ -571,7 +579,7 @@ class UploadQueue:
                     pass
                 except OSError as error:
                     message = f'Cannot clean acknowledged cache: {error}'
-                    if record.get('error') != message:
+                    if previous_error != message:
                         record['error'] = message
                         self._write_record(record)
                     return False
