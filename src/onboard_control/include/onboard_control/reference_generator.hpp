@@ -109,6 +109,9 @@ struct YawReference
   bool finished{true};
 };
 
+/** 保留正负半周两个边界，供运动意图、航点与校准共用。 */
+double normalize_angle(double angle);
+
 /** 按实际周期限制偏航角增量；不限制角加速度。 */
 YawReference limit_yaw_reference(
   double previous_yaw, double target_yaw, double dt_seconds, double max_yaw_rate);

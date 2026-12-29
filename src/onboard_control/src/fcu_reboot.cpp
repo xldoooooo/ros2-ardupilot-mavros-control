@@ -12,6 +12,31 @@ constexpr auto kRecoveryTimeout = std::chrono::seconds(90);
 constexpr auto kGroundFreshness = std::chrono::seconds(3);
 constexpr auto kStableRecovery = std::chrono::seconds(2);
 constexpr std::uint16_t kRebootCommand = 246;  // MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN
+
+/** Evidence from the new FCU session. Recovery timing and origin restoration remain with the transaction. */
+struct RecoveryEvidence
+{
+  using Time = std::chrono::steady_clock::time_point;
+  struct Sample
+  {
+    bool valid;
+    Time received;
+  };
+  Sample pose, velocity;
+  bool guid_seen, hover_seen;
+  bool rates_configured, thrust_mode_verified, setpoint_conflict;
+  Time boot_clock;
+
+  /** Both streams must have advanced past reboot detection and still be fresh. */
+  bool ready(Time now, Time detected, double pose_timeout) const
+  {
+    return pose.valid && velocity.valid && pose.received > detected && velocity.received > detected &&
+      std::chrono::duration<double>(now - pose.received).count() <= pose_timeout &&
+      std::chrono::duration<double>(now - velocity.received).count() <= pose_timeout &&
+      guid_seen && hover_seen && rates_configured && thrust_mode_verified && !setpoint_conflict &&
+      now - boot_clock <= kGroundFreshness;
+  }
+};
 }
 
 void OnboardControlNode::initialize_reboot()
@@ -37,8 +62,8 @@ void OnboardControlNode::start_fcu_reboot(
   const CommandIdentity & command, std::shared_ptr<FlightCommand::Response> response)
 {
   const auto now = SteadyClock::now();
-  if (!fresh_on_ground(now) || active_task_ != ActiveTask::kNone || controller_engaged_ ||
-    control_mode_ != guided_interfaces::msg::ControlStatus::MODE_IDLE || origin_confirmation_active_)
+  if (!fresh_on_ground(now) || flight_.task() != ActiveTask::kNone || flight_.engaged() ||
+    flight_.mode() != FlightMode::kIdle || origin_confirmation_active_)
   {
     response->message = "拒绝重启：飞控须在线、未解锁、新鲜落地状态、待机且无正在执行的任务";
     return;
@@ -163,7 +188,7 @@ void OnboardControlNode::observe_fcu_clock(const mavros_msgs::msg::TimesyncStatu
   pose_valid_ = false;
   velocity_valid_ = false;
   battery_present_ = false;
-  if (armed_ || active_task_ != ActiveTask::kNone || controller_engaged_) {
+  if (armed_ || flight_.task() != ActiveTask::kNone || flight_.engaged()) {
     finish_reboot(false, "检测到飞控重启但未处于未解锁待机状态，停止自动恢复");
   }
 }
@@ -217,17 +242,17 @@ void OnboardControlNode::reboot_tick(const SteadyTime now)
     origin_publisher_->publish(origin);
     last_reboot_origin_send_ = now;
   }
-  const bool ready = last_state_time_ > reboot_detected_ &&
+  const bool session_confirmed = last_state_time_ > reboot_detected_ &&
     last_extended_state_time_ > reboot_detected_ &&
-    global_origin_observed_ && (!reboot_origin_saved_ || origins_match(reboot_origin_, last_global_origin_)) &&
-    pose_valid_ && velocity_valid_ && last_pose_time_ > reboot_detected_ &&
-    last_velocity_time_ > reboot_detected_ &&
-    std::chrono::duration<double>(now - last_pose_time_).count() <= pose_timeout_seconds_ &&
-    std::chrono::duration<double>(now - last_velocity_time_).count() <= pose_timeout_seconds_ &&
-    reboot_guid_seen_ && reboot_hover_seen_ &&
-    message_rates_configured_ && thrust_mode_verified_ && !setpoint_conflict_ &&
-    now - last_boot_clock_time_ <= kGroundFreshness;
-  if (!ready) {reboot_ready_since_ = SteadyTime{}; return;}
+    global_origin_observed_ && (!reboot_origin_saved_ || origins_match(reboot_origin_, last_global_origin_));
+  const RecoveryEvidence evidence{
+    {pose_valid_, last_pose_time_}, {velocity_valid_, last_velocity_time_},
+    reboot_guid_seen_, reboot_hover_seen_,
+    message_rates_configured_, thrust_mode_verified_, setpoint_conflict_, last_boot_clock_time_};
+  if (!session_confirmed || !evidence.ready(now, reboot_detected_, pose_timeout_seconds_)) {
+    reboot_ready_since_ = SteadyTime{};
+    return;
+  }
   if (reboot_ready_since_ == SteadyTime{}) {reboot_ready_since_ = now;}
   if (now - reboot_ready_since_ >= kStableRecovery) {
     finish_reboot(true, "控制链路成功恢复：飞控未解锁、已落地，原点回读、定位/速度、推力参数和消息配置均已就绪");

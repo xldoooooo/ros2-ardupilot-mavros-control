@@ -71,7 +71,7 @@ void Reference::invalidate()
 }
 
 /** A bridge revision alone never breaks raw continuity. Unknown or reset odometry does. */
-void Reference::observe_raw(const Input & in)
+void Reference::observe_raw(const RawObservation & in)
 {
   if (in.raw_ns != raw_ns_) {last_progress_ns_ = in.now_ns;}
   const bool valid = in.raw_valid && in.raw_ns > 0 && in.raw.allFinite() &&

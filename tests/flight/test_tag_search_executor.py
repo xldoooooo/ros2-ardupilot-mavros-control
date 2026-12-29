@@ -1,6 +1,8 @@
 """Exercise real request gating, frame fences, search, single capture and takeover on localhost."""
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -31,6 +33,8 @@ def submit(h, x=1., protocol=1, strategy=0):
     req.ttl_ms, req.coordinate_frame = 3000, "odom"
     req.flight_strategy, req.tracking_controller = strategy, 1
     req.reference_generator = 2 if strategy == 2 else 0
+    if strategy == req.STRATEGY_LINE_FOLLOW:
+        req.line_follow_protocol = req.LINE_FOLLOW_PROTOCOL
     req.tag_search_protocol = protocol
     req.waypoints = [point(x, tag=1, inspection=True)]
     return h.call(h.waypoints, req)
@@ -69,6 +73,56 @@ def camera(calibration_node):
     h.node.destroy_timer(timer)
     h.node.destroy_subscription(sub)
     h.node.destroy_publisher(pub)
+
+
+@pytest.fixture
+def confirmed_line(tmp_path, monkeypatch):
+    """The line double supplies an independent anchor without opening a device."""
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("TEST_LINE_DIR", str(tmp_path))
+    (tmp_path / "mode").write_text("confirmed")
+    return tmp_path / "events"
+
+
+@pytest.mark.parametrize("avoidance_node", [dict(PARAMS, line_follow_worker=str(
+    Path(__file__).resolve().parents[1] / "support/line_worker.py"))], indirect=True)
+@pytest.mark.parametrize("searching", [False, True], ids=["enroute", "search"])
+def test_line_guard_hovers_in_the_failing_tick(confirmed_line, camera, searching):
+    """Both line callers must stop before any further arrival, sampling or motion."""
+    from guided_interfaces.msg import ControlStatus, TrackingSample, CommandResult
+    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.time import Time
+
+    h = camera
+    samples = []
+    h.node.create_subscription(TrackingSample, "/avoidance_executor_double_onboard/tracking_sample",
+                               samples.append, qos_profile_sensor_data)
+    assert submit(h, x=2., strategy=3).accepted
+    h.until(lambda: abs(h.status[-1].target_position.y - .20) < .001, 6.)
+    assert h.status[-1].tag_search_phase == "enroute"
+    if searching:
+        h.position_x, h.position_y = 2., .2
+        h.until(lambda: h.status[-1].tag_search_phase == "forward" and
+                h.status[-1].target_position.x > 2.01, 6.)
+    # Move the mapped line beyond its envelope, keeping raw and the Tag lease valid.
+    h.extnav.lever_arm_y_m = 2.
+    h.until(lambda: any(r.final and r.command == "waypoints" for r in h.results))
+    failure, = [r for r in h.results if r.final and r.command == "waypoints"]
+    assert failure.status == CommandResult.STATUS_FAILED
+    assert failure.message == "巡线保护，停止任务并悬停：巡线参考超出验证范围"
+    h.until(lambda: h.status[-1].tag_search_phase == "failed" and not h.token
+            and "close" in confirmed_line.read_text() and samples
+            and samples[-1].control_mode == ControlStatus.MODE_HOVER)
+    # Order by producer time, since command results and tracking use separate topics.
+    stamp = Time.from_msg(failure.header.stamp)
+    tick = next(i for i, s in enumerate(samples) if Time.from_msg(s.header.stamp) >= stamp)
+    assert tick > 0
+    before, after = samples[tick-1:tick+1]
+    assert before.control_mode == ControlStatus.MODE_WAYPOINT and before.calibration_active == searching
+    assert after.sequence == before.sequence + 1 and after.control_mode == ControlStatus.MODE_HOVER
+    assert after.reference_position == after.position and not after.calibration_active
+    assert not h.land_calls and not h.clears and not h.starts and not h.status[-1].line_follow_detail
+    assert len(h.captures) == int(searching)
 
 
 @pytest.mark.parametrize("avoidance_node", [_uav003_search_parameters()], indirect=True)

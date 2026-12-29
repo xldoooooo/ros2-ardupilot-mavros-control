@@ -10,42 +10,20 @@
 
 #include "onboard_control/dob_controller.hpp"
 #include "onboard_control/line_task_frame.hpp"
+#include "onboard_control/raw_observation.hpp"
 
 namespace onboard_control::line
 {
 
-/** One authoritative mapping of the raw FCU frame into the executor's local task axes. */
-struct Basis
-{
-  std::string session;
-  std::uint64_t revision{};
-  bool known{}, corrected{};
-  Eigen::Vector3d origin{Eigen::Vector3d::Zero()};
-  Vec2 translation{Vec2::Zero()};
-  double yaw{};
+using Basis = RawBasis;  // Preserve the public line geometry type name.
 
-  Vec2 direction(const Vec2 & value) const
-  {
-    return corrected ? Eigen::Rotation2Dd(yaw) * value : value;
-  }
-
-  Vec2 point(const Vec2 & value) const
-  {
-    return direction(value) + (corrected ? translation : Vec2(origin.head<2>()));
-  }
-};
-
-/** Inputs are read-only snapshots. A generation change fences queued old pixels and results. */
-struct Input
+/** Only line following adds task geometry and the generation fence for queued images. */
+struct Input : RawObservation
 {
   std::uint64_t task{}, segment{}, generation{};
-  std::int64_t now_ns{}, raw_ns{}, raw_arrival_ns{};
   Vec2 start{Vec2::Zero()}, goal{Vec2::Zero()};
-  Eigen::Vector3d raw{Eigen::Vector3d::Zero()};
-  Eigen::Quaterniond attitude{Eigen::Quaterniond::Identity()};
-  Basis basis;
   double ground_z{};  // Local ground datum. The raw plane is ground_z - origin.z.
-  bool raw_valid{}, waiting_camera{}, searching{};
+  bool waiting_camera{}, searching{};
 };
 
 /** A physical line, never a previous control correction or a corrected-world point. */
@@ -90,7 +68,7 @@ public:
   /** Undo the mapped join exactly once when starting the nominal generator. */
   Vec2 generator_start(Input input, const Vec2 & physical);
   /** Keep checking raw continuity during calibration, without updating the line or any reference. */
-  void observe_raw(const Input & input);
+  void observe_raw(const RawObservation & input);
   /** Re-evaluate the extension at the current station even when no new frame has arrived. */
   Adjustment apply(const Input & input, const std::optional<Observation> & observation,
     const Vec2 & vehicle, bool step, double tolerance, double dt, ControlReference & reference);

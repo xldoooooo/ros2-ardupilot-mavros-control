@@ -110,12 +110,12 @@ void OnboardControlNode::record_control_diagnostic(
   sample.captured_at = now;
   sample.event_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
     std::chrono::system_clock::now().time_since_epoch()).count();
-  sample.sequence = active_command_.sequence;
+  sample.sequence = flight_.command().sequence;
   sample.fcu_session = session_generation_;
   sample.values = {vehicle_.position.x(), vehicle_.position.y(), vehicle_.position.z(),
     vehicle_.velocity.x(), vehicle_.velocity.y(), vehicle_.velocity.z(), roll_, pitch_, yaw_};
-  sample.waypoint = static_cast<std::uint32_t>(waypoint_index_ + 1);
-  sample.mode = control_mode_;
+  sample.waypoint = waypoint_task_.number();
+  sample.mode = flight_.mode_code();
   sample.calibration_stage = static_cast<unsigned>(calibration_stage_);
   sample.pose_valid = pose_valid_;
   sample.velocity_valid = velocity_valid_;
@@ -242,13 +242,14 @@ void OnboardControlNode::flush_control_diagnostics()
           return t == SteadyTime{} ? -1.0 :
                  std::chrono::duration<double, std::milli>(now - t).count();
         };
+      const auto & reference = reference_state_.current();
       fusion = FusionLog{
         std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::system_clock::now().time_since_epoch()).count(),
         navigation_extnav_ ? navigation_extnav_->revision : 0,
-        vehicle_.position, reference_.position, vehicle_.velocity, calibration_external_velocity_,
+        vehicle_.position, reference.position, vehicle_.velocity, calibration_external_velocity_,
         calibration_control_velocity_, calibration_external_pose_.pose,
-        std::chrono::duration<double>(now - calibration_started_).count(), yaw_, reference_.yaw,
+        std::chrono::duration<double>(now - calibration_started_).count(), yaw_, reference.yaw,
         calibration_control_frame_yaw_, calibration_stable_since_ == SteadyTime{} ? 0.0 :
         milliseconds(calibration_stable_since_) / 1000.0,
         {milliseconds(last_pose_time_), milliseconds(last_velocity_time_),

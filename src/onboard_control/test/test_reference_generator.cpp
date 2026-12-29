@@ -9,6 +9,7 @@
 #include <limits>
 #include <vector>
 
+#include "onboard_control/line_reference.hpp"
 #include "onboard_control/reference_generator.hpp"
 #include "onboard_control/tag_search.hpp"
 
@@ -404,6 +405,24 @@ TEST(TagSearch, SweepUsesOneFixedAxisAndOnlyClearedSides)
   c.clearance = .6;
   zero.bounds({0., 0., 1.}, {0., 0., 1.}, Eigen::Vector3d::UnitX(), c);
   EXPECT_FALSE(zero.next_stop(c));
+}
+
+TEST(TagSearch, RawEvidenceUsesArrivalAgeWithoutRequiringLineGeometry)
+{
+  tag::Evidence evidence;
+  line::Input input;
+  input.basis.known = input.raw_valid = true;
+  input.raw_ns = 1'000'000'000;
+  input.now_ns = input.raw_arrival_ns = 100'000'000'000;
+  input.goal.x() = std::numeric_limits<double>::quiet_NaN();
+  ASSERT_TRUE(evidence.append(input));
+  // 设备时间戳未变化时，重复回调不能刷新首个样本的到达时间。
+  input.now_ns += 500'000'000;
+  input.raw_arrival_ns = input.now_ns;
+  EXPECT_TRUE(evidence.append(input));
+  ++input.now_ns;
+  EXPECT_FALSE(evidence.append(input));
+  EXPECT_EQ(evidence.raw.size(), 1U);
 }
 
 TEST(TagSearch, MatchByAcquisitionIncludingDeviceUptimeAndRejectOldOrRepeatedFrames)

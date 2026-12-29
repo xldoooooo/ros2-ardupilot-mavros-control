@@ -122,7 +122,7 @@ void OnboardControlNode::on_navigation_status(const std_msgs::msg::String::Share
     const bool changed = navigation_identity(mode, map, session) !=
       navigation_identity(navigation_frame_, navigation_map_, navigation_session_);
     if (changed && navigation_driver_seen_) {
-      if (armed_ || airborne_ || active_task_ != ActiveTask::kNone) {
+      if (armed_ || airborne_ || flight_.task() != ActiveTask::kNone) {
         navigation_fault_ = "Odin 工作模式、地图或设备会话在飞行任务中改变，请落地后重新连接";
       } else {
         navigation_fault_.clear();
@@ -176,16 +176,15 @@ void OnboardControlNode::on_navigation_tf(const tf2_msgs::msg::TFMessage::Shared
           navigation_extnav_->lever_arm_z_m};
       }
       const Eigen::Vector3d odom_position = vehicle_.position - local_origin;
-      const Eigen::Vector3d map_position = odom_from_map_.inverse().point(odom_position);
-      const double jump = (candidate.point(map_position) - odom_position).norm();
-      const double rotation_jump = candidate.rotation.angularDistance(odom_from_map_.rotation);
-      if (jump > navigation_max_jump_m_ || rotation_jump > navigation_max_jump_rad_) {
+      if (candidate.exceeds_jump_limits(
+          odom_from_map_, odom_position, navigation_max_jump_m_, navigation_max_jump_rad_))
+      {
         navigation_fault_ = "Odin 重定位修正跳变超过配置范围，请落地后重新确认定位";
         navigation_tf_valid_ = false;
         continue;
       }
     }
-    if (!armed_ && active_task_ == ActiveTask::kNone) {navigation_fault_.clear();}
+    if (!armed_ && flight_.task() == ActiveTask::kNone) {navigation_fault_.clear();}
     odom_from_map_ = candidate;
     navigation_tf_time_ = SteadyClock::now();
     navigation_tf_valid_ = true;
@@ -234,17 +233,6 @@ bool OnboardControlNode::navigation_ready(
   return true;
 }
 
-/** Convert an immutable task waypoint into the continuous FCU local frame. */
-guided_interfaces::msg::Waypoint OnboardControlNode::local_waypoint(
-  const guided_interfaces::msg::Waypoint & waypoint) const
-{
-  auto local = waypoint;
-  if (navigation_frame_ != "map" || waypoint_coordinates_local_) {return local;}
-  write_vector(local.position, task_to_local_.point({waypoint.position.x, waypoint.position.y, waypoint.position.z}));
-  local.yaw = task_to_local_.yaw(waypoint.yaw);
-  return local;
-}
-
 /** Retarget ordinary corrections or brake locally after localization failure. */
 void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt_seconds)
 {
@@ -265,40 +253,29 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
   }
   std::string reason;
   bool ready = navigation_ready(now, reason, true);
-  if (ready && navigation_frame_ == "map" && !waypoint_coordinates_local_ &&
-    active_task_ == ActiveTask::kWaypoint && !task_waypoints_.empty())
+  if (ready && navigation_frame_ == "map" && flight_.task() == ActiveTask::kWaypoint &&
+    waypoint_task_.has_map_source())
   {
-    for (std::size_t index = 0; index < task_waypoints_.size(); ++index) {
-      const auto local = local_waypoint(task_waypoints_[index]);
-      if (index >= waypoint_index_ && (local.position.z < 0.1 || local.position.z > 50.0 ||
-        !std::isfinite(local.position.x) || !std::isfinite(local.position.y) || !std::isfinite(local.position.z)))
-      {
-        ready = false;
-        reason = "重定位后航点转换到本地系的高度超出 [0.1, 50] 米";
-        break;
-      }
-      waypoints_[index] = local;
+    if (!waypoint_task_.reproject(task_to_local_)) {
+      ready = false;
+      reason = "重定位后航点转换到本地系的高度超出 [0.1, 50] 米";
     }
-    if (ready && generator_waypoint_initialized_ && waypoint_index_ < waypoints_.size()) {
-      const auto & goal = waypoints_[waypoint_index_];
-      const Eigen::Vector3d target(goal.position.x, goal.position.y, goal.position.z);
-      const bool moved = (target - navigation_last_goal_).norm() > navigation_retarget_distance_ ||
-        std::abs(normalize_angle(goal.yaw - navigation_last_goal_yaw_)) > navigation_retarget_yaw_;
-      if (moved && std::chrono::duration<double>(now - navigation_last_retarget_).count() >= navigation_retarget_interval_) {
-        navigation_last_retarget_ = now;
-        navigation_last_goal_ = target;
-        navigation_last_goal_yaw_ = goal.yaw;
-        waypoint_arrival_tracker_.reset();
-        if (!uses_avoidance(waypoint_flight_strategy_)) {
-          navigation_reference_join_.retarget(target - navigation_segment_target_,
-            normalize_angle(goal.yaw - navigation_segment_yaw_), navigation_retarget_blend_);
-        } else if (waypoint_flight_strategy_ == 2) {
+    if (ready && segment_.initialized() && waypoint_task_.current()) {
+      const auto & goal = *waypoint_task_.current();
+      const WaypointSegment::Goal target{{goal.position.x, goal.position.y, goal.position.z}, goal.yaw};
+      if (segment_.accept_retarget(now, target,
+          {navigation_retarget_distance_, navigation_retarget_yaw_, navigation_retarget_interval_}))
+      {
+        waypoint_task_.restart_arrival();
+        if (!uses_avoidance(waypoint_task_.strategy())) {
+          segment_.join_target(target, navigation_retarget_blend_);
+        } else if (waypoint_task_.strategy() == 2) {
           // Continue the previously cleared segment until the new endpoint has its own check.
           // Normal relocalization does not force a stop or repeatedly restart obstacle waits.
           ++avoidance_task_revision_;
           avoidance_pending_.reset();
           avoidance_clear_since_.reset();
-          navigation_line_retarget_pending_ = true;
+          segment_.await_line_check();
         } else {
           // Drop old target identity before any old polynomial can be executed against a new goal.
           const auto wait_started = avoidance_wait_started_;
@@ -317,7 +294,7 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
   }
   const bool map_flight = navigation_frame_ != "odom" || navigation_hold_started_ ||
     (armed_navigation_identity_ && armed_navigation_identity_->rfind("odom\n", 0) != 0) || !navigation_fault_.empty();
-  if (!map_flight || active_task_ == ActiveTask::kLand || (!armed_ && active_task_ == ActiveTask::kNone)) {return;}
+  if (!map_flight || flight_.task() == ActiveTask::kLand || (!armed_ && flight_.task() == ActiveTask::kNone)) {return;}
   if (ready && navigation_hold_started_ && !failsafe_land_requested_) {
     // Recovered observations cancel this timer, never a latched identity/jump fault or LAND.
     navigation_hold_started_.reset();
@@ -330,15 +307,15 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
     cancel_active_task("地图定位保护：" + reason);
     if (!armed_) {set_status_message("拒绝飞行：" + reason, StatusLogLevel::kError); return;}
     navigation_hold_started_ = now;
-    enter_hover("地图定位异常：本地制动悬停，超时后 LAND", guided_interfaces::msg::ControlStatus::MODE_FAILSAFE_HOLD,
+    enter_hover("地图定位异常：本地制动悬停，超时后 LAND", Hold::kFailsafe,
       StatusLogLevel::kWarn);
-    navigation_brake_start_ = reference_;
+    navigation_brake_start_ = reference_state_.current();
     navigation_brake_start_.velocity = vehicle_.velocity;
     failsafe_reason_ = reason;
   }
   if (navigation_hold_started_ && armed_) {
     const double elapsed = std::chrono::duration<double>(now - *navigation_hold_started_).count();
-    reference_ = navigation_brake_start_;
+    auto braking = navigation_brake_start_;
     const double horizontal_speed = navigation_brake_start_.velocity.head<2>().norm();
     const double horizontal_deceleration = reference_generator_parameters_.trapezoidal.max_deceleration_xy;
     const double vertical_deceleration = reference_generator_parameters_.trapezoidal.max_deceleration_z;
@@ -347,10 +324,11 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
       const double stopping_time = axis < 2 ? horizontal_speed / horizontal_deceleration : std::abs(speed) / vertical_deceleration;
       const double t = std::min(elapsed, stopping_time);
       const double acceleration = stopping_time > 0.0 ? -speed / stopping_time : 0.0;
-      reference_.position[axis] += speed * t + 0.5 * acceleration * t * t;
-      reference_.velocity[axis] = elapsed < stopping_time ? speed + acceleration * t : 0.0;
-      reference_.acceleration[axis] = elapsed < stopping_time ? acceleration : 0.0;
+      braking.position[axis] += speed * t + 0.5 * acceleration * t * t;
+      braking.velocity[axis] = elapsed < stopping_time ? speed + acceleration * t : 0.0;
+      braking.acceleration[axis] = elapsed < stopping_time ? acceleration : 0.0;
     }
+    reference_state_.follow_brake(braking);
     if (elapsed >= navigation_hold_timeout_) {trigger_failsafe_land("地图定位保护等待超时：" + failsafe_reason_);}
   }
   (void)dt_seconds;
@@ -387,7 +365,7 @@ void OnboardControlNode::on_set_navigation_mode(const std::shared_ptr<SetNavigat
     response->message = reason; return;
   }
   if (request->mode != "odom" && request->mode != "map") {response->message = "定位模式必须为 odom 或 map"; return;}
-  if (armed_ || !fresh_on_ground(SteadyClock::now()) || active_task_ != ActiveTask::kNone || reboot_active_) {
+  if (armed_ || !fresh_on_ground(SteadyClock::now()) || flight_.task() != ActiveTask::kNone || reboot_active_) {
     response->message = "仅在落地、解除武装且无任务时允许切换定位模式"; return;
   }
   if (navigation_switch_pending_) {response->message = "已有定位切换正在执行"; return;}

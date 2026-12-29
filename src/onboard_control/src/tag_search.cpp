@@ -20,7 +20,7 @@ constexpr double kMinLength = .02;  // Same degenerate-axis guard as the line re
 }
 
 /** Check the same raw discontinuities as line history, even for straight flight. */
-bool Evidence::append(const line::Input & in)
+bool Evidence::append(const RawObservation & in)
 {
   if (!in.raw_valid || !in.basis.known || !in.raw.allFinite() ||
     !in.attitude.coeffs().allFinite() || std::abs(in.attitude.norm() - 1.) > .001)

@@ -34,6 +34,9 @@ struct ControllerParameters
   double min_total_acceleration_z{2.0};
 };
 
+/** 启动和运行中切换共用的六项增益约束，观测器增益允许为零。 */
+bool valid_gain_profile(const ControllerParameters & profile) noexcept;
+
 /** 控制器所需的最新本地 ENU 运动状态。 */
 struct VehicleKinematics
 {

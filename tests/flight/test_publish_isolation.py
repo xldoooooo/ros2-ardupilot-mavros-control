@@ -133,6 +133,34 @@ def test_land_waits_for_inflight_output_without_blocking_inputs(publish_delay_li
     assert "[TELEMETRY_FAULT]" not in log.read_text()
 
 
+def test_status_observes_repeated_publisher_conflict_before_land(calibration_node):
+    """A silent extra publisher must be observed repeatedly before the protection takes effect."""
+    from guided_interfaces.msg import ControlStatus
+    from guided_interfaces.srv import FlightCommand
+    from mavros_msgs.msg import AttitudeTarget
+
+    h = calibration_node
+    assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_HOVER and h.attitudes)
+    assert not h.status[-1].setpoint_conflict
+    checkpoint = len(h.status)
+    rival = h.node.create_publisher(AttitudeTarget, h.mavros + "/setpoint_raw/attitude", 1)
+    try:
+        h.until(lambda: h.status[-1].setpoint_conflict)
+        # Discovery may add earlier clear samples. A single observation cannot trip the guard.
+        observed = h.status[checkpoint:]
+        assert len(observed) >= 3
+        assert all(not s.setpoint_conflict and s.controller_active for s in observed[:-1])
+        assert observed[-1].controller_active and observed[-1].control_mode == ControlStatus.MODE_HOVER
+        h.until(lambda: h.land_calls and h.status[-1].control_mode == ControlStatus.MODE_LAND)
+    finally:
+        h.node.destroy_publisher(rival)
+    h.until(lambda: not h.status[-1].setpoint_conflict)
+    assert h.land_calls == ["LAND"]
+    assert h.status[-1].failsafe_reason == "检测到多个姿态 setpoint 发布者"
+    assert not h.status[-1].controller_active
+
+
 def test_status_delay_leaves_control_running(publish_delay_library, tmp_path, monkeypatch, request):
     """The ten-Hz status publisher must hold neither flight lock during DDS work."""
     original = subprocess.Popen
