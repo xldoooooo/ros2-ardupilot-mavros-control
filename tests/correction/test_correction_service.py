@@ -72,6 +72,39 @@ def test_shared_odin_geometry_changes_reference_and_fingerprint(tmp_path: Path) 
         load_config(root)
 
 
+def test_dictionary_audit_uses_installed_opencv_without_touching_csv(tmp_path, monkeypatch, capsys):
+    """预检只读，未引用的越界码提示即可，所需目标缺失或字典不可用才拒绝。"""
+    import os
+    import sys
+    from types import SimpleNamespace
+
+    from correction_service.tag_dictionary import dictionary_ids, main
+
+    path = tmp_path / "tag_pose.csv"
+    original = b"tag_id,x,y,z,yaw_deg,size_m\n586,0,0,0,0,0.2\n587,0,0,0,0,0.2\n"
+    path.write_bytes(original)
+    assert dictionary_ids() == range(587)
+    check = subprocess.run(
+        [sys.executable, "-m", "correction_service.tag_dictionary", str(path), "586"],
+        cwd=PROJECT_ROOT, env={**os.environ, "PYTHONPATH": "correction_service"},
+        capture_output=True, text=True, check=True,
+    )
+    assert "587" in check.stdout
+    assert main([str(path), "587"]) != 0
+    assert main([str(path), "585"]) != 0
+    dictionary_ids.cache_clear()
+    try:
+        monkeypatch.setattr(cv2.aruco, "getPredefinedDictionary", lambda _: SimpleNamespace(bytesList=[1]))
+        assert dictionary_ids() == range(1)
+        dictionary_ids.cache_clear()
+        monkeypatch.delattr(cv2, "aruco")
+        assert main([str(path), "586"]) != 0
+        assert "字典不可用" in capsys.readouterr().out
+    finally:
+        dictionary_ids.cache_clear()
+    assert path.read_bytes() == original
+
+
 def test_config_snapshot_never_hashes_new_intrinsics_with_old_geometry(tmp_path, monkeypatch):
     """解析内参后外部改焦距，单次加载的内存和指纹必须仍属于同一份输入。"""
     from correction_service import config as settings

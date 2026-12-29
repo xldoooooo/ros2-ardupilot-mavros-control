@@ -121,6 +121,15 @@ w_i = 1 / sigma_i²
 编码框参与解码，不改变纠错或质量门。`size_m` 必须测量**编码区域最外侧黑边**的边长，
 不能测装饰外框或整张纸。
 
+在仓库根目录可[只读预检](correction_service/tag_dictionary.py)任意 `tag_pose.csv` 副本。最后的位置参数是本次所需的 ID，可省略。
+
+```bash
+PYTHONPATH=correction_service .venv/bin/python -m correction_service.tag_dictionary /path/to/tag_pose.csv 0 1
+```
+
+预检直接读取 OpenCV 的 `DICT_APRILTAG_36h11`，当前为 0～586。未使用的越界 ID 只提示。
+表格错误、字典不可用，或所需目标不在表内或超出字典范围时返回非零。预检不连接 ROS，也不写文件。
+
 [正式采样](correction_service/node.py)要求 `expected_tag_id` 已列入本机 Tag 表。同帧有其他 ID 时，
 只对目标按其尺寸精修并求解 PnP。目标缺失、求解失败或质量不合格时拒绝该样本。
 [检测器](correction_service/detector.py)单独使用时，`marker_ids` 保留搜索区域内所有解码结果，
