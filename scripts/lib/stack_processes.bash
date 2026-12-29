@@ -36,21 +36,46 @@ stack_birth() {
   printf '%s\n' "${fields[19]}"
 }
 
-# Check only the invoked program or interpreter's script, never a later argument.
-stack_owns_process() {
-  local pid="$1" role="$2" root="$3" scope="${4:-all}" workspace="" marker="" entry program
-  local -a args environment
-  mapfile -d '' -t args 2>/dev/null < "/proc/${pid}/cmdline" || return 1
-  ((${#args[@]})) || return 1
+# Check contradictory ownership evidence for both candidate roots and their descendants.
+stack_read_context() {
+  local pid="$1" role="$2" root="$3" entry arg path owner
+  local -n argv="$4" workdir="$5" tag="$6"
+  local -a environment
+  mapfile -d '' -t argv 2>/dev/null < "/proc/${pid}/cmdline" || return 1
+  ((${#argv[@]})) || return 1
+  workdir=""
+  tag=""
   mapfile -d '' -t environment 2>/dev/null < "/proc/${pid}/environ" || return 1
   for entry in "${environment[@]}"; do
     case "${entry}" in
-      ONBOARD_WORKSPACE=*) workspace="${entry#*=}" ;;
-      ROS2_ARDUPILOT_STACK=*) marker="${entry#*=}" ;;
+      ONBOARD_WORKSPACE=*) workdir="${entry#*=}" ;;
+      ROS2_ARDUPILOT_STACK=*) tag="${entry#*=}" ;;
     esac
   done
-  [[ -z "${marker}" || "${marker}" == "${role}:${root}" ]] || return 1
-  [[ -z "${workspace}" || "${workspace}" == "${root}" || "${workspace}" -ef "${root}" ]] || return 1
+  [[ -z "${tag}" || "${tag}" == "${role}:${root}" ]] || return 1
+  [[ -z "${workdir}" || "${workdir}" == "${root}" || "${workdir}" -ef "${root}" ]] || return 1
+  for arg in "${argv[@]}"; do
+    [[ "${arg}" != correction_service.shared_camera ]] || return 1
+    # Aircraft files can contradict stale inherited variables. Ordinary overlay paths are valid.
+    path="${arg#*:=}"
+    path="${path#--params-file=}"
+    case "${path}" in
+      config/aircraft/*) owner="/proc/${pid}/cwd" ;;
+      */config/aircraft/*)
+        owner="${path%/config/aircraft/*}"
+        if [[ "${path}" != /* ]]; then owner="/proc/${pid}/cwd/${owner}"; fi ;;
+      *) continue ;;
+    esac
+    [[ "${owner:-/}" -ef "${root}" ]] || return 1
+  done
+  return 0
+}
+
+# Check only the invoked program or interpreter's script, never a later argument.
+stack_owns_process() {
+  local pid="$1" role="$2" root="$3" scope="${4:-all}" workspace marker program
+  local -a args
+  stack_read_context "${pid}" "${role}" "${root}" args workspace marker || return 1
   case "${args[0]##*/}" in
     bash|sh|python|python3|python3.*) args=("${args[@]:1}") ;;
   esac
@@ -139,6 +164,8 @@ stack_roots() {
 # Keep detached children after their parent exits, but leave a shared downcam source alone.
 stack_stop_processes() {
   local role="$1" root="$2" pid parent birth tree signal attempts attempt changed=1
+  local workspace marker
+  local -a args
   local -A targets=() parents=() callers=()
   while read -r pid birth; do
     targets["${pid}"]="${birth}"
@@ -163,7 +190,7 @@ stack_stop_processes() {
       [[ -n "${targets[${parent}]:-}" && -z "${targets[${pid}]:-}" ]] || continue
       [[ "$(stack_birth "${parent}")" == "${targets[${parent}]}" ]] || continue
       birth="$(stack_birth "${pid}")" || continue
-      if grep -Fzqx 'correction_service.shared_camera' "/proc/${pid}/cmdline" 2>/dev/null; then continue; fi
+      stack_read_context "${pid}" "${role}" "${root}" args workspace marker || continue
       targets["${pid}"]="${birth}"
       changed=1
     done <<< "${tree}"

@@ -60,7 +60,10 @@ exit "$status"
     assert run_helpers(command, os.environ.copy()).returncode == 17
 
 
-@pytest.mark.parametrize("contents", ['NAVIGATION_MODE="map', "return 17", "NAVIGATION_MODE="])
+@pytest.mark.parametrize("contents", [
+    'NAVIGATION_MODE="map', "return 17", "NAVIGATION_MODE=",
+    "NAVIGATION_MODE =map\nKEEP=1\n", "  export NAVIGATION_MODE = map\nKEEP=1",
+])
 def test_broken_navigation_file_never_selects_an_implicit_default(tmp_path, contents):
     """A failed load must stop its consumer but must not override explicit -c."""
     path = tmp_path / "navigation.env"
@@ -71,6 +74,15 @@ def test_broken_navigation_file_never_selects_an_implicit_default(tmp_path, cont
     assert str(path) in result.stderr
     explicit = run_helpers('odin_parse_options -c odom; odin_default_selection; echo "$odin_config_selection"', env)
     assert explicit.returncode == 0 and explicit.stdout.strip() == "odom"
+
+
+def test_navigation_file_accepts_shell_expansions_and_comments(tmp_path):
+    """Keep the existing shell interface for deployment-specific environment files."""
+    path = tmp_path / "navigation.env"
+    path.write_text('# NAVIGATION_MODE =wrong\nKEEP=map\nexport NAVIGATION_MODE="${KEEP}"')
+    env = dict(os.environ, NAVIGATION_ENV_FILE=str(path))
+    result = run_helpers('odin_parse_options; odin_default_selection; echo "$odin_config_selection:$KEEP"', env)
+    assert result.returncode == 0 and result.stdout.strip() == "reloc:map"
 
 
 def test_relocation_map_is_checked_before_starting_components(tmp_path: Path) -> None:
@@ -144,7 +156,8 @@ esac''',
     ("split", "after"), ("bad-type", "after"), ("no-session", "after"),
     ("same-session", "after"), ("same-publisher", "after"),
     ("swapped-control", "before"), ("reconnected", "success"),
-    ("bad-file", "configuration"), ("unterminated-last-line", "success"),
+    ("bad-file", "configuration"), ("bad-assignment", "configuration"),
+    ("unterminated-last-line", "success"),
     ("foreign-flight", "snapshot"), ("editor-only", "snapshot"),
     ("foreign-avoidance", "success"), ("manual-avoidance", "success"),
     ("service-avoidance", "success"),
@@ -168,7 +181,10 @@ def test_navigation_worker_restarts_idle_flight_service(
     profile = tmp_path / "config/aircraft/simulation"
     (profile / "odin").mkdir(parents=True)
     (profile / "odin/odom.yaml").write_text("custom_map_mode: 0\n")
-    previous = {"bad-file": 'UNRELATED="broken', "unterminated-last-line": "KEEP=old"}.get(scenario)
+    previous = {
+        "bad-file": 'UNRELATED="broken', "bad-assignment": "NAVIGATION_MODE =map\nKEEP=1\n",
+        "unterminated-last-line": "KEEP=old",
+    }.get(scenario)
     if previous:
         (profile / "navigation.env").write_text(previous)
     for path in ("jazzy/setup.bash", "install/setup.bash"):

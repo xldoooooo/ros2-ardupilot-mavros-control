@@ -50,7 +50,21 @@ int lidar_system_init(lidar_device_callback_t callback) {
             device.initial_state = LIDAR_DEVICE_STREAMING;
             callback(&device, true);
         }
-        if (scenario == "stream" || scenario == "waiting" || scenario == "detached") {
+        if (scenario == "detach_command") {
+            // A previous transfer finishes after the command check, before the new worker starts.
+            g_command_file_path = "command.txt";
+            std::ofstream(g_command_file_path) << "set save_map 1\n";
+            g_map_transfer_thread = std::thread([&]() {
+                while (!g_map_transfer_in_progress.load()) std::this_thread::yield();
+                callback(&device, false);
+                event("detached");
+            });
+            process_command_file();
+            if (g_map_transfer_thread.joinable()) g_map_transfer_thread.join();
+            if (g_map_transfer_in_progress) event("transfer_stuck");
+        }
+        if (scenario == "stream" || scenario == "waiting" || scenario == "detached" ||
+            scenario == "detach_command" || scenario == "reentrant_close") {
             signal_handler(SIGINT);
             signal_handler(SIGTERM);
         }
@@ -71,6 +85,13 @@ int lidar_get_version(device_handle, lidar_fireware_version_t* version) {
     if (scenario != "obsolete") version->soc_version.major = 1;
     return scenario == "unreadable" ? -1 : 0;
 }
+// Fail after open to exercise synchronous close callbacks on the SDK discovery thread.
+int lidar_set_mode(device_handle, int) { return scenario == "reentrant_close" ? -1 : 0; }
+// No transfer should start after the associated device has detached.
+int lidar_save_map(device_handle device, const char*, const char*, uint32_t) {
+    event(device ? "stale_transfer" : "null_transfer");
+    return -1;
+}
 // Record stream ownership.
 int lidar_start_stream(device_handle, int, uint32_t&) { event("start"); return 0; }
 // Interrupt the final initialization stage before any new stream exists.
@@ -89,9 +110,28 @@ int lidar_stop_stream(device_handle, int) {
 // A stream callback must not outlive its owner.
 int lidar_unregister_stream_callback(device_handle) { event("unregister"); return 0; }
 // Only close a locally opened device.
-int lidar_close_device(device_handle) { event("close"); return 0; }
+int lidar_close_device(device_handle) {
+    event("close");
+    if (scenario == "reentrant_close") {
+        lidar_device_info_t device{};
+        lidar_device_callback(&device, false);
+        event("close_returned");
+    }
+    return 0;
+}
 // Release the local handle.
-int lidar_destory_device(device_handle) { event("destroy"); return 0; }
+int lidar_destory_device(device_handle) {
+    event("destroy");
+    if (scenario == "reentrant_close") {
+        // Waiting for a callback on another thread must also be safe.
+        std::thread([]() {
+            lidar_device_info_t device{};
+            lidar_device_callback(&device, false);
+        }).join();
+        event("destroy_returned");
+    }
+    return 0;
+}
 // Release initialized SDK resources.
 int lidar_system_deinit() { event("deinit"); return 0; }
 // Suppress SDK logging.
@@ -150,6 +190,8 @@ target_link_options(host_sdk_sample PRIVATE -Wl,--wrap=system -Wl,--wrap=kill)
     ("waiting", "init callback_returned deinit"),
     ("detached", "init create start callback_returned deinit"),
     ("reconnect_busy", "init create start create callback_returned destroy deinit"),
+    ("detach_command", "init create start detached callback_returned deinit"),
+    ("reentrant_close", "init create close close_returned destroy destroy_returned callback_returned deinit"),
     ("stream", "init create start callback_returned stop unregister close destroy deinit"),
 ])
 def test_local_shutdown(driver, tmp_path, scenario, expected):
@@ -158,7 +200,8 @@ def test_local_shutdown(driver, tmp_path, scenario, expected):
     env["LD_LIBRARY_PATH"] = os.pathsep.join([str(driver.parent), env["LD_LIBRARY_PATH"]])
     result = subprocess.run([driver], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15)
     assert re.findall(r"SDK:([^\n]+)", result.stderr) == expected.split(), result.stderr
-    if scenario in {"stream", "waiting", "detached", "signal_probe", "signal_register"}:
+    if scenario in {"stream", "waiting", "detached", "signal_probe", "signal_register",
+                    "detach_command", "reentrant_close"}:
         assert result.returncode == 0, result.stderr
     else:
         assert result.returncode > 0, result.stderr

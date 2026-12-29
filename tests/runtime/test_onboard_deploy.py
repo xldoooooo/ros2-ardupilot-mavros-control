@@ -805,7 +805,8 @@ def test_integrated_stop_cleans_managed_and_manual_flight_stack_processes(tmp_pa
         assert calls.pop(0) == "stop ros2-ardupilot-onboard.service"
     assert sorted(calls) == [
         "-INT 11201", "-INT 11202", "-INT 11203", "-INT 11207", "-INT 11208",
-        "-INT 11209", "-INT 11210", "-KILL 11202", "-TERM 11202",
+        "-INT 11209", "-INT 11210", "-INT 11219", "-INT 11220", "-INT 11222",
+        "-KILL 11202", "-TERM 11202",
     ]
     for forbidden in (
         "/cmd/arming",
