@@ -55,6 +55,7 @@ stack_owns_process() {
     esac
   fi
   case "${role}:${program}" in
+    avoidance:"${root}"/scripts/onboard/start_avoidance.sh) return 0 ;;
     video:"${root}"/scripts/onboard/start_onboard_video.sh|video:"${root}"/video_service/onboard_video_node.py) return 0 ;;
     flight:"${root}"/scripts/onboard/start_onboard_control.sh|flight:"${root}"/scripts/onboard/components/start_*.sh) return 0 ;;
     flight:"${root}"/install/onboard_control/lib/onboard_control/onboard_control_node) return 0 ;;
@@ -69,6 +70,13 @@ stack_owns_process() {
     return
   fi
   [[ "${workspace}" -ef "${root}" ]] || return 1
+  # The manual launcher execs ros2 with this aircraft's absolute configuration.
+  if [[ "${role}" == avoidance ]]; then
+    [[ "${program##*/}" == ros2 && "${args[1]:-}" == launch && "${args[2]:-}" == avoidance_bridge &&
+       "${args[3]:-}" == avoidance.launch.py && -n "${AVOIDANCE_CONFIG_FILE:-}" &&
+       "${args[4]:-}" == "config:=${AVOIDANCE_CONFIG_FILE}" ]]
+    return
+  fi
   case "${program##*/}" in
     onboard_control_node)
       [[ "${program}" != */* || "${program}" == "${root}"/build/onboard_control/* ]] && return 0 ;;
@@ -90,6 +98,8 @@ stack_roots() {
   local role="$1" root="$2" scope="${3:-all}" pid pattern birth
   if [[ "${role}" == video ]]; then
     pattern='start_onboard_video\.sh|onboard_video_node|ffmpeg|mediamtx'
+  elif [[ "${role}" == avoidance ]]; then
+    pattern='start_avoidance\.sh|ros2 launch avoidance_bridge'
   else
     pattern='start_onboard_control\.sh|start_(link|mavros|odin|extnav)\.sh|ros2 (run|launch)|mavros_node|host_sdk_sample|image_overlay_node|extnav_to_vision_pose|onboard_control_node'
   fi

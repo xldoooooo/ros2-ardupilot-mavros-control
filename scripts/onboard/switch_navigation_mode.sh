@@ -132,14 +132,17 @@ if systemctl is-active --quiet "${avoidance_service}"; then
   stack_check_unit "${avoidance_service}" "${project_root}" start_avoidance.sh
   avoidance_was_service=1
 fi
-if ((avoidance_was_service)) || pgrep -f '(^|/)(avoidance_bridge_node|path_planning_node)([[:space:]]|$)|ros2 launch avoidance_bridge|start_avoidance\.sh' >/dev/null; then
+if ((avoidance_was_service)) || [[ -n "$(stack_roots avoidance "${project_root}")" ]]; then
   avoidance_was_running=1
 fi
 echo "[navigation-switch] snapshot: flight_systemd=${flight_was_service}, avoidance=${avoidance_was_running}, avoidance_systemd=${avoidance_was_service}"
 
 switch_step="stopping the previous flight and avoidance stacks"
-if ((avoidance_was_service)); then manage_stack stop "${avoidance_service}"; fi
-if ((avoidance_was_running)); then bash "${project_root}/scripts/onboard/stop_avoidance.sh" --skip-service; fi
+if ((avoidance_was_service)); then
+  manage_stack stop "${avoidance_service}"
+elif ((avoidance_was_running)); then
+  stack_stop_processes avoidance "${project_root}"
+fi
 if ((flight_was_service)); then manage_stack stop "${flight_service}"; fi
 bash "${project_root}/scripts/onboard/stop_onboard_control.sh" --skip-service
 
