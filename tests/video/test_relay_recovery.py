@@ -4,6 +4,7 @@ from concurrent.futures import wait
 from contextlib import closing
 from pathlib import Path
 import sqlite3
+import threading
 from unittest.mock import Mock
 
 import pytest
@@ -90,6 +91,39 @@ def test_unavailable_validator_retries_only_the_handoff(recording, monkeypatch):
     assert media.store.get(record_id)['state'] == 'error'
     relay.wait.assert_called_once()
     media._validate_recording.assert_called_once()
+
+
+@pytest.mark.parametrize('stage', ['relay-stop', 'media-finalize', 'close'])
+def test_pool_start_failure_after_enqueue_cannot_run_twice(recording, monkeypatch, stage):
+    """ThreadPoolExecutor can retain the queued item even when submit raises."""
+    media, end, relay, record_id = recording
+    start = threading.Thread.start
+    pool = 'relay-stop' if stage == 'close' else stage
+    failed = False
+
+    def fail_first_start(thread):
+        nonlocal failed
+        if not failed and thread.name.startswith(pool + '_'):
+            failed = True
+            raise RuntimeError('worker unavailable')
+        return start(thread)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(threading.Thread, 'start', fail_first_start)
+        if stage == 'relay-stop':
+            with pytest.raises(OSError, match='worker unavailable'):
+                media.session(end)
+            _end_once(media, end)
+        elif stage == 'media-finalize':
+            _end_once(media, end)
+            assert 'worker unavailable' in media.inventory()['error']
+            media.session(end)
+        media.close()
+    assert failed
+    relay.wait.assert_called_once()
+    media._validate_recording.assert_called_once()
+    assert media.store.get(record_id)['state'] == 'error'
+    assert not media.inventory()['error']
 
 
 @pytest.mark.parametrize('stage', ['reap', 'decode'])
