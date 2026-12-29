@@ -94,3 +94,42 @@ def test_retained_original_needs_its_ready_decision_at_deletion(tmp_path):
             current.db.execute("DELETE FROM delivery WHERE session_id='round'")
         current._cleanup()
         assert path.read_bytes() == b'original' and current.records()[0]['error']
+
+
+@pytest.mark.parametrize('decision, unrelated', [('ready', False), ('ready', True), ('failed', True),
+                                                  ('fallback', False)])
+def test_decision_for_missing_session_cannot_authorize_another_profile(tmp_path, decision, unrelated):
+    """Real callers always have queue rows. An unbound decision cannot be safely attributed."""
+    with closing(queue(tmp_path)) as previous:
+        if unrelated:
+            previous.unavailable_video('other')
+        previous.set_delivery('empty', decision)
+        assert not previous.db.execute('SELECT * FROM delivery').fetchall()
+    path = tmp_path / 'current.mp4'
+    path.write_bytes(b'current')
+    with closing(queue(tmp_path, 'uav001')) as current:
+        current.enqueue(path, 'video', 'empty', held=True)
+        current._cleanup()
+        assert path.read_bytes() == b'current'
+        assert current.delivery_sessions() == ['empty']
+        assert current.records()[-1]['state'] == 'held'
+
+
+def test_preexisting_orphan_is_not_silently_attached_to_a_new_registration(tmp_path):
+    """Keep an unbound legacy decision and source bytes intact without reviving the old ID."""
+    with closing(queue(tmp_path)) as previous:
+        with previous.db:
+            previous.db.execute("INSERT INTO delivery VALUES ('empty', 'ready', '')")
+    path = tmp_path / 'current.mp4'
+    path.write_bytes(b'current')
+    with closing(queue(tmp_path, 'uav001')) as current:
+        with pytest.raises(RuntimeError, match='归属'):
+            current.enqueue_event('session_start', 'empty')
+        with pytest.raises(RuntimeError, match='归属'):
+            current.enqueue(path, 'video', 'empty', held=True)
+        assert not current.records()
+        assert list(current.db.execute('SELECT * FROM delivery')) == [('empty', 'ready', '')]
+        current.enqueue(path, 'video', 'independent', held=True)
+        current._cleanup()
+        assert current.delivery_sessions() == ['independent']
+        assert path.read_bytes() == b'current'
