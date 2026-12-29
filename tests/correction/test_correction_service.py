@@ -464,6 +464,23 @@ def test_quality_snapshot_tracks_processing_and_sample_windows_separately(first)
     assert estimator.snapshot() == CorrectionEstimator(quality, config.keyframe).snapshot()
 
 
+def test_processing_only_frames_do_not_repeat_sample_statistics():
+    """用时间块统计次数验证复用边界，避免依赖主机速度。"""
+    from unittest.mock import patch
+
+    config = load_config(CONFIG_DIR)
+    estimator = CorrectionEstimator(config.quality, config.keyframe)
+    sample = CorrectionSample(1, 0.0, 0.0, 0.0, 0.0, 0.25, 1.0, "header", 1.0, 1.5, 2.5)
+    with patch.object(estimator, "_effective_sigma", wraps=estimator._effective_sigma) as sigma:
+        estimator.add(sample)
+        for stamp in (2, 3, 4):
+            estimator.record_processing(stamp, 2.0)
+            assert estimator.snapshot().capture_end_ns == 1
+        assert sigma.call_count == 1
+        assert estimator.add(replace(sample, stamp_ns=5)).capture_end_ns == 5
+        assert sigma.call_count == 2
+
+
 def test_estimator_converges_across_yaw_wrap_only_after_all_gates() -> None:
     """±180° 圆角样本不能产生 360° 离散度，且样本数/时长门都必须满足。"""
     config = load_config(CONFIG_DIR)
