@@ -2598,7 +2598,7 @@ class GroundStationWindow(QMainWindow):
             or (self._cleanup_thread is not None and self._cleanup_thread.is_alive())
             or bool(getattr(self._environment, "busy", False))
         )
-        return derive_availability(
+        gates = derive_availability(
             snapshot,
             ros_ready=bool(self._ros.ready),
             busy=busy,
@@ -2612,6 +2612,10 @@ class GroundStationWindow(QMainWindow):
             flight_sequence_active=self._upstream_sequence is not None,
             selected_strategy=self.waypoints.selected_strategy(),
         )
+        # 01 和 03 都要复用人工按钮的未决起飞互锁，包括没有 UUID 的旧工具。
+        if gates.takeoff and "takeoff" in self._pending_commands:
+            return replace(gates, takeoff=False, flight_reason="起飞请求尚未终结")
+        return gates
 
     def _refresh(self) -> None:
         """统一刷新快照、按钮状态、命令结果和日志，不跨线程触碰 Qt。"""

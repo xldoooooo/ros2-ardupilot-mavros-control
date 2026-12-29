@@ -693,9 +693,9 @@ class UpstreamCommunicationService:
             self._set_state("已断开", "WebSocket 会话已关闭", connected=False)
             await websocket.close()
 
-    def _duplicate_inspection(self, origin: CommandOrigin, data: Mapping) -> bool:
-        """UUID 重传仍确认接收，不重复执行或生成第二份终态。"""
-        if data["commandNo"] not in ("02", "03") or not data.get("id"):
+    def _duplicate_command(self, origin: CommandOrigin, data: Mapping) -> bool:
+        """起飞和巡检的 UUID 重传仍确认接收。保留独立降落的重发入口。"""
+        if data["commandNo"] not in ("01", "02", "03") or not data.get("id"):
             return False
         key = (origin, data["id"].lower())
         with self._state_lock:
@@ -730,7 +730,7 @@ class UpstreamCommunicationService:
                     except InvalidRoute as exc:
                         if data.get("type", 0) == int(connection_mode == "simulation"):
                             self._events.warn("upstream", f"拒绝 02 航线：{exc}")
-                            if not self._duplicate_inspection(origin, data):
+                            if not self._duplicate_command(origin, data):
                                 self.publish_status(make_status(
                                     client_no, "0D", {"reason": "航线数据无效"},
                                     command_id=data.get("id", ""), flight_type=data.get("type", 0),
@@ -750,7 +750,7 @@ class UpstreamCommunicationService:
                                         command_id=command.command_id, flight_type=command.flight_type),
                         )
                     )
-                    if self._duplicate_inspection(origin, data):
+                    if self._duplicate_command(origin, data):
                         continue
                     self._events.info(
                         "upstream",

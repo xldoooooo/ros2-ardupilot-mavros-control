@@ -65,9 +65,10 @@ def staged(tmp_path, monkeypatch):
 
         service._outbound = asyncio.Queue()
         asyncio.run(service._reader(incoming(), client))
-        if number == "03":
+        if number in {"01", "03", "06"}:
             # 必须确认收到了执行命令，丢包不能算作正确拒绝。
             ack = service._outbound.get_nowait()["data"]
+            assert ack["commandNo"] == number
             if uid is None:
                 assert "id" not in ack
             else:
@@ -177,6 +178,33 @@ def test_switch_after_receipt_before_delivery_cannot_launch(staged):
     uid = receive("03", before_delivery=lambda: _switch(service, STATION_B))
     assert not ros.calls and window._upstream_sequence is None
     assert _events(service) == [("0D", *STATION_A, uid)]
+
+
+@pytest.mark.parametrize("kind", ["same-id", "new-id", "legacy"])
+def test_takeoff_acknowledges_duplicates_without_reentry(staged, kind):
+    """G2：每帧均确认，未决票禁止重入，落地后仅接受新指令。"""
+    window, ros, _, receive = staged
+    uid = None if kind == "legacy" else str(uuid4())
+    repeated = str(uuid4()) if kind == "new-id" else uid
+    prompts = []
+    window._confirm_action = lambda title, *args, **kwargs: not prompts.append(title)
+    receive("01", id=uid)
+    receive("01", id=repeated)
+    assert prompts == ["确认起飞"]
+    assert [name for name, _ in ros.calls] == ["takeoff"]
+    ros.current_snapshot = _operational_snapshot(armed=True)
+    ros.results.append(CommandResult(1, 1, "takeoff", True, "起飞完成"))
+    window._refresh()
+    receive("06")
+    receive("06")
+    assert [name for name, _ in ros.calls] == ["takeoff", "land", "land"]
+    ros.current_snapshot = _operational_snapshot(armed=False)
+    ros.results.append(CommandResult(2, 3, "land", True, "降落完成"))
+    window._refresh()
+    receive("01", id=str(uuid4()) if kind == "new-id" else uid)
+    expected = 1 if kind == "same-id" else 2
+    assert prompts.count("确认起飞") == expected
+    assert [name for name, _ in ros.calls].count("takeoff") == expected
 
 
 def test_unusable_replacement_from_other_station_does_not_revoke_route(staged, monkeypatch):
