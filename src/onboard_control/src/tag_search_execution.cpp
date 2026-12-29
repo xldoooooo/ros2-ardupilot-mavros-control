@@ -188,8 +188,8 @@ void OnboardControlNode::begin_tag_motion(const SteadyTime & now)
     reset_avoidance();  // Every new endpoint needs its own CHECK_LINE result before motion.
     s.waiting = now;
   }
-  calibration_detail_ = s.direction > 0 ? "自动寻码：沿原航段前搜" : "自动寻码：沿原航段后搜";
-  set_status_message(calibration_detail_);
+  calibration_.search_progress(s.direction > 0 ? "自动寻码：沿原航段前搜" : "自动寻码：沿原航段后搜");
+  set_status_message(calibration_.state().detail);
 }
 
 /** Only the arrival owner can move. One deadline includes both sides, stops and reacquisition. */
@@ -203,8 +203,8 @@ bool OnboardControlNode::update_tag_search(const SteadyTime & now, double dt)
       return false;
     };
   if (seconds(now, s.started) > c.timeout) {return fail("搜索超时");}
-  if (s.session.empty() || s.revision != calibration_base_revision_ ||
-    s.session != calibration_session_ || s.instance != calibration_instance_)
+  if (s.session.empty() || s.revision != calibration_.state().base_revision ||
+    s.session != calibration_.state().session || s.instance != calibration_.state().instance)
   {
     return fail("Odin raw 或定位基准失效");
   }
@@ -261,7 +261,7 @@ bool OnboardControlNode::update_tag_search(const SteadyTime & now, double dt)
     {
       s.motion->request_stop();
       s.phase = Phase::Braking;
-      calibration_detail_ = "自动寻码：发现目标，正在制动";
+      calibration_.search_progress("自动寻码：发现目标，正在制动");
     }
   }
   if (uses_avoidance(waypoint_task_.strategy())) {
@@ -293,7 +293,7 @@ bool OnboardControlNode::update_tag_search(const SteadyTime & now, double dt)
   if (uses_avoidance(waypoint_task_.strategy())) {reset_avoidance();}
   s.waiting = now;
   e.begin(stamp);
-  calibration_detail_ = "自动寻码：停车后用新帧复核";
+  calibration_.search_progress("自动寻码：停车后用新帧复核");
   return false;
 }
 
@@ -309,7 +309,7 @@ void OnboardControlNode::fill_tag_search(guided_interfaces::msg::ControlStatus &
   msg.tag_search_offset_m = s.offset;
   msg.tag_search_limit_m = s.direction == 0 ? search_config_.limit :
     (s.direction > 0 ? s.forward : s.backward);
-  msg.tag_search_detail = calibration_detail_;
+  msg.tag_search_detail = calibration_.state().detail;
   switch (s.phase) {
     case Phase::Idle:
       msg.tag_search_phase = search_failure_.empty() ? "idle" : "failed";
@@ -328,9 +328,9 @@ void OnboardControlNode::fill_tag_search(guided_interfaces::msg::ControlStatus &
     case Phase::Braking: msg.tag_search_phase = "braking"; break;
     case Phase::Recheck: msg.tag_search_phase = "recheck"; break;
     case Phase::Sampling:
-      msg.tag_search_phase = calibration_stage_ == CalibrationStage::kFusion ? "fusion" : "sampling";
-      if (calibration_stage_ == CalibrationStage::kRun && calibration_status_ &&
-        calibration_status_->job_id == calibration_job_)
+      msg.tag_search_phase = calibration_.state().stage == CalibrationStage::kFusion ? "fusion" : "sampling";
+      if (calibration_.state().stage == CalibrationStage::kRun && calibration_status_ &&
+        calibration_status_->job_id == calibration_.state().job)
       {
         const auto & job = *calibration_status_;
         // APPLICATION_PENDING is already set when a request with apply=true is accepted.

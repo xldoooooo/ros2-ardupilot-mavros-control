@@ -141,7 +141,7 @@ void OnboardControlNode::avoidance_tick()
   {
     return;
   }
-  if (calibration_stage_ != CalibrationStage::kIdle &&
+  if (calibration_.active() &&
     (!search_.motion || search_.phase == tag::Phase::Recheck)) {return;}
   if (!avoidance_ready(steady_now)) {return;}
   if (waypoint_task_.strategy() == 1 && avoidance_goal_acknowledged_) {return;}
@@ -234,7 +234,7 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
     if (valid_limits) {avoidance_motion_limits_ = limits;}
     avoidance_heartbeat_time_ = now;
     if (changed && uses_avoidance(waypoint_task_.strategy()) && active_task_ == ActiveTask::kWaypoint &&
-      (calibration_stage_ == CalibrationStage::kIdle ||
+      (!calibration_.active() ||
       (search_.motion && search_.phase != tag::Phase::Recheck)))
     {
       avoidance_pending_.reset();

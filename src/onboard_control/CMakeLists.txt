@@ -37,6 +37,7 @@ add_library(dob_controller
   src/line_task_frame.cpp
   src/line_reference.cpp
   src/tag_search.cpp
+  src/calibration_run.cpp
 )
 target_include_directories(dob_controller PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -90,6 +91,10 @@ if(BUILD_TESTING)
   ament_add_gtest(test_line_reference test/test_line_reference.cpp)
   if(TARGET test_line_reference)
     target_link_libraries(test_line_reference dob_controller Eigen3::Eigen)
+  endif()
+  ament_add_gtest(test_calibration_state test/test_calibration_state.cpp)
+  if(TARGET test_calibration_state)
+    target_link_libraries(test_calibration_state dob_controller Eigen3::Eigen)
   endif()
   ament_add_gtest(test_navigation_frame test/test_navigation_frame.cpp)
   if(TARGET test_navigation_frame)

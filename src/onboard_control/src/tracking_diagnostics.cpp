@@ -65,7 +65,7 @@ void OnboardControlNode::capture_tracking_sample(
   sample.velocity_age_s = std::chrono::duration<double>(now - last_velocity_time_).count();
   sample.control_mode = control_mode_;
   sample.tracking_controller = static_cast<std::uint8_t>(active_tracking_controller_);
-  sample.calibration_active = calibration_stage_ != CalibrationStage::kIdle;
+  sample.calibration_active = calibration_.active();
   sample.acceleration_feedforward = feedforward;
   sample.output_jerk = output_jerk;
   // Copy ENU vectors without converting through task/map coordinates.

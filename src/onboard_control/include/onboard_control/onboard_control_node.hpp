@@ -43,6 +43,7 @@
 #include <correction_interfaces/msg/tag_watch.hpp>
 #include <correction_interfaces/msg/tag_observation.hpp>
 #include "onboard_control/tag_search.hpp"
+#include "onboard_control/calibration_run.hpp"
 #include <correction_interfaces/srv/clear_window.hpp>
 #include <correction_interfaces/srv/start_correction.hpp>
 #include <correction_interfaces/srv/stop_correction.hpp>
@@ -478,7 +479,6 @@ private:
   line::Reference line_reference_;
   line::Adjustment line_adjustment_;
   line::Vec2 line_start_{line::Vec2::Zero()};
-  line::Vec2 line_fusion_start_{line::Vec2::Zero()};  // Rebased hover at the start of the stability window.
   std::uint64_t line_task_{}, line_events_dropped_{};
   double line_ground_z_{};  // Flat floor height in FCU-local metres.
   bool line_active_{}, line_wait_tag_{};
@@ -486,22 +486,14 @@ private:
   std::vector<LineEvent> line_events_;
 
   // Auto calibration owns only the current arrival action, not the flight controller.
-  enum class CalibrationStage { kIdle, kClaim, kClear, kStart, kRun, kFusion, kSimulationWait, kSearch, kPrepare };
+  CalibrationRun calibration_;
   using CalibrationOwner = correction_interfaces::srv::SetCalibrationOwner;
   using CalibrationClear = correction_interfaces::srv::ClearWindow;
   using CalibrationStart = correction_interfaces::srv::StartCorrection;
   using CalibrationStop = correction_interfaces::srv::StopCorrection;
-  CalibrationStage calibration_stage_{CalibrationStage::kIdle};
   std::optional<correction_interfaces::msg::CorrectionStatus> calibration_status_;
-  SteadyTime calibration_status_time_{}, calibration_started_{}, calibration_renewed_{};
-  SteadyTime calibration_stable_since_{}, calibration_pose_time_{};
-  std::string calibration_source_, calibration_instance_, calibration_session_, calibration_job_;
-  std::string calibration_detail_;
-  std::uint64_t calibration_sequence_{0}, calibration_window_revision_{0}, calibration_base_revision_{0};
-  std::uint64_t task_calibration_window_revision_{0};
-  std::string task_calibration_instance_, task_calibration_session_;
-  bool task_has_calibrated_{false}, calibration_follow_fusion_{false};
-  std::int64_t calibration_application_stamp_{0}, calibration_pose_stamp_{0};
+  SteadyTime calibration_status_time_{}, calibration_pose_time_{};
+  std::int64_t calibration_pose_stamp_{};
   geometry_msgs::msg::PoseStamped calibration_external_pose_;
   // Raw odometry does not jump when Tag corrections change the external world frame.
   nav_msgs::msg::Odometry::ConstSharedPtr calibration_odometry_;

@@ -1369,9 +1369,7 @@ void OnboardControlNode::start_waypoint_task(
   active_task_ = ActiveTask::kWaypoint;
   active_task_started_ = SteadyClock::now();
   waypoint_task_.start(waypoints);
-  task_has_calibrated_ = false;
-  task_calibration_instance_.clear();
-  task_calibration_session_.clear();
+  calibration_.begin_task();
   active_reference_generator_ = reference_generator;
   active_tracking_controller_ = tracking_controller;
   reference_generator_ = make_reference_generator(
@@ -1527,8 +1525,8 @@ void OnboardControlNode::reset_waypoint_reference_state()
   clear_tag_search();
   search_enabled_ = false;
   stop_line();
-  if (calibration_stage_ != CalibrationStage::kIdle) {
-    calibration_detail_ = "自动校准已停止：航点控制已被接管";
+  if (calibration_.active()) {
+    calibration_.taken_over();
     stop_waypoint_calibration();
   }
   navigation_reference_join_.clear();
@@ -2199,7 +2197,7 @@ void OnboardControlNode::update_waypoint_executor(
   }
 
   if (!search_.token.empty()) {update_tag_watch(now);}
-  if (calibration_stage_ != CalibrationStage::kIdle) {
+  if (calibration_.active()) {
     if (line_active_) {line_reference_.observe_raw(raw_observation(now));}
     update_waypoint_calibration(now, dt_seconds);
     return;
@@ -2442,7 +2440,7 @@ void OnboardControlNode::publish_attitude_setpoint(
     use_output_jerk = failsafe_hold_output_jerk_;
   }
   VehicleKinematics control_vehicle = vehicle_;
-  if (calibration_stage_ != CalibrationStage::kIdle && calibration_follow_fusion_) {
+  if (calibration_.active() && calibration_.state().follow_fusion) {
     // Raw-Odin physical velocity is already rotated into the current FCU control axes.
     // Do not use the independently corrected extnav axes while yaw fusion is still pending.
     control_vehicle.velocity.head<2>() = calibration_control_velocity_.head<2>();
@@ -2547,9 +2545,9 @@ void OnboardControlNode::fill_mission_status(
   message.line_follow_protocol = guided_interfaces::msg::ControlStatus::LINE_FOLLOW_PROTOCOL;
   message.line_follow_detail = line_detail(now);
   fill_tag_search(message);
-  message.calibration_active = calibration_stage_ != CalibrationStage::kIdle;
-  message.calibration_job_id = calibration_job_;
-  message.calibration_detail = calibration_detail_;
+  message.calibration_active = calibration_.active();
+  message.calibration_job_id = calibration_.state().job;
+  message.calibration_detail = calibration_.state().detail;
   fill_navigation_status(message, now);
 }
 

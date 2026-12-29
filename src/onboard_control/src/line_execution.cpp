@@ -75,7 +75,7 @@ OnboardControlNode::LineStep OnboardControlNode::adjust_line_reference(const Ste
   const bool waiting = line_wait_tag_;
   if (line_wait_tag_ && calibration_status_ && calibration_status_time_ > line_wait_since_) {
     const auto & tag = *calibration_status_;
-    if (tag.service_instance_id == calibration_instance_ && tag.job_id == calibration_job_ &&
+    if (tag.service_instance_id == calibration_.state().instance && tag.job_id == calibration_.state().job &&
       tag.resources_released && !tag.active && !tag.automatic_owner_releasing && tag.automatic_owner.empty())
     {
       line_wait_tag_ = false;
@@ -136,7 +136,7 @@ void OnboardControlNode::stop_line()
 std::string OnboardControlNode::line_detail(const SteadyTime & now) const
 {
   if (!line_active_) {return "";}
-  if (calibration_stage_ != CalibrationStage::kIdle && !search_.motion) {
+  if (calibration_.active() && !search_.motion) {
     return "校准悬停期间暂停巡线修正";
   }
   std::ostringstream text;

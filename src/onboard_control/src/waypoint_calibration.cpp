@@ -17,12 +17,8 @@ using Status = correction_interfaces::msg::CorrectionStatus;
 
 // Service/pose observations may miss a few messages, but never reuse an offline history.
 constexpr double kCalibrationStatusTimeout = 3.0;
-// Ownership renewal leaves ample margin inside the service's 15 second lease.
-constexpr double kOwnerRenewInterval = 2.0;
 // A yaw mismatch above five degrees cannot certify that FCU fusion has settled.
 constexpr double kFusionYawTolerance = 5.0 * 3.14159265358979323846 / 180.0;
-// Camera-free SITL demonstrates the arrival action without changing flight execution.
-constexpr double kSimulationCalibrationWaitSeconds = 5.0;
 
 /** A successful job permits fusion only after extnav confirms its exact applied sample. */
 bool applied_sample_matches(
@@ -146,7 +142,7 @@ bool OnboardControlNode::update_calibration_hold(const SteadyTime & now, const b
     calibration_control_frame_yaw_ = frame_yaw;
     calibration_hold_initialized_ = true;
   }
-  if (calibration_follow_fusion_) {
+  if (calibration_.state().follow_fusion) {
     // Translation/yaw estimator changes move the coordinate representation, never the anchor.
     if (update_reference) {
       const Eigen::Vector2d horizontal = vehicle_.position.head<2>() +
@@ -236,10 +232,8 @@ void OnboardControlNode::start_waypoint_calibration(const SteadyTime & now)
   // Suspend line corrections, not its reader. The camera has independent leases.
   record_line_event("calibration_hold");
   if (simulation_calibration_) {
-    calibration_started_ = now;
-    calibration_stage_ = CalibrationStage::kSimulationWait;
-    calibration_detail_ = "仿真校准：保持当前航点，等待 5 秒";
-    set_status_message(calibration_detail_);
+    calibration_.simulate(now);
+    set_status_message(calibration_.state().detail);
     return;
   }
   if (!calibration_status_ || !navigation_extnav_) {
@@ -248,12 +242,9 @@ void OnboardControlNode::start_waypoint_calibration(const SteadyTime & now)
   const auto & waypoint = *waypoint_task_.current();
   const auto & status = *calibration_status_;
   const auto & extnav = *navigation_extnav_;
-  const bool next = task_has_calibrated_ && waypoint.continue_window;
-  if (next && (status.service_instance_id != task_calibration_instance_ ||
-    extnav.odin_session_id != task_calibration_session_ ||
-    status.window_revision != task_calibration_window_revision_ ||
-    status.window_count == 0 ||
-    status.window_state == "application_unknown"))
+  const bool next = calibration_.continues(waypoint.continue_window);
+  if (next && !calibration_.matches_previous(status.service_instance_id, extnav.odin_session_id,
+    status.window_revision, status.window_count != 0, status.window_state == "application_unknown"))
   {
     fail_active_task("自动校准必需窗口已失效/被修改，不能静默改为首次校准", true); return;
   }
@@ -275,49 +266,39 @@ void OnboardControlNode::start_waypoint_calibration(const SteadyTime & now)
     search_.evidence.begin(get_clock()->now().nanoseconds());
     if (uses_avoidance(waypoint_task_.strategy())) {reset_avoidance();}
   }
-  calibration_started_ = now;
-  calibration_renewed_ = now;
-  calibration_instance_ = status.service_instance_id;
-  calibration_session_ = extnav.odin_session_id;
-  calibration_window_revision_ = status.window_revision;
-  calibration_base_revision_ = extnav.revision;
-  calibration_source_ = "onboard-calibration-" + std::to_string(get_clock()->now().nanoseconds());
-  calibration_job_.clear();
-  calibration_follow_fusion_ = false;
+  calibration_.begin(now, {status.service_instance_id, extnav.odin_session_id, status.window_revision},
+    extnav.revision, get_clock()->now().nanoseconds(), waypoint_task_.number());
   calibration_hold_initialized_ = false;
   calibration_using_raw_velocity_ = false;
-  calibration_application_stamp_ = 0;
-  calibration_stable_since_ = SteadyTime{};
   reference_state_.hold_target();
-  calibration_detail_ = "航点 " + std::to_string(waypoint_task_.number()) + " 自动校准：申请独占";
-  set_status_message(calibration_detail_);
+  const auto & run = calibration_.state();
+  set_status_message(run.detail);
   auto request = std::make_shared<CalibrationOwner::Request>();
-  request->source_id = calibration_source_;
-  request->expected_service_instance_id = calibration_instance_;
+  request->source_id = run.source;
+  request->expected_service_instance_id = run.instance;
   request->acquire = true;
   auto handle = calibration_owner_client_->async_send_request(request);
   calibration_owner_future_ = handle.future.share();
   calibration_owner_request_ = handle.request_id;
-  calibration_stage_ = CalibrationStage::kClaim;
+  calibration_.claim_sent();
 }
 
 /** Reconcile application with new bridge samples and the actual MAVROS EKF output. */
 void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, double dt)
 {
-  if (calibration_stage_ == CalibrationStage::kSimulationWait) {
-    if (std::chrono::duration<double>(now - calibration_started_).count() <
-      kSimulationCalibrationWaitSeconds) {return;}
-    calibration_stage_ = CalibrationStage::kIdle;
-    calibration_detail_ = "仿真校准：5 秒等待完成";
-    set_status_message(calibration_detail_);
+  // A live, read-only view reflects each synchronous transition within this tick.
+  const auto & run = calibration_.state();
+  if (run.stage == CalibrationStage::kSimulationWait) {
+    if (!calibration_.finish_simulation(now)) {return;}
+    set_status_message(run.detail);
     complete_waypoint();
     return;
   }
   const auto fail = [this](const std::string & reason) {
-      calibration_detail_ = "自动校准失败：" + reason;
-      fail_active_task(calibration_detail_, true);
+      calibration_.failed(reason);
+      fail_active_task(calibration_.state().detail, true);
     };
-  if (std::chrono::duration<double>(now - calibration_started_).count() > calibration_timeout_seconds_) {
+  if (calibration_.timed_out(now, calibration_timeout_seconds_)) {
     fail("阶段总体超时（含应用与飞控融合确认）"); return;
   }
   if (!calibration_status_ || !navigation_extnav_ ||
@@ -328,14 +309,13 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
   }
   const auto & status = *calibration_status_;
   const auto & extnav = *navigation_extnav_;
-  if (!status.service_available || status.service_instance_id != calibration_instance_ ||
-    !extnav.service_available || !extnav.odin_available || extnav.odin_session_id != calibration_session_)
+  if (!status.service_available || status.service_instance_id != run.instance ||
+    !extnav.service_available || !extnav.odin_available || extnav.odin_session_id != run.session)
   {
     fail("服务重启或Odin session失效"); return;
   }
-  if (calibration_stage_ != CalibrationStage::kClaim && status.automatic_owner != calibration_source_) {
-    // The claim response can precede the next status heartbeat; do not treat that old snapshot as loss.
-    if (calibration_status_time_ > calibration_renewed_) {fail("自动校准独占权丢失"); return;}
+  if (calibration_.owner_lost(status.automatic_owner, calibration_status_time_)) {
+    fail("自动校准独占权丢失"); return;
   }
   if (ready(calibration_renew_future_)) {
     try {
@@ -344,107 +324,98 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     calibration_renew_future_ = {};
     calibration_renew_request_ = 0;
   }
-  if (calibration_stage_ != CalibrationStage::kClaim && !calibration_renew_future_.valid() &&
-    std::chrono::duration<double>(now - calibration_renewed_).count() >= kOwnerRenewInterval)
-  {
+  if (!calibration_renew_future_.valid() && calibration_.renewal_due(now)) {
     if (!calibration_owner_client_->service_is_ready()) {fail("独占服务掉线"); return;}
     auto request = std::make_shared<CalibrationOwner::Request>();
-    request->source_id = calibration_source_;
-    request->expected_service_instance_id = calibration_instance_;
+    request->source_id = run.source;
+    request->expected_service_instance_id = run.instance;
     request->acquire = true;
     auto handle = calibration_owner_client_->async_send_request(request);
     calibration_renew_future_ = handle.future.share();
     calibration_renew_request_ = handle.request_id;
-    calibration_renewed_ = now;
+    calibration_.renewal_sent(now);
   }
   try {
-    if (calibration_stage_ == CalibrationStage::kClaim && ready(calibration_owner_future_)) {
+    if (run.stage == CalibrationStage::kClaim && ready(calibration_owner_future_)) {
       const auto response = calibration_owner_future_.get();
       calibration_owner_future_ = {};
       calibration_owner_request_ = 0;
       if (!response->accepted) {fail(response->message); return;}
-      calibration_renewed_ = now;
-      calibration_stage_ = search_.id >= 0 ? CalibrationStage::kSearch : CalibrationStage::kPrepare;
+      calibration_.claimed(now, search_.id >= 0);
     }
-    if (calibration_stage_ == CalibrationStage::kSearch) {
+    if (run.stage == CalibrationStage::kSearch) {
       if (status.tag_search_protocol != ExecuteWaypoints::Request::TAG_SEARCH_PROTOCOL ||
         status.application_state == status.APPLICATION_UNKNOWN ||
-        status.window_revision != calibration_window_revision_ || status.active)
+        status.window_revision != run.window_revision || status.active)
       {
         fail("搜索期间校准服务能力或窗口状态变化"); return;
       }
       if (!update_tag_search(now, dt)) {return;}
-      calibration_stage_ = CalibrationStage::kPrepare;
+      calibration_.search_finished();
     }
-    if (calibration_stage_ == CalibrationStage::kPrepare) {
-      const bool next = task_has_calibrated_ && waypoint_task_.current()->continue_window;
-      if (next) {calibration_stage_ = CalibrationStage::kStart;}
+    if (run.stage == CalibrationStage::kPrepare) {
+      const bool next = calibration_.continues(waypoint_task_.current()->continue_window);
+      if (next) {calibration_.reuse_window();}
       else {
         auto request = std::make_shared<CalibrationClear::Request>();
         request->stamp = get_clock()->now();
-        request->source_id = calibration_source_;
-        request->sequence = ++calibration_sequence_;
-        request->expected_service_instance_id = calibration_instance_;
-        request->expected_window_revision = calibration_window_revision_;
+        request->source_id = run.source;
+        request->sequence = calibration_.next_sequence();
+        request->expected_service_instance_id = run.instance;
+        request->expected_window_revision = run.window_revision;
         auto handle = calibration_clear_client_->async_send_request(request);
         calibration_clear_future_ = handle.future.share();
         calibration_clear_request_ = handle.request_id;
-        calibration_stage_ = CalibrationStage::kClear;
-        calibration_detail_ = "自动校准：清空服务残留窗口（保留已生效修正）";
+        calibration_.clear_sent();
       }
     }
-    if (calibration_stage_ == CalibrationStage::kClear && ready(calibration_clear_future_)) {
+    if (run.stage == CalibrationStage::kClear && ready(calibration_clear_future_)) {
       const auto response = calibration_clear_future_.get();
       calibration_clear_future_ = {};
       calibration_clear_request_ = 0;
-      if (!response->accepted || response->service_instance_id != calibration_instance_) {
+      if (!calibration_.cleared(response->accepted, response->service_instance_id, response->window_revision)) {
         fail(response->message); return;
       }
-      calibration_window_revision_ = response->window_revision;
-      calibration_stage_ = CalibrationStage::kStart;
     }
-    if (calibration_stage_ == CalibrationStage::kStart && !calibration_start_future_.valid()) {
+    if (run.stage == CalibrationStage::kStart && !calibration_start_future_.valid()) {
       // Capture the raw-frame anchor before any service can apply a correction.
       if (!update_calibration_hold(now)) {
-        if (std::chrono::duration<double>(now - calibration_started_).count() > kCalibrationStatusTimeout) {
+        if (calibration_.timed_out(now, kCalibrationStatusTimeout)) {
           record_control_diagnostic(calibration_hold_failure_, true, now);
           fail("原始Odin位姿/速度不可用，无法固定校准悬停点");
         }
         return;
       }
-      const bool next = task_has_calibrated_ && waypoint_task_.current()->continue_window;
+      const bool next = calibration_.continues(waypoint_task_.current()->continue_window);
       auto request = std::make_shared<CalibrationStart::Request>();
       request->stamp = get_clock()->now();
-      request->source_id = calibration_source_;
-      request->sequence = ++calibration_sequence_;
+      request->source_id = run.source;
+      request->sequence = calibration_.next_sequence();
       request->operation = next ? Status::OPERATION_NEXT : Status::OPERATION_FIRST;
       request->expected_tag_id = waypoint_task_.current()->calibration_tag_id;
       request->window_size = status.window_size;
-      request->expected_service_instance_id = calibration_instance_;
-      request->expected_window_revision = calibration_window_revision_;
-      request->expected_extnav_revision = calibration_base_revision_;
+      request->expected_service_instance_id = run.instance;
+      request->expected_window_revision = run.window_revision;
+      request->expected_extnav_revision = run.base_revision;
       request->apply = true;
       auto handle = calibration_start_client_->async_send_request(request);
       calibration_start_future_ = handle.future.share();
       calibration_start_request_ = handle.request_id;
-      calibration_detail_ = std::string("自动校准：") + (next ? "NEXT" : "FIRST") +
-        " Tag " + std::to_string(request->expected_tag_id) + "，采样并自动应用";
-      set_status_message(calibration_detail_);
+      calibration_.start_sent(next, request->expected_tag_id);
+      set_status_message(run.detail);
     }
-    if (calibration_stage_ == CalibrationStage::kStart && ready(calibration_start_future_)) {
+    if (run.stage == CalibrationStage::kStart && ready(calibration_start_future_)) {
       const auto response = calibration_start_future_.get();
       calibration_start_future_ = {};
       calibration_start_request_ = 0;
       if (!response->accepted || response->job_id.empty() ||
-        response->service_instance_id != calibration_instance_) {fail(response->message); return;}
+        response->service_instance_id != run.instance) {fail(response->message); return;}
       release_tag_watch();
-      calibration_job_ = response->job_id;
-      calibration_stage_ = CalibrationStage::kRun;
+      calibration_.started(response->job_id);
     }
   } catch (const std::exception & error) {fail(error.what()); return;}
 
-  if (calibration_stage_ != CalibrationStage::kRun && calibration_stage_ != CalibrationStage::kFusion) {return;}
-  if (status.job_id != calibration_job_) {return;}
+  if (!calibration_.tracks(status.job_id)) {return;}
   // STOPPING also means normal capture cleanup before applying a frozen candidate.
   // Wait for the terminal result; the existing total timeout still covers stalled cleanup.
   if (status.state == Status::STATE_FAILED ||
@@ -453,10 +424,8 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
   {
     fail(status.last_error.empty() ? status.message : status.last_error); return;
   }
-  if (status.state == Status::STATE_APPLYING || extnav.revision != calibration_base_revision_) {
-    calibration_follow_fusion_ = true;
-  }
-  if (calibration_follow_fusion_) {
+  calibration_.observe_application(status.state == Status::STATE_APPLYING, extnav.revision);
+  if (run.follow_fusion) {
     if (calibration_velocity_time_ == SteadyTime{} ||
       std::chrono::duration<double>(now - calibration_velocity_time_).count() > pose_timeout_seconds_ ||
       !calibration_external_velocity_.allFinite())
@@ -468,17 +437,15 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     record_control_diagnostic(calibration_hold_failure_, true, now);
     fail("原始Odin位姿/速度无效或超时，无法保持校准悬停点"); return;
   }
-  if (!applied_sample_matches(status, extnav, calibration_job_, calibration_base_revision_, calibration_session_)) {
+  if (!applied_sample_matches(status, extnav, run.job, run.base_revision, run.session)) {
     return;
   }
-  if (calibration_stage_ != CalibrationStage::kFusion) {
-    calibration_stage_ = CalibrationStage::kFusion;
-    calibration_application_stamp_ = get_clock()->now().nanoseconds();
+  if (run.stage != CalibrationStage::kFusion) {
+    calibration_.applied(get_clock()->now().nanoseconds());
     record_line_event("applied");
     // A first-point calibration may precede any need for a line reader.
     if (line_active_ && waypoint_task_.next() != nullptr) {line_worker_.prime();}
-    calibration_detail_ = "自动校准已应用，等待本次修正后的飞控融合输出与悬停稳定";
-    set_status_message(calibration_detail_);
+    set_status_message(run.detail);
   }
   const auto & pose = calibration_external_pose_.pose;
   tf2::Quaternion attitude;
@@ -492,9 +459,9 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
   const bool searched = search_.phase == tag::Phase::Sampling && search_.direction != 0;
   const double fusion_tolerance = searched ?
     std::min(waypoint_tolerance_, search_config_.stop_error) : waypoint_tolerance_;
-  const bool fused = calibration_pose_stamp_ > calibration_application_stamp_ &&
-    calibration_velocity_stamp_ > calibration_application_stamp_ &&
-    last_pose_time_ > calibration_started_ && last_velocity_time_ > calibration_started_ &&
+  const bool fused = calibration_pose_stamp_ > run.application_stamp &&
+    calibration_velocity_stamp_ > run.application_stamp &&
+    last_pose_time_ > run.started && last_velocity_time_ > run.started &&
     std::chrono::duration<double>(now - calibration_pose_time_).count() < pose_timeout_seconds_ &&
     pose_valid_ && velocity_valid_ && std::isfinite(distance) &&
     distance <= fusion_tolerance && std::abs(normalize_angle(yaw_ - yaw)) <= kFusionYawTolerance &&
@@ -502,31 +469,16 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     calibration_external_velocity_.head<2>().norm() <= waypoint_arrival_speed_tolerance_ &&
     (vehicle_.velocity - calibration_external_velocity_).head<2>().norm() <=
     waypoint_arrival_speed_tolerance_;
-  if (!fused) {calibration_stable_since_ = SteadyTime{}; return;}
-  if (calibration_stable_since_ == SteadyTime{}) {
-    calibration_stable_since_ = now;
-    line_fusion_start_ = reference_state_.current().position.head<2>();
-  }
-  const double held = std::chrono::duration<double>(now - calibration_stable_since_).count();
-  if (held < waypoint_hold_seconds_) {return;}
-  // The EKF can still be translating the frame with both reported velocities near zero.
-  // Before carrying line history out of this hold, require the rebased reference to
-  // meet the same speed limit over the same window. Keep following the physical anchor.
   const bool check_join = line_active_ && line_reference_.history() && waypoint_task_.next() != nullptr;
   const double join_speed = searched ?
     std::min(search_config_.stop_speed, waypoint_arrival_speed_tolerance_) : waypoint_arrival_speed_tolerance_;
-  if ((searched || check_join) &&
-    (reference_state_.current().position.head<2>() - line_fusion_start_).norm() > join_speed * held)
-  {
-    calibration_stable_since_ = SteadyTime{};
+  const auto settled = calibration_.settle(now, fused, reference_state_.current().position.head<2>(),
+    waypoint_hold_seconds_, searched || check_join, join_speed, status.window_revision);
+  if (settled == CalibrationRun::Settlement::Waiting) {return;}
+  if (settled == CalibrationRun::Settlement::Settling) {
     record_line_event("settling");
     return;
   }
-  task_has_calibrated_ = true;
-  task_calibration_instance_ = calibration_instance_;
-  task_calibration_session_ = calibration_session_;
-  task_calibration_window_revision_ = status.window_revision;
-  calibration_detail_ = "自动校准完成，飞控已融合；后续绝对航点保持不变";
   if (line_active_) {
     record_line_event("fused");
     line_wait_tag_ = waypoint_task_.next() != nullptr;
@@ -536,17 +488,17 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
   reset_avoidance();
   navigation_reference_join_ = NavigationReferenceJoin{};
   generator_waypoint_initialized_ = false;
-  set_status_message(calibration_detail_);
+  set_status_message(run.detail);
   complete_waypoint();
 }
 
 /** Cancel outstanding work without waiting for camera shutdown, service replies or LAND. */
 void OnboardControlNode::stop_waypoint_calibration()
 {
-  if (calibration_stage_ == CalibrationStage::kIdle) {return;}
-  if (calibration_stage_ == CalibrationStage::kSimulationWait)
-  {
-    calibration_stage_ = CalibrationStage::kIdle;
+  if (!calibration_.active()) {return;}
+  const auto & run = calibration_.state();
+  if (run.stage == CalibrationStage::kSimulationWait) {
+    calibration_.stop();
     return;
   }
   if (calibration_using_raw_velocity_) {
@@ -559,21 +511,20 @@ void OnboardControlNode::stop_waypoint_calibration()
   }
   calibration_using_raw_velocity_ = false;
   calibration_hold_initialized_ = false;
-  calibration_follow_fusion_ = false;
-  calibration_stage_ = CalibrationStage::kIdle;
+  calibration_.stop();
   if (calibration_stop_client_->service_is_ready()) {
     auto request = std::make_shared<CalibrationStop::Request>();
     request->stamp = get_clock()->now();
-    request->source_id = calibration_source_;
-    request->sequence = ++calibration_sequence_;
-    request->job_id = calibration_job_;
-    request->expected_service_instance_id = calibration_instance_;
+    request->source_id = run.source;
+    request->sequence = calibration_.next_sequence();
+    request->job_id = run.job;
+    request->expected_service_instance_id = run.instance;
     calibration_stop_client_->async_send_request(request);
   }
   if (calibration_owner_client_->service_is_ready()) {
     auto request = std::make_shared<CalibrationOwner::Request>();
-    request->source_id = calibration_source_;
-    request->expected_service_instance_id = calibration_instance_;
+    request->source_id = run.source;
+    request->expected_service_instance_id = run.instance;
     request->acquire = false;
     calibration_owner_client_->async_send_request(request);
   }
