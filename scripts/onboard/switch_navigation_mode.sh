@@ -41,9 +41,11 @@ manage_stack() {
   fi
 }
 
+source "${project_root}/scripts/lib/stack_processes.bash"
 if ((!worker)); then
   readonly worker_unit="ros2-ardupilot-navigation-switch@${requested_mode}.service"
   if grep -Fq "/${flight_service}" /proc/self/cgroup; then
+    stack_check_unit "${worker_unit}" "${project_root}" switch_navigation_mode.sh
     # The caller is about to be stopped. Wait only for the worker to exec.
     if ! dispatch_output="$(systemctl --no-ask-password start "${worker_unit}" 2>&1)"; then
       switch_error="${dispatch_output} (check install_onboard_service.sh --install-restart-worker)"
@@ -51,6 +53,7 @@ if ((!worker)); then
     fi
     exit 0
   elif systemctl is-active --quiet "${flight_service}" "${AVOIDANCE_SYSTEMD_SERVICE:-ros2-ardupilot-avoidance.service}"; then
+    stack_check_unit "${worker_unit}" "${project_root}" switch_navigation_mode.sh
     # A terminal caller can wait for the full transaction and see its exit status.
     exec systemctl --no-ask-password --wait start "${worker_unit}"
   fi
@@ -69,7 +72,6 @@ echo "[navigation-switch] requested=${requested_mode}, log=${log_file}"
 
 source "${project_root}/scripts/lib/runtime_common.bash"
 source "${project_root}/scripts/lib/odin_runtime.bash"
-source "${project_root}/scripts/lib/stack_processes.bash"
 switch_step="loading the aircraft environment"
 source "${project_root}/scripts/lib/project_config.bash"
 project_config_load "${project_root}"

@@ -4,13 +4,26 @@
 # A service name is shared across checkouts. Never stop another working directory.
 stack_check_unit() {
   local unit="$1" workspace="$2" launcher="$3" directory command expected_directory="${4:-$2}"
+  local environment mode entry="scripts/onboard/$3"
   directory="$(systemctl show --property=WorkingDirectory --value "${unit}")" || directory=""
   command="$(systemctl show --property=ExecStart --value "${unit}")" || command=""
-  if [[ -z "${directory}" || ! "${directory}" -ef "${expected_directory}" ||
-        "${command}" != *"/scripts/onboard/${launcher}"* ]]; then
-    echo "[stop] Cannot verify ${unit} in ${workspace} (WorkingDirectory=${directory}); left untouched" >&2
-    return 1
+  # systemctl show reports the complete argv, which may contain a launcher as data.
+  command="${command#*argv\[\]=}"
+  command="${command%% ;*}"
+  if [[ -n "${directory}" && "${directory}" -ef "${expected_directory}" ]]; then
+    if [[ "${launcher}" == switch_navigation_mode.sh ]]; then
+      mode="${unit##*@}"
+      [[ "${command}" == "/bin/bash ${entry} --worker ${mode%.service}" ]] && return 0
+    elif [[ "${command}" == "${workspace}/${entry}" ||
+            "${command}" == "/bin/bash -lc exec \"${workspace}/${entry}\"" ]]; then
+      return 0
+    elif [[ "${command}" == '/bin/bash -lc exec "${ONBOARD_WORKSPACE}/'"${entry}\"" ]]; then
+      environment="$(systemctl show --property=Environment --value "${unit}")" || environment=""
+      [[ " ${environment} " == *" ONBOARD_WORKSPACE=${workspace} "* ]] && return 0
+    fi
   fi
+  echo "[stop] Cannot verify ${unit} in ${workspace} (WorkingDirectory=${directory}); left untouched" >&2
+  return 1
 }
 
 # Read the process birth tick, excluding exited children still awaiting wait().
