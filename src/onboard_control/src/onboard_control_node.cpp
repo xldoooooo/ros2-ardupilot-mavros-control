@@ -2607,28 +2607,9 @@ void OnboardControlNode::publish_attitude_setpoint(
   if (failure) {std::rethrow_exception(failure);}
 }
 
-void OnboardControlNode::status_tick()
+/** Service maintenance and conflict detection run exactly once per status sample under both locks. */
+void OnboardControlNode::run_status_maintenance(const SteadyTime & now, std::size_t publisher_count)
 {
-  // ROS 图查询可能发生调度抖动，必须放在控制状态互斥锁之外。
-  // SIGINT may invalidate the context between the executor wakeup and graph query.
-  if (!rclcpp::ok()) {
-    return;
-  }
-  const auto graph_started = SteadyClock::now();
-  std::size_t publisher_count = 0U;
-  try {
-    publisher_count = count_publishers(attitude_topic_);
-  } catch (const std::runtime_error &) {
-    if (!rclcpp::ok()) {
-      return;
-    }
-    throw;
-  }
-  const auto graph_finished = SteadyClock::now();
-  std::unique_lock<std::recursive_mutex> execution_lock(execution_mutex_);
-  std::unique_lock<std::recursive_mutex> lock(mutex_);
-  const SteadyTime now = SteadyClock::now();
-  record_slow_operation("status_graph", graph_started, graph_finished);
   origin_tick(now);
   reboot_tick(now);
   request_priority_parameters(now);
@@ -2670,11 +2651,12 @@ void OnboardControlNode::status_tick()
     conflict_observations_ = 0;
   }
   setpoint_conflict_ = conflict_observations_ >= 3U;
+}
 
-  const auto maintenance_finished = SteadyClock::now();
-  guided_interfaces::msg::ControlStatus message;
-  message.header.stamp = get_clock()->now();
-  message.interface_version = kInterfaceVersion;
+/** Read the current task capabilities and coordinate transform without driving execution. */
+void OnboardControlNode::fill_mission_status(
+  guided_interfaces::msg::ControlStatus & message, const SteadyTime & now) const
+{
   message.line_follow_protocol = guided_interfaces::msg::ControlStatus::LINE_FOLLOW_PROTOCOL;
   message.line_follow_detail = line_detail(now);
   fill_tag_search(message);
@@ -2682,7 +2664,12 @@ void OnboardControlNode::status_tick()
   message.calibration_job_id = calibration_job_;
   message.calibration_detail = calibration_detail_;
   fill_navigation_status(message, now);
-  const auto navigation_finished = SteadyClock::now();
+}
+
+/** Use the same sample time for all FCU, position and battery freshness checks. */
+void OnboardControlNode::fill_vehicle_status(
+  guided_interfaces::msg::ControlStatus & message, const SteadyTime & now) const
+{
   message.fcu_connected = fcu_connected_ && last_state_time_ != SteadyTime{} &&
     std::chrono::duration<double>(now - last_state_time_).count() <= state_timeout_seconds_;
   message.armed = armed_;
@@ -2710,6 +2697,12 @@ void OnboardControlNode::status_tick()
   message.battery_voltage = battery_voltage_;
   message.battery_current = battery_current_;
   message.battery_percentage = battery_percentage_;
+}
+
+/** Report active references, configuration locks and progress independently of the measured state. */
+void OnboardControlNode::fill_control_status(
+  guided_interfaces::msg::ControlStatus & message, const SteadyTime & now) const
+{
   message.control_mode = control_mode_;
   message.control_mode_label = mode_label(control_mode_);
   message.controller_active = controller_engaged_;
@@ -2764,6 +2757,40 @@ void OnboardControlNode::status_tick()
   message.control_rate_hz = measured_control_rate_hz_;
   message.max_jitter_ms = max_jitter_ms_;
   message.deadline_miss_count = deadline_miss_count_;
+}
+
+/** Query the graph outside both locks, snapshot after maintenance, then publish without either lock. */
+void OnboardControlNode::status_tick()
+{
+  // ROS 图查询可能发生调度抖动，必须放在控制状态互斥锁之外。
+  // SIGINT may invalidate the context between the executor wakeup and graph query.
+  if (!rclcpp::ok()) {
+    return;
+  }
+  const auto graph_started = SteadyClock::now();
+  std::size_t publisher_count = 0U;
+  try {
+    publisher_count = count_publishers(attitude_topic_);
+  } catch (const std::runtime_error &) {
+    if (!rclcpp::ok()) {
+      return;
+    }
+    throw;
+  }
+  const auto graph_finished = SteadyClock::now();
+  std::unique_lock<std::recursive_mutex> execution_lock(execution_mutex_);
+  std::unique_lock<std::recursive_mutex> lock(mutex_);
+  const SteadyTime now = SteadyClock::now();
+  record_slow_operation("status_graph", graph_started, graph_finished);
+  run_status_maintenance(now, publisher_count);
+  const auto maintenance_finished = SteadyClock::now();
+  guided_interfaces::msg::ControlStatus message;
+  message.header.stamp = get_clock()->now();
+  message.interface_version = kInterfaceVersion;
+  fill_mission_status(message, now);
+  const auto navigation_finished = SteadyClock::now();
+  fill_vehicle_status(message, now);
+  fill_control_status(message, now);
   const auto publish_started = SteadyClock::now();
   status_inflight_ = OutputInFlight{publish_started,
     std::chrono::duration_cast<std::chrono::nanoseconds>(

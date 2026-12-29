@@ -170,6 +170,10 @@ private:
   // Fixed-rate and diagnostic timers remain entirely onboard.
   void control_tick();
   void status_tick();
+  void run_status_maintenance(const SteadyTime & now, std::size_t publisher_count);
+  void fill_mission_status(guided_interfaces::msg::ControlStatus & message, const SteadyTime & now) const;
+  void fill_vehicle_status(guided_interfaces::msg::ControlStatus & message, const SteadyTime & now) const;
+  void fill_control_status(guided_interfaces::msg::ControlStatus & message, const SteadyTime & now) const;
 
   // Command validation, arbitration and state transitions.
   bool validate_envelope_fields(
