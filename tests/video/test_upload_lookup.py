@@ -67,6 +67,20 @@ def test_active_check_keeps_queue_errors_visible(queue, external, offset, data, 
         queue._check_active()
 
 
+@pytest.mark.parametrize('external', [False, True])
+def test_unreadable_text_reports_first_damaged_row(queue, external):
+    """Reading the active row must not change which corrupt TEXT value is reported."""
+    writer = closing(sqlite3.connect(queue.root / 'uploads.sqlite3')) if external else nullcontext(queue.db)
+    with writer as db, db:
+        db.execute("UPDATE uploads SET data=CAST(x'30ff' AS TEXT) WHERE id='id-other'")
+        db.execute("UPDATE uploads SET data=CAST(x'31fe' AS TEXT) WHERE id='id-active'")
+    with pytest.raises(sqlite3.OperationalError) as original:
+        queue.records()
+    with pytest.raises(sqlite3.OperationalError) as active:
+        queue._check_active()
+    assert active.value.args == original.value.args
+
+
 def test_invalid_sort_key_written_through_queue(queue):
     """Saving an unrelated incomplete record cannot hide errors from the next check."""
     queue._save(dict(id='incomplete', session_id='third', kind='video', state='held'))
