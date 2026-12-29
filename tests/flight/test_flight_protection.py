@@ -226,6 +226,63 @@ def test_f4_status_stall_vs_real_state_loss(delay_ms, publish_delay_library, tmp
     assert start <= int(observed["entered_steady_ns"]) <= end
 
 
+@pytest.mark.parametrize("case", ["land", "conflict", "loss", "outage"])
+def test_f4_land_during_status_stall(case, publish_delay_library, tmp_path, request, monkeypatch):
+    """Measure wire handover latency and end-of-stall ordering under identical input schedules."""
+    trigger = tmp_path / "trigger"
+    monkeypatch.setenv("LD_PRELOAD", str(publish_delay_library))
+    monkeypatch.setenv("ONBOARD_TEST_TRIGGER", str(trigger))
+    monkeypatch.setenv("ONBOARD_TEST_TOPIC", "/avoidance_executor_double_onboard/status")
+    monkeypatch.setenv("ONBOARD_TEST_DELAY_MS", "2300")
+    h = request.getfixturevalue("avoidance_node")
+    modes = _record_modes(h)
+    assert h.execute(strategy=0).accepted
+    h.until(lambda: h.status[-1].controller_active and h.attitudes)
+    trigger.touch()
+    entered, returned = trigger.with_suffix(".entered"), trigger.with_suffix(".returned")
+    h.until(entered.exists)
+    start = time.monotonic_ns()
+    begin = len(h.attitudes)
+    if case == "land":
+        response = h.command(FlightCommand.Request.COMMAND_LAND)
+        assert response.accepted, response.message
+    elif case == "conflict":
+        # Repeated graph checks must still see a second setpoint writer during the blocked send.
+        from mavros_msgs.msg import AttitudeTarget
+
+        rival = h.node.create_publisher(AttitudeTarget, h.mavros + "/setpoint_raw/attitude", 1)
+    else:
+        with monkeypatch.context() as pause:
+            silent = ["state"]
+            if case == "outage":
+                silent.extend(["extended_state", "local_position/pose", "local_position/velocity_local"])
+            for name in silent:
+                pause.setattr(h.pubs[name], "publish", lambda _: None)
+            # Cross the two-second State or half-second pose timeout before restoring the streams.
+            h.spin(2.38 if case == "loss" else 1.25)
+    h.until(lambda: returned.exists() and modes)
+    if case == "conflict":
+        h.node.destroy_publisher(rival)
+    h.spin(.5)
+    sent = int(trigger.with_suffix(".land_sent").read_text())
+    starts = [s.header.stamp.sec * 10**9 + s.header.stamp.nanosec for s in h.status]
+    gaps = [(b - a) / 1e6 for a, b in zip(starts, starts[1:])]
+    print("F4", case, "land_ms", round((sent - start) / 1e6, 2), "status_gap_ms", round(max(gaps), 3),
+          "attitudes", len(h.attitudes) - begin, "modes", modes, "last", h.status[-1].failsafe_reason,
+          "before_status_return", sent < int(returned.read_text()),
+          "late_output", trigger.with_suffix(".late_attitude").exists())
+    assert modes == ["LAND"]
+    assert min(gaps) > 0 and not trigger.with_suffix(".late_attitude").exists()
+    if case == "conflict":
+        assert h.status[-1].failsafe_reason == "检测到多个姿态 setpoint 发布者"
+    if case == "loss":
+        assert h.status[-1].failsafe_reason == "飞控状态遥测超时或连接中断"
+    if case == "outage":
+        assert h.status[-1].local_position_valid
+        assert h.status[-1].failsafe_reason == "本地位置或速度遥测无效/超时"
+    assert sent < int(returned.read_text())
+
+
 @pytest.mark.parametrize("release", [False, True], ids=["expired", "released"])
 def test_f5_overdue_heartbeat_cannot_renew_lease(avoidance_node, release):
     """Compare an overdue heartbeat after expiry with explicit release."""
