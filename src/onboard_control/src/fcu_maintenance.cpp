@@ -267,7 +267,7 @@ void OnboardControlNode::on_set_gps_origin(
     return;
   }
   const auto decision = origin_confirmation_.request(
-    {request->source_id, request->sequence, "set_gp_origin"}, request->origin,
+    {request->source_id, request->sequence, "set_gp_origin", authority_.generation()}, request->origin,
     origin_height(), fcu_.state().armed, [this] {return origin_publisher_->get_subscription_count() != 0U;});
   apply_origin_decision(decision);
   response->message = decision.action == Origin::Action::kWrite ? status_message_ : decision.message;
@@ -279,7 +279,9 @@ void OnboardControlNode::origin_tick(SteadyTime now)
 {
   apply_origin_decision(origin_confirmation_.tick(
     now, origin_height(), fcu_.state().armed, fcu_session_.active(),
-    [this](const std::string & source) {return authority_.controls(source);},
+    [this](const CommandIdentity & command) {
+      return authority_.controls(command.source, command.lease_generation);
+    },
     [this, now] {return fresh_on_ground(now);}));
 }
 

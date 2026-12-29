@@ -573,6 +573,7 @@ void OnboardControlNode::warn_clock_jump(double seconds) const
     "地面站本地时间基准发生 %.3f 秒跳变，已按最新租约心跳重新对齐", seconds);
 }
 
+/** Log explicit requests, including refusals and the term that kept authority. */
 void OnboardControlNode::on_acquire_control(
   const std::shared_ptr<AcquireControl::Request> request,
   std::shared_ptr<AcquireControl::Response> response)
@@ -590,20 +591,30 @@ void OnboardControlNode::on_acquire_control(
   }
   response->owner = authority_.owner();
   response->lease_remaining_ms = authority_.remaining_ms();
+  RCLCPP_INFO(get_logger(), "控制权 source=%s seq=%lu owner=%s term=%lu active=%d result=%s",
+    request->source_id.c_str(), request->sequence, response->owner.c_str(),
+    authority_.generation(), authority_.active(), decision.message);
   if (decision.granted && !request->release) {
     response->message = decision.message;
     set_status_message("地面站控制权已授予 " + authority_.owner());
   }
 }
 
+/** Report recovery and rejected late renewals without logging the normal heartbeat stream. */
 void OnboardControlNode::on_heartbeat(
   const guided_interfaces::msg::ControlHeartbeat::SharedPtr message)
 {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  authority_.heartbeat(
+  const bool recovering = !authority_.active() && authority_.owner() == message->source_id;
+  const bool accepted = authority_.heartbeat(
     {message->source_id, message->sequence, message->lease_duration_ms},
     [&message] {return rclcpp::Time(message->header.stamp).nanoseconds();},
     [this](double seconds) {warn_clock_jump(seconds);});
+  if (recovering) {
+    RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000,
+      "到期后续租 source=%s seq=%lu term=%lu active=%d accepted=%d",
+      message->source_id.c_str(), message->sequence, authority_.generation(), authority_.active(), accepted);
+  }
 }
 
 void OnboardControlNode::on_motion_intent(
@@ -689,7 +700,7 @@ void OnboardControlNode::on_flight_command(
     return;
   }
 
-  CommandIdentity command{request->source_id, request->sequence, "unknown"};
+  CommandIdentity command{request->source_id, request->sequence, "unknown", authority_.generation()};
   if (avoidance_land_latched_ && request->command != FlightCommand::Request::COMMAND_LAND &&
     request->command != FlightCommand::Request::COMMAND_CONFIGURE_RATES)
   {
@@ -916,7 +927,7 @@ void OnboardControlNode::on_execute_waypoints(
     response->message = reason;
     return;
   }
-  CommandIdentity command{request->source_id, request->sequence, "waypoints"};
+  CommandIdentity command{request->source_id, request->sequence, "waypoints", authority_.generation()};
   cancel_active_task("旧任务已被新的航点任务覆盖");
   waypoint_task_.accept(requested, request->waypoints, request->local_coordinates);
   search_.begin_task(request->tag_search_protocol != 0);
@@ -1058,7 +1069,7 @@ void OnboardControlNode::update_waypoint_start(const SteadyTime & now)
 /** Start tracking once the speed gate is ready, preserving observer continuity. */
 void OnboardControlNode::activate_waypoint_execution(const CommandIdentity & command)
 {
-  if (!flight_.matches(command) || waypoint_task_.count() == 0) {
+  if (!can_continue_start(command) || waypoint_task_.count() == 0) {
     return;
   }
   waypoint_task_.activate();
@@ -1223,18 +1234,34 @@ void OnboardControlNode::clear_failsafe_locked()
   failsafe_land_requested_ = false;
 }
 
+/** 旧回执没有资格终止新票。持权期失效由控制周期统一收尾，保留空中失联保护。 */
+bool OnboardControlNode::can_continue_start(
+  const CommandIdentity & command, const bool land_on_failure)
+{
+  if (!flight_.matches(command) || !authority_.controls(command.source, command.lease_generation)) {
+    return false;
+  }
+  const auto now = SteadyClock::now();
+  if (!fcu_.state().fresh(now, state_timeout_seconds_) ||
+    !measurements_.fresh(now, pose_timeout_seconds_) || !thrust_parameters_.verified())
+  {
+    fail_active_task("飞控、位置速度或推力参数已失效，取消启动", land_on_failure);
+    return false;
+  }
+  std::string reason;
+  if (!navigation_ready(now, reason)) {
+    fail_active_task("定位未就绪：" + reason, land_on_failure);
+    return false;
+  }
+  return true;
+}
+
+/** 按本次授权启动异步切模，回执只允许继续原任务。 */
 void OnboardControlNode::ensure_guided_and_armed(
   const CommandIdentity & command,
   const std::function<void()> & on_ready)
 {
-  if (!flight_.matches(command)) {
-    return;
-  }
-  std::string navigation_reason;
-  if (!navigation_ready(SteadyClock::now(), navigation_reason)) {
-    fail_active_task("定位未就绪：" + navigation_reason, false);
-    return;
-  }
+  if (!can_continue_start(command)) {return;}
   if (fcu_.state().mode == "GUIDED") {
     ensure_armed(command, on_ready);
     return;
@@ -1251,9 +1278,7 @@ void OnboardControlNode::ensure_guided_and_armed(
     [this, command, on_ready](rclcpp::Client<mavros_msgs::srv::SetMode>::SharedFuture future) {
       std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
       std::lock_guard<std::recursive_mutex> lock(mutex_);
-      if (!flight_.matches(command)) {
-        return;
-      }
+      if (!can_continue_start(command)) {return;}
       try {
         const auto response = future.get();
         if (!response || !response->mode_sent) {
@@ -1268,22 +1293,17 @@ void OnboardControlNode::ensure_guided_and_armed(
     });
 }
 
+/** 在武装前复核当前持权期、飞控状态和原点。 */
 void OnboardControlNode::ensure_armed(
   const CommandIdentity & command,
   const std::function<void()> & on_ready)
 {
-  if (!flight_.matches(command)) {
-    return;
-  }
-  std::string navigation_reason;
-  if (!navigation_ready(SteadyClock::now(), navigation_reason)) {
-    fail_active_task("定位未就绪：" + navigation_reason, false);
-    return;
-  }
+  if (!can_continue_start(command)) {return;}
   if (fcu_.state().armed) {
     on_ready();
     return;
   }
+  std::string navigation_reason;
   if (!ground_origin_ready(navigation_reason)) {
     fail_active_task("拒绝解锁：" + navigation_reason, false);
     return;
@@ -1300,9 +1320,7 @@ void OnboardControlNode::ensure_armed(
     [this, command, on_ready](rclcpp::Client<mavros_msgs::srv::CommandBool>::SharedFuture future) {
       std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
       std::lock_guard<std::recursive_mutex> lock(mutex_);
-      if (!flight_.matches(command)) {
-        return;
-      }
+      if (!can_continue_start(command)) {return;}
       try {
         const auto response = future.get();
         if (!response || !response->success) {
@@ -1320,14 +1338,8 @@ void OnboardControlNode::ensure_armed(
 /** Translate the resolved local climb into ArduPilot's altitude-above-Home command. */
 void OnboardControlNode::send_takeoff_request(const CommandIdentity & command)
 {
-  if (!flight_.matches(command)) {
-    return;
-  }
+  if (!can_continue_start(command, true)) {return;}
   std::string navigation_reason;
-  if (!navigation_ready(SteadyClock::now(), navigation_reason)) {
-    fail_active_task("定位未就绪：" + navigation_reason, fcu_.state().armed);
-    return;
-  }
   if (!takeoff_client_->service_is_ready()) {
     fail_active_task("MAVROS 起飞服务不可用", true);
     return;
@@ -1660,9 +1672,18 @@ void OnboardControlNode::finish_waypoint_task()
     "航点任务完成，机载端保持末航点", count, count);
 }
 
+/** 控制周期独立撤销失效的启动链，已武装时仍按原有保护顺序处理。 */
 void OnboardControlNode::enforce_safety(const SteadyTime & now)
 {
   const auto & state = fcu_.state();
+  const auto & command = flight_.command();
+  const bool lost_grant = flight_.reports_cancellation() &&
+    !authority_.controls(command.source, command.lease_generation);
+  if (lost_grant && !state.armed) {
+    cancel_active_task("启动期间控制权已释放、到期或更替");
+    flight_.idle();
+    return;
+  }
   if (!flight_.engaged() || !state.armed) {
     return;
   }
@@ -1696,7 +1717,7 @@ void OnboardControlNode::enforce_safety(const SteadyTime & now)
     return;
   }
 
-  if (authority_.active()) {
+  if (authority_.active() && !lost_grant) {
     // Each continuous outage gets its own hold period after heartbeats recover.
     link_loss_started_.reset();
   } else {

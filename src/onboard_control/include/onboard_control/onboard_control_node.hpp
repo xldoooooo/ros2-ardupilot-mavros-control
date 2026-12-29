@@ -200,6 +200,8 @@ private:
   void clear_failsafe_locked();
 
   // MAVROS asynchronous service chains never block the 100 Hz timer.
+  /** Recheck the original grant and vehicle evidence before starting each flight action. */
+  bool can_continue_start(const CommandIdentity & command, bool land_on_failure = false);
   void ensure_guided_and_armed(
     const CommandIdentity & command,
     const std::function<void()> & on_ready);

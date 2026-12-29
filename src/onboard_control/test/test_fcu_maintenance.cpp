@@ -46,7 +46,8 @@ constexpr Point point{0., 0., 10.};
 const CommandIdentity origin_command{"pilot", 9, "set_gp_origin"};
 const Origin::Height unguarded{true, false, {}, {}, 0., 0., 0.5, 0.};
 const Origin::Height guarded{true, true, start, start, 0.25, 0.25, 0.5, 0.05};
-constexpr auto controls = [](const std::string & source) {return source == "pilot";};
+// Only tickets from the original pilot are admitted in these samples.
+constexpr auto controls = [](const CommandIdentity & command) {return command.source == "pilot";};
 }  // namespace
 
 TEST(MessageIntervals, ManualTicketJoinsOneRequiredChainAndOptionalFeedbackNeverBlocks)
@@ -241,7 +242,7 @@ TEST(OriginConfirmation, RealEchoWinsAfterDeadlineAndUnguardedRequestsSkipAuthor
   Origin origin;
   Clock::time = start;
   int calls = 0;
-  auto lease = [&calls](const std::string &) {++calls; return false;};
+  auto lease = [&calls](const CommandIdentity &) {++calls; return false;};
   auto tick = [&](Clock::time_point now) {
       return origin.tick(now, unguarded, true, true, lease, no);
     };
@@ -320,12 +321,33 @@ TEST(OriginConfirmation, GuardedWriteWaitsForGroundAndSendsOnceUntilDisconnect)
   EXPECT_EQ(failed, 1);
 }
 
+/** Reacquiring with the same source must not resurrect a pending origin write. */
+TEST(OriginConfirmation, GuardedWriteCarriesItsAdmittingGrant)
+{
+  Origin origin;
+  Clock::time = start;
+  auto ticket = origin_command;
+  ticket.lease_generation = 1;
+  ASSERT_EQ(origin.request(ticket, point, guarded, false, yes).action, Outcome::kQueued);
+  ASSERT_EQ(origin.tick(start, guarded, false, false, controls, yes).action, Outcome::kWait);
+  auto height = guarded;
+  height.local_time = height.external_time = start + 500ms;
+  const auto new_grant = [](const CommandIdentity & command) {
+      return controls(command) && command.lease_generation == 2;
+    };
+  const auto result = origin.tick(start + 500ms, height, false, false, new_grant, yes);
+  EXPECT_EQ(result.action, Outcome::kFailed);
+  EXPECT_FALSE(result.write);
+  EXPECT_EQ(result.command.lease_generation, ticket.lease_generation);
+  EXPECT_FALSE(origin.active());
+}
+
 TEST(OriginConfirmation, GuardCancellationPrecedesGroundTimeoutAndDoesNotRenewAuthority)
 {
   Origin origin;
   Clock::time = start;
   int probes = 0;
-  auto lease = [&](const std::string &) {++probes; return false;};
+  auto lease = [&](const CommandIdentity &) {++probes; return false;};
   auto ground = [&] {++probes; return false;};
   EXPECT_EQ(origin.tick(start, guarded, false, false, lease, ground).action, Outcome::kWait);
   EXPECT_EQ(probes, 0);
