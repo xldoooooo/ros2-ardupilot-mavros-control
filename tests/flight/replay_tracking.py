@@ -1,14 +1,20 @@
 """Explicit synthetic P4 tracking measurements. Use the private network in legacy-replays.md.
 
-A candidate must remove spurious cruise feedforward, preserve geometry and position tracking,
-and improve tracking without worsening peaks, jerk, saturation, arrival, or protection.
-A negative result retains the original settings. Model outputs cannot establish flight safety.
+Compare the default second-order feedforward to use_limited_acceleration=True. Independently
+zero both observer gains. Require better tracking, identical geometry and position-tracker
+outputs for the feedforward change, and no worse peaks, jerk, saturation, arrival or protection.
+Otherwise keep the baseline. The point mass supplies synthetic measurements, not flight data.
 """
+import socket
 import subprocess
+import time
 from pathlib import Path
 
 import numpy as np
 import pytest
+
+from tests.support.avoidance_node import avoidance_node
+from tests.support.navigation_node import navigation_node
 
 
 @pytest.fixture(scope="module")
@@ -152,3 +158,90 @@ def test_interrupted_join(profile):
                 assert max(np.diff(s["ms"])) == 210
                 assert s["arrival"][-1] == 2
                 np.testing.assert_allclose(s["p"][-1], (10.12, 0., 1.), atol=1.e-10)
+
+
+@pytest.fixture
+def navigation_process_settings(tmp_path):
+    """Keep the node's full one-second blend; the shared restart tests shorten it to 200 ms."""
+    assert {name for _, name in socket.if_nameindex()} == {"lo"}, "Use legacy_isolated"
+    # The production switch-script parameter stays empty. This fixture never requests a restart.
+    return tmp_path / "unused-switch", tmp_path / "unused-result"
+
+
+# Override only shape and arrival defaults that differ from the frozen simulation profile.
+STRAIGHT = {
+    "second_order_filter_wn_xy": 1.2, "second_order_filter_zeta_xy": 1.,
+    "second_order_filter_wn_z": .8, "second_order_filter_zeta_z": 1.,
+    "second_order_filter_completion_position_tolerance": .05,
+    "second_order_filter_completion_velocity_tolerance": .05,
+    "trapezoidal_max_deceleration_xy": .4, "trapezoidal_max_deceleration_z": .18,
+    "s_curve_max_deceleration_xy": .4, "s_curve_max_deceleration_z": .18,
+    "s_curve_max_jerk_xy": .4, "s_curve_max_jerk_z": .16, "waypoint_arrival_speed_tolerance": .15,
+}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("avoidance_node", [STRAIGHT], indirect=True)
+@pytest.mark.parametrize("method", range(4))
+@pytest.mark.parametrize("tracker", (0, 1))
+def test_map_join_and_takeover(navigation_node, method, tracker):
+    """Measure real native output timing on stationary telemetry, then explicitly switch to hover."""
+    from guided_interfaces.msg import CommandResult, ControlStatus, TrackingSample, Waypoint
+    from guided_interfaces.srv import ExecuteWaypoints, FlightCommand
+    from rclpy.qos import qos_profile_sensor_data
+
+    h = navigation_node
+    samples = []
+    h.node.create_subscription(TrackingSample, "/avoidance_executor_double_onboard/tracking_sample",
+                               samples.append, qos_profile_sensor_data)
+    h.map_ready()
+    h.state.armed = True
+    h.until(lambda: h.status[-1].armed)
+    req = h.request(ExecuteWaypoints)
+    req.ttl_ms, req.coordinate_frame = 3000, "map"
+    req.reference_generator, req.tracking_controller = method, tracker
+    point = Waypoint(yaw=-np.pi / 2)
+    # The fixture's 90-degree map rotation yields a local one-metre X leg with no Y motion.
+    point.position.x, point.position.y, point.position.z = 1002., -1997., 7.8
+    req.waypoints = [point]
+    response = h.call(h.waypoints, req)
+    assert response.accepted, response.message
+    h.until(lambda: len(samples) >= 10 and samples[-1].control_mode == ControlStatus.MODE_WAYPOINT)
+    misses = h.status[-1].deadline_miss_count
+    start = len(h.attitudes)
+    injected = time.monotonic()
+    h.translation[1] += .12
+    h.until(lambda: samples[-1].reference_position.y > 1.e-8)
+    latency = time.monotonic() - injected
+    h.until(lambda: samples[-1].reference_position.y > .11999 and
+            abs(samples[-1].reference_velocity.y) < 1.e-9)
+    h.spin(.12)
+    run = [s for s in samples if s.control_mode == ControlStatus.MODE_WAYPOINT]
+    assert all(s.tracking_controller == tracker and s.acceleration_feedforward == bool(tracker)
+               and not s.output_jerk for s in run)
+    assert run[-1].reference_position.y == pytest.approx(.12)
+    speed = max(s.reference_velocity.y for s in run)
+    accel = max(abs(s.reference_acceleration.y) for s in run)
+    # Each sample is bounded by the analytic extrema, independent of DDS delivery frequency.
+    assert 0. < speed <= .225 + 1.e-9 and 0. < accel <= .4 * np.sqrt(3.) + 1.e-9
+    stamps = [m.header.stamp.sec * 10**9 + m.header.stamp.nanosec for m in h.attitudes[start:]]
+    gaps = np.diff(stamps) / 1.e6
+    assert gaps.size and min(gaps) > 0.
+    deadline = h.status[-1].deadline_miss_count - misses
+    before = time.monotonic()
+    assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    h.until(lambda: samples[-1].control_mode == ControlStatus.MODE_HOVER)
+    handover = time.monotonic() - before
+    h.until(lambda: any(r.sequence == req.sequence and r.final for r in h.results))
+    h.spin(.15)
+    final, = (r for r in h.results if r.sequence == req.sequence and r.final)
+    assert final.status == CommandResult.STATUS_CANCELLED
+    hover = samples[-1]
+    assert not hover.acceleration_feedforward and hover.tracking_controller == 0
+    assert (hover.reference_position.x, hover.reference_position.y) == (0., 0.)
+    assert not h.mode_calls and not h.arm_calls and not h.requests
+    lost = run[-1].sequence - run[0].sequence + 1 - len(run)
+    print(f"ROS m={method} tracker={tracker} sample_loss={lost} "
+          f"map_ms={latency * 1000:.2f} hover_ms={handover * 1000:.2f} join_v/a={speed:.6f}/{accel:.6f} "
+          f"gap_ms(p50,p95,p99,max)={np.percentile(gaps, [50, 95, 99, 100]).round(3)} "
+          f"deadline_delta={deadline} thrust={min(s.thrust for s in run):.5f}/{max(s.thrust for s in run):.5f}")
