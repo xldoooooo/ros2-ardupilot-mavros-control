@@ -84,6 +84,90 @@ def test_telemetry_gap_recovers_before_configured_protection(calibration_node, t
     assert h.status[-1].failsafe_reason == "本地位置或速度遥测无效/超时"
 
 
+@pytest.mark.parametrize("first,second", [("pose", "velocity"), ("velocity", "pose")])
+def test_fault_keeps_first_receives_across_separate_log_flushes(calibration_node, tmp_path, first, second):
+    """Recover each stream after an independent log flush without restarting the task."""
+    h = calibration_node
+    assert execute(h, [point()]).accepted
+    h.until(lambda: bool(h.starts))
+    log, = (tmp_path / "ros").glob("onboard-control-diagnostics-*.log")
+    topics = {"pose": "local_position/pose", "velocity": "local_position/velocity_local"}
+    publishers = {stream: h.pubs[name] for stream, name in topics.items()}
+    for name in topics.values():
+        h.pubs[name] = SimpleNamespace(publish=lambda _: None)
+    h.until(lambda: h.land_calls == ["LAND"])
+    h.until(lambda: "[TELEMETRY_FAULT]" in log.read_text(), 3.)
+    fault, = (line for line in log.read_text().splitlines() if line.startswith("[TELEMETRY_FAULT]"))
+    event = fault.split("event_ns=")[1].split()[0]
+
+    def count(phase, stream):
+        marker = f"[TELEMETRY_RX] event_ns={event} phase={phase} stream={stream} count="
+        line, = (line for line in log.read_text().splitlines() if line.startswith(marker))
+        return int(line[len(marker):].split()[0])
+
+    for stream in (first, second):
+        assert f"phase=first_after stream={stream} " not in log.read_text()
+        h.pubs[topics[stream]] = publishers[stream]
+        h.until(lambda: f"phase=first_after stream={stream} " in log.read_text(), 3.)
+    h.spin(1.1)
+    for stream in topics:
+        assert count("first_after", stream) == count("before", stream) + 1
+    assert log.read_text().count("[TELEMETRY_FAULT]") == 1
+    assert h.land_calls == ["LAND"] and not h.status[-1].calibration_active
+    assert h.status[-1].failsafe_reason == "本地位置或速度遥测无效/超时"
+
+
+@pytest.mark.parametrize("first,second", [("pose", "velocity"), ("velocity", "pose")])
+def test_repeated_faults_keep_earliest_pending_receive_per_stream(calibration_node, tmp_path, first, second):
+    """A still-missing stream keeps the original event until its next sample arrives."""
+    from guided_interfaces.srv import FlightCommand
+
+    h = calibration_node
+    topics = {"pose": "local_position/pose", "velocity": "local_position/velocity_local"}
+    publishers = {stream: h.pubs[name] for stream, name in topics.items()}
+    log, = (tmp_path / "ros").glob("onboard-control-diagnostics-*.log")
+
+    def faults():
+        return [line.split("event_ns=")[1].split()[0] for line in log.read_text().splitlines()
+                if line.startswith("[TELEMETRY_FAULT]")]
+
+    def trigger(number, missing):
+        assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+        for stream in missing:
+            h.pubs[topics[stream]] = SimpleNamespace(publish=lambda _: None)
+        h.until(lambda: h.land_calls == ["LAND"] * number)
+        h.until(lambda: len(faults()) == number, 3.)
+        return faults()[-1]
+
+    def receive_counts(event, phase, stream):
+        prefix = f"[TELEMETRY_RX] event_ns={event} phase={phase} stream={stream} count="
+        return [int(line[len(prefix):].split()[0]) for line in log.read_text().splitlines()
+                if line.startswith(prefix)]
+
+    def recover(event, stream):
+        h.pubs[topics[stream]] = publishers[stream]
+        h.until(lambda: bool(receive_counts(event, "first_after", stream)), 3.)
+
+    original = trigger(1, topics)
+    recover(original, first)
+    repeated = trigger(2, ())
+    h.until(lambda: bool(receive_counts(repeated, "first_after", first)), 3.)
+    recover(original, second)
+    h.until(lambda: h.status[-1].local_position_valid)
+    fresh = trigger(3, topics)
+    recover(fresh, second)
+    recover(fresh, first)
+    h.spin(1.1)
+
+    assert faults() == [original, repeated, fresh] and len(set(faults())) == 3
+    for event in faults():
+        for stream in topics:
+            before, = receive_counts(event, "before", stream)
+            expected = [] if (event, stream) == (repeated, second) else [before + 1]
+            assert receive_counts(event, "first_after", stream) == expected
+    assert h.land_calls == ["LAND"] * 3
+
+
 def test_fusion_metrics_are_deferred_and_rate_limited(calibration_node, tmp_path):
     """Pending fusion gets bounded evidence without changing references or completing the task."""
     from guided_interfaces.srv import FlightCommand

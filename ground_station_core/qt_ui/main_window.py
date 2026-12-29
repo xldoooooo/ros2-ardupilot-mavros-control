@@ -66,8 +66,8 @@ from ..route_tag_upload import validate_route_tags
 from ..startup import (
     ICON_PATH,
     PREFERENCES_PATH,
-    autostart_path,
     load_preferences,
+    login_autostart_enabled,
     save_preferences,
     set_login_autostart,
 )
@@ -80,6 +80,7 @@ from ..upstream.inspection import InspectionFeedback, failure_summary
 from ..upstream.route_adapter import AdaptedRoute, adapt_route
 from ..waypoint_io import (
     WaypointCollection,
+    WaypointExportCancelled,
     WaypointExportError,
     WaypointImportError,
     default_waypoint_export_path,
@@ -191,7 +192,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         )
         self._ros = ros_controller or GroundStationRosController(event_log=self._events)
         self._environment = environment or EnvironmentInitializer(
-            self._ros, event_log=self._events, use_rviz=False
+            self._ros, event_log=self._events
         )
         self._bridge = _ThreadBridge(self)
         self._upstream = upstream_service or UpstreamCommunicationService(
@@ -680,9 +681,9 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
         self.login_autostart_checkbox = QCheckBox("开机自启")
         self.login_autostart_checkbox.setObjectName("loginAutostartCheckbox")
         self.login_autostart_checkbox.setToolTip(
-            "当前用户登录 Ubuntu 桌面后自动启动旧版地面站。两个版本共用一个自启项。"
+            "当前用户登录 Ubuntu 桌面后自动启动地面站。"
         )
-        self.login_autostart_checkbox.setChecked(autostart_path().is_file())
+        self.login_autostart_checkbox.setChecked(login_autostart_enabled())
         self.login_autostart_checkbox.toggled.connect(self._set_login_autostart)
 
         self.auto_connect_checkbox = QCheckBox("自动连接")
@@ -1027,7 +1028,7 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             set_login_autostart(enabled)
         except OSError as exc:
             self.login_autostart_checkbox.blockSignals(True)
-            self.login_autostart_checkbox.setChecked(autostart_path().is_file())
+            self.login_autostart_checkbox.setChecked(login_autostart_enabled())
             self.login_autostart_checkbox.blockSignals(False)
             self._events.error("startup", f"设置地面站开机自启失败：{exc}")
             self.activity_banner.set_message(str(exc), LogLevel.ERROR)
@@ -2695,11 +2696,20 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             "导出航点到文件",
             str(initial_path),
             waypoint_export_dialog_filter(),
+            # 保存器补全 .csv 后再确认实际目标，避免漏问或重复询问。
+            options=QFileDialog.Option.DontConfirmOverwrite,
         )
         if not selected_path:
             return
         try:
-            destination = save_waypoint_file(selected_path, waypoints, tags=route.tags)
+            destination = save_waypoint_file(
+                selected_path, waypoints, tags=route.tags,
+                confirm_overwrite=lambda path: self._confirm_action(
+                    "确认覆盖航点文件", f"文件已存在，是否覆盖？\n{path}"
+                ),
+            )
+        except WaypointExportCancelled:
+            return
         except WaypointExportError as exc:
             self._show_waypoint_export_error(str(exc))
             return

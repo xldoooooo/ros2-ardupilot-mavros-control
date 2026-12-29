@@ -66,6 +66,8 @@ CHECKS = {
             "tests/video/test_downcam_panel.py", "tests/correction/test_correction_panel.py"),
     "configuration": ("tests/runtime/test_project_configuration.py",),
     "shared-camera": ("tests/correction/test_shared_camera.py",),
+    # 跨进程依赖 extnav 和原生采集，不能让单跑飞行组也依赖它们。
+    "odometry-chain": ("tests/test_odometry_chain.py",),
     "line-samples": (
         "tests/waypoints/test_line_geometry.py", "tests/waypoints/test_line_worker.py",
         "tests/visual_simulation/test_line.py::test_replay_confirmed_geometry_and_source_link",
@@ -84,7 +86,7 @@ CHECKS = {
     ),
 }
 # 执行器/映射的契约测试单独运行，不用产品全量测试替代选择器验证。
-SELF_TESTS = ("tests/test_selection.py", "tests/test_build_native.py")
+SELF_TESTS = ("tests/test_selection.py", "tests/test_build_native.py", "tests/test_architecture_audit.py")
 # 同一个文件可命中多条规则，取并集；跨模块调用点必须包含消费方闭环。
 RULES = {
     "visual_simulation/*": ("visual_simulation",),
@@ -168,7 +170,6 @@ RULES = {
     "ground_station_core/qt_ui/widgets.py": ("gui",),
     "ground_station_core/qt_ui/window_chrome.py": ("gui",),
     "ground_station_core/qt_ui/__init__.py": ("gui",),
-    "ground_station_core/qt_ui/legacy/*": ("ground-gui",),
     "video_service/*": ("video",),
     "video_service/camera_panel.py": ("video", "ui"),
     "*onboard_video.sh": ("video",),
@@ -179,9 +180,12 @@ RULES = {
     "correction_service/correction_service/tag_watch.py": ("waypoints", "flight", "visual_simulation"),
     "src/correction_interfaces/*": ("correction", "flight", "waypoints"),
     "src/correction_native/*": ("correction",),
+    "correction_service/extnav_patch/*": ("odometry-chain",),
+    "src/correction_native/src/odometry.cpp": ("odometry-chain",),
+    "src/correction_native/include/correction_native/odometry.hpp": ("odometry-chain",),
     "src/correction_native/include/correction_native/uvc_capture.hpp": ("waypoints",),
     "src/correction_native/include/correction_native/capture_clock.hpp": ("waypoints",),
-    "src/correction_native/src/bindings.cpp": ("waypoints",),
+    "src/correction_native/src/bindings.cpp": ("waypoints", "odometry-chain"),
     "line_follow/*": ("waypoints", "flight", "visual_simulation"),
     "line_follow/camera.py": ("shared-camera",),
     "line_follow/worker.py": ("shared-camera",),
@@ -190,6 +194,7 @@ RULES = {
     "src/guided_sim/package.xml": ("flight-protocol",),
     "src/avoidance_bridge/*": ("runtime", "flight", "waypoints"),
     "drivers/odin/*": ("runtime", "flight", "correction"),
+    "drivers/odin/src/odin_ros_driver/include/*": ("odometry-chain",),
     "scripts/onboard/start_avoidance.sh": ("runtime", "flight", "waypoints"),
     "scripts/onboard/stop_avoidance.sh": ("runtime", "flight", "waypoints"),
     "scripts/onboard/switch_navigation_mode.sh": ("runtime", "flight", "waypoints"),
@@ -200,11 +205,13 @@ RULES = {
         "flight",
         "waypoints",
         "video",
+        "odometry-chain",
     ),
     "src/onboard_control/include/onboard_control/onboard_control_node.hpp": (
         "flight",
         "waypoints",
         "video",
+        "odometry-chain",
     ),
     "src/onboard_control/src/fcu_reboot.cpp": ("flight",),
     "src/onboard_control/src/control_diagnostics.cpp": ("flight",),
@@ -214,9 +221,9 @@ RULES = {
     "scripts/diagnostics/record_downcam.py": ("correction", "waypoints", "video"),
     "scripts/diagnostics/analyze_hover.py": ("flight",),
     "scripts/diagnostics/requirements.txt": ("flight", "correction"),
-    "src/onboard_control/src/navigation_frame.cpp": ("flight", "waypoints"),
+    "src/onboard_control/src/navigation_frame.cpp": ("flight", "waypoints", "odometry-chain"),
     "src/onboard_control/include/onboard_control/navigation_frame.hpp": ("flight", "waypoints"),
-    "src/onboard_control/src/waypoint_calibration.cpp": ("flight", "waypoints"),
+    "src/onboard_control/src/waypoint_calibration.cpp": ("flight", "waypoints", "odometry-chain"),
     "src/onboard_control/src/tag_search*.cpp": ("flight", "waypoints", "visual_simulation"),
     "src/onboard_control/include/onboard_control/tag_search.hpp": ("flight", "waypoints"),
     "src/onboard_control/src/line_*.cpp": ("flight", "waypoints", "visual_simulation"),
@@ -250,20 +257,21 @@ RULES = {
     "*onboard_control.sh": ("runtime", "flight", "video", "correction"),
     "scripts/onboard/reboot_fcu.sh": ("flight",),
     "scripts/ground/start_ground_all.sh": ("runtime",),
-    "scripts/ground/start_ground_legacy.sh": ("runtime",),
     "scripts/ground/start_ground_v5.sh": ("runtime",),
     "scripts/ground/setup_ground_station.sh": ("runtime", "video", "correction"),
     "tests/support/__init__.py": GROUPS,
     "tests/support/qt.py": ("gui",),
     "tests/support/panel_clients.py": ("gui",),
-    "tests/support/avoidance_node.py": ("flight",),
-    "tests/support/calibration_node.py": ("flight",),
+    "tests/support/avoidance_node.py": ("flight", "odometry-chain"),
+    "tests/support/calibration_node.py": ("flight", "odometry-chain"),
     "tests/support/correction_node.py": ("correction",),
     "tests/support/line_worker.py": ("flight",),
     "tests/support/line_geometry.py": ("line-samples", "shared-camera"),
     "tests/support/navigation_node.py": ("flight",),
     "tests/support/publish_delay.py": ("flight",),
-    "tests/support/extnav.py": ("correction",),
+    "tests/support/extnav.py": ("correction", "odometry-chain"),
+    "tests/test_odometry_chain.py": ("odometry-chain",),
+    "tests/support/odometry_chain.py": ("odometry-chain",),
     "tests/support/mavros_param_retry_fixture.py": ("flight",),
     "tests/support/mavros_telemetry_fixture.py": ("flight",),
     "tests/conftest.py": GROUPS,
@@ -275,12 +283,16 @@ RULES = {
     "tests/build_native.sh": (),
     "tests/test_selection.py": (),
     "tests/test_build_native.py": (),
+    "tests/architecture_audit.py": (),
+    "tests/test_architecture_audit.py": (),
     "tests/test_qt_gui.py": GROUPS,
     "tests/test_bootstrap.py": ("runtime", "flight", "video"),
     "tests/test_onboard_deploy.py": ("runtime", "video"),
     "tests/test_ros_controller.py": ("flight", "waypoints"),
 }
 # 允许 --changed 的基线早于目录重构：旧路径删除仍归入迁移后的闭环。
+RULES["ground_station_core/qt_ui/legacy/*"] = ("ground-gui",)
+RULES["scripts/ground/start_ground_legacy.sh"] = ("runtime",)
 for _group in GROUPS:
     for _test in (ROOT / "tests" / _group).glob("test_*.py"):
         RULES.setdefault(f"tests/{_test.name}", (_group,))

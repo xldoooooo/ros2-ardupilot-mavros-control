@@ -91,11 +91,15 @@ def test_navigation_restart_acceptance_has_a_service_result() -> None:
     assert not pending
 
 
-@pytest.mark.parametrize("legacy,frame", [(False, "odom"), (True, "map")])
-def test_restart_onboard_waits_for_reconnection(tmp_path, legacy, frame):
+@pytest.mark.parametrize("frame", ["odom", "map"])
+@pytest.mark.parametrize("interruption", [
+    pytest.param(dict(onboard_available=False, connected=False), id="offline"),
+    pytest.param(dict(lease_active=False, control_authority=False), id="lease-lost"),
+])
+def test_restart_onboard_waits_for_reconnection(tmp_path, frame, interruption):
     """Restart in place, never hot-reboot the FCU or accept old status as recovery."""
     idle = replace(_operational_snapshot(armed=False), on_ground=True, navigation_frame=frame)
-    window, ros = _window(idle, factory=_window_factory(tmp_path, legacy=legacy))
+    window, ros = _window(idle, factory=_window_factory(tmp_path))
     ros.request_navigation_mode = lambda mode: ros._record("navigation_mode", mode)
     try:
         button = window.restart_onboard_button
@@ -131,8 +135,7 @@ def test_restart_onboard_waits_for_reconnection(tmp_path, legacy, frame):
         window._refresh()
         assert window._navigation_switch_target == frame
         assert not button.isEnabled() and not window.reboot_fcu_button.isEnabled()
-        ros.current_snapshot = (replace(idle, lease_active=False, control_authority=False) if legacy
-                                else replace(idle, onboard_available=False, connected=False))
+        ros.current_snapshot = replace(idle, **interruption)
         window._refresh()
         ros.current_snapshot = replace(idle, control_authority=False)
         window._refresh()

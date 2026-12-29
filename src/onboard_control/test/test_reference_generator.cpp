@@ -145,6 +145,34 @@ TEST(ReferenceGenerator, TrapezoidalProfileHasBoundedLongCruise)
   EXPECT_GT(cruise_samples, 500);
 }
 
+TEST(ReferenceGenerator, FourMetreCruiseReachesTheLimitBetweenStatusSamples)
+{
+  // 4 m 短航段只有约 71 ms 匀速，直接按 100 Hz 逐拍检查，不能靠 10 Hz 状态碰巧采到。
+  ReferenceGeneratorParameters parameters;
+  auto & profile = parameters.trapezoidal;
+  profile.max_velocity_xy = 1.0;
+  profile.max_acceleration_xy = 0.35;
+  profile.max_deceleration_xy = 0.20;
+  auto generator = make_reference_generator(
+    ReferenceGeneratorType::kTrapezoidalProfile, parameters);
+  const auto samples = run_segment(*generator, Eigen::Vector3d(4.0, 0.0, 0.0));
+  ASSERT_FALSE(samples.empty());
+  ASSERT_TRUE(samples.back().finished);
+  const double start = 1.0 / profile.max_acceleration_xy;
+  const double end = 4.0 + start * 0.5 - 0.5 / profile.max_deceleration_xy;
+  int cruise_samples = 0;
+  for (std::size_t i = 0; i < samples.size(); ++i) {
+    const double t = (i + 1) * 0.01;
+    EXPECT_LE(samples[i].control.velocity.x(), 1.0 + 1.0e-9);
+    if (t >= start && t <= end) {
+      EXPECT_EQ(samples[i].phase, ReferencePhase::kCruising);
+      EXPECT_NEAR(samples[i].control.velocity.x(), 1.0, 1.0e-6);
+    }
+    cruise_samples += samples[i].phase == ReferencePhase::kCruising ? 1 : 0;
+  }
+  EXPECT_EQ(cruise_samples, 7);
+}
+
 TEST(ReferenceGenerator, JerkLimitedSCurveBoundsVelocityAccelerationAndJerk)
 {
   ReferenceGeneratorParameters parameters;

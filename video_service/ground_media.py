@@ -24,7 +24,11 @@ from urllib.request import urlopen
 
 # Resolve the source checkout even when launched directly by systemd.
 PROJECT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT))
+if not __package__:
+    if str(PROJECT) in sys.path:
+        sys.path.remove(str(PROJECT))
+    sys.path.insert(0, str(PROJECT))
+
 from video_service.media_store import MediaStore, atomic_json, safe_component
 from video_service.camera_app.relay_status import status_path
 from video_service.relay_config import gpu_arguments, project_path

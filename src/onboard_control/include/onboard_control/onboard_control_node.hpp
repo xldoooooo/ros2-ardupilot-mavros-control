@@ -735,16 +735,15 @@ private:
   ReceiveDiagnostic pose_diagnostic_, velocity_diagnostic_, raw_diagnostic_;
   const char * calibration_hold_failure_{"none"};  // Diagnostic reason only, not a control latch.
   std::array<double, 6> status_diagnostic_ms_{};
-  // Keep one post-fault receive sample even when it arrives after the file flush.
-  std::int64_t raw_fault_event_ns_{0};
-  std::optional<ReceiveDiagnostic> post_fault_raw_;
+  // Each stream keeps its first unresolved fault across independent file flushes.
+  std::int64_t pose_fault_event_ns_{0}, velocity_fault_event_ns_{0}, raw_fault_event_ns_{0};
+  std::optional<ReceiveDiagnostic> post_fault_pose_, post_fault_velocity_, post_fault_raw_;
   SlowOperation slow_operation_;
   OutputDiagnostic output_diagnostic_;  // Last completed output; copied with slow/fault snapshots.
   std::optional<OutputInFlight> status_inflight_;  // Status DDS can stall independently of flight output.
   std::optional<OutputInFlight> attitude_inflight_;  // Allows deferred logging even before DDS returns.
   double diagnostic_execution_wait_ms_{0.0};
   std::optional<ControlDiagnostic> pending_fault_diagnostic_, pending_timing_diagnostic_;
-  std::optional<ReceiveDiagnostic> post_fault_pose_, post_fault_velocity_;
   std::uint64_t pending_timing_count_{0};
   double diagnostic_period_ms_{0.0}, diagnostic_lock_wait_ms_{0.0}, previous_control_work_ms_{0.0};
   // Only the diagnostic callback writes this file; it never enters the shared ROS logger.

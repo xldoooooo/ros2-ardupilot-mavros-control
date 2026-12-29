@@ -41,7 +41,7 @@ def test_rviz_config_uses_matching_retained_marker_and_path_topics() -> None:
 
 
 def test_pose_bridge_selects_local_sim_or_aggregated_hardware_pose() -> None:
-    """仿真立即消费本地域 MAVROS；实机启动器改用地面聚合位姿。"""
+    """独立预览默认接本地域 MAVROS，实机可显式传入聚合话题，V5 不再拉起外部预览。"""
     pose_bridge = (
         PROJECT_ROOT / "src" / "guided_sim" / "scripts" / "pose_to_tf.py"
     ).read_text(encoding="utf-8")
@@ -59,9 +59,11 @@ def test_pose_bridge_selects_local_sim_or_aggregated_hardware_pose() -> None:
     assert "depth=1" in pose_bridge
     assert "DeclareLaunchArgument" in launch
     assert "default_value='/mavros/local_position/pose'" in launch
-    assert VEHICLE_POSE_TOPIC in environment
-    assert "pose_topic:={pose_topic}" in environment
-    assert '"nice"' in environment
+    assert VEHICLE_POSE_TOPIC == "/ground_station/vehicle_pose"
+    assert "LaunchConfiguration('pose_topic')" in launch
+    assert "'pose_topic': pose_topic" in launch
+    assert "visualize.launch.py" not in environment
+    assert "rviz" not in environment.lower()
     assert "ground_station_preview/base_link" in launch
     assert "ground_station_preview_robot_state_publisher" in launch
     assert "ground_station_waypoint_preview_rviz" in launch

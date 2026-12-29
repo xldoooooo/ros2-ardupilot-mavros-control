@@ -68,8 +68,7 @@ def test_recovered_ack_wait_needs_fresh_fallback_permission(tmp_path):
     try:
         queue.enqueue(_source(tmp_path), 'video', 's')
         record = queue.records()[0]
-        record.update(state='awaiting_ack', retry_at=0)
-        queue._save(record)
+        queue._save(record, state='awaiting_ack', retry_at=0)
         queue.hold_pending_videos()
         queue._upload = Mock()
         queue.tick()
@@ -89,8 +88,7 @@ def test_delivery_poll_excludes_history_but_keeps_unresolved_failures(tmp_path):
                                ('local-failed', 'held'), ('pending', 'held')]:
             record_id = queue.enqueue(source, 'video', session, held=True)
             record = next(row for row in queue.records() if row['id'] == record_id)
-            record['state'] = state
-            queue._save(record)
+            queue._save(record, state=state)
         queue.set_delivery('pending-ack', 'waiting')
         queue.set_delivery('live-ready', 'ready')
         queue.set_delivery('local-failed', 'failed', 'Permission denied')
@@ -106,8 +104,7 @@ def test_ground_ftp_upload_keeps_original_held_and_polls_until_terminal(tmp_path
         queue.enqueue(_source(tmp_path), 'video', 'live', held=True)
         queue.enqueue(_source(tmp_path, 'other.mp4'), 'video', 'backup')
         backup = next(row for row in queue.records() if row['session_id'] == 'backup')
-        backup.update(state='acknowledged', acknowledged_at=time.time())
-        queue._save(backup)
+        queue._save(backup, state='acknowledged', acknowledged_at=time.time())
         for session in ('live', 'backup'):
             queue.set_delivery(session, 'uploading')
         queue._upload = Mock()

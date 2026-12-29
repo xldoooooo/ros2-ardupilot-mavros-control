@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import (
+    MAX_WAYPOINT_COUNT,
     WAYPOINT_HORIZONTAL_LIMIT_METERS,
     WAYPOINT_YAW_LIMIT_DEGREES,
     WAYPOINT_Z_MAX_METERS,
@@ -263,6 +264,7 @@ class WaypointPanel(QWidget):
         self._short = False
         self._waypoints: list[Waypoint] = []
         self._result_message = ""
+        self._result_failed = False
         self._result_note = ""
         self._progress_context = ""
         self._progress_detail = ""
@@ -440,6 +442,7 @@ class WaypointPanel(QWidget):
             "添加飞机当前实际位姿到航点列表末尾",
             "addCurrentWaypointButton",
         )
+        self._current_pose_tip = self.add_current_button.toolTip()
         self.add_current_button.setProperty("compact", True)
         self.add_current_button.setFixedSize(self._ROW_HEIGHT, self._ROW_HEIGHT)
         self.add_current_button.clicked.connect(self._add_current_waypoint)
@@ -468,7 +471,7 @@ class WaypointPanel(QWidget):
         )
         self.table.itemChanged.connect(self._waypoint_item_changed)
         self.table.tag_changed.connect(
-            lambda tag_id: self.waypoints_changed.emit(f"已修改航线 Tag {tag_id}，未写入机载标记表")
+            lambda tag_id: self._draft_changed(f"已修改航线 Tag {tag_id}，未写入机载标记表")
         )
         self.table.itemSelectionChanged.connect(self._update_local_controls)
         self.table.files_dropped.connect(self.files_dropped.emit)
@@ -885,29 +888,46 @@ class WaypointPanel(QWidget):
             and all(math.isfinite(v) for v in pose)
             else None
         )
-        set_tooltip_if_changed(
-            self.add_current_button,
+        self._current_pose_tip = (
             f"采集 {snapshot.navigation_frame} 坐标系当前位置" if self._current_pose
             else "机载发布者冲突，位姿来源不唯一，已停用采点" if snapshot.endpoint_conflict
-            else "当前任务系位姿无效，请检查机载链路和定位",
+            else "当前任务系位姿无效，请检查机载链路和定位"
         )
-        self.add_current_button.setEnabled(
-            self._editing_enabled and self._current_pose is not None
-        )
+        self._update_add_controls()
+
+    def _update_add_controls(self) -> None:
+        """位姿刷新和列表增删都会改变添加许可，两个入口共用单次任务上限。"""
+        full = len(self._waypoints) >= MAX_WAYPOINT_COUNT
+        enabled = self._editing_enabled and not full
+        self.add_button.setEnabled(enabled)
+        self.add_current_button.setEnabled(enabled and self._current_pose is not None)
+        limit = f"已达 {MAX_WAYPOINT_COUNT} 个航点上限，请先删除航点" if full else ""
+        if self._editing_enabled:
+            set_tooltip_if_changed(self.add_button, limit or self.add_button.property("baseToolTip"))
+        set_tooltip_if_changed(self.add_current_button, limit or self._current_pose_tip)
 
     def _add_current_waypoint(self) -> None:
         """只追加已显示的实际位姿，不经过输入框取整或限幅。"""
         if self._editing_enabled and self._current_pose is not None:
             self._append_waypoint(self._current_pose)
 
+    def _draft_changed(self, message: str, status: str = "") -> None:
+        """草稿变更解除旧进度（含无表格行的返航），编辑日志不能覆盖执行区诊断。"""
+        self.reset_progress()
+        if status and self.status_label.isHidden():
+            self.status_label.setText(status)
+        self.waypoints_changed.emit(message)
+
     def _append_waypoint(self, waypoint: Waypoint | tuple[float, float, float, float]) -> None:
         """统一追加、选中末行并通知日志与预览刷新。"""
-        if not self._editing_enabled:
+        if not self._editing_enabled or len(self._waypoints) >= MAX_WAYPOINT_COUNT:
             return
         self._waypoints.append(Waypoint(*waypoint))
         self._refresh_table(len(self._waypoints) - 1)
-        self.status_label.setText(f"本地列表包含 {len(self._waypoints)} 个航点，尚未上传。")
-        self.waypoints_changed.emit(f"已添加航点 #{len(self._waypoints)}")
+        self._draft_changed(
+            f"已添加航点 #{len(self._waypoints)}",
+            f"本地列表包含 {len(self._waypoints)} 个航点，尚未上传。",
+        )
 
     def _edit_waypoint(self, row: int, column: int, value: float) -> None:
         """只修改目标分量并复用现有通知，让预览与待上传副本即时一致。"""
@@ -926,8 +946,10 @@ class WaypointPanel(QWidget):
             f"{value:+.1f}" if column == 4 else f"{value:+.2f}"
         )
         self.table.measure()
-        self.status_label.setText(f"已修改本地航点 #{row + 1}，尚未上传。")
-        self.waypoints_changed.emit(f"已修改航点 #{row + 1} 的 {('X', 'Y', 'Z', 'Yaw')[column - 1]}")
+        self._draft_changed(
+            f"已修改航点 #{row + 1} 的 {('X', 'Y', 'Z', 'Yaw')[column - 1]}",
+            f"已修改本地航点 #{row + 1}，尚未上传。",
+        )
 
     def _waypoint_item_changed(self, item: QTableWidgetItem) -> None:
         """复选框变化只修改对应布尔字段；刷新与数值编辑不走此分支。"""
@@ -956,8 +978,10 @@ class WaypointPanel(QWidget):
                 )
         self.table.refresh_rules(self._waypoints)
         self._sync_properties()
-        self.status_label.setText(f"已修改本地航点 #{row + 1} 的属性，尚未上传。")
-        self.waypoints_changed.emit(f"已修改航点 #{row + 1} 的 {field}")
+        self._draft_changed(
+            f"已修改航点 #{row + 1} 的 {field}",
+            f"已修改本地航点 #{row + 1} 的属性，尚未上传。",
+        )
 
     def eventFilter(self, watched, event):  # noqa: N802
         """空白等中间态不触发 editingFinished，离开编辑框时仍须回显最后有效值。"""
@@ -1007,7 +1031,7 @@ class WaypointPanel(QWidget):
             self.table.tags.clear()
         next_row = min(row, len(self._waypoints) - 1) if self._waypoints else None
         self._refresh_table(next_row)
-        self.waypoints_changed.emit(f"已删除航点 #{row + 1}")
+        self._draft_changed(f"已删除航点 #{row + 1}")
 
     def _move_selected(self, offset: int) -> None:
         """将选中航点上移或下移一行。"""
@@ -1020,7 +1044,7 @@ class WaypointPanel(QWidget):
             self._waypoints[row],
         )
         self._refresh_table(target)
-        self.waypoints_changed.emit(f"航点 #{row + 1} 已移动至 #{target + 1}")
+        self._draft_changed(f"航点 #{row + 1} 已移动至 #{target + 1}")
 
     def clear_waypoints(self) -> None:
         """在主窗口完成二次确认后清空本地航点。"""
@@ -1031,9 +1055,7 @@ class WaypointPanel(QWidget):
         self._waypoints.clear()
         self.table.tags.clear()
         self._refresh_table()
-        self.reset_progress()
-        self.status_label.setText("航点列表已清空。")
-        self.waypoints_changed.emit(f"已清空 {count} 个航点")
+        self._draft_changed(f"已清空 {count} 个航点", "航点列表已清空。")
 
     def replace_waypoints(
         self,
@@ -1047,10 +1069,11 @@ class WaypointPanel(QWidget):
         self._waypoints[:] = [Waypoint(*waypoint) for waypoint in waypoints]
         self.table.tags = dict(tags or {})
         self._refresh_table(0)
-        self.reset_progress()
         count = len(self._waypoints)
-        self.status_label.setText(f"已从 {source_label} 导入 {count} 个航点，尚未上传。")
-        self.waypoints_changed.emit(f"已从 {source_label} 导入 {count} 个航点")
+        self._draft_changed(
+            f"已从 {source_label} 导入 {count} 个航点",
+            f"已从 {source_label} 导入 {count} 个航点，尚未上传。",
+        )
 
     def queue_progress(self, ticket: int, count: int) -> None:
         """每次新提交都重置上轮结果，仅按新请求的点数显示等待进度。"""
@@ -1058,18 +1081,23 @@ class WaypointPanel(QWidget):
         self.set_result("", running=True)
 
     def reset_progress(self, ticket: int | None = None, count: int = 0) -> None:
-        """清除已结束任务的进度，并忽略机载端短期残留的旧快照。"""
+        """草稿修改解除旧任务进度关联，失败原因保留到下一次提交。"""
         self._progress_ticket = ticket
         self._submitted_count = count
         self._progress_tracking = False
         self._progress_completed = False
         self.completed_count = 0
         self.progress_summary = "尚未执行"
-        self._result_message = ""
         self._result_note = ""
-        self._progress_detail = ""
+        # 终态成功即使缺少最终计数，也不能在另一条航线上继续展示。
+        if ticket is not None or (self._result_message and not self._result_failed):
+            self._result_message = ""
+            self._result_failed = False
+            self._progress_detail = ""
+            self.status_label.clear()
+            self.status_label.setToolTip("")
+            self.status_label.hide()
         self.set_progress_context("")
-        self.status_label.hide()
 
     def _refresh_table(self, selected_row: int | None = None) -> None:
         """重建坐标、独立复选框和 Tag ID；阻断刷新信号，保留全部属性。"""
@@ -1083,9 +1111,7 @@ class WaypointPanel(QWidget):
         valid = 0 <= row < len(self._waypoints)
         self._sync_properties()
         self.set_source(self._source)
-        self.add_current_button.setEnabled(
-            self._editing_enabled and self._current_pose is not None
-        )
+        self._update_add_controls()
         self.remove_button.setEnabled(self._editing_enabled and valid)
         self.up_button.setEnabled(self._editing_enabled and valid and row > 0)
         self.down_button.setEnabled(
@@ -1115,7 +1141,6 @@ class WaypointPanel(QWidget):
             self.y_input,
             self.z_input,
             self.yaw_input,
-            self.add_button,
             self.import_button,
         ):
             control.setEnabled(state.waypoint_edit)
@@ -1156,7 +1181,6 @@ class WaypointPanel(QWidget):
                 self.y_input,
                 self.z_input,
                 self.yaw_input,
-                self.add_button,
                 self.remove_button,
                 self.up_button,
                 self.down_button,
@@ -1299,6 +1323,7 @@ class WaypointPanel(QWidget):
         quiet = routine or (completed and self._progress_completed) or message in self._OPERATOR_RESULTS
         self._result_note = message if quiet else ""
         self._result_message = "" if quiet else message
+        self._result_failed = bool(self._result_message and not running and not completed)
         self.status_label.setText(self._result_message)
         self.status_label.setVisible(bool(self._result_message))
         self.send_button.setText("任务执行中…" if running else "发送并执行航点")

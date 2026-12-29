@@ -1,6 +1,8 @@
 <!-- 基于 8d4eed5 的旧链路检查与分批验收计划。 -->
 # 老代码专项清理计划
 
+> 历史审查保留原版证据。当前只维护 V5，后续范围和复验结果见[专项进度](legacy-progress.md)。旧窗路径 `legacy/` 可用 `git show legacy-cleanup-baseline-20261229:ground_station_core/qt_ui/legacy/main_window.py` 等命令查看。
+
 本页保留首轮编号和验证基线。实际实施顺序、提交和验收见[专项进度](legacy-progress.md)。
 
 **第二轮补充**。要直接排活，先看[项目级重构路线与十个工作包](legacy-refactoring.md#4-建议工单与先后关系)。本页保留首轮清单和基线。新增的机载保护、地面任务、媒体、定位、巡线及构建问题见[第二轮核验](legacy-audit-evidence.md)。[离线回放](legacy-replays.md)给出已在开发机复跑的命令。两轮测试有重叠，不能把通过数相加。
@@ -65,7 +67,7 @@ A、B、E 运行本次构建的机载节点和虚构 ROS 端点。A 使用夹具
 | 工作包 | 依据与触发 | 实施及验收 |
 | --- | --- | --- |
 | 1.1 导出保全 · 复现 | [waypoint_io.py](../ground_station_core/waypoint_io.py) 381 行直接以 `w` 打开目标。注入第二次写入失败，原CSV 样本被截断，仅剩表头 | 同目录临时写完并关闭成功后再替换，失败保留旧文件。测无后缀补全、覆盖确认、只读、写满、旧格式往返、权限与链接目标，禁止静默改写其他文件 |
-| 1.2 旧版编辑体验 · 复现 | [旧版航点面板](../ground_station_core/qt_ui/legacy/waypoint_panel.py) 733、852、1033 行可追加第 257 点，导出和上传上限均为 256。新增提示下一次刷新就被清空。离屏 256 行整表重建中位约 15.8 ms | 手动添加、采集当前位置两个入口在上限处说明原因，删除后恢复。分开显示本地草稿与执行状态，保留失败及校准提示。先测连续编辑，再决定是否只更新受影响行。验收保留未编辑精度、复选状态、选中行及预览，不触发上传 |
+| 1.2 旧版编辑体验 · 复现 | 旧版航点面板 `legacy/waypoint_panel.py` 733、852、1033 行可追加第 257 点，导出和上传上限均为 256。新增提示下一次刷新就被清空。离屏 256 行整表重建中位约 15.8 ms | 手动添加、采集当前位置两个入口在上限处说明原因，删除后恢复。分开显示本地草稿与执行状态，保留失败及校准提示。先测连续编辑，再决定是否只更新受影响行。验收保留未编辑精度、复选状态、选中行及预览，不触发上传 |
 | 1.3 进程日志和旧预览 | [process_manager.py](../ground_station_core/process_manager.py) 167、315 行。注入日志写入故障后，读取线程没有再取下一行。高输出进程可能阻塞。旧 `guided_sim/launch/visualize.launch.py:79` 中单关 RViz 后启动器可能还活着，待验 | 写盘或解码故障仍排空管道、限频提醒。用多行、坏字节、尾行和磁盘失败测退出。另测只关预览再开，复用前核对实际窗口进程，不能停止主会话 |
 | 1.4 媒体交付状态 · 复现 | [ground_media.py](../video_service/ground_media.py) 575 行返回 uploading，`media_transfer.py:141` 拒收。另有 [ground_media_reader.py](../ground_station_core/ground_media_reader.py) 162 行首条通知 POST 失败，能读的 GET 也没执行 | 明确 uploading 非终态，不能授权上传原片。每条通知独立处理，失败保留待发，目录继续读。回放坏通知＋正常通知、恢复 ready、重启补发，无关航次不受影响 |
 | 1.5 巡检终态 · 复现 | [status_projector.py](../ground_station_core/upstream/status_projector.py) 474–505、585 行。图 1 重试、图 2 已明确失败、成品视频可用时得到 07→08，图 1 后到再有 09 | 将已知硬失败判定与 09 排序分离。两图均晚到时仍允许正常 08，终态前已知有失败则只产生 0D。测乱序、重连、不可重复终结，同一业务编号不串轮 |
@@ -79,7 +81,7 @@ A、B、E 运行本次构建的机载节点和虚构 ROS 端点。A 使用夹具
 
 完整分工与迁移顺序见[项目级重构路线](legacy-refactoring.md#3-具体怎么拆)。先确定执行副本、传输票据、机载任务、校准提交与媒体会话各自由谁维护。下表列首轮建议的小切口。
 
-四个集中点是 [旧主窗](../ground_station_core/qt_ui/legacy/main_window.py)（2908 行，99 个直接方法）、[地面 ROS 客户端](../ground_station_core/ros_controller.py)（2221 行）、[校准节点](../correction_service/correction_service/node.py)（2665 行）和[机载节点](../src/onboard_control/src/onboard_control_node.cpp)（3020 行）。下表每次只移出一个可独立验证的职责。没有相应用例时先补测试，文件长度不作为拆分指标。
+四个集中点是 旧主窗 `legacy/main_window.py`（2908 行，99 个直接方法）、[地面 ROS 客户端](../ground_station_core/ros_controller.py)（2221 行）、[校准节点](../correction_service/correction_service/node.py)（2665 行）和[机载节点](../src/onboard_control/src/onboard_control_node.cpp)（3020 行）。下表每次只移出一个可独立验证的职责。没有相应用例时先补测试，文件长度不作为拆分指标。
 
 | 工作包 | 允许的改动 | 保真判据 |
 | --- | --- | --- |
