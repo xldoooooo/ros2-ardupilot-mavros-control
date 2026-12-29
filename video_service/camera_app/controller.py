@@ -42,7 +42,6 @@ class CameraController:
     """协调摄像头配置、设备和子进程，在状态锁内更新本轮采集。"""
 
     _START_TIMEOUT_SECONDS = 8.0
-    _STOP_TIMEOUT_SECONDS = 10.0
     # 仅限抓拍和录像检查的单帧解码，避免坏源堵住后续请求。
     _FRAME_TIMEOUT_SECONDS = 6.0
     # Wasintek 会在开始流传输时重置内部曝光；确认 RTSP 就绪后再等待一秒写控制。
@@ -216,11 +215,11 @@ class CameraController:
                 message = str(exc) or exc.__class__.__name__
                 with self._state_lock:
                     self._capture.abort_start(message)
-                self._stop_processes()
+                self._processes.stop(self._finalize_recording)
                 with self._state_lock:
                     self._capture.start_failed()
                     self._normalize_mjpeg_for_rtsp = False
-                raise CameraServiceError(self._capture.error) from exc
+                    raise CameraServiceError(self._status_error()) from exc
             return self.status()
 
     def stop(self) -> dict[str, Any]:
@@ -233,8 +232,11 @@ class CameraController:
                     return self.status()
                 self._capture.request_stop()
 
-            self._stop_processes()
+            confirmed = self._processes.stop(self._finalize_recording)
             with self._state_lock:
+                if not confirmed:
+                    self._capture.stop_failed()
+                    return self.status()
                 self._capture.stopped()
                 self._last_error = ""
                 self._normalize_mjpeg_for_rtsp = False
@@ -291,6 +293,10 @@ class CameraController:
         """供 SIGUSR1处理器使用：只设置事件，不在信号回调中执行I/O。"""
         self._snapshot_requested.set()
 
+    def _status_error(self) -> str:
+        """清理告警不覆盖原片诊断，回收后也不应混入原片的交付结果。"""
+        return "；".join(filter(None, (self._capture.error or self._last_error, self._processes.cleanup_error)))
+
     def status(self) -> dict[str, Any]:
         """返回 GUI轮询所需的纯数据快照，不阻塞视频进程。"""
         with self._state_lock:
@@ -298,7 +304,7 @@ class CameraController:
             return {
                 "state": self._capture.state,
                 "running": self._capture.state == "running" and bool(self._processes.ffmpeg_pid()),
-                "last_error": self._capture.error or self._last_error,
+                "last_error": self._status_error(),
                 **self._capture.recording_status(),
                 "config": self._config.to_dict(),
                 "rtsp_url": self._config.rtsp_url,
@@ -610,15 +616,14 @@ class CameraController:
     def _drain_failed_pipeline(self) -> None:
         """持有操作锁时，新启动或配置变更不得抢先覆盖旧轮的进程和录像路径。"""
         with self._state_lock:
-            failed = self._capture.state == "error" and self._processes.owns_writer()
-        if failed:
-            self._stop_processes()
-
-    def _stop_processes(self) -> None:
-        """持有操作锁，依次停止采集、核验原片、释放 RTSP 和日志。"""
-        self._processes.stop_writer(self._STOP_TIMEOUT_SECONDS)
-        self._finalize_recording()
-        self._processes.release()
+            if self._capture.state != "error" or not self._processes.attached():
+                return
+            if self._processes.cleanup_error and (
+                self._processes.ffmpeg_pid() or self._processes.mediamtx_pid()
+            ):
+                raise CameraServiceError(self._processes.cleanup_error)
+        if not self._processes.stop(self._finalize_recording):
+            raise CameraServiceError(self._processes.cleanup_error)
 
     def _finalize_recording(self) -> None:
         """唯一一次核验已关闭的原片。保留失败的 partial，成功改名后才发布路径。"""
@@ -667,8 +672,11 @@ class CameraController:
     def _cleanup_failed_pipeline(self, recording_id: int) -> None:
         """拿到操作锁时可能已经换轮，旧故障不能停止新进程。"""
         with self._operation_lock:
-            if recording_id == self._capture.recording_id:
-                self._drain_failed_pipeline()
+            with self._state_lock:
+                if (recording_id != self._capture.recording_id or self._capture.state != "error"
+                        or self._processes.cleanup_error or not self._processes.attached()):
+                    return
+            self._processes.stop(self._finalize_recording)
 
     def _snapshot_worker_loop(self) -> None:
         """把SIGUSR1事件转为普通线程内截图，连续信号自动合并。"""

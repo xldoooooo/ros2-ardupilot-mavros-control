@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime
+import logging
 import os
 from pathlib import Path
 import signal
@@ -16,22 +17,32 @@ from typing import TextIO
 from .config import RuntimePaths
 
 
+# 首次信号给 FFmpeg 留出封装时间，RTSP 服务器在原片检查之后单独关闭。
+_FFMPEG_STOP_SECONDS = 10.0
+_MEDIAMTX_STOP_SECONDS = 3.0
+
+
 def _live_pid(process: subprocess.Popen[str] | None) -> int:
     """停机可能恰好解除进程引用，存活检查和 PID 必须来自同一个对象。"""
     return process.pid if process is not None and process.poll() is None else 0
 
 
-def _terminate(process: subprocess.Popen[str], first: signal.Signals, timeout: float) -> None:
-    """只向本服务创建的进程组发信号，沿用各自的首次等待及后续有界升级。"""
+def _terminate(process: subprocess.Popen[str], first: signal.Signals, timeout: float) -> bool:
+    """只向本服务创建的进程组发信号，等待用尽时不能推断进程已退出。"""
     if process.poll() is not None:
-        return
+        return True
     for sig, seconds in ((first, timeout), (signal.SIGTERM, 2.0), (signal.SIGKILL, 1.0)):
         try:
             os.killpg(process.pid, sig)
             process.wait(timeout=seconds)
-            return
-        except (ProcessLookupError, subprocess.TimeoutExpired):
-            pass
+            return True
+        except ProcessLookupError:
+            # 组已消失，不再对这个数字进程组升级信号。
+            return process.poll() is not None
+        except subprocess.TimeoutExpired:
+            if process.poll() is not None:
+                return True
+    return False
 
 
 def _write_log_header(stream: TextIO, component: str) -> None:
@@ -61,6 +72,7 @@ class CaptureProcesses:
         self._server_log: TextIO | None = None
         self._writer_log: TextIO | None = None
         self._monitor: threading.Thread | None = None
+        self._cleanup_error = ""
 
     def mediamtx_pid(self) -> int:
         with self._lock:
@@ -70,10 +82,15 @@ class CaptureProcesses:
         with self._lock:
             return _live_pid(self._writer)
 
-    def owns_writer(self) -> bool:
-        """进程退出后仍持有监控和日志，直到原片检查结束。"""
+    @property
+    def cleanup_error(self) -> str:
         with self._lock:
-            return self._writer is not None
+            return self._cleanup_error
+
+    def attached(self) -> bool:
+        """退出后仍需回收原片、管道或日志，不能只看进程是否存活。"""
+        with self._lock:
+            return self._writer is not None or self._server is not None
 
     def start_server(self, binary: Path) -> None:
         """先登记日志，确保写入失败或创建进程失败时仍能统一清理。"""
@@ -145,29 +162,43 @@ class CaptureProcesses:
             if writer is self._writer:
                 exited(code)
 
-    def stop_writer(self, timeout: float) -> None:
-        """等待 FFmpeg 结束写入和监控线程收尾，期间保留 RTSP 服务。"""
+    def stop(self, finalize_recording: Callable[[], None]) -> bool:
+        """先停采集，再核验原片、停 RTSP。未确认退出的进程留待下次关闭重试。"""
         with self._lock:
-            writer, monitor = self._writer, self._monitor
-        if writer is not None:
-            _terminate(writer, signal.SIGINT, timeout)
+            writer, monitor, server = self._writer, self._monitor, self._server
+        writer_done = writer is None or _terminate(writer, signal.SIGINT, _FFMPEG_STOP_SECONDS)
         if monitor is not None and monitor.is_alive():
             monitor.join(timeout=1.0)
+        # 监控线程收尾期间进程可能刚好退出。活跃的 partial 不能校验、改名或结清。
+        if writer is not None and not writer_done:
+            writer_done = writer.poll() is not None
+        if writer_done:
+            finalize_recording()
+        server_done = server is None or _terminate(server, signal.SIGTERM, _MEDIAMTX_STOP_SECONDS)
 
-    def release(self) -> None:
-        """原片检查后再停止 RTSP，成组解除句柄，最后在锁外关闭日志。"""
+        logs = []
+        pending = []
         with self._lock:
-            server = self._server
-        if server is not None:
-            _terminate(server, signal.SIGTERM, 3.0)
-        with self._lock:
-            logs = self._writer_log, self._server_log
-            self._writer = self._server = None
-            self._monitor = None
-            self._writer_log = self._server_log = None
+            if writer_done:
+                logs.append(self._writer_log)
+                self._writer = self._monitor = self._writer_log = None
+            else:
+                pending.append("FFmpeg")
+            if server_done:
+                logs.append(self._server_log)
+                self._server = self._server_log = None
+            else:
+                pending.append("MediaMTX")
+            self._cleanup_error = (
+                f"{'、'.join(pending)} 退出未确认，暂不能重新启动，请再次关闭摄像头重试"
+                if pending else ""
+            )
         for log in logs:
             if log is not None:
                 try:
                     log.close()
                 except OSError:
                     pass
+        if pending:
+            logging.warning(self._cleanup_error)
+        return not pending

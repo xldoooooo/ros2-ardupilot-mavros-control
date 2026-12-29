@@ -60,7 +60,10 @@ def pipeline(tmp_path, monkeypatch):
 
     def verify(command, **kwargs):
         assert command[0] == 'test-ffmpeg' and 'empty_output' in command
-        assert not writer.log.closed and not server.log.closed
+        assert not writer.log.closed
+        # A retried writer may be the only child left after the first stop.
+        if server.poll.return_value is None:
+            assert not server.log.closed
         events.append('verify')
         return subprocess.CompletedProcess(command, 0)
 

@@ -141,6 +141,10 @@ class CaptureRun:
         self._state = "stopping"
         self._stop_requested = True
 
+    def stop_failed(self) -> None:
+        """未确认进程退出时保留本轮计时、封装状态和原始错误，允许再次关闭。"""
+        self._state = "error"
+
     def stopped(self) -> None:
         """正常关闭清空进度，不清空原片交付所需的错误或路径。"""
         self._state = "stopped"
