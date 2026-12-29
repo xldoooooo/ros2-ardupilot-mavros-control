@@ -581,6 +581,10 @@ class GroundMedia:
             with self.lock:
                 if self._session_failed(session['aircraft_id'], session['session_id']):
                     return
+                # A binding can arrive after the fragment was detached, even during the decode.
+                delivery = self._deliveries.get(f"{session['aircraft_id']}/{session['session_id']}")
+                if delivery and delivery.get('mission_sequence'):
+                    metadata.update(source_id=delivery['source_id'], mission_sequence=delivery['mission_sequence'])
                 self.store.register_processed(path, session['aircraft_id'], session['session_id'], metadata,
                                               record_id=record_id)
             if errors:
