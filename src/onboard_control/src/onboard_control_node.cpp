@@ -1348,12 +1348,10 @@ void OnboardControlNode::start_waypoint_task(
   task_has_calibrated_ = false;
   task_calibration_instance_.clear();
   task_calibration_session_.clear();
-  active_reference_generator_ = reference_generator;
+  segment_.select(reference_generator);
   active_tracking_controller_ = tracking_controller;
-  reference_generator_ = make_reference_generator(
-    active_reference_generator_, waypoint_reference_parameters(
-      waypoint_task_.strategy(), reference_generator_parameters_, avoidance_motion_limits_));
-  generator_waypoint_initialized_ = false;
+  segment_.prepare(waypoint_reference_parameters(
+    waypoint_task_.strategy(), reference_generator_parameters_, avoidance_motion_limits_));
   flight_.waypoints_prepared();
   clear_failsafe_locked();
   publish_result(
@@ -1366,7 +1364,7 @@ void OnboardControlNode::start_waypoint_task(
       if (!flight_.matches(command) || waypoint_task_.count() == 0) {
         return;
       }
-      if (active_reference_generator_ == ReferenceGeneratorType::kStepPosition) {
+      if (segment_.step()) {
         activate_waypoint_execution(command);
         return;
       }
@@ -1443,7 +1441,7 @@ void OnboardControlNode::activate_waypoint_execution(const CommandIdentity & com
   flight_.track_waypoints();
   std::ostringstream stream;
   stream << "航点任务已在机载端启动，共 " << waypoint_task_.count()
-         << " 个航点，命令生成=" << static_cast<unsigned>(active_reference_generator_)
+         << " 个航点，命令生成=" << static_cast<unsigned>(segment_.method())
          << "，跟踪控制=" << static_cast<unsigned>(active_tracking_controller_);
   set_status_message(stream.str());
   publish_result(
@@ -1502,41 +1500,30 @@ void OnboardControlNode::reset_waypoint_reference_state()
     calibration_detail_ = "自动校准已停止：航点控制已被接管";
     stop_waypoint_calibration();
   }
-  navigation_reference_join_.clear();
+  segment_.clear_join();
   reset_avoidance();
-  reference_generator_.reset();
-  generator_waypoint_initialized_ = false;
-  generator_waypoint_index_ = 0;
+  segment_.release_profile();
   waypoint_task_.reset_attempts();
-  active_reference_generator_ = ReferenceGeneratorType::kStepPosition;
-  active_reference_phase_ = ReferencePhase::kIdle;
+  segment_.retire();
 }
 
 void OnboardControlNode::initialize_waypoint_segment()
 {
-  if (!reference_generator_ || !waypoint_task_.current()) {
+  if (!segment_.has_profile() || !waypoint_task_.current()) {
     return;
   }
   const auto & waypoint = *waypoint_task_.current();
   const Eigen::Vector3d target(
     waypoint.position.x, waypoint.position.y, waypoint.position.z);
-  navigation_segment_target_ = target;
-  navigation_last_goal_ = target;
-  navigation_segment_yaw_ = waypoint.yaw;
-  navigation_last_goal_yaw_ = waypoint.yaw;
-  navigation_reference_join_.clear();
+  segment_.anchor({target, waypoint.yaw});
   Eigen::Vector3d start = reference_state_.current().position;
   if (search_enabled_ && waypoint.is_calibration) {prepare_tag_search(start);}
   if (line_active_) {
     start.head<2>() = line_reference_.generator_start(line_input(SteadyClock::now()), start.head<2>());
   }
-  reference_generator_->reset(
-    start, reference_state_.current().yaw, target, normalize_angle(waypoint.yaw));
-  const GeneratedReference generated = reference_generator_->sample();
+  const auto generated = segment_.initial_sample(start, reference_state_.current().yaw);
   reference_state_.sample(generated);
-  active_reference_phase_ = generated.phase;
-  generator_waypoint_index_ = waypoint_task_.index();
-  generator_waypoint_initialized_ = true;
+  segment_.started(waypoint_task_.index(), generated);
   if (uses_avoidance(waypoint_task_.strategy())) {
     reset_avoidance();
     reference_state_.hold_translation_at(vehicle_.position);
@@ -2151,10 +2138,10 @@ void OnboardControlNode::update_waypoint_executor(
     update_waypoint_calibration(now, dt_seconds);
     return;
   }
-  if (!generator_waypoint_initialized_ || generator_waypoint_index_ != waypoint_task_.index()) {
+  if (segment_.needs_start(waypoint_task_.index())) {
     initialize_waypoint_segment();
   }
-  if (!reference_generator_) {
+  if (!segment_.has_profile()) {
     fail_active_task("航点参考生成器未初始化", false);
     return;
   }
@@ -2163,11 +2150,9 @@ void OnboardControlNode::update_waypoint_executor(
   bool reference_finished = false;
   if (!uses_avoidance(waypoint_task_.strategy())) {
     // 原直线数值路径保持原样，不依赖规划器、点云、结果年龄或等待状态。
-    const GeneratedReference generated = navigation_reference_join_.update(
-      reference_generator_->update(dt_seconds), dt_seconds);
+    const auto generated = segment_.advance(dt_seconds);
     reference_state_.sample(generated);
-    active_reference_phase_ = generated.phase;
-    reference_finished = generated.finished;
+    reference_finished = segment_.sampled(generated);
     if (line_active_) {
       const auto step = adjust_line_reference(now, dt_seconds);
       if (!step.failure.empty()) {
@@ -2178,15 +2163,12 @@ void OnboardControlNode::update_waypoint_executor(
     }
   } else {
     if (!update_avoidance_reference(now, dt_seconds)) {return;}
-    reference_finished = active_reference_phase_ == ReferencePhase::kComplete;
+    reference_finished = segment_.phase() == ReferencePhase::kComplete;
   }
   // Map joins can add heading motion to a generator already at the yaw rate limit.
   const bool yaw_finished = reference_state_.limit_waypoint_yaw(
     previous_yaw, dt_seconds, max_yaw_rate_);
-  reference_finished = reference_finished && yaw_finished;
-  if (!reference_finished && active_reference_phase_ == ReferencePhase::kComplete) {
-    active_reference_phase_ = ReferencePhase::kCruising;
-  }
+  reference_finished = segment_.finish_tick(reference_finished, yaw_finished);
   const auto arrival = update_waypoint_arrival(now, reference_finished);
   if (arrival.state != WaypointArrivalState::kReached) {
     return;
@@ -2242,7 +2224,7 @@ void OnboardControlNode::complete_waypoint()
     return;
   }
 
-  generator_waypoint_initialized_ = false;
+  segment_.next_point();
   reset_avoidance();
   const auto & next = *waypoint_task_.current();
   std::ostringstream stream;
@@ -2267,7 +2249,7 @@ void OnboardControlNode::finish_waypoint_task()
   stop_line();
   flight_.hold_waypoint();
   reference_state_.hold_target();
-  active_reference_phase_ = ReferencePhase::kComplete;
+  segment_.hold_final_point();
   // 末点保持沿用本任务增益，避免刚停稳就跳变；显式悬停/降落/解锁会恢复基线。
   set_status_message("航点任务完成，机载端保持末航点");
   publish_result(
@@ -2552,8 +2534,7 @@ void OnboardControlNode::fill_control_status(
   message.target_yaw = reference.yaw;
   message.target_yaw_rate = reference_state_.yaw_rate();
   message.active_reference_generator = static_cast<std::uint8_t>(
-    search_.motion && active_reference_generator_ == ReferenceGeneratorType::kStepPosition ?
-    ReferenceGeneratorType::kTrapezoidalProfile : active_reference_generator_);
+    search_.motion ? segment_.search_method() : segment_.method());
   if (waypoint_task_.strategy() == 1 && flight_.task() == ActiveTask::kWaypoint) {
     message.active_reference_generator = guided_interfaces::msg::ControlStatus::REFERENCE_PLANNER_TRAJECTORY;
   }
@@ -2561,7 +2542,7 @@ void OnboardControlNode::fill_control_status(
   const auto & locked = waypoint_task_.locked();
   message.waypoint_configuration_locked = locked.has_value();
   message.locked_reference_generator = static_cast<std::uint8_t>(
-    locked ? locked->generator : active_reference_generator_);
+    locked ? locked->generator : segment_.method());
   message.locked_tracking_controller = static_cast<std::uint8_t>(
     locked ? locked->tracking : active_tracking_controller_);
   message.avoidance_ready = avoidance_ready(now);
@@ -2571,7 +2552,7 @@ void OnboardControlNode::fill_control_status(
     std::chrono::duration<double>(now - *avoidance_wait_started_).count()) : 0.0;
   message.avoidance_detail = avoidance_detail_;
   message.active_tracking_controller = static_cast<std::uint8_t>(active_tracking_controller_);
-  message.reference_phase = static_cast<std::uint8_t>(active_reference_phase_);
+  message.reference_phase = static_cast<std::uint8_t>(segment_.phase());
   message.lease_owner = lease_owner_;
   message.lease_active = lease_active_locked();
   message.lease_remaining_ms = lease_remaining_ms_locked();

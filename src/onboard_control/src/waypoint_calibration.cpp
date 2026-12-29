@@ -534,8 +534,7 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
   }
   stop_waypoint_calibration();
   reset_avoidance();
-  navigation_reference_join_ = NavigationReferenceJoin{};
-  generator_waypoint_initialized_ = false;
+  segment_.calibration_finished();
   set_status_message(calibration_detail_);
   complete_waypoint();
 }

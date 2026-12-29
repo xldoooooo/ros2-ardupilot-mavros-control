@@ -71,6 +71,7 @@
 #include "onboard_control/flight_mission.hpp"
 #include "onboard_control/reference_generator.hpp"
 #include "onboard_control/reference_state.hpp"
+#include "onboard_control/waypoint_segment.hpp"
 #include "onboard_control/waypoint_task.hpp"
 #include "onboard_control/waypoint_policy.hpp"
 #include "onboard_control/avoidance_trajectory.hpp"
@@ -316,12 +317,10 @@ private:
   std::string navigation_switch_script_;
   bool navigation_driver_seen_{false}, navigation_localized_{false}, navigation_tf_valid_{false};
   bool navigation_switch_pending_{false};
-  bool navigation_line_retarget_pending_{false};  // Apply a corrected line endpoint only after CHECK_LINE.
   std::optional<std::string> armed_navigation_identity_;
   NavigationTransform odom_from_map_, task_to_local_;
   std::optional<correction_interfaces::msg::ExtnavCorrectionStatus> navigation_extnav_;
   SteadyTime navigation_driver_time_{}, navigation_tf_time_{}, navigation_extnav_time_{};
-  SteadyTime navigation_last_retarget_{};
   double navigation_driver_tf_age_{0.0};
   double navigation_status_timeout_{3.0}, navigation_tf_timeout_{5.0};
   double navigation_max_jump_m_{2.0}, navigation_max_jump_rad_{0.7853981633974483};
@@ -330,11 +329,6 @@ private:
   double navigation_retarget_blend_{1.0};
   std::optional<SteadyTime> navigation_hold_started_;
   ControlReference navigation_brake_start_;
-  NavigationReferenceJoin navigation_reference_join_;
-  Eigen::Vector3d navigation_segment_target_{Eigen::Vector3d::Zero()};
-  Eigen::Vector3d navigation_last_goal_{Eigen::Vector3d::Zero()};
-  double navigation_segment_yaw_{0.0};
-  double navigation_last_goal_yaw_{0.0};
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr navigation_status_subscription_;
   rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr navigation_tf_subscription_;
   rclcpp::Publisher<tf2_msgs::msg::TFMessage>::SharedPtr navigation_local_tf_publisher_;
@@ -511,14 +505,9 @@ private:
   Mission waypoint_task_;
   bool vehicle_abnormal_{false};
   std::string vehicle_abnormal_reason_;
-  ReferenceGeneratorType active_reference_generator_{
-    ReferenceGeneratorType::kStepPosition};
+  WaypointSegment segment_;
   TrackingControllerType active_tracking_controller_{
     TrackingControllerType::kPositionPdDob};
-  ReferencePhase active_reference_phase_{ReferencePhase::kIdle};
-  std::unique_ptr<ReferenceGenerator> reference_generator_;
-  std::size_t generator_waypoint_index_{0};
-  bool generator_waypoint_initialized_{false};
 
   // Goal tokens survive native replans; ROS search stamps and steady receive times bound age.
   std::string avoidance_controller_session_;

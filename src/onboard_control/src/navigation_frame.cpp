@@ -260,26 +260,22 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
       ready = false;
       reason = "重定位后航点转换到本地系的高度超出 [0.1, 50] 米";
     }
-    if (ready && generator_waypoint_initialized_ && waypoint_task_.current()) {
+    if (ready && segment_.initialized() && waypoint_task_.current()) {
       const auto & goal = *waypoint_task_.current();
-      const Eigen::Vector3d target(goal.position.x, goal.position.y, goal.position.z);
-      const bool moved = (target - navigation_last_goal_).norm() > navigation_retarget_distance_ ||
-        std::abs(normalize_angle(goal.yaw - navigation_last_goal_yaw_)) > navigation_retarget_yaw_;
-      if (moved && std::chrono::duration<double>(now - navigation_last_retarget_).count() >= navigation_retarget_interval_) {
-        navigation_last_retarget_ = now;
-        navigation_last_goal_ = target;
-        navigation_last_goal_yaw_ = goal.yaw;
+      const WaypointSegment::Goal target{{goal.position.x, goal.position.y, goal.position.z}, goal.yaw};
+      if (segment_.accept_retarget(now, target,
+          {navigation_retarget_distance_, navigation_retarget_yaw_, navigation_retarget_interval_}))
+      {
         waypoint_task_.restart_arrival();
         if (!uses_avoidance(waypoint_task_.strategy())) {
-          navigation_reference_join_.retarget(target - navigation_segment_target_,
-            normalize_angle(goal.yaw - navigation_segment_yaw_), navigation_retarget_blend_);
+          segment_.join_target(target, navigation_retarget_blend_);
         } else if (waypoint_task_.strategy() == 2) {
           // Continue the previously cleared segment until the new endpoint has its own check.
           // Normal relocalization does not force a stop or repeatedly restart obstacle waits.
           ++avoidance_task_revision_;
           avoidance_pending_.reset();
           avoidance_clear_since_.reset();
-          navigation_line_retarget_pending_ = true;
+          segment_.await_line_check();
         } else {
           // Drop old target identity before any old polynomial can be executed against a new goal.
           const auto wait_started = avoidance_wait_started_;

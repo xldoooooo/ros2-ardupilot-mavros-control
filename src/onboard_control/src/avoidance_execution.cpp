@@ -36,7 +36,7 @@ bool OnboardControlNode::avoidance_ready(const SteadyTime & now) const
 /** Cancel the old native goal before advancing the local task identity. */
 void OnboardControlNode::reset_avoidance()
 {
-  navigation_line_retarget_pending_ = false;
+  segment_.revoke_line_check();
   if (avoidance_goal_ && avoidance_request_publisher_) {
     auto cancel = *avoidance_goal_;
     cancel.header.stamp = get_clock()->now();
@@ -103,7 +103,7 @@ void OnboardControlNode::begin_avoidance_wait(
   avoidance_clear_since_.reset();
   avoidance_trajectory_.clear();
   avoidance_trajectory_started_.reset();
-  active_reference_phase_ = ReferencePhase::kIdle;
+  segment_.wait_for_plan();
   publish_avoidance_path();
 }
 
@@ -242,9 +242,8 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
       avoidance_plan_sequence_ = 0;
       begin_avoidance_wait(now, "规划进程/坐标/限额变化，撤销旧轨迹");
       if (valid_limits && waypoint_task_.strategy() == 2) {
-        reference_generator_ = make_reference_generator(
-          active_reference_generator_, waypoint_reference_parameters(
-            waypoint_task_.strategy(), reference_generator_parameters_, avoidance_motion_limits_));
+        segment_.replace_profile(waypoint_reference_parameters(
+          waypoint_task_.strategy(), reference_generator_parameters_, avoidance_motion_limits_));
       }
     }
     return;
@@ -335,11 +334,8 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
   // Include solver age as well as the local receive interval when the stream stops.
   avoidance_last_valid_ = now - std::chrono::duration_cast<SteadyClock::duration>(
     std::chrono::duration<double>(std::max(0.0, search_age)));
-  if (line_result && navigation_line_retarget_pending_ && !avoidance_wait_started_) {
-    navigation_reference_join_.retarget(target - navigation_segment_target_,
-      normalize_angle(waypoint_task_.current()->yaw - navigation_segment_yaw_),
-      navigation_retarget_blend_);
-    navigation_line_retarget_pending_ = false;
+  if (line_result && segment_.line_check_pending() && !avoidance_wait_started_) {
+    segment_.line_cleared({target, waypoint_task_.current()->yaw}, navigation_retarget_blend_);
   }
   if (avoidance_wait_started_) {
     // A joinable PLAN already contains braking/turning dynamics; near-goal plans may publish once.
@@ -360,16 +356,10 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
         search_.stable = {};
         search_.phase = tag::Phase::Moving;
         search_.motion->reset(reference.position, reference.yaw, search_.target, reference.yaw);
+        segment_.resume_anchor({target, waypoint_task_.current()->yaw});
       } else {
-        reference_generator_->reset(vehicle_.position, reference.yaw, target,
-          normalize_angle(waypoint_task_.current()->yaw));
+        segment_.resume_line(vehicle_.position, reference.yaw, {target, waypoint_task_.current()->yaw});
       }
-      navigation_segment_target_ = target;
-      navigation_last_goal_ = target;
-      navigation_segment_yaw_ = waypoint_task_.current()->yaw;
-      navigation_last_goal_yaw_ = navigation_segment_yaw_;
-      navigation_reference_join_.clear();
-      navigation_line_retarget_pending_ = false;
     }
     avoidance_wait_started_.reset();
     avoidance_clear_since_.reset();
@@ -440,12 +430,9 @@ bool OnboardControlNode::update_avoidance_reference(const SteadyTime & now, doub
     return false;
   }
   if (waypoint_task_.strategy() == 2) {
-    const auto generated = search_.motion ? search_.motion->update(dt) :
-      navigation_reference_join_.update(reference_generator_->update(dt), dt);
+    const auto generated = search_.motion ? search_.motion->update(dt) : segment_.advance(dt);
     reference_state_.sample(generated);
-    // A map join may outlast the underlying position/yaw generator.
-    active_reference_phase_ = !generated.finished && generated.phase == ReferencePhase::kComplete ?
-      ReferencePhase::kCruising : generated.phase;
+    segment_.sampled_checked_line(generated);
   } else if (avoidance_trajectory_started_ && !avoidance_trajectory_.empty()) {
     const double elapsed = std::chrono::duration<double>(now - *avoidance_trajectory_started_).count();
     if (!avoidance_trajectory_.reaches_goal()) {
@@ -463,9 +450,8 @@ bool OnboardControlNode::update_avoidance_reference(const SteadyTime & now, doub
     }
     const bool yaw_finished = reference_state_.follow_planner(
       avoidance_trajectory_.sample(elapsed), waypoint_task_.current()->yaw, dt, max_yaw_rate_);
-    active_reference_phase_ = avoidance_trajectory_.reaches_goal() &&
-      elapsed >= avoidance_trajectory_.duration() && yaw_finished ?
-      ReferencePhase::kComplete : ReferencePhase::kCruising;
+    segment_.sampled_planner(
+      avoidance_trajectory_.reaches_goal() && elapsed >= avoidance_trajectory_.duration(), yaw_finished);
   } else {
     begin_avoidance_wait(now, "无完整可执行轨迹");
     return false;

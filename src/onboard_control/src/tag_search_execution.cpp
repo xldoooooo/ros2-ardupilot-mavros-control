@@ -170,9 +170,7 @@ void OnboardControlNode::begin_tag_motion(const SteadyTime & now)
     filter.use_limited_acceleration = true;
     filter.completion_position_tolerance = std::min(filter.completion_position_tolerance, .0005);
     filter.completion_velocity_tolerance = std::min(filter.completion_velocity_tolerance, .001);
-    const auto type = active_reference_generator_ == ReferenceGeneratorType::kStepPosition ?
-      ReferenceGeneratorType::kTrapezoidalProfile : active_reference_generator_;
-    s.motion = make_reference_generator(type, params);
+    s.motion = make_reference_generator(segment_.search_method(), params);
   }
   // The line servo adds its retained mapping exactly once to each unadjusted sample.
   const auto origin = line_active_ ? xyz(*waypoint_task_.current()) : s.center;
@@ -269,7 +267,7 @@ bool OnboardControlNode::update_tag_search(const SteadyTime & now, double dt)
   } else {
     const auto sample = s.motion->update(dt);
     reference_state_.follow_search(sample);
-    active_reference_phase_ = sample.phase;
+    segment_.sampled(sample);
   }
   const auto sample = s.motion->sample();
   const auto origin = line_active_ ? xyz(*waypoint_task_.current()) : s.center;
