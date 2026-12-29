@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ground_station_core.qt_ui import active_theme
+from ground_station_core.qt_ui import theme as active_theme
 from video_service.downcam_live import LINE, TAG, read_frame
 
 from .media_status import ElidedLabel
