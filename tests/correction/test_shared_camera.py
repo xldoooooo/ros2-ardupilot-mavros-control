@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from correction_service import shared_camera as camera
-from correction_service.config import load_config
+from correction_service.config import load_camera_profile, load_config
 from correction_service.detector import AprilTagDetector
 from line_follow.worker import Vision
 from tests.support.line_geometry import state
@@ -120,6 +120,75 @@ def test_flight_lease_survives_line_and_tag_handoffs(profile, monkeypatch):
             offer(source, 3, jpeg)
             assert tag.latest().sequence == 3
         assert lease.latest().sequence == 3
+
+
+@pytest.fixture
+def rejected_handshake():
+    """Use a private listener and incompatible simulated profiles, without a capture worker."""
+    profile = load_camera_profile(Path(__file__).resolve().parents[2] / "config/aircraft/simulation/correction")
+    # Non-device names cannot start the UVC worker, even on unintended reconnect.
+    profile = replace(profile, camera=replace(profile.camera, device=f"synthetic-{uuid.uuid4().hex}"))
+    wrong = replace(profile, lens_controls={"gain": 127})
+    source = camera.Source(profile)
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(camera._address(profile))
+        listener.listen()
+        with closing(camera.Reader(wrong)) as reader, listener.accept()[0] as peer:
+            yield source, reader, peer
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("reject_first", [False, True], ids=["query-first", "rejection-first"])
+def test_calibration_diagnostic_survives_peer_close(rejected_handshake, monkeypatch, reject_first):
+    """A queued calibration rejection must reach the reader whichever side runs first."""
+    source, reader, peer = rejected_handshake
+
+    def reject():
+        """Run the real rejection and verify its bytes without consuming them."""
+        source.serve(peer)
+        assert "标定".encode() in reader.sock.recv(1024, socket.MSG_PEEK)
+
+    if reject_first:
+        reject()
+    else:
+        # At the first reply read, the actual query has already been sent.
+        read = camera._read
+
+        def read_after_query(sock, size):
+            if sock is reader.sock and peer.fileno() != -1:
+                reject()
+            return read(sock, size)
+
+        monkeypatch.setattr(camera, "_read", read_after_query)
+    with pytest.raises(RuntimeError, match="标定"):
+        reader.latest()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("reply", [
+    pytest.param(b"", id="no-reply"),
+    pytest.param(b"\x00", id="partial-header"),
+    pytest.param(camera._REPLY.pack(0, 0, 0, 0, 0, 1, 2, 3, 4) + b"err", id="partial-error"),
+    pytest.param(camera._REPLY.pack(0, 0, 0, 0, 0, 1, 2, 3, 1) + b"\xff", id="bad-utf8"),
+    pytest.param(camera._REPLY.pack(1, 2, 3, 1, 0, 4, 5, 6, 0) + b"x", id="stale-frame"),
+    pytest.param(camera._REPLY.pack(1, 2, 3, 1, 0, 4, 5, 6, 1) + b"x", id="mixed-frame-error"),
+])
+def test_failed_query_requires_a_complete_diagnostic(rejected_handshake, monkeypatch, reply):
+    """An open write end must never make a failed query wait for a reply or return pixels."""
+    _, reader, peer = rejected_handshake
+    peer.sendall(reply)
+    peer.shutdown(socket.SHUT_RD)
+    timeout = reader.sock.gettimeout()
+    read = camera._read
+
+    def nonblocking_read(sock, size):
+        assert not sock.getblocking()
+        return read(sock, size)
+
+    monkeypatch.setattr(camera, "_read", nonblocking_read)
+    with pytest.raises(BrokenPipeError):
+        reader.latest()
+    assert reader.sock.gettimeout() == timeout
 
 
 @pytest.mark.integration
