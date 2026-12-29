@@ -1477,6 +1477,65 @@ def test_finished_job_elapsed_time_remains_frozen(
     assert statuses[-1].elapsed_s == pytest.approx(finished_elapsed, abs=1e-6)
 
 
+def test_dictionary_targets_reject_only_requested_unknown_codes(correction_node, monkeypatch):
+    """旧表可整表回读，自动任务、预观察和手动采样只接受能解出的目标。"""
+    from correction_interfaces.msg import CorrectionStatus, TagWatch
+    from correction_interfaces.srv import ConfigureTags, StartCorrection
+    from correction_service.config import load_config
+
+    node = correction_node
+    path = node.config.config_dir / "tag_pose.csv"
+    original = "tag_id,x,y,z,yaw_deg,size_m\n586,0,0,0,0,0.2\n587,0,0,0,0,0.2\n"
+    path.write_text(original)
+    node.config = load_config(node.config.config_dir)
+    statuses, opened = [], []
+    node._status_pub = SimpleNamespace(publish=statuses.append)
+    read = node._on_configure_tags(ConfigureTags.Request(), ConfigureTags.Response())
+    assert read.accepted and read.csv == original == path.read_text()
+    advertised = list(statuses[-1].configured_tag_ids)
+    node.virtual_camera = True
+    observer = node._tag_observer
+    with observer.condition:
+        observer.watch(TagWatch(token="test", tag_id=587))
+        invalid_target = observer.target
+        observer.watch(TagWatch(token="test", tag_id=586))
+        assert observer.target[:2] == ("test", 586)
+        observer.watch(TagWatch())
+
+    monkeypatch.setattr(node, "_start_image_capture", lambda: opened.append(node._job.expected_tag_id))
+    monkeypatch.setattr(node, "_start_odometry_capture", lambda: None)
+    monkeypatch.setattr(node, "_run_sampling_job", _retire)
+    responses = []
+    for sequence, tag_id in enumerate((587, 586), start=1):
+        response = node._on_start(StartCorrection.Request(
+            source_id="panel", sequence=sequence, operation=CorrectionStatus.OPERATION_FIRST,
+            expected_tag_id=tag_id, window_size=node._window.snapshot().size,
+            expected_service_instance_id=node._service_instance_id,
+        ), StartCorrection.Response())
+        if response.accepted:
+            node._job.io.thread.join(timeout=2.)
+        responses.append(response)
+    invalid, valid = responses
+    assert (advertised, invalid_target, invalid.accepted, valid.accepted, opened) == (
+        [586], None, False, True, [586],
+    )
+    assert "36h11" in invalid.message and "587" in invalid.message and "587" in read.message
+
+    # 缺少字典时仍可读取原表和服务状态，可用目标集合为空。
+    import cv2
+    from correction_service.tag_dictionary import dictionary_ids
+
+    dictionary_ids.cache_clear()
+    try:
+        with monkeypatch.context() as patch:
+            patch.delattr(cv2, "aruco")
+            read = node._on_configure_tags(ConfigureTags.Request(), ConfigureTags.Response())
+            assert read.accepted and read.csv == original and "字典不可用" in read.message
+            assert statuses[-1].service_available and not statuses[-1].configured_tag_ids
+    finally:
+        dictionary_ids.cache_clear()
+
+
 def test_tag_config_same_values_preserve_bytes_and_window(correction_node):
     """规范化同值 CSV 不改文件或滑窗，外部编辑不能与旧服务指纹混用。"""
     from correction_interfaces.srv import ConfigureTags

@@ -29,14 +29,18 @@ def _client_for_hardware():
 def _parse_response(responses: queue.SimpleQueue, payload: dict, error: str) -> None:
     """客户端回调线程内复用校准包解析器，避免在 Qt 循环首次加载数值库。"""
     tags = {}
+    usable = None
     if not error and payload.get("accepted"):
         try:
             from correction_service.config import parse_tag_csv
+            from correction_service.tag_dictionary import dictionary_ids
 
             tags = parse_tag_csv(payload.get("csv", ""))
+            if ids := dictionary_ids():
+                usable = sorted(tag for tag in tags if tag in ids)
         except (ImportError, OSError, ValueError) as exc:
             error = f"标记表不可用 · {exc}"
-    responses.put((payload, error, tags))
+    responses.put((payload, error, tags, usable))
 
 
 def _alignment(snapshot: VehicleSnapshot, correction: dict, extnav: dict) -> str:
@@ -181,15 +185,19 @@ class PreviewTags:
                 callback=lambda payload, error: _parse_response(responses, payload, error),
             )
         if not self._responses.empty():
-            payload, error, tags = self._responses.get_nowait()
+            payload, error, tags, usable = self._responses.get_nowait()
             if error or not payload.get("accepted"):
                 self._error = error or payload.get("message") or "读取失败"
             elif (payload.get("service_instance_id"), payload.get("window_revision")) != key[:2]:
                 self._error = "实例或版本不一致，请刷新"
-            elif sorted(tags) != sorted(correction.get("configured_tag_ids", [])):
+            # 旧服务发布全表；新服务只发布字典可识别的完整子集。
+            elif ("configured_tag_ids" not in correction
+                  or sorted(correction["configured_tag_ids"]) not in (sorted(tags), usable)):
                 self._error = "标记表与生效 ID 不一致"
             else:
                 self.table = tags
+                if not usable:
+                    self._error = "未对齐 · 字典不可用或无可识别的 Tag"
                 self.source = (
                     f"域 {HARDWARE_DOMAIN_ID} · 服务 {instance} · 窗口 {revision}\n"
                     f"{payload.get('config_path', '')}\n配置 {fingerprint}"

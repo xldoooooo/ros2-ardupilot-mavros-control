@@ -130,7 +130,10 @@ PYTHONPATH=correction_service .venv/bin/python -m correction_service.tag_diction
 预检直接读取 OpenCV 的 `DICT_APRILTAG_36h11`，当前为 0～586。未使用的越界 ID 只提示。
 表格错误、字典不可用，或所需目标不在表内或超出字典范围时返回非零。预检不连接 ROS，也不写文件。
 
-[正式采样](correction_service/node.py)要求 `expected_tag_id` 已列入本机 Tag 表。同帧有其他 ID 时，
+[正式采样](correction_service/node.py)和预检测只接受已列入本机 Tag 表且字典可识别的目标。
+`ConfigureTags` 保留完整旧表，读写时提示不可识别的 ID。`CorrectionStatus.configured_tag_ids` 供航点校验，
+只列可识别的已配置 ID。若字典不可用或整表越界，该列表为空，普通航点和表格读取仍可用。
+同帧有其他 ID 时，
 只对目标按其尺寸精修并求解 PnP。目标缺失、求解失败或质量不合格时拒绝该样本。
 [检测器](correction_service/detector.py)单独使用时，`marker_ids` 保留搜索区域内所有解码结果，
 传入空目标表只解码，不生成位姿。若同一目标 ID 有多个位姿，当前采样取首个解再检查质量，

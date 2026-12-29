@@ -62,6 +62,7 @@ from .calibration_session import CalibrationSession
 from .calibration_window import CalibrationWindow, WindowSnapshot
 from .candidate import CandidateRejection, fit_candidate, make_keyframe
 from .shared_camera import Frame, Reader
+from .tag_dictionary import dictionary_ids, table_notice, target_error
 from .tag_watch import TagObserver
 from .native_odometry import NativeOdometrySynchronizer
 from .config import ServiceConfig, format_tag_csv, load_config, read_tag_config, save_tag_config
@@ -634,6 +635,9 @@ class CorrectionServiceNode(Node):
                 return response
             window_size = int(request.window_size)
             expected_tag_id = int(request.expected_tag_id)
+            if reason := target_error(expected_tag_id):
+                response.message = reason
+                return response
             reason = self._window.snapshot().sampling_rejection(
                 first=operation == CorrectionStatus.OPERATION_FIRST,
                 odin_session_id=self._extnav.odin_session_id,
@@ -799,6 +803,8 @@ class CorrectionServiceNode(Node):
                 response.message = "已读取当前飞机 tag_pose.csv"
             if request.save:
                 response.csv = format_tag_csv(self.config.tags)
+            if notice := table_notice(self.config.tags):
+                response.message += f"；{notice}"
             response.accepted = True
         self._publish_status()
         return response
@@ -1719,7 +1725,9 @@ class CorrectionServiceNode(Node):
             owner = self._session.snapshot()
             message.automatic_owner = owner.source_id
             message.automatic_owner_releasing = owner.releasing
-            message.configured_tag_ids = sorted(self.config.tags)
+            # 机载航点按这里的集合校验任务；完整原表由 ConfigureTags 读取。
+            ids = dictionary_ids()
+            message.configured_tag_ids = sorted(tag for tag in self.config.tags if tag in ids)
             message.service_odin_session_id = self._extnav.odin_session_id
             message.window_odin_session_id = window.keyframes[0].odin_session_id if window.keyframes else ""
             message.window_size = window.size

@@ -55,6 +55,18 @@ def test_calibration_validates_sequence_and_modes(calibration_node):
 
 
 @pytest.mark.parametrize("avoidance_node", [{"waypoint_hold_seconds": .1}], indirect=True)
+def test_dictionary_empty_set_refuses_only_calibration_points(calibration_node):
+    """An empty usable dictionary must reject required targets and leave plain routes usable."""
+    h = calibration_node
+    h.calibration.configured_tag_ids = []
+    h.spin(.2)
+    assert not execute(h, [point(tag=0)]).accepted
+    assert not execute(h, [point(tag=587)]).accepted
+    assert execute(h, [point(calibration=False)]).accepted
+    assert not h.starts and not h.owner_requests
+
+
+@pytest.mark.parametrize("avoidance_node", [{"waypoint_hold_seconds": .1}], indirect=True)
 def test_application_requires_fusion_and_preserves_absolute_goals(calibration_node):
     """Capture immediately, freeze the index, then join measured corrected pose to the unchanged goal."""
     h = calibration_node

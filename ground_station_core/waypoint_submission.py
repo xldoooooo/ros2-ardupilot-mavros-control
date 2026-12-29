@@ -52,6 +52,15 @@ def validate_waypoint_task(
     return tuple(points)
 
 
+def hardware_tag_error(tag_id: int) -> str:
+    """仅实机目标按检测字典核验，普通航线和仿真等待不需要校准包。"""
+    try:
+        from correction_service.tag_dictionary import target_error
+    except ImportError as exc:
+        return f"无法核验 tag36h11 校准目标：{exc}"
+    return target_error(tag_id)
+
+
 def validate_route_tags(points: WaypointCollection, tags: dict[int, RouteTag]) -> None:
     """纯 ID 文件沿用缓存。只要提供一份位姿，就必须完整覆盖本航线的校准 ID。"""
     if not tags:

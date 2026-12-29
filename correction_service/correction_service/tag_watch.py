@@ -16,6 +16,7 @@ from sensor_msgs.msg import CompressedImage
 from correction_interfaces.msg import TagObservation, TagWatch
 from .shared_camera import Frame, Reader
 from .synchronizer import stamp_to_nanoseconds
+from .tag_dictionary import dictionary_ids
 
 # Five missed renewals release the stream even if the controller disappeared.
 LEASE_S = 1.0
@@ -96,7 +97,8 @@ class TagObserver:
         """Do not refresh a frame fence on a normal renewal."""
         now = time.monotonic()
         with self.condition:
-            if not request.token or request.tag_id not in self.node.config.tags:
+            if (not request.token or request.tag_id not in self.node.config.tags
+                    or request.tag_id not in dictionary_ids()):
                 self.target = None
             else:
                 key = (request.token, request.tag_id)
