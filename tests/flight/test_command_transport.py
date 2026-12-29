@@ -1,6 +1,7 @@
 """以真实 ROS 类型和内存端点验证地面命令、服务回执及租约交互。"""
 
 import queue
+import threading
 import time
 from concurrent.futures import Future
 from functools import partial
@@ -19,6 +20,45 @@ from ground_station_core.ros_session import RosSession
 def _clock(stamp):
     """仅在发送线程请求 ROS 时间时取戳。"""
     return SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=stamp)))
+
+
+def test_ticket_assignment_and_dispatch_share_one_order(monkeypatch):
+    """G9：暂停第一张票的投递，维护线程和界面 LAND 必须按取号顺序发送。"""
+    client = GroundStationRosController(source_id="local")
+    original_put = client._command_queue.put
+    first_waiting, release, second_started, second_posted = (threading.Event() for _ in range(4))
+
+    def delayed_put(command):
+        """让第二个生产者有机会在第一次 put 返回前竞争。"""
+        if command.ticket == 1:
+            first_waiting.set()
+            release.wait(5)
+        original_put(command)
+        if command.ticket == 2:
+            second_posted.set()
+
+    def land():
+        """模拟界面生产者。"""
+        second_started.set()
+        client.request_land()
+
+    monkeypatch.setattr(client._command_queue, "put", delayed_put)
+    worker = threading.Thread(target=client.request_set_rates)
+    operator = threading.Thread(target=land)
+    worker.start()
+    try:
+        assert first_waiting.wait(5)
+        operator.start()
+        assert second_started.wait(5)
+        second_posted.wait(0.1)
+    finally:
+        release.set()
+        worker.join(5)
+        if operator.ident:
+            operator.join(5)
+    assert not worker.is_alive() and not operator.is_alive()
+    commands = [client._command_queue.get_nowait() for _ in range(2)]
+    assert [(item.ticket, item.name) for item in commands] == [(1, "set_rates"), (2, "land")]
 
 
 def test_command_queue_sends_one_stamped_message_at_a_time(monkeypatch) -> None:

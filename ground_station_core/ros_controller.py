@@ -324,7 +324,8 @@ class GroundStationRosController:
         with self._ticket_lock:
             ticket = self._next_ticket
             self._next_ticket += 1
-        self._command_queue.put(CommandRequest(ticket, name, argument, confirmed_navigation))
+            # 环境维护线程和界面可同时提交，取号和投递必须使用同一顺序。
+            self._command_queue.put(CommandRequest(ticket, name, argument, confirmed_navigation))
         self._events.debug("command", f"命令已排队：{name} (ticket={ticket})")
         return ticket
 

@@ -314,6 +314,8 @@ class StationTask:
 
     def __init__(self) -> None:
         self._commands = CommandState()
+        # 航点已有独立的进度票；其他互锁只认最近一次提交，允许 LAND 反复重绑。
+        self._pending_tickets: dict[str, int] = {}
         self._sequence: FlightSequence | None = None
         self._abnormal_return_latched = False
         self._inspection = Inspection()
@@ -406,7 +408,7 @@ class StationTask:
 
     def abnormal_clear_queued(self, sequence: FlightSequence, ticket: int) -> None:
         """保留已有顺序，先登记名称互锁，再把异常清除票交给发起轮次。"""
-        self.queued("clear_abnormal")
+        self.queued("clear_abnormal", ticket)
         sequence.clearing_abnormal(ticket)
 
     def standby_delay_read(self, landed: Landed, *, now: float, delay: float) -> None:
@@ -545,8 +547,17 @@ class StationTask:
     def commands(self) -> CommandState:
         return self._commands
 
-    def queued(self, command: str) -> None:
+    @property
+    def pending_tickets(self) -> tuple[int, ...]:
+        """只向读者提供当前未决票号，不暴露可修改的命令索引。"""
+        waypoint = self._commands.waypoint_ticket
+        tickets = tuple(self._pending_tickets.values())
+        return tickets if waypoint is None else (*tickets, waypoint)
+
+    def queued(self, command: str, ticket: int | None = None) -> None:
         """先锁定操作。航点面板排队提示完成后才绑定新票。"""
+        if ticket is not None:
+            self._pending_tickets[command] = ticket
         state = self._commands
         self._commands = replace(
             state, pending=state.pending | {command},
@@ -555,15 +566,21 @@ class StationTask:
 
     def discard(self, command: str) -> None:
         """结束名称互锁，不推断已收到当前航点终态。"""
+        self._pending_tickets.pop(command, None)
         self._commands = replace(self._commands, pending=self._commands.pending - {command})
 
     def bind_waypoints(self, ticket: int) -> None:
         self._commands = replace(self._commands, waypoint_ticket=ticket)
 
     def receive(self, result: CommandResult) -> bool:
-        """先登记增量游标和待办。过期航点仍须投影，但不得覆盖当前界面。"""
+        """旧票仍推进事件游标，但不能解锁新票或覆盖当前提示。"""
         state = self._commands
-        current = result.command != "waypoints" or result.ticket == state.waypoint_ticket
+        if result.command == "waypoints":
+            current = result.ticket == state.waypoint_ticket
+        else:
+            current = self._pending_tickets.get(result.command, result.ticket) == result.ticket
+        if current and result.final:
+            self._pending_tickets.pop(result.command, None)
         self._commands = replace(
             state,
             last_result_sequence=max(state.last_result_sequence, result.sequence),
@@ -589,4 +606,5 @@ class StationTask:
 
     def reset_commands(self) -> None:
         """手动仿真会话清理本地待办和票据，保留同一客户端的结果游标。"""
+        self._pending_tickets.clear()
         self._commands = CommandState(last_result_sequence=self._commands.last_result_sequence)

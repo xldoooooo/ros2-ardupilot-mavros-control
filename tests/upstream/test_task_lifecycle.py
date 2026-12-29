@@ -82,8 +82,8 @@ def test_inspection_submission_and_feedback_order(station):
     assert _state(window) == ("land", 4, ("land",), False, None, False)
     ros.results.append(CommandResult(4, 3, "land", False, "旧票"))
     window._refresh()
-    # 原有待办按命令名移除，组合阶段另按票据认领。策略差异留给后续专项。
-    assert _state(window) == ("land", 4, (), False, None, False)
+    # G9：旧票的拒绝不能解锁重发后尚未终结的新票。
+    assert _state(window) == ("land", 4, ("land",), False, None, False)
     ros.current_snapshot = _operational_snapshot(armed=False)
     ros.results.append(CommandResult(5, 4, "land", True, "落地"))
     window._refresh()
