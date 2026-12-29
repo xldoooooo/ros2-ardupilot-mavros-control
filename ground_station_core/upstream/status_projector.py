@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
 
-from .models import UpstreamStandbyPolicy
+from .models import CommandOrigin, UpstreamStandbyPolicy
 from .protocol import make_status
 from ..config import HARDWARE_LOW_VOLTAGE
 from ..waypoint_io import WaypointCollection, normalize_waypoint
@@ -35,12 +35,11 @@ class _MissionState:
     ticket: int
     kind: str
     point_indexes: tuple[int, ...]
+    origin: CommandOrigin
     waypoints: WaypointCollection | None = None
     source_id: str = ""
     aircraft_id: str = ""
-    client_no: str = ""
     command_id: str = ""
-    flight_type: int = 0
     simulated_photos: dict[int, str] = field(default_factory=dict)
     started: bool = False
     reported_points: int = 0
@@ -71,6 +70,7 @@ class UpstreamStatusProjector:
         event_log: EventLog,
         standby_policy: UpstreamStandbyPolicy | None = None,
         *,
+        emit_to: Callable[[Mapping[str, Any], str], bool] | None = None,
         fail_delivery: Callable[[Mapping[str, Any]], None] | None = None,
         simulation_media: Any = None,
     ) -> None:
@@ -79,8 +79,9 @@ class UpstreamStatusProjector:
         self._simulation_media = simulation_media
         self._flight_type = 0
         self._landing_command_id = ""
-        self._landing_flight_type = 0
+        self._landing_origin: CommandOrigin | None = None
         self._emit = emit
+        self._emit_to = emit_to
         self._events = event_log
         self._standby_policy = standby_policy or UpstreamStandbyPolicy()
         self._lock = threading.RLock()
@@ -131,9 +132,9 @@ class UpstreamStatusProjector:
             and abs(snapshot.z) < policy.z_tolerance_meters
         )
 
-    def report_waypoints_staged(self, command_id: str = "") -> bool:
+    def report_waypoints_staged(self, command_id: str = "", *, origin: CommandOrigin | None = None) -> bool:
         """GUI 已成功替换航点后发送一次 02 状态。"""
-        return self._send("02", command_id=command_id)
+        return self._send("02", command_id=command_id, origin=origin)
 
     def begin_mission(
         self,
@@ -145,6 +146,7 @@ class UpstreamStatusProjector:
         aircraft_id: str = "",
         command_id: str = "",
         waypoints: WaypointCollection | None = None,
+        origin: CommandOrigin | None = None,
     ) -> None:
         """绑定 ticket、原始点号与点位类型；旧巡检调用省略类型时仍全部视为巡检。"""
         points = None if waypoints is None else tuple(normalize_waypoint(point) for point in waypoints)
@@ -158,17 +160,17 @@ class UpstreamStatusProjector:
                 waypoints=points,
                 source_id=source_id,
                 aircraft_id=aircraft_id,
-                client_no=self._client_no(),
+                origin=origin or CommandOrigin("", self._client_no(), self._flight_type),
                 command_id=command_id,
-                flight_type=self._flight_type,
             )
 
-    def begin_landing(self, ticket: int, command_id: str = "") -> None:
+    def begin_landing(self, ticket: int, command_id: str = "", *, origin: CommandOrigin | None = None) -> None:
         """记录降落请求；真正进入 LAND 或收到运行回报后才发送 07。"""
         with self._lock:
             self._landing_ticket = int(ticket)
             self._landing_command_id = command_id
-            self._landing_flight_type = self._flight_type
+            self._landing_origin = origin or CommandOrigin("", self._client_no(), self._flight_type)
+            self._landing_pending = False
             self._landing_reported = False
 
     def observe_vehicle(
@@ -231,7 +233,7 @@ class UpstreamStatusProjector:
     def _flush_landing(self) -> None:
         """07入队失败时保留证据，即使可靠降落终态已清除ticket。"""
         if self._landing_pending and self._send(
-            "07", command_id=self._landing_command_id, flight_type=self._landing_flight_type
+            "07", command_id=self._landing_command_id, origin=self._landing_origin
         ):
             self._landing_pending = False
             self._landing_reported = True
@@ -464,7 +466,7 @@ class UpstreamStatusProjector:
         self, mission: _MissionState, index: int, mission_records: list[Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """关联真实抓拍编号与地面处理结果，不信任机载本地路径。"""
-        if mission.flight_type == 1 and self._simulation_media is not None:
+        if mission.origin.flight_type == 1 and self._simulation_media is not None:
             # 一次到点只选择一次图片，重连重试不改变媒体身份。
             if index not in mission.simulated_photos:
                 mission.simulated_photos[index] = self._simulation_media.photo_path()
@@ -503,7 +505,7 @@ class UpstreamStatusProjector:
 
     def _check_photo_failures(self, mission: _MissionState) -> None:
         """独立于09顺序检查失败候选，仍用本轮抓拍身份和可用备份判定。"""
-        if mission.delivery_failed or (mission.flight_type == 1 and self._simulation_media is not None):
+        if mission.delivery_failed or (mission.origin.flight_type == 1 and self._simulation_media is not None):
             return
         photos: dict[str, list[Mapping[str, Any]]] = {}
         for record in self._mission_records(mission):
@@ -626,7 +628,7 @@ class UpstreamStatusProjector:
         """冻结实时/后备成品或失败结果，终态与上位机在线状态无关。"""
         if mission.completion_payload is not None:
             return
-        if mission.flight_type == 1 and self._simulation_media is not None:
+        if mission.origin.flight_type == 1 and self._simulation_media is not None:
             mission.completion_payload = self._simulation_media.completion_payload()
             if not all(mission.completion_payload.values()):
                 mission.delivery_failed = True
@@ -694,12 +696,7 @@ class UpstreamStatusProjector:
         self, mission: _MissionState, status: str, data: Mapping[str, Any] | None = None
     ) -> bool:
         """延迟媒体使用任务开始时的生产环境编号，避免切机后归属改变。"""
-        try:
-            return self._emit(make_status(mission.client_no, status, data,
-                                          command_id=mission.command_id, flight_type=mission.flight_type))
-        except Exception as exc:  # noqa: BLE001 - 媒体插件不得影响飞控。
-            self._events.warn("upstream", f"上位机状态 {status} 排队失败：{exc}")
-            return False
+        return self._send(status, data, command_id=mission.command_id, origin=mission.origin)
 
     def _send_telemetry(
         self, snapshot: VehicleSnapshot, connection_mode: str
@@ -741,12 +738,15 @@ class UpstreamStatusProjector:
 
     def _send(
         self, status: str, data: Mapping[str, Any] | None = None, *,
-        command_id: str = "", flight_type: int | None = None,
+        command_id: str = "", origin: CommandOrigin | None = None,
     ) -> bool:
-        """使用当前面板配置的无人机编号生成并排队状态。"""
+        """任务状态沿用收件来源；没有任务身份的遥测才读取当前连接。"""
         try:
-            return self._emit(make_status(self._client_no(), status, data, command_id=command_id,
-                                          flight_type=self._flight_type if flight_type is None else flight_type))
+            target = origin or CommandOrigin("", self._client_no(), self._flight_type)
+            payload = make_status(target.client_no, status, data, command_id=command_id, flight_type=target.flight_type)
+            if target.url and self._emit_to is not None:
+                return self._emit_to(payload, target.url)
+            return self._emit(payload)
         except Exception as exc:  # noqa: BLE001 - 状态插件故障不得影响 GUI 刷新。
             self._events.warn("upstream", f"上位机状态 {status} 排队失败：{exc}")
             return False

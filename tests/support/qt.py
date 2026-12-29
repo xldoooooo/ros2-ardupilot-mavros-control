@@ -254,19 +254,21 @@ class _FakeUpstreamService:
         self.calls.append(("failure", (command.command_id, summary, interrupt)))
         return True
 
-    def report_waypoints_staged(self, command_id: str = "") -> bool:
+    def report_waypoints_staged(self, command_id: str = "", *, origin=None) -> bool:
+        """Accept the optional destination used by the live service."""
         self.calls.append(("staged", None))
         return True
 
     def begin_mission(
         self, ticket: int, kind: str, point_indexes: tuple[int, ...],
-        *, source_id: str = "", aircraft_id: str = "", command_id: str = "", waypoints=None,
+        *, source_id: str = "", aircraft_id: str = "", command_id: str = "", waypoints=None, origin=None,
     ) -> None:
         """Accept mission identity while preserving existing call assertions."""
         self.mission_waypoints = waypoints
         self.calls.append(("mission", (ticket, kind, point_indexes)))
 
-    def begin_landing(self, ticket: int, command_id: str = "") -> None:
+    def begin_landing(self, ticket: int, command_id: str = "", *, origin=None) -> None:
+        """Accept mission ownership without changing the call trace."""
         self.calls.append(("landing", ticket))
 
     def block_standby(self) -> None:

@@ -144,12 +144,13 @@ class UpstreamCommunicationService:
         self._outbound: asyncio.Queue[dict[str, Any]] | None = None
         self._terminal_path = self._config_path.with_suffix(".terminals.json")
         self._pending_events = self._load_terminals()
-        # 命令 UUID 唯一。切换服务器后也只能向原接收地址交付迟到的巡检终态。
-        self._inspection_destinations: dict[tuple[str, int, str], str] = {}
+        # UUID 仅在原地址、编号和模式内去重；交付目的地由任务独立保留。
+        self._seen_commands: set[tuple[CommandOrigin, str]] = set()
         for url, envelope in self._pending_events:
             data = envelope["data"]
             if isinstance(data.get("id"), str):
-                self._inspection_destinations[(data["clientNo"], data.get("type", 0), data["id"].lower())] = url
+                origin = CommandOrigin(url, data["clientNo"], data.get("type", 0))
+                self._seen_commands.add((origin, data["id"].lower()))
         self._connection_failures = 0
         self._media_warning: str | None = None
         self._media_failures = 0
@@ -161,6 +162,7 @@ class UpstreamCommunicationService:
             self.publish_status,
             self._events,
             standby_policy,
+            emit_to=self.publish_status,
             fail_delivery=self._media_reader.fail_delivery,
             simulation_media=self._simulation_media,
         )
@@ -340,31 +342,43 @@ class UpstreamCommunicationService:
         except OSError as exc:
             self._events.error("upstream", f"巡检终态仅保留在内存，保存失败：{exc}")
 
-    def publish_status(self, payload: Mapping[str, Any]) -> bool:
+    def publish_status(self, payload: Mapping[str, Any], destination: str = "") -> bool:
         """07/08/09/0D进入独立待发列表，其余状态只在当前连接发送。"""
         with self._state_lock:
             loop = self._loop
             queue = self._outbound
+            revision = self._revision
             retained = payload.get("uavStatus") in self._RETAINED_STATUSES
             client_no = str(payload.get("clientNo") or self._client_no)
             if self._stopping:
                 return False
             envelope = publish_envelope(client_no, payload)
             if retained:
-                key = (client_no, payload.get("type", 0), str(payload.get("id", "")).lower())
-                destination = self._inspection_destinations.get(key, self._url)
-                self._pending_events.append((destination, envelope))
+                self._pending_events.append((destination or self._url, envelope))
                 if payload["uavStatus"] in ("08", "0D"):
                     self._save_terminals()
+            elif (destination or self._url, client_no) != (self._url, self._client_no):
+                return False
             elif loop is None or queue is None or not self._connected or loop.is_closed():
                 return False
         if loop is not None and queue is not None and not loop.is_closed():
             try:
                 # 空信封只唤醒writer，业务事件不进入会被丢旧保新的遥测队列。
-                loop.call_soon_threadsafe(self._queue_outbound, {} if retained else envelope)
+                loop.call_soon_threadsafe(self._queue_status, revision, {} if retained else envelope)
             except RuntimeError:
                 return retained
         return True
+
+    def _queue_status(self, revision: int, envelope: dict[str, Any]) -> None:
+        """跨线程排队期间若已切站，丢弃旧遥测，保留独立待发事件。"""
+        with self._state_lock:
+            if revision == self._revision:
+                self._queue_outbound(envelope)
+
+    def _current_origin(self) -> CommandOrigin:
+        """不带来源的旧调用者在开始关联时绑定当前站点。"""
+        with self._state_lock:
+            return CommandOrigin(self._url, self._client_no, int(self._connection_mode == "simulation"))
 
     def report_inspection_failure(
         self, command: UpstreamCommand, summary: str, *, interrupt: bool
@@ -375,11 +389,11 @@ class UpstreamCommunicationService:
         return self.publish_status(make_status(
             command.client_no, "0D", {"reason": summary},
             command_id=command.command_id, flight_type=command.flight_type,
-        ))
+        ), command.station_url)
 
-    def report_waypoints_staged(self, command_id: str = "") -> bool:
+    def report_waypoints_staged(self, command_id: str = "", *, origin: CommandOrigin | None = None) -> bool:
         """转发 GUI 成功替换航点的 02 事件。"""
-        return self._projector.report_waypoints_staged(command_id)
+        return self._projector.report_waypoints_staged(command_id, origin=origin)
 
     def begin_mission(
         self,
@@ -391,16 +405,17 @@ class UpstreamCommunicationService:
         aircraft_id: str = "",
         command_id: str = "",
         waypoints: WaypointCollection | None = None,
+        origin: CommandOrigin | None = None,
     ) -> None:
         """绑定原始航点类型与可靠 ticket，避免普通点被当成巡检点。"""
         self._projector.begin_mission(
             ticket, kind, point_indexes, source_id=source_id, aircraft_id=aircraft_id,
-            command_id=command_id, waypoints=waypoints,
+            command_id=command_id, waypoints=waypoints, origin=origin or self._current_origin(),
         )
 
-    def begin_landing(self, ticket: int, command_id: str = "") -> None:
+    def begin_landing(self, ticket: int, command_id: str = "", *, origin: CommandOrigin | None = None) -> None:
         """绑定由上位机触发的降落与本地可靠命令 ticket。"""
-        self._projector.begin_landing(ticket, command_id)
+        self._projector.begin_landing(ticket, command_id, origin=origin or self._current_origin())
 
     def observe_vehicle(
         self,
@@ -678,15 +693,15 @@ class UpstreamCommunicationService:
             self._set_state("已断开", "WebSocket 会话已关闭", connected=False)
             await websocket.close()
 
-    def _duplicate_inspection(self, client_no: str, data: Mapping) -> bool:
+    def _duplicate_inspection(self, origin: CommandOrigin, data: Mapping) -> bool:
         """UUID 重传仍确认接收，不重复执行或生成第二份终态。"""
         if data["commandNo"] not in ("02", "03") or not data.get("id"):
             return False
-        key = (client_no, data.get("type", 0), data["id"].lower())
+        key = (origin, data["id"].lower())
         with self._state_lock:
-            if key in self._inspection_destinations:
+            if key in self._seen_commands:
                 return True
-            self._inspection_destinations[key] = self._url
+            self._seen_commands.add(key)
             return False
 
     async def _reader(self, websocket: Any, client_no: str, url: str | None = None) -> None:
@@ -703,22 +718,24 @@ class UpstreamCommunicationService:
                         continue
                     data = envelope.get("data")
                     with self._state_lock:
+                        if (station_url, client_no) != (self._url, self._client_no):
+                            continue
                         coordinate_frame = self._coordinate_frame
                         connection_mode = self._connection_mode
                     if connection_mode not in {"simulation", "hardware"}:
                         continue
+                    origin = CommandOrigin(station_url, client_no, int(connection_mode == "simulation"))
                     try:
-                        command = parse_command(data, client_no, coordinate_frame)
+                        command = replace(parse_command(data, client_no, coordinate_frame), station_url=station_url)
                     except InvalidRoute as exc:
                         if data.get("type", 0) == int(connection_mode == "simulation"):
                             self._events.warn("upstream", f"拒绝 02 航线：{exc}")
-                            if not self._duplicate_inspection(client_no, data):
+                            if not self._duplicate_inspection(origin, data):
                                 self.publish_status(make_status(
                                     client_no, "0D", {"reason": "航线数据无效"},
                                     command_id=data.get("id", ""), flight_type=data.get("type", 0),
-                                ))
+                                ), station_url)
                                 # 与合法命令共用同一 Qt 通道，确保下一条 03 在撤销之后处理。
-                                origin = CommandOrigin(station_url, client_no, data.get("type", 0))
                                 try:
                                     self._on_command(RejectedRoute(origin, str(exc)))
                                 except Exception as error:
@@ -733,14 +750,14 @@ class UpstreamCommunicationService:
                                         command_id=command.command_id, flight_type=command.flight_type),
                         )
                     )
-                    if self._duplicate_inspection(client_no, data):
+                    if self._duplicate_inspection(origin, data):
                         continue
                     self._events.info(
                         "upstream",
                         f"收到上位机命令 {command.command_no}（{command.label}），已确认接收",
                     )
                     try:
-                        self._on_command(replace(command, station_url=station_url))
+                        self._on_command(command)
                     except Exception as exc:  # noqa: BLE001 - 回调不得终止网络线程。
                         self._events.error(
                             "upstream", f"上位机命令投递到地面站失败：{exc}"

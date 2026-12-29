@@ -16,7 +16,7 @@ from ..models import (
 from ..waypoint_io import RouteTag, Waypoint
 from .admission import FlightGates
 from .inspection import Failure, Inspection, InspectionState, failure_summary, interruption_reason
-from .models import RejectedRoute, UpstreamAction, UpstreamCommand
+from .models import CommandOrigin, RejectedRoute, UpstreamAction, UpstreamCommand
 from .route_adapter import AdaptedRoute
 
 
@@ -51,8 +51,16 @@ class ExecutionPlan:
     command_id: str = ""
     client_no: str = ""
     flight_type: int | None = None
+    station_url: str = ""
     # 本地执行没有 02；协议允许无业务编号的 02，须区分 None 与空串。
     staged_command_id: str | None = None
+
+    @property
+    def origin(self) -> CommandOrigin | None:
+        """上位机触发的组合保留收件来源，本地自动返航沿用当前连接。"""
+        if self.flight_type is None:
+            return None
+        return CommandOrigin(self.station_url, self.client_no, self.flight_type)
 
     @classmethod
     def for_inspection(
@@ -65,6 +73,7 @@ class ExecutionPlan:
         indexes, photos = state.mapping(len(waypoints))
         return cls(
             coordinate_frame=coordinate_frame, client_no=command.client_no, flight_type=command.flight_type,
+            station_url=command.station_url,
             staged_command_id=staged.command_id if staged and staged.command_no == "02" else None,
             command_id=command.command_id, waypoints=waypoints, point_indexes=indexes, photo_nos=photos,
             strategy=strategy, reference_generator=reference_generator, tracking_controller=tracking_controller,
@@ -231,7 +240,8 @@ class LandingRequest:
 
     def link(self, ticket: int) -> LinkLanding:
         """在确认原轮次取得票据后，按当时的序列种类决定反馈归属。"""
-        return LinkLanding(ticket, self.sequence.plan.command_id, inspection=self.sequence.kind == "inspection")
+        plan = self.sequence.plan
+        return LinkLanding(ticket, plan.command_id, inspection=self.sequence.kind == "inspection", origin=plan.origin)
 
 
 @dataclass(frozen=True)
@@ -279,6 +289,7 @@ class LinkLanding:
     command_id: str
     rebind: bool = False
     inspection: bool = False
+    origin: CommandOrigin | None = None
 
 
 @dataclass(frozen=True)
@@ -430,16 +441,17 @@ class StationTask:
             yield from self.interrupt("地面站手动接管", "人工降落")
         if rebind and sequence is not None and sequence.phase == "land":
             sequence.rebind_landing(ticket)
-            yield LinkLanding(ticket, sequence.plan.command_id, rebind=True)
+            yield LinkLanding(ticket, sequence.plan.command_id, rebind=True, origin=sequence.plan.origin)
 
     def landing_requested(self, command: UpstreamCommand, ticket: int) -> Iterator[Notice]:
         """紧急降落继续跟踪至待机；普通降落在关联后即解除组合。"""
         yield from self.interrupt("降落指令接管", f"上位机命令 {command.command_no}")
-        yield LinkLanding(ticket, command.command_id)
+        yield LinkLanding(ticket, command.command_id, origin=command.origin)
         if command.action is UpstreamAction.EMERGENCY_LAND:
             yield TaskSignal.BLOCK_STANDBY
             plan = ExecutionPlan(
                 command_id=command.command_id, client_no=command.client_no, flight_type=command.flight_type,
+                station_url=command.station_url,
             )
             self._sequence = FlightSequence("emergency", "land", plan, ticket=ticket)
         else:

@@ -1385,6 +1385,15 @@ class GroundStationWindow(QMainWindow):
         if not isinstance(command, UpstreamCommand):
             self._events.warn("upstream", "拒绝无法识别的上位机命令对象")
             return
+        if command.station_url:
+            current = self._upstream.snapshot()
+            if (command.station_url, command.client_no) != (current.url, current.client_no):
+                self._apply_task_notices(self._task.reject(command, "命令投递期间上位机已切换"))
+                return
+        if (command.action is UpstreamAction.EXECUTE_WAYPOINTS
+                and not self._task.inspection.accepts_execution(command)):
+            self._reject_upstream_command(command, "上位机与航线来源不同，请重新下发 02")
+            return
         refusal = admission.before_refresh(
             command, mode=self._connection_mode, active=self._environment_active,
             manual_confirmation=self._waypoint_confirmation is not None,
@@ -1419,16 +1428,16 @@ class GroundStationWindow(QMainWindow):
             return
 
         if command.action is UpstreamAction.STAGE_WAYPOINTS:
-            self._apply_task_notices(self._task.replace_route())
             try:
                 route = adapt_route(
                     command.waypoints, command.point_indexes, command.photo_nos,
                     command.raw_payload.get("routId", command.raw_payload.get("routeId", "")),
                 )
             except ValueError as exc:
-                self._apply_task_notices(self._task.adaptation_failed(str(exc)))
+                self._apply_task_notices(self._task.invalid_replacement(RejectedRoute(command.origin, str(exc))))
                 self._reject_upstream_command(command, str(exc))
                 return
+            self._apply_task_notices(self._task.replace_route())
             self.waypoints.replace_waypoints(command.waypoints, "上位机命令 02")
             self._apply_task_notices(self._task.route_staged(command, route))
             self._handle_ignored_upstream_point_fields(command)
@@ -1441,7 +1450,7 @@ class GroundStationWindow(QMainWindow):
                 LogLevel.INFO,
             )
             try:
-                self._upstream.report_waypoints_staged(command.command_id)
+                self._upstream.report_waypoints_staged(command.command_id, origin=command.origin)
             except Exception as exc:
                 self._events.warn("upstream", f"状态 02 上报失败：{exc}")
             self._refresh()
@@ -1685,7 +1694,7 @@ class GroundStationWindow(QMainWindow):
             self._upstream.begin_mission(
                 ticket, mission_kind, plan.point_indexes,
                 source_id=self._ros.source_id, command_id=plan.command_id,
-                waypoints=plan.waypoints,
+                waypoints=plan.waypoints, origin=plan.origin,
             )
         except Exception as exc:
             self._events.warn("upstream", f"任务状态关联失败：{exc}")
@@ -1753,7 +1762,7 @@ class GroundStationWindow(QMainWindow):
     def _link_landing(self, link: LinkLanding) -> None:
         """保持重发、外部接管与组合降落的错误处理差异。"""
         try:
-            self._upstream.begin_landing(link.ticket, link.command_id)
+            self._upstream.begin_landing(link.ticket, link.command_id, origin=link.origin)
         except Exception as exc:
             reason = "降落状态重绑失败" if link.rebind else "降落状态关联失败"
             self._events.warn("upstream", f"{reason}：{exc}")

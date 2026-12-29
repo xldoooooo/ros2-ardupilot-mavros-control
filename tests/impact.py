@@ -37,6 +37,7 @@ GROUND_GUI = (
     "tests/flight/test_waypoint_preflight.py",
     "tests/upstream/test_inspection_feedback.py",
     "tests/upstream/test_sequence.py",
+    "tests/upstream/test_station_routing.py",
     "tests/upstream/test_task_lifecycle.py",
     "tests/upstream/test_route_adapter.py",
     "tests/upstream/test_upstream_gui.py",

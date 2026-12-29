@@ -284,7 +284,7 @@ legacy_isolated bash tests/run.sh --tests tests/*/replay_*.py -- -s -ra --tb=sho
 | 入口 | 触发和观察 |
 | --- | --- |
 | [A、B、F1–F6](../tests/flight/replay_flight.py) | 延迟 GUIDED 回执、LAND 证据、接管与地图计时、残缺导航、终态、阻塞与真实断流、迟到心跳、落地证据中断。F1 是待评审的优先级假设 |
-| [C、D、G1](../tests/upstream/replay_station.py) | 内存报文经过收件、V5 与投影器。无效替换、切站、迟到回执、拒绝后人工按钮。D 只核对当前提示和人工处置入口 |
+| [C、D、G1（已转常规）](../tests/upstream/test_station_routing.py) | 内存报文经过收件、V5 与投影器。无效替换、切站、同号异站、无 UUID 旧工具、迟到回执和拒绝后的人工处置入口 |
 | [G3、G7](../tests/waypoints/replay_confirmation.py) | 确认期间状态变化、换坐标系及 511/512/513 条后续进度。只用地面客户端队列，不启动 ROS 客户端线程 |
 | [E](../tests/flight/replay_calibration.py) | 分别暂停位置、速度和两路，检查超时前的中间进度和最终票据，保留正常与超出容差对照 |
 | [K1](../tests/correction/replay_ownership.py) | 分域捕获清理请求，再按两种顺序送到校准回调。采样和相机关闭，不能推断现场先后顺序 |

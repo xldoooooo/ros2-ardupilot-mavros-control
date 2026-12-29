@@ -49,6 +49,11 @@ class InspectionState:
     point_indexes: tuple[int, ...] = ()
     photo_nos: tuple[str, ...] = ()
 
+    def accepts_execution(self, command: UpstreamCommand) -> bool:
+        """03 可以选本地草稿，但不能认领另一来源的 02。"""
+        staged = self.command
+        return not staged or staged.command_no != "02" or staged.origin == command.origin
+
     def mapping(self, count: int) -> tuple[tuple[int, ...], tuple[str, ...]]:
         """适配副本使用自己的点号和照片，否则按编辑表长度分别检查。"""
         if self.route is not None:
@@ -94,7 +99,8 @@ class Inspection:
         current = self._state.command
         if command.command_no == "02":
             return Failure(command, "航线未被接受", detail, False)
-        if command.command_no == "03" and current and current.command_no == "02":
+        if (command.command_no == "03" and current and current.command_no == "02"
+                and self._state.accepts_execution(command)):
             self.execute(command)
             return self.fail("航点检查未通过" if "预检失败" in detail else "起飞检查未通过", detail)
         return None

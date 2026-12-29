@@ -1,4 +1,4 @@
-"""显式回放 C、D、G1。真实收件、V5 主窗和投影器仅接收内存报文及替身回执。"""
+"""C、D、G1 的回归。真实收件、V5 主窗和投影器仅接收内存报文及替身回执。"""
 
 import asyncio
 import json
@@ -31,7 +31,7 @@ def _events(service):
         data = envelope["data"]
         assert data["type"] == 0
         assert envelope["topic"] == f"drone/{data['clientNo']}/status"
-        events.append((data["uavStatus"], url, data["clientNo"], data["id"]))
+        events.append((data["uavStatus"], url, data["clientNo"], data.get("id")))
     return events
 
 
@@ -51,7 +51,7 @@ def staged(tmp_path, monkeypatch):
     window._connection_mode = "hardware"
     window._confirm_action = lambda *args, **kwargs: True
 
-    def receive(number, **fields):
+    def receive(number, before_delivery=None, **fields):
         """先跑真实解析，再同步投递到窗口，避免网络线程吞掉窗口异常。"""
         client = service.snapshot().client_no
         uid = fields.pop("id", str(uuid4()))
@@ -72,6 +72,8 @@ def staged(tmp_path, monkeypatch):
                 assert "id" not in ack
             else:
                 assert ack["id"] == uid
+        if before_delivery:
+            before_delivery()
         for command in inbox:
             window._handle_upstream_command(command)
         inbox.clear()
@@ -148,13 +150,58 @@ def test_other_station_cannot_launch_staged_route(staged, station):
     receive("03")
     assert not ros.calls, window._upstream_sequence
     assert window._upstream_sequence is None
+    assert not _events(service)
+    _switch(service, STATION_A)
+    receive("03")
+    assert [name for name, _ in ros.calls] == ["takeoff"]
+
+
+def test_same_uuid_at_another_address_has_independent_delivery(staged):
+    """G1：同编号的另一地址可独立使用相同 UUID，晚到失败不能改投新站。"""
+    window, ros, service, receive = staged
+    previous = window._task.inspection.command
+    other = STATION_B[0], STATION_A[1]
+    _switch(service, other)
+    receive("02", id=previous.command_id, taskPoints=previous.raw_payload["taskPoints"])
+    uid = receive("03")
+    assert [name for name, _ in ros.calls] == ["takeoff"]
+    _switch(service, STATION_A)
+    ros.results.append(CommandResult(1, 1, "takeoff", False, "未受理"))
+    window._refresh()
+    assert _events(service) == [("0D", *STATION_A, previous.command_id), ("0D", *other, uid)]
+
+
+def test_switch_after_receipt_before_delivery_cannot_launch(staged):
+    """G1：已确认收到的旧站 03 在 Qt 排队时切站，只能向原站报告未执行。"""
+    window, ros, service, receive = staged
+    uid = receive("03", before_delivery=lambda: _switch(service, STATION_B))
+    assert not ros.calls and window._upstream_sequence is None
+    assert _events(service) == [("0D", *STATION_A, uid)]
+
+
+def test_unusable_replacement_from_other_station_does_not_revoke_route(staged, monkeypatch):
+    """G1：不同来源的 02 通过字段检查后仍可能在适配阶段失败。"""
+    window, ros, service, receive = staged
+    previous = window._task.inspection.command
+    _switch(service, STATION_B)
+
+    def reject(*args):
+        """模拟缺少原始点号。"""
+        raise ValueError("无法适配")
+
+    monkeypatch.setattr("ground_station_core.qt_ui.main_window.adapt_route", reject)
+    uid = receive("02", taskPoints=previous.raw_payload["taskPoints"])
+    _switch(service, STATION_A)
+    receive("03")
+    assert [name for name, _ in ros.calls] == ["takeoff"]
+    assert _events(service) == [("0D", *STATION_B, uid)]
 
 
 @pytest.fixture
-def launched(staged):
+def launched(staged, request):
     """正对照：同源 03 必须走到替身起飞请求，后续复用同一票据。"""
     window, ros, service, receive = staged
-    uid = receive("03")
+    uid = receive("03") if getattr(request, "param", True) else receive("03", id=None)
     assert [name for name, _ in ros.calls] == ["takeoff"]
     ros.current_snapshot = _operational_snapshot(armed=True)
     ros.results.append(CommandResult(1, 1, "takeoff", True, "起飞完成"))
@@ -180,6 +227,7 @@ def test_rejected_waypoints_keep_airborne_state_and_manual_land_visible(launched
 
 
 @pytest.mark.parametrize("switch_at", ["reconnect", "before_waypoints", "before_landing_result"])
+@pytest.mark.parametrize("launched", [True, False], indirect=True, ids=["uuid", "legacy"])
 def test_late_events_keep_the_executing_station(launched, switch_at):
     """G1：07 与迟到的 09/08 须归属接收 03 的站，含同址重连对照。"""
     window, ros, service, uid = launched

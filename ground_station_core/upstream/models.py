@@ -32,7 +32,7 @@ class CommandOrigin:
 
 @dataclass(frozen=True)
 class RejectedRoute:
-    """身份有效而航点无效的 02，通讯层已单独上报 0D。"""
+    """身份有效而航点无效的 02，其 0D 由发现错误的一侧单独上报。"""
 
     origin: CommandOrigin
     reason: str

@@ -394,7 +394,7 @@ def test_emergency_landing_blocks_before_owning_the_ticket_and_preserves_alarm(s
     effects = task.landing_requested(emergency, 9)
     assert next(effects) == Failure(stage, "降落指令接管", "上位机命令 07", True)
     assert next(effects) is TaskSignal.RELEASE_STANDBY
-    assert next(effects) == LinkLanding(9, run.command_id)
+    assert next(effects) == LinkLanding(9, run.command_id, origin=run.origin)
     assert next(effects) is TaskSignal.BLOCK_STANDBY
     assert task.sequence is None
     assert list(effects) == []
