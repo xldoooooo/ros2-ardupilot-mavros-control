@@ -24,8 +24,10 @@ def test_no_ui_or_ros_modules_are_loaded():
 import sys
 from ground_station_core.waypoint_confirmation import ManualConfirmation
 from ground_station_core.waypoint_preflight import inspection_error, waypoint_errors
+from ground_station_core.waypoint_submission import validate_route_tags, validate_tag_search, validate_waypoint_task
 assert not set(sys.modules).intersection({
     "PySide6", "rclpy", "ground_station_core.qt_ui", "ground_station_core.ros_controller",
+    "ground_station_core.waypoint_preview", "ground_station_core.route_tag_upload",
 })
 """], cwd=Path(__file__).resolve().parents[2], check=True)
 

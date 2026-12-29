@@ -352,3 +352,44 @@ def test_initial_list_mismatch_wins_over_configuration_before_dialog(manual_wind
     ) is None
     assert "航点列表已改变" in window.activity_banner.message_label.text()
     assert not ros.calls and window._waypoint_confirmation is None
+
+
+@pytest.mark.parametrize(("change", "error"), [
+    ("tags_and_search", "航线或实机会话已变化，请重新核对"),
+    ("search", "自动寻码选择已改变，请重新确认"),
+    ("none", ""),
+])
+def test_manual_tags_are_rechecked_before_search_after_confirmation(manual_window, monkeypatch, change, error):
+    """确认返回后先比较实机 Tag 表，再检查寻码选择。两者都有效才提交。"""
+    from ground_station_core.config import TAG_SEARCH_PROTOCOL
+    from ground_station_core.waypoint_io import RouteTag, Waypoint
+
+    window, ros = manual_window
+    panel = window.waypoints
+    ros.current_snapshot = replace(ros.current_snapshot, tag_search_protocol=TAG_SEARCH_PROTOCOL)
+    points = (Waypoint(0., 0., 1., 0., is_calibration=True, calibration_tag_id=4),)
+    tags = {4: RouteTag(1., 2., 0., 0., .15)}
+    panel.replace_waypoints(points, "带标记", tags=tags)
+    panel.tag_search.setChecked(True)
+    sent = []
+    monkeypatch.setattr(ros, "request_waypoints", lambda *args, **kwargs: sent.append((args, kwargs)) or 7)
+
+    def confirm(title, body, **_kwargs):
+        assert title == "确认执行航点任务"
+        assert "1 个 Tag" in body and "寻码" in body
+        if change == "tags_and_search":
+            panel.table.tags[4] = RouteTag(3., 4., 0., 0., .15)
+        if change != "none":
+            panel.tag_search.setChecked(False)
+        return True
+
+    window._confirm_action = confirm
+    ticket = window._send_waypoints(points)
+    if error:
+        assert not sent and ticket is None
+        assert window.activity_banner.message_label.text() == f"航点提交被拒绝：{error}"
+    else:
+        assert ticket == 7 and len(sent) == 1
+        assert sent[0][0][0] == points
+        assert sent[0][1] == {"route_tags": tags, "tag_search": True}
+        assert not panel.tag_search.isChecked()

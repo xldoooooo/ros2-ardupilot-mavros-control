@@ -24,6 +24,17 @@ from ground_station_core.ros_controller import (
 )
 
 
+def test_submission_and_preview_keep_legacy_exports():
+    """旧客户端和预览入口与纯业务校验共用实现。"""
+    from ground_station_core import ros_controller, route_tag_upload, waypoint_preview, waypoint_submission
+    from ground_station_core.waypoint_coordinates import task_waypoint_to_local
+
+    assert ros_controller.task_waypoint_to_local is waypoint_preview.task_waypoint_to_local is task_waypoint_to_local
+    assert ros_controller.validate_waypoint_task is waypoint_submission.validate_waypoint_task
+    assert ros_controller.validate_tag_search is waypoint_submission.validate_tag_search
+    assert route_tag_upload.validate_route_tags is waypoint_submission.validate_route_tags
+
+
 def test_waypoint_result_keeps_authoritative_terminal_progress() -> None:
     """本地结果队列必须保留机载终态的航点计数。"""
     controller = GroundStationRosController(source_id="pytest-waypoint-result")

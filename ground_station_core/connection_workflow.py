@@ -1,0 +1,163 @@
+"""V5 连接、恢复维护与被动通讯检测。状态只在接收事件的线程中替换。
+外部负责启动工作线程、读取设备快照及显示结果。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
+from enum import Enum, auto
+
+from .models import VehicleSnapshot
+
+
+class AutomaticAction(Enum):
+    """已有实机会话只补齐初始化，不重新申请会话。"""
+
+    CONNECT = auto()
+    MAINTAIN = auto()
+
+
+class SetupEffect(Enum):
+    """环境完成回调中必须按顺序处理的界面和上位机事件。"""
+
+    RESET_EDITOR = auto()
+    SESSION_ENDED = auto()
+    MAINTENANCE_FAILED = auto()
+
+
+@dataclass(frozen=True)
+class ConnectionState:
+    """完整连接与维护共用互锁；被动通讯检测从不改变当前控制会话。"""
+
+    active: bool = False
+    mode: str = "none"
+    pending_mode: str = "none"
+    busy: bool = False
+    maintenance: bool = False
+    recovery_required: bool = False
+    retry_at: float = 0.
+    communication_busy: bool = False
+    cancel_pending: bool = False
+
+    @property
+    def locked(self) -> bool:
+        return self.busy or self.communication_busy
+
+    @property
+    def hardware_active(self) -> bool:
+        return self.active and self.mode == "hardware"
+
+    @property
+    def recovery_pending(self) -> bool:
+        return self.mode == "hardware" and self.recovery_required
+
+    def can_disconnect(self, kind: str) -> bool:
+        return self.mode == kind or (self.busy and self.pending_mode == kind)
+
+
+class ConnectionWorkflow:
+    """同一会话的操作与恢复记录；时钟按事件读取，保留同步完成及嵌套回调顺序。"""
+
+    def __init__(self, *, clock: Callable[[], float], retry_interval: float):
+        self._clock = clock
+        self._retry_interval = retry_interval
+        self._state = ConnectionState()
+
+    @property
+    def state(self) -> ConnectionState:
+        return self._state
+
+    def bind_session(self, *, active: bool, mode: str) -> None:
+        """接入已有会话时不推断重试、维护或检测状态。"""
+        self._state = replace(self._state, active=active, mode=mode)
+
+    def preference_changed(self) -> None:
+        self._state = replace(self._state, retry_at=0.)
+
+    def _schedule_retry(self) -> None:
+        deadline = self._clock() + self._retry_interval
+        self._state = replace(self._state, retry_at=deadline)
+
+    def observe(self, snapshot: VehicleSnapshot) -> None:
+        """快速刷新须立即记录掉线；遥测恢复不能代替原点和消息频率维护成功。"""
+        if (self._state.hardware_active and not self._state.recovery_required
+                and (not snapshot.onboard_available or not snapshot.connected)):
+            self._state = replace(self._state, recovery_required=True)
+
+    def automatic_action(
+        self, *, read_snapshot: Callable[[], VehicleSnapshot], enabled: Callable[[], bool],
+    ) -> AutomaticAction | None:
+        """先检查互锁和退避，再读取遥测。自动连接选项只约束新建会话。"""
+        if self._state.locked or self._state.mode == "simulation" or self._clock() < self._state.retry_at:
+            return None
+        snapshot = read_snapshot()
+        if self._state.hardware_active:
+            if not snapshot.onboard_available or not snapshot.connected:
+                self.observe(snapshot)
+                return None
+            ready = (snapshot.message_rates_configured and snapshot.local_position_valid
+                     and snapshot.thrust_mode_verified)
+            if snapshot.armed or not snapshot.on_ground or snapshot.controller_active or (
+                ready and not self._state.recovery_required
+            ):
+                return None
+            self._schedule_retry()
+            self._state = replace(self._state, maintenance=True)
+            return AutomaticAction.MAINTAIN
+        if not enabled():
+            return None
+        self._schedule_retry()
+        return AutomaticAction.CONNECT
+
+    def setup_started(self, mode: str) -> None:
+        """先锁定入口，再投影启动进度或调用后端；后端允许同步完成。"""
+        self._state = replace(self._state, pending_mode=mode, busy=True)
+
+    def setup_declined(self, *, maintenance: bool = False) -> None:
+        """保留原区别：完整启动未排队只解除互锁，维护还撤销待定模式。"""
+        if maintenance:
+            self._state = replace(self._state, busy=False, maintenance=False, pending_mode="none")
+        else:
+            self._state = replace(self._state, busy=False)
+
+    def setup_finished(self, success: bool) -> Iterator[SetupEffect]:
+        """先解锁，再让编辑器清空选择，最后切换会话。维护失败只标记待恢复。"""
+        self._state = replace(self._state, busy=False)
+        if self._state.maintenance:
+            self._state = replace(self._state, maintenance=False, pending_mode="none")
+            self._schedule_retry()
+            self._state = replace(self._state, recovery_required=not success)
+            if not success:
+                yield SetupEffect.MAINTENANCE_FAILED
+            return
+
+        yield SetupEffect.RESET_EDITOR
+        self._state = replace(
+            self._state, active=success, mode=self._state.pending_mode if success else "none", pending_mode="none",
+        )
+        self._schedule_retry()
+        if success:
+            self._state = replace(self._state, recovery_required=False)
+        else:
+            yield SetupEffect.SESSION_ENDED
+
+    def communication_started(self) -> None:
+        self._state = replace(self._state, communication_busy=True, cancel_pending=False)
+
+    def cancellation_requested(self) -> None:
+        """只在后端接受取消后记录，等待原检测的完成信号。"""
+        self._state = replace(self._state, cancel_pending=True)
+
+    def communication_ended(self, message: str = "") -> bool:
+        """返回是否取消。未进入队列也只清理检测状态。"""
+        cancelled = self._state.cancel_pending or "已取消" in message
+        self._state = replace(self._state, communication_busy=False, cancel_pending=False)
+        return cancelled
+
+    def cleanup_started(self) -> None:
+        self._state = replace(self._state, busy=True)
+
+    def cleanup_finished(self) -> None:
+        """沿用重试时刻和掉线记录；后续新连接成功才清除恢复要求。"""
+        self._state = replace(self._state, busy=False, active=False, mode="none", pending_mode="none")
