@@ -3,9 +3,11 @@
  */
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <stdexcept>
 
 #include "onboard_control/message_intervals.hpp"
+#include "onboard_control/origin_confirmation.hpp"
 #include "onboard_control/thrust_parameters.hpp"
 
 namespace onboard_control
@@ -34,6 +36,17 @@ constexpr auto decode = [](bool available) -> std::optional<Parameters::Values> 
     if (!available) {return std::nullopt;}
     return Parameters::Values{8, 0.25};
   };
+struct Point
+{
+  double latitude, longitude, altitude;
+};
+using Origin = OriginConfirmation<Point, Clock>;
+using Outcome = Origin::Action;
+constexpr Point point{0., 0., 10.};
+const CommandIdentity origin_command{"pilot", 9, "set_gp_origin"};
+const Origin::Height unguarded{true, false, {}, {}, 0., 0., 0.5, 0.};
+const Origin::Height guarded{true, true, start, start, 0.25, 0.25, 0.5, 0.05};
+constexpr auto controls = [](const std::string & source) {return source == "pilot";};
 }  // namespace
 
 TEST(MessageIntervals, ManualTicketJoinsOneRequiredChainAndOptionalFeedbackNeverBlocks)
@@ -203,5 +216,127 @@ TEST(ThrustParameters, IncompleteReadUsesCompletionClockAndSyncGraceIsExclusive)
   Clock::time += 1ns;
   EXPECT_EQ(params.complete_check(*revision, true, no, decode, set_hover), Update::kTimeout);
   EXPECT_FALSE(params.verified());
+}
+
+TEST(OriginConfirmation, StartupEchoIsIdempotentButDisconnectedEchoIsNeverTrusted)
+{
+  Origin origin;
+  Clock::samples = 0;
+  auto submit = [&](Point value) {return origin.request(origin_command, value, unguarded, false, no);};
+  origin.observe(point, false, true);
+  ASSERT_TRUE(origin.observed());
+  EXPECT_EQ(submit({2e-7, -2e-7, 10.5}).action, Outcome::kSucceeded);
+  EXPECT_EQ(submit({2.01e-7, 0., 10.}).action, Outcome::kReject);
+  EXPECT_EQ(submit({0., 0., 10.501}).action, Outcome::kReject);
+  EXPECT_EQ(submit({0., 0., std::numeric_limits<double>::quiet_NaN()}).message, "GPS 原点经纬高非法");
+  EXPECT_EQ(submit({91., 0., 10.}).message, "GPS 原点经纬高非法");
+  origin.observe(point, false, false);
+  EXPECT_FALSE(origin.observed());
+  EXPECT_EQ(submit(point).message, "MAVROS GPS 原点订阅尚未就绪");
+  EXPECT_EQ(Clock::samples, 0);
+}
+
+TEST(OriginConfirmation, RealEchoWinsAfterDeadlineAndUnguardedRequestsSkipAuthoritySampling)
+{
+  Origin origin;
+  Clock::time = start;
+  int calls = 0;
+  auto lease = [&calls](const std::string &) {++calls; return false;};
+  auto tick = [&](Clock::time_point now) {
+      return origin.tick(now, unguarded, true, true, lease, no);
+    };
+  auto admission = origin.request(origin_command, point, unguarded, false, yes);
+  ASSERT_EQ(admission.action, Outcome::kWrite);
+  ASSERT_TRUE(admission.write);
+  EXPECT_EQ(admission.write->altitude, 10.);
+  EXPECT_EQ(origin.request(origin_command, point, unguarded, false, yes).action, Outcome::kReject);
+  EXPECT_EQ(tick(start + 8s).action, Outcome::kWait);
+  EXPECT_EQ(tick(start + 8s + 1ns).action, Outcome::kFailed);
+  EXPECT_FALSE(origin.active());
+  ASSERT_EQ(origin.request(origin_command, point, unguarded, false, yes).action, Outcome::kWrite);
+  origin.observe(point, true, false);
+  auto done = tick(start + 8s + 1ns);
+  EXPECT_EQ(done.action, Outcome::kSucceeded);
+  EXPECT_EQ(done.command.sequence, origin_command.sequence);
+  EXPECT_EQ(calls, 0);
+}
+
+TEST(OriginConfirmation, BothHeightsMustAdvanceAndOnlyADatumChangeRestartsAgreement)
+{
+  Origin origin;
+  std::string reason;
+  auto height = guarded;
+  origin.observe(point, true, false);
+  EXPECT_FALSE(origin.height_ready(start, height, reason));
+  height.local_time += 500ms;
+  EXPECT_FALSE(origin.height_ready(start + 500ms, height, reason));
+  origin.observe(point, true, false);
+  height.external_time = height.local_time;
+  EXPECT_TRUE(origin.height_ready(start + 500ms, height, reason));
+  origin.observe({0., 0., 12.}, true, false);
+  EXPECT_FALSE(origin.height_ready(start + 500ms, height, reason));
+  height.local_time = height.external_time = start + 1s;
+  EXPECT_TRUE(origin.height_ready(start + 1s, height, reason));
+  height.external_z = 0.;
+  EXPECT_FALSE(origin.height_ready(start + 1s, height, reason));
+  EXPECT_EQ(reason, "高度基准不一致，飞控 Z=0.25 m，Odin Z=0 m");
+  height.external_z = 0.25;
+  EXPECT_FALSE(origin.height_ready(start + 1s, height, reason));
+  EXPECT_FALSE(origin.height_ready(start + 1500ms + 1ns, height, reason));
+  EXPECT_EQ(reason, "等待 Odin 与飞控本地定位更新");
+}
+
+TEST(OriginConfirmation, GuardedWriteWaitsForGroundAndSendsOnceUntilDisconnect)
+{
+  Origin origin;
+  auto height = guarded;
+  Clock::time = start;
+  Clock::samples = 0;
+  std::string reason;
+  ASSERT_EQ(origin.request(origin_command, point, height, false, yes).action, Outcome::kQueued);
+  EXPECT_FALSE(origin.ground_ready(height, reason));
+  EXPECT_EQ(Clock::samples, 1);
+  EXPECT_EQ(origin.tick(start, height, false, false, controls, no).action, Outcome::kWait);
+  EXPECT_EQ(origin.tick(start, height, false, false, controls, yes).action, Outcome::kWait);
+  height.local_time = height.external_time = start + 500ms;
+  auto effect = origin.tick(start + 500ms, height, false, false, controls, yes);
+  ASSERT_EQ(effect.action, Outcome::kWrite);
+  ASSERT_TRUE(effect.write);
+  EXPECT_EQ(effect.command.sequence, origin_command.sequence);
+  EXPECT_EQ(origin.tick(start + 600ms, height, false, false, controls, yes).action, Outcome::kWait);
+  origin.invalidate();
+  EXPECT_TRUE(origin.active());
+  int failed = 0;
+  auto lost = [&](const CommandIdentity & ticket) {
+      EXPECT_TRUE(origin.active());
+      EXPECT_EQ(ticket.sequence, origin_command.sequence);
+      ++failed;
+    };
+  origin.disconnected(false, lost);
+  EXPECT_TRUE(origin.active());
+  origin.disconnected(true, lost);
+  EXPECT_FALSE(origin.active());
+  origin.disconnected(true, lost);
+  EXPECT_EQ(failed, 1);
+}
+
+TEST(OriginConfirmation, GuardCancellationPrecedesGroundTimeoutAndDoesNotRenewAuthority)
+{
+  Origin origin;
+  Clock::time = start;
+  int probes = 0;
+  auto lease = [&](const std::string &) {++probes; return false;};
+  auto ground = [&] {++probes; return false;};
+  EXPECT_EQ(origin.tick(start, guarded, false, false, lease, ground).action, Outcome::kWait);
+  EXPECT_EQ(probes, 0);
+  ASSERT_EQ(origin.request(origin_command, point, guarded, false, yes).action, Outcome::kQueued);
+  auto result = origin.tick(start + 9s, guarded, true, true, lease, ground);
+  EXPECT_EQ(result.action, Outcome::kFailed);
+  EXPECT_EQ(result.message, "原点确认取消，控制权或飞控状态已变化");
+  EXPECT_EQ(probes, 1);
+  ASSERT_EQ(origin.request(origin_command, point, guarded, false, yes).action, Outcome::kQueued);
+  result = origin.tick(start + 9s, guarded, false, false, controls, ground);
+  EXPECT_EQ(result.message, "原点确认超时，缺少未解锁落地状态");
+  EXPECT_EQ(probes, 2);
 }
 }  // namespace onboard_control

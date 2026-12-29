@@ -73,6 +73,7 @@
 #include "onboard_control/flight_authority.hpp"
 #include "onboard_control/flight_mission.hpp"
 #include "onboard_control/message_intervals.hpp"
+#include "onboard_control/origin_confirmation.hpp"
 #include "onboard_control/thrust_parameters.hpp"
 #include "onboard_control/reference_generator.hpp"
 #include "onboard_control/reference_state.hpp"
@@ -102,6 +103,7 @@ private:
   using SteadyTime = SteadyClock::time_point;
   using Authority = FlightAuthority<SteadyClock>;
   using Session = FcuSession<geographic_msgs::msg::GeoPoint, SteadyClock>;
+  using Origin = OriginConfirmation<geographic_msgs::msg::GeoPoint, SteadyClock>;
   using Thrust = ThrustParameters<SteadyClock>;
   using Mission = WaypointTask<guided_interfaces::msg::Waypoint>;
   using FlightCommand = guided_interfaces::srv::FlightCommand;
@@ -223,8 +225,10 @@ private:
   void request_priority_parameters(SteadyTime now);
   void on_fcu_parameter(const mavros_msgs::msg::ParamEvent & message);
   void origin_tick(SteadyTime now);
-  void publish_requested_origin();
-  bool origin_height_ready(SteadyTime now, std::string & reason);
+  void apply_origin_decision(const Origin::Decision & decision);
+  void publish_requested_origin(
+    const CommandIdentity & command, const geographic_msgs::msg::GeoPoint & origin);
+  Origin::Height origin_height() const;
   bool ground_origin_ready(std::string & reason);
 
   // Onboard task, safety and output helpers.
@@ -292,9 +296,6 @@ private:
     StatusLogLevel level = StatusLogLevel::kInfo);
 
   static std::string mode_label(std::uint8_t mode);
-  static bool origins_match(
-    const geographic_msgs::msg::GeoPoint & expected,
-    const geographic_msgs::msg::GeoPoint & observed);
 
   // State transitions acquire execution first, then state; pure input/diagnostic callbacks use state only.
   std::recursive_mutex execution_mutex_;
@@ -516,17 +517,8 @@ private:
   std::uint8_t priority_parameter_sequence_{0};
   rclcpp::Publisher<mavros_msgs::msg::Mavlink>::SharedPtr parameter_request_publisher_;
 
-  // GPS 原点只有在 MAVROS 回传 FCU 的 GPS_GLOBAL_ORIGIN 后才报告成功；
-  // 已观察到的匹配值可让重复设置幂等成功，避免要求飞控重复广播同一状态。
-  geographic_msgs::msg::GeoPoint last_global_origin_;
-  bool global_origin_observed_{false};
-  bool origin_confirmation_active_{false};
-  bool origin_sent_{false};
+  Origin origin_confirmation_;
   double origin_height_tolerance_m_{0.0};  // Opt in only on aircraft using external height.
-  SteadyTime height_agreement_since_{};
-  geographic_msgs::msg::GeoPoint requested_origin_;
-  CommandIdentity origin_command_;
-  SteadyTime origin_confirmation_started_{};
 
   // Diagnostics-only slow-event threshold; never changes a flight or telemetry timeout.
   static constexpr double kDiagnosticSlowMs = 100.0;

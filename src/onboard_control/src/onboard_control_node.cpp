@@ -27,9 +27,6 @@ constexpr char kInterfaceVersion[] = "3.8";
 constexpr std::size_t kMaximumWaypoints = 256;
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kBatteryMaximumAgeSeconds = 5.0;
-constexpr double kOriginConfirmationTimeoutSeconds = 8.0;
-constexpr double kOriginHorizontalToleranceDegrees = 2.0e-7;
-constexpr double kOriginAltitudeToleranceMeters = 0.5;
 // Preserve the existing 20 m takeoff limit as an actual climb, not a task-frame Z limit.
 constexpr double kMaximumTakeoffRiseMeters = 20.0;
 // 原生起飞按近水平估计，倾角导致的垂直投影损失超过 1% 时回退。
@@ -452,14 +449,11 @@ void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr m
     message_intervals_.reset();
     battery_present_ = false;
     // 已知断线时不得用 MAVROS 上一条 FCU 会话的 transient 缓存确认请求。
-    global_origin_observed_ = false;
-    height_agreement_since_ = SteadyTime{};
-    if (was_connected && origin_confirmation_active_) {
+    origin_confirmation_.disconnected(was_connected, [this](const CommandIdentity & command) {
       publish_result(
-        origin_command_, guided_interfaces::msg::CommandResult::STATUS_FAILED, true,
+        command, guided_interfaces::msg::CommandResult::STATUS_FAILED, true,
         "飞控连接中断，GPS 原点未能完成回读确认");
-      origin_confirmation_active_ = false;
-    }
+    });
   } else if (!was_connected) {
     thrust_parameters_.connected(last_state_time_);
     message_intervals_.reset();
@@ -581,22 +575,6 @@ void OnboardControlNode::on_battery(
   battery_current_ = message->current;
   battery_percentage_ = message->percentage;
   last_battery_time_ = SteadyClock::now();
-}
-
-void OnboardControlNode::on_global_origin(
-  const geographic_msgs::msg::GeoPointStamped::SharedPtr message)
-{
-  std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
-  std::lock_guard<std::recursive_mutex> lock(mutex_);
-  if (!global_origin_observed_ || !origins_match(last_global_origin_, message->position)) {
-    // Require new height evidence after the FCU changes its datum, not on duplicate echoes.
-    height_agreement_since_ = SteadyTime{};
-  }
-  last_global_origin_ = message->position;
-  fcu_session_.observe_origin(message->position, origins_match);
-  // 节点启动时 transient 原点可能先于第一条 State 到达，此时暂存有效；
-  // 若随后确认 FCU 断线，on_fcu_state 会清除。已知断线期间的旧缓存无效。
-  global_origin_observed_ = fcu_connected_ || last_state_time_ == SteadyTime{};
 }
 
 /** 只在原有回调锁内接收命令，按原顺序延迟转换发送端时间戳。 */
@@ -964,96 +942,6 @@ void OnboardControlNode::on_execute_waypoints(
   start_waypoint_task(command, local_waypoints, requested.generator, requested.tracking);
   response->accepted = true;
   response->message = "航点任务已上传至机载执行器";
-}
-
-void OnboardControlNode::on_set_gps_origin(
-  const std::shared_ptr<SetGpsOrigin::Request> request,
-  std::shared_ptr<SetGpsOrigin::Response> response)
-{
-  std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
-  std::lock_guard<std::recursive_mutex> lock(mutex_);
-  std::string reason;
-  if (!authorize_command(
-      request->stamp, {request->source_id, request->sequence, request->ttl_ms}, reason))
-  {
-    response->message = reason;
-    return;
-  }
-  const auto & origin = request->origin;
-  if (!std::isfinite(origin.latitude) || !std::isfinite(origin.longitude) ||
-    !std::isfinite(origin.altitude) || origin.latitude < -90.0 || origin.latitude > 90.0 ||
-    origin.longitude < -180.0 || origin.longitude > 180.0)
-  {
-    response->message = "GPS 原点经纬高非法";
-    return;
-  }
-  if (origin_confirmation_active_) {
-    response->message = "已有 GPS 原点请求正在等待飞控回读确认";
-    return;
-  }
-  const CommandIdentity command{
-    request->source_id, request->sequence, "set_gp_origin"};
-  if (fcu_connected_ && global_origin_observed_ &&
-    origins_match(origin, last_global_origin_) && (armed_ || ground_origin_ready(reason)))
-  {
-    // MAVROS 的 gp_origin 是 transient-local 的已应用状态。ArduPilot 在原点
-    // 未变化时不会保证再次广播；已有匹配回读应作为幂等成功，而非伪造超时。
-    std::ostringstream stream;
-    stream << "GPS 原点已由飞控回读确认，当前值已匹配，无需重复写入 (lat="
-           << last_global_origin_.latitude << ", lon=" << last_global_origin_.longitude
-           << ", alt=" << last_global_origin_.altitude << ")";
-    set_status_message(stream.str());
-    publish_result(
-      command, guided_interfaces::msg::CommandResult::STATUS_SUCCEEDED, true,
-      stream.str());
-    response->accepted = true;
-    response->message = stream.str();
-    return;
-  }
-  if (origin_publisher_->get_subscription_count() == 0U) {
-    response->message = "MAVROS GPS 原点订阅尚未就绪";
-    return;
-  }
-
-  origin_command_ = command;
-  requested_origin_ = origin;
-  origin_confirmation_active_ = true;
-  origin_confirmation_started_ = SteadyClock::now();
-  origin_sent_ = false;
-  if (origin_height_tolerance_m_ > 0.0) {
-    response->message = "等待落地、Odin 与飞控本地高度稳定后设置原点";
-    publish_result(command, guided_interfaces::msg::CommandResult::STATUS_RUNNING, false,
-      response->message);
-  } else {
-    publish_requested_origin();
-    response->message = status_message_;
-  }
-  response->accepted = true;
-}
-
-void OnboardControlNode::publish_requested_origin()
-{
-  const auto & origin = requested_origin_;
-  geographic_msgs::msg::GeoPointStamped message;
-  message.header.frame_id = "map";
-  message.position = origin;
-  origin_sent_ = true;
-  for (int attempt = 0; attempt < 5; ++attempt) {
-    message.header.stamp = get_clock()->now();
-    origin_publisher_->publish(message);
-  }
-  // MAVROS 重启后可能没有原点缓存；相同原点写入不保证触发飞控再次广播。
-  // 复用现有只读 message 49 请求，仍由 on_global_origin 的真实回读确认成功。
-  if (reboot_client_->service_is_ready()) {
-    query_reboot_origin();
-  }
-  std::ostringstream stream;
-  stream << "GPS 原点请求已发布，等待飞控回读确认 (lat=" << origin.latitude
-         << ", lon=" << origin.longitude << ", alt=" << origin.altitude << ")";
-  set_status_message(stream.str());
-  publish_result(
-    origin_command_, guided_interfaces::msg::CommandResult::STATUS_RUNNING, false,
-    stream.str());
 }
 
 /** Resolve a task Z without introducing any horizontal takeoff displacement. */
@@ -2198,84 +2086,22 @@ void OnboardControlNode::publish_waypoint_capture(
     message.photo_no.c_str());
 }
 
-/** With GPS off, FCU local position is available once EKF3 is aiding from external nav. */
-bool OnboardControlNode::origin_height_ready(SteadyTime now, std::string & reason)
+/** Copy only the two height samples needed by the optional ground and reboot checks. */
+OnboardControlNode::Origin::Height OnboardControlNode::origin_height() const
 {
-  if (origin_height_tolerance_m_ == 0.0) {return true;}
+  if (origin_height_tolerance_m_ == 0.0) {
+    Origin::Height height{};
+    height.connected = fcu_connected_;
+    return height;
+  }
   const auto & samples = calibration_evidence_.samples();
-  const auto oldest = std::min(last_pose_time_, samples.pose_time);
-  const double external_z = samples.pose.pose.position.z;
-  if (!fcu_connected_ || !pose_valid_ || oldest == SteadyTime{} || !std::isfinite(external_z) ||
-    std::chrono::duration<double>(now - oldest).count() > pose_timeout_seconds_)
-  {
-    height_agreement_since_ = SteadyTime{};
-    reason = "等待 Odin 与飞控本地定位更新";
-    return false;
-  }
-  if (std::abs(vehicle_.position.z() - external_z) > origin_height_tolerance_m_) {
-    height_agreement_since_ = SteadyTime{};
-    std::ostringstream stream;
-    stream << "高度基准不一致，飞控 Z=" << vehicle_.position.z()
-           << " m，Odin Z=" << external_z << " m";
-    reason = stream.str();
-    return false;
-  }
-  // Both streams must advance over a full freshness window. One cached pair cannot qualify.
-  if (height_agreement_since_ == SteadyTime{}) {height_agreement_since_ = now;}
-  if (std::chrono::duration<double>(oldest - height_agreement_since_).count() < pose_timeout_seconds_)
-  {
-    reason = "等待飞控与 Odin 高度持续一致";
-    return false;
-  }
-  return true;
+  return {fcu_connected_, pose_valid_, last_pose_time_, samples.pose_time,
+    vehicle_.position.z(), samples.pose.pose.position.z, pose_timeout_seconds_, origin_height_tolerance_m_};
 }
 
 bool OnboardControlNode::ground_origin_ready(std::string & reason)
 {
-  if (origin_height_tolerance_m_ == 0.0) {return true;}
-  if (!global_origin_observed_ || origin_confirmation_active_) {
-    reason = "等待飞控原点回读和高度确认";
-    return false;
-  }
-  return origin_height_ready(SteadyClock::now(), reason);
-}
-
-/** Defer the one-way origin write without blocking telemetry or lease heartbeats. */
-void OnboardControlNode::origin_tick(SteadyTime now)
-{
-  std::string reason;
-  const bool guarded = origin_height_tolerance_m_ > 0.0;
-  if (!origin_confirmation_active_) {
-    if (guarded && !armed_) {origin_height_ready(now, reason);}
-    return;
-  }
-  const bool expired = std::chrono::duration<double>(now - origin_confirmation_started_).count() >
-    kOriginConfirmationTimeoutSeconds;
-  const bool matched = global_origin_observed_ && origins_match(requested_origin_, last_global_origin_);
-  if (guarded && (!authority_.controls(origin_command_.source) || armed_ || fcu_session_.active())) {
-    reason = "原点确认取消，控制权或飞控状态已变化";
-  } else if (guarded && !fresh_on_ground(now)) {
-    if (!expired) {return;}
-    reason = "原点确认超时，缺少未解锁落地状态";
-  } else if (!origin_height_ready(now, reason)) {
-    if (!expired) {return;}
-    reason = "原点确认超时，" + reason;
-  } else if (matched) {
-    origin_confirmation_active_ = false;
-    const std::string success = guarded ? "GPS 原点已由飞控回读确认，定位高度检查通过" :
-      "GPS 原点已由飞控回读确认";
-    set_status_message(success);
-    publish_result(origin_command_, guided_interfaces::msg::CommandResult::STATUS_SUCCEEDED, true, success);
-    return;
-  } else if (!expired) {
-    if (!origin_sent_) {publish_requested_origin();}
-    return;
-  } else {
-    reason = "GPS 原点等待飞控回读确认超时";
-  }
-  origin_confirmation_active_ = false;
-  publish_result(origin_command_, guided_interfaces::msg::CommandResult::STATUS_FAILED, true, reason);
-  set_status_message(reason, StatusLogLevel::kWarn);
+  return origin_confirmation_.ground_ready(origin_height(), reason);
 }
 
 void OnboardControlNode::set_status_message(
@@ -2320,20 +2146,6 @@ std::string OnboardControlNode::mode_label(const std::uint8_t mode)
     default:
       return "待机";
   }
-}
-
-bool OnboardControlNode::origins_match(
-  const geographic_msgs::msg::GeoPoint & expected,
-  const geographic_msgs::msg::GeoPoint & observed)
-{
-  return std::isfinite(observed.latitude) && std::isfinite(observed.longitude) &&
-         std::isfinite(observed.altitude) &&
-         std::abs(expected.latitude - observed.latitude) <=
-         kOriginHorizontalToleranceDegrees &&
-         std::abs(expected.longitude - observed.longitude) <=
-         kOriginHorizontalToleranceDegrees &&
-         std::abs(expected.altitude - observed.altitude) <=
-         kOriginAltitudeToleranceMeters;
 }
 
 }  // namespace onboard_control

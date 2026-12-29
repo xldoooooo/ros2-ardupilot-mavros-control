@@ -34,7 +34,7 @@ void OnboardControlNode::start_fcu_reboot(
 {
   const auto now = SteadyClock::now();
   if (!fresh_on_ground(now) || flight_.task() != ActiveTask::kNone || flight_.engaged() ||
-    flight_.mode() != FlightMode::kIdle || origin_confirmation_active_)
+    flight_.mode() != FlightMode::kIdle || origin_confirmation_.active())
   {
     response->message = "拒绝重启：飞控须在线、未解锁、新鲜落地状态、待机且无正在执行的任务";
     return;
@@ -109,8 +109,7 @@ void OnboardControlNode::observe_fcu_clock(const mavros_msgs::msg::TimesyncStatu
   fcu_session_.invalidate_session();
   thrust_parameters_.reset(fcu_session_.detected());
   message_intervals_.reset();
-  global_origin_observed_ = false;
-  height_agreement_since_ = SteadyTime{};
+  origin_confirmation_.invalidate();
   on_ground_ = false;
   pose_valid_ = false;
   velocity_valid_ = false;
@@ -144,18 +143,18 @@ void OnboardControlNode::reboot_tick(const SteadyTime now)
       break;
   }
   std::string height_reason;
-  if (!origin_height_ready(now, height_reason)) {
+  if (!origin_confirmation_.height_ready(now, origin_height(), height_reason)) {
     fcu_session_.reset_stability();
     set_status_message("飞控重启恢复中，" + height_reason);
     return;
   }
-  if (!global_origin_observed_ && fcu_session_.query_due(now)) {
+  if (!origin_confirmation_.observed() && fcu_session_.query_due(now)) {
     query_reboot_origin();
   }
   // Restore only the previously observed FCU origin. Never invent an origin or
   // restore flight tasks. A new gp_origin callback must confirm the value.
   const auto & saved = fcu_session_.saved_origin();
-  const bool confirmed = global_origin_observed_ && (!saved || origins_match(*saved, last_global_origin_));
+  const bool confirmed = saved ? origin_confirmation_.confirms(*saved) : origin_confirmation_.observed();
   if (saved && !confirmed && fcu_session_.restore_due(now)) {
     geographic_msgs::msg::GeoPointStamped origin;
     origin.header.stamp = get_clock()->now();

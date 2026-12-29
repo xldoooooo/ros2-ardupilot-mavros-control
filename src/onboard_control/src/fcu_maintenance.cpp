@@ -243,4 +243,92 @@ void OnboardControlNode::maintain_parameters(SteadyTime now)
       }
     });
 }
+
+void OnboardControlNode::on_global_origin(
+  const geographic_msgs::msg::GeoPointStamped::SharedPtr message)
+{
+  std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
+  origin_confirmation_.observe(message->position, fcu_connected_, last_state_time_ == SteadyTime{});
+  fcu_session_.observe_origin(message->position, Origin::matches);
+}
+
+void OnboardControlNode::on_set_gps_origin(
+  const std::shared_ptr<SetGpsOrigin::Request> request,
+  std::shared_ptr<SetGpsOrigin::Response> response)
+{
+  std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
+  std::string reason;
+  if (!authorize_command(
+      request->stamp, {request->source_id, request->sequence, request->ttl_ms}, reason))
+  {
+    response->message = reason;
+    return;
+  }
+  const auto decision = origin_confirmation_.request(
+    {request->source_id, request->sequence, "set_gp_origin"}, request->origin,
+    origin_height(), armed_, [this] {return origin_publisher_->get_subscription_count() != 0U;});
+  apply_origin_decision(decision);
+  response->message = decision.action == Origin::Action::kWrite ? status_message_ : decision.message;
+  response->accepted = decision.action != Origin::Action::kReject;
+}
+
+/** Ask for fresh authority and ground evidence only when the guarded transaction reaches that gate. */
+void OnboardControlNode::origin_tick(SteadyTime now)
+{
+  apply_origin_decision(origin_confirmation_.tick(
+    now, origin_height(), armed_, fcu_session_.active(),
+    [this](const std::string & source) {return authority_.controls(source);},
+    [this, now] {return fresh_on_ground(now);}));
+}
+
+void OnboardControlNode::apply_origin_decision(const Origin::Decision & decision)
+{
+  using Action = Origin::Action;
+  using Result = guided_interfaces::msg::CommandResult;
+  switch (decision.action) {
+    case Action::kWait:
+    case Action::kReject:
+      return;
+    case Action::kQueued:
+      publish_result(decision.command, Result::STATUS_RUNNING, false, decision.message);
+      return;
+    case Action::kWrite:
+      publish_requested_origin(decision.command, *decision.write);
+      return;
+    case Action::kSucceeded:
+      set_status_message(decision.message);
+      publish_result(decision.command, Result::STATUS_SUCCEEDED, true, decision.message);
+      return;
+    case Action::kFailed:
+      publish_result(decision.command, Result::STATUS_FAILED, true, decision.message);
+      set_status_message(decision.message, StatusLogLevel::kWarn);
+      return;
+  }
+}
+
+void OnboardControlNode::publish_requested_origin(
+  const CommandIdentity & command, const geographic_msgs::msg::GeoPoint & origin)
+{
+  geographic_msgs::msg::GeoPointStamped message;
+  message.header.frame_id = "map";
+  message.position = origin;
+  for (int attempt = 0; attempt < 5; ++attempt) {
+    message.header.stamp = get_clock()->now();
+    origin_publisher_->publish(message);
+  }
+  // MAVROS 重启后可能没有原点缓存；相同原点写入不保证触发飞控再次广播。
+  // 复用现有只读 message 49 请求，仍由 on_global_origin 的真实回读确认成功。
+  if (reboot_client_->service_is_ready()) {
+    query_reboot_origin();
+  }
+  std::ostringstream stream;
+  stream << "GPS 原点请求已发布，等待飞控回读确认 (lat=" << origin.latitude
+         << ", lon=" << origin.longitude << ", alt=" << origin.altitude << ")";
+  set_status_message(stream.str());
+  publish_result(
+    command, guided_interfaces::msg::CommandResult::STATUS_RUNNING, false,
+    stream.str());
+}
 }  // namespace onboard_control
