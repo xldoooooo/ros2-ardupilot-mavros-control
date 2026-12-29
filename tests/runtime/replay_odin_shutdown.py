@@ -14,7 +14,11 @@ pytestmark = pytest.mark.integration
 USB = """
 static const std::string scenario = std::getenv("ODIN_TEST_CASE");
 // Simulate the USB version check inside the attach callback.
-bool isUsb3OrHigher(const std::string&, const std::string&) { return scenario != "usb2"; }
+bool isUsb3OrHigher(const std::string&, const std::string&) {
+    if (scenario == "probe_error") throw std::runtime_error("unreadable USB version");
+    if (scenario == "signal_probe") signal_handler(SIGTERM);
+    return scenario != "usb2";
+}
 // Never inspect host devices.
 bool isUsbDevicePresent(const std::string&, const std::string&) { return false; }
 """
@@ -34,7 +38,13 @@ int lidar_system_init(lidar_device_callback_t callback) {
     std::thread([&]() {
         lidar_device_info_t device{};
         device.initial_state = scenario == "busy" ? LIDAR_DEVICE_STREAMING : LIDAR_DEVICE_NOT_INITIALIZED;
-        if (scenario != "waiting") callback(&device, true);
+        try {
+            if (scenario != "waiting") callback(&device, true);
+        } catch (const std::exception&) {
+            // Detect an exception crossing the C callback boundary without crashing the test.
+            event("exception_escaped");
+            signal_handler(SIGTERM);
+        }
         if (scenario == "detached" || scenario == "reconnect_busy") callback(&device, false);
         if (scenario == "reconnect_busy") {
             device.initial_state = LIDAR_DEVICE_STREAMING;
@@ -63,6 +73,11 @@ int lidar_get_version(device_handle, lidar_fireware_version_t* version) {
 }
 // Record stream ownership.
 int lidar_start_stream(device_handle, int, uint32_t&) { event("start"); return 0; }
+// Interrupt the final initialization stage before any new stream exists.
+int lidar_register_stream_callback(device_handle, lidar_data_callback_info_t) {
+    if (scenario == "signal_register") signal_handler(SIGTERM);
+    return 0;
+}
 // Force a failed stop so subsequent cleanup still needs to run.
 int lidar_stop_stream(device_handle, int) {
     event("stop");
@@ -126,6 +141,9 @@ target_link_options(host_sdk_sample PRIVATE -Wl,--wrap=system -Wl,--wrap=kill)
 @pytest.mark.parametrize(("scenario", "expected"), [
     ("init_error", "init"),
     ("usb2", "init callback_returned deinit"),
+    ("probe_error", "init callback_returned deinit"),
+    ("signal_probe", "init callback_returned deinit"),
+    ("signal_register", "init create callback_returned unregister close destroy deinit"),
     ("unreadable", "init create callback_returned destroy deinit"),
     ("obsolete", "init create callback_returned destroy deinit"),
     ("busy", "init create callback_returned destroy deinit"),
@@ -140,7 +158,7 @@ def test_local_shutdown(driver, tmp_path, scenario, expected):
     env["LD_LIBRARY_PATH"] = os.pathsep.join([str(driver.parent), env["LD_LIBRARY_PATH"]])
     result = subprocess.run([driver], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15)
     assert re.findall(r"SDK:([^\n]+)", result.stderr) == expected.split(), result.stderr
-    if scenario in {"stream", "waiting", "detached"}:
+    if scenario in {"stream", "waiting", "detached", "signal_probe", "signal_register"}:
         assert result.returncode == 0, result.stderr
     else:
         assert result.returncode > 0, result.stderr
