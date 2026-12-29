@@ -14,6 +14,7 @@ import pytest
 from rclpy.serialization import serialize_message
 from correction_service.estimator import QualitySnapshot
 from correction_service.journal import JobJournal
+from correction_service.sampling import SamplingRun
 from correction_service.window import (
     CalibrationKeyframe,
     RegistrationResult,
@@ -188,7 +189,7 @@ def _job(node: Any, tmp_path: Path, candidate: WindowCandidate):
         base_window_revision=node._window_revision,
         started_monotonic=time.monotonic(),
         started_ros_ns=1,
-        estimator=None,
+        sampling=SamplingRun(0, node.config.quality, node.config.keyframe),
         journal=JobJournal(tmp_path, "node-state"),
         candidate=candidate,
         temporary_window=candidate.keyframes,
@@ -203,7 +204,7 @@ def test_sampling_drops_reordered_images_without_failing(correction_node, tmp_pa
 
     node = correction_node
     job = _job(node, tmp_path, _candidate(node))
-    job.last_image_stamp_ns = 10_000_000_000
+    job.sampling.begin_after(10_000_000_000)
     images = queue.Queue()
     for seconds in (9, 8, 10, 11):
         image = Image()
@@ -215,13 +216,13 @@ def test_sampling_drops_reordered_images_without_failing(correction_node, tmp_pa
     def process(job, image, stamp):
         """记录真正送入检测的帧，并模拟正常收敛。"""
         processed.append(stamp)
-        job.snapshot = SimpleNamespace(diverged=False, converged=True)
+        job.sampling.publish_quality(QualitySnapshot(converged=True))
 
     monkeypatch.setattr(node, "_process_image", process)
     monkeypatch.setattr(node, "_freeze_candidate_locked", lambda job: None)
     node._sample_until_candidate(job, SimpleNamespace(ensure_running=lambda: None))
     assert processed == [11_000_000_000]
-    assert job.last_image_stamp_ns == 11_000_000_000
+    assert job.sampling.snapshot().last_image_stamp_ns == 11_000_000_000
 
 
 def test_raw_capture_requires_fcu_frame_and_nonzero_installation_can_apply(
@@ -326,7 +327,7 @@ def test_first_frozen_candidate_preserves_task27_aggregated_c_full_projection(
     job = _job(node, tmp_path, _candidate(node))
     job.samples_accepted = 24
     job.samples_rejected = 1
-    job.snapshot = QualitySnapshot(
+    quality = QualitySnapshot(
         window_samples=24,
         inlier_samples=23,
         span_seconds=2.8,
@@ -352,18 +353,19 @@ def test_first_frozen_candidate_preserves_task27_aggregated_c_full_projection(
         reason="候选修正已收敛",
     )
 
+    job.sampling.publish_quality(quality)
     with node._lock:
         node._freeze_candidate_locked(job)
 
     assert job.candidate is not None
     candidate = job.candidate
-    assert candidate.x_m == job.snapshot.x_m
-    assert candidate.y_m == job.snapshot.y_m
-    assert candidate.yaw_rad == job.snapshot.yaw_rad
-    assert candidate.registration.x_m == job.snapshot.x_m
-    assert candidate.registration.y_m == job.snapshot.y_m
-    assert candidate.keyframes[0].odin_x_m == job.snapshot.odin_tag_x_m
-    assert candidate.keyframes[0].odin_y_m == job.snapshot.odin_tag_y_m
+    assert candidate.x_m == quality.x_m
+    assert candidate.y_m == quality.y_m
+    assert candidate.yaw_rad == quality.yaw_rad
+    assert candidate.registration.x_m == quality.x_m
+    assert candidate.registration.y_m == quality.y_m
+    assert candidate.keyframes[0].odin_x_m == quality.odin_tag_x_m
+    assert candidate.keyframes[0].odin_y_m == quality.odin_tag_y_m
     assert candidate.registration.residuals_m == (0.0,)
 
 
@@ -856,7 +858,7 @@ def test_shadow_never_blocks_or_changes_production_sampling(correction_node, mon
             for index in range(24):
                 stamp = start + index * 100_000_000
                 node._process_image(job, Frame(index, stamp, stamp, b""), stamp)
-                assert job.snapshot.converged == (index == 23)
+                assert job.sampling.snapshot().quality.converged == (index == 23)
                 assert not job.candidate and node._window_revision == tag_id
             node._freeze_candidate_locked(job)
             job.resources_released = True
@@ -1489,14 +1491,13 @@ def test_sampling_uses_only_requested_tag(
     from nav_msgs.msg import Odometry
     from sensor_msgs.msg import Image
     from correction_service.detector import DetectionBatch, PoseDetection
-    from correction_service.estimator import CorrectionEstimator
     from correction_service.geometry import configured_tag_from_standard, world_tag_transform
 
     node = correction_node
     tag = node.config.tags[target_id]
     job = _job(node, tmp_path, _candidate(node))
     job.expected_tag_id = target_id
-    job.estimator = CorrectionEstimator(node.config.quality, node.config.keyframe)
+    job.sampling = SamplingRun(target_id, node.config.quality, node.config.keyframe)
     odometry = Odometry()
     odometry.header.frame_id, odometry.child_frame_id = "odom", "fcu"
     stamp_ns = node.get_clock().now().nanoseconds
@@ -1533,12 +1534,14 @@ def test_sampling_uses_only_requested_tag(
     assert job.samples_accepted == int(accepted)
     assert job.samples_rejected == int(not accepted)
     assert seen_tags == {target_id: tag}
-    assert job.frames_processed == 1 and job.detections_total == len(marker_ids)
-    assert job.snapshot.processing_time_ms == 1.0
-    assert job.snapshot.window_samples == int(accepted)
-    assert job.snapshot.capture_end_ns == (stamp_ns if accepted else 0)
+    progress = job.sampling.snapshot()
+    assert progress.frames_processed == 1 and progress.detections_total == len(marker_ids)
+    quality = progress.quality
+    assert quality.processing_time_ms == 1.0
+    assert quality.window_samples == int(accepted)
+    assert quality.capture_end_ns == (stamp_ns if accepted else 0)
     if accepted:
-        assert job.detected_tag_id == target_id
+        assert progress.detected_tag_id == target_id
     else:
         assert reason in job.message
 

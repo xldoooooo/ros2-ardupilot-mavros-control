@@ -61,7 +61,6 @@ from .tag_watch import TagObserver
 from .native_odometry import NativeOdometrySynchronizer
 from .config import ServiceConfig, format_tag_csv, load_config, save_tag_config
 from .detector import AprilTagDetector
-from .estimator import CorrectionEstimator, CorrectionSample, QualitySnapshot
 from .geometry import (
     compute_planar_correction,
     expected_fcu_jump,
@@ -77,6 +76,7 @@ from .projection import (
     fill_result_details,
     keyframe_message,
 )
+from .sampling import RejectedSample, SamplingRun, SamplingSnapshot
 from .shadow import FIRST_CHECKPOINT, ShadowRun, ShadowWorker
 from .synchronizer import (
     is_apply_time_source_safe,
@@ -106,20 +106,16 @@ class _Job:
     base_window_revision: int
     started_monotonic: float
     started_ros_ns: int
-    estimator: CorrectionEstimator | None
+    sampling: SamplingRun | None
     journal: JobJournal
     finished_monotonic: float = 0.0
     state: int = CorrectionStatus.STATE_STARTING
     message: str = "正在准备操作"
     last_error: str = ""
     active: bool = True
-    detected_tag_id: int = -1
     frames_received: int = 0
-    frames_processed: int = 0
-    detections_total: int = 0
     samples_accepted: int = 0
     samples_rejected: int = 0
-    snapshot: QualitySnapshot = field(default_factory=QualitySnapshot)
     candidate: WindowCandidate | None = None
     temporary_window: tuple[CalibrationKeyframe, ...] = ()
     pre_eviction_registration: RegistrationResult | None = None
@@ -134,17 +130,11 @@ class _Job:
     apply_request_sent: bool = False
     failure_reason: str = ""
     first_image_event: threading.Event = field(default_factory=threading.Event)
-    first_expected_tag_monotonic: float = 0.0
-    last_summary_monotonic: float = 0.0
-    last_image_stamp_ns: int = 0
     thread: threading.Thread | None = None
     camera: Reader | None = None
     increment_window_on_apply: bool = True
     retrying_unknown: bool = False
     shadow: ShadowRun | None = None
-    first_sample_ns: int = 0
-    convergence_elapsed_s: float | None = None
-    convergence_capture_s: float | None = None
 
 
 class CorrectionServiceNode(Node):
@@ -740,7 +730,8 @@ class CorrectionServiceNode(Node):
             self._window_size = window_size
             job_id = uuid.uuid4().hex[:12]
             journal = JobJournal(self.config.logging.directory, job_id)
-            estimator = CorrectionEstimator(
+            sampling = SamplingRun(
+                expected_tag_id,
                 self.config.quality,
                 self.config.keyframe,
                 first_calibration=(operation == CorrectionStatus.OPERATION_FIRST),
@@ -757,7 +748,7 @@ class CorrectionServiceNode(Node):
                 base_window_revision=self._window_revision,
                 started_monotonic=time.monotonic(),
                 started_ros_ns=self.get_clock().now().nanoseconds,
-                estimator=estimator,
+                sampling=sampling,
                 journal=journal,
                 application_state="pending" if request.apply else "not_requested",
                 message="正在启动下视相机",
@@ -987,7 +978,7 @@ class CorrectionServiceNode(Node):
                 base_window_revision=self._window_revision,
                 started_monotonic=time.monotonic(),
                 started_ros_ns=self.get_clock().now().nanoseconds,
-                estimator=None,
+                sampling=None,
                 journal=JobJournal(self.config.logging.directory, application_job_id),
                 candidate=replace(
                     candidate,
@@ -1060,7 +1051,8 @@ class CorrectionServiceNode(Node):
                 job.frames_received += 1
                 lens_readback = self.config.lens_controls
             # 独立于预检测，同一流也不能把停稳前或作业启动阶段的帧带入正式采样。
-            job.last_image_stamp_ns = self.get_clock().now().nanoseconds
+            assert job.sampling is not None
+            job.sampling.begin_after(self.get_clock().now().nanoseconds)
             self._raise_if_stopping(job)
             with self._lock:
                 job.state = CorrectionStatus.STATE_SAMPLING
@@ -1068,7 +1060,7 @@ class CorrectionServiceNode(Node):
             job.journal.write(
                 "camera_ready", virtual=self.virtual_camera,
                 requested=self.config.lens_controls, readback=lens_readback,
-                sampling_after_ns=job.last_image_stamp_ns,
+                sampling_after_ns=job.sampling.snapshot().last_image_stamp_ns,
             )
             self._sample_until_candidate(job, camera)
         except _UserStopped:
@@ -1111,6 +1103,8 @@ class CorrectionServiceNode(Node):
 
     def _sample_until_candidate(self, job: _Job, camera: Reader) -> None:
         """直接检测相机调度器选中的每张新帧，收敛后冻结并结束采集。"""
+        sampling = job.sampling
+        assert sampling is not None
         while not self._closing.is_set():
             self._raise_if_stopping(job)
             if (
@@ -1134,13 +1128,11 @@ class CorrectionServiceNode(Node):
                     self._check_first_tag_timeout(job)
                     continue
                 image_stamp_ns = stamp_to_nanoseconds(image.header.stamp)
-            # 所有重复/倒序帧均丢弃，保留最新采样时刻和当前停留段。
-            if image_stamp_ns <= job.last_image_stamp_ns:
+            if not sampling.select_stamp(image_stamp_ns):
                 continue
-            job.last_image_stamp_ns = image_stamp_ns
             self._process_image(job, image, image_stamp_ns)
             self._check_first_tag_timeout(job)
-            snapshot = job.snapshot
+            snapshot = sampling.snapshot().quality
             if snapshot.diverged:
                 raise RuntimeError(snapshot.reason)
             if snapshot.converged:
@@ -1178,16 +1170,10 @@ class CorrectionServiceNode(Node):
 
     def _check_first_tag_timeout(self, job: _Job) -> None:
         """长期未见预期 Tag 时关闭高负载资源。"""
-        if job.first_expected_tag_monotonic > 0.0:
-            return
-        if (
-            time.monotonic() - job.started_monotonic
-            > self.config.timeouts.first_tag_seconds
-        ):
-            raise RuntimeError(
-                f"{self.config.timeouts.first_tag_seconds:.1f}s 内未识别到预期 "
-                f"Tag {job.expected_tag_id}"
-            )
+        assert job.sampling is not None
+        job.sampling.check_first_tag_timeout(
+            job.started_monotonic, self.config.timeouts.first_tag_seconds,
+        )
 
     def _image_to_gray(self, image: Image) -> np.ndarray:
         """校验硬件相机节点的 mono8 紧凑帧，拒绝隐式颜色/步长猜测。"""
@@ -1211,7 +1197,8 @@ class CorrectionServiceNode(Node):
 
     def _process_image(self, job: _Job, image: Frame | Image | CompressedImage, image_stamp_ns: int) -> None:
         """仅采样指定 Tag，按图像时间匹配 raw 并形成粗修正和原始 Q。"""
-        assert job.estimator is not None
+        sampling = job.sampling
+        assert sampling is not None
         tag = self.config.tags[job.expected_tag_id]
         # 其他 ID 只保留解码统计，不精修、不求解 PnP，也不阻塞目标采样。
         if isinstance(image, Frame):
@@ -1225,33 +1212,22 @@ class CorrectionServiceNode(Node):
                 self._image_to_gray(image), {job.expected_tag_id: tag}
             )
         age = self.get_clock().now().nanoseconds - image_stamp_ns
-        if not 0 <= age <= self.config.camera.max_capture_age_ms * 1_000_000:
-            self._reject_sample(job, "选中帧检测后超过帧龄限制或采集时钟异常")
-            return
-        job.estimator.record_processing(image_stamp_ns, batch.processing_time_ms)
-        with self._lock:
-            job.frames_processed += 1
-            job.detections_total += len(batch.marker_ids)
-            job.snapshot = job.estimator.snapshot()
-
-        if not batch.marker_ids:
-            self._reject_sample(job, "未检测到 Tag", journal=False)
-            return
-        if job.expected_tag_id not in batch.marker_ids:
-            self._reject_sample(
-                job, f"检测到 {batch.marker_ids}，但预期 Tag {job.expected_tag_id}"
-            )
-            return
-        job.first_expected_tag_monotonic = time.monotonic()
-        detection = next(
-            (item for item in batch.detections if item.tag_id == job.expected_tag_id),
-            None,
+        rejected = sampling.record_processing(
+            image_stamp_ns, batch.processing_time_ms,
+            age_ns=age, max_age_ms=self.config.camera.max_capture_age_ms,
         )
-        if detection is None:
-            self._reject_sample(job, "预期 Tag 解码成功但 PnP 求解失败")
+        if rejected is not None:
+            self._reject_sample(job, rejected.reason, journal=rejected.journal)
             return
         with self._lock:
-            job.detected_tag_id = detection.tag_id
+            sampling.processed(len(batch.marker_ids))
+
+        detection = sampling.target(batch)
+        if isinstance(detection, RejectedSample):
+            self._reject_sample(job, detection.reason, journal=detection.journal)
+            return
+        with self._lock:
+            sampling.identified(detection)
         if (
             detection.reprojection_error_px
             > self.config.detection.max_reprojection_error_px
@@ -1292,27 +1268,16 @@ class CorrectionServiceNode(Node):
             )
             return
         linear = match.message.twist.twist.linear
-        speed = math.sqrt(
-            linear.x * linear.x + linear.y * linear.y + linear.z * linear.z
+        sample, snapshot = sampling.measure(
+            correction, stamp_ns=image_stamp_ns,
+            reprojection_px=detection.reprojection_error_px,
+            delta_ms=match.delta_ms, time_source=match.time_source,
+            processing_ms=batch.processing_time_ms,
+            velocity=(linear.x, linear.y, linear.z),
         )
-        sample = CorrectionSample(
-            stamp_ns=image_stamp_ns,
-            x_m=correction.x_m,
-            y_m=correction.y_m,
-            yaw_rad=correction.yaw_rad,
-            tilt_rad=correction.tilt_rad,
-            reprojection_error_px=detection.reprojection_error_px,
-            odom_match_error_ms=match.delta_ms,
-            odom_time_source=match.time_source,
-            processing_time_ms=batch.processing_time_ms,
-            odin_tag_x_m=correction.odin_tag_x_m,
-            odin_tag_y_m=correction.odin_tag_y_m,
-            odin_speed_mps=speed,
-        )
-        snapshot = job.estimator.add(sample)
         with self._lock:
             job.samples_accepted += 1
-            job.snapshot = snapshot
+            sampling.publish_quality(snapshot)
             job.message = snapshot.reason
         job.journal.write(
             "sample_accepted",
@@ -1329,32 +1294,24 @@ class CorrectionServiceNode(Node):
             reprojection_error_px=detection.reprojection_error_px,
             odom_match_error_ms=match.delta_ms,
             odom_time_source=match.time_source,
-            odin_speed_mps=speed,
+            odin_speed_mps=sample.odin_speed_mps,
             search_rect=batch.search_rect, roi_used=batch.roi_used,
             roi_fallback=batch.roi_fallback, search_pixels=batch.search_pixels,
             decode_time_ms=batch.decode_time_ms,
         )
         now = time.monotonic()
         if job.shadow is not None:
-            if job.samples_accepted == 1:
-                job.first_sample_ns = image_stamp_ns
             observe = job.samples_accepted >= FIRST_CHECKPOINT and not job.shadow.complete.is_set()
-            if observe or snapshot.converged:
-                elapsed = now - job.started_monotonic
-                capture = (image_stamp_ns - job.first_sample_ns) / 1e9
-                if snapshot.converged:
-                    job.convergence_elapsed_s = elapsed
-                    job.convergence_capture_s = capture
-                if observe:
-                    self._shadow.submit(
-                        job.shadow.checkpoint, job.samples_accepted, snapshot, elapsed,
-                        capture, job.samples_rejected, now,
-                    )
-        if (
-            now - job.last_summary_monotonic
-            >= self.config.logging.sample_summary_period_seconds
-        ):
-            job.last_summary_monotonic = now
+            times = sampling.checkpoint(
+                image_stamp_ns, now, job.started_monotonic,
+                first=job.samples_accepted == 1, observe=observe,
+            )
+            if times is not None:
+                self._shadow.submit(
+                    job.shadow.checkpoint, job.samples_accepted, snapshot, *times,
+                    job.samples_rejected, now,
+                )
+        if sampling.summary_due(now, self.config.logging.sample_summary_period_seconds):
             job.journal.write(
                 "keyframe_progress",
                 Q_odin_m=[snapshot.odin_tag_x_m, snapshot.odin_tag_y_m],
@@ -1380,7 +1337,8 @@ class CorrectionServiceNode(Node):
 
     def _freeze_candidate_locked(self, job: _Job) -> None:
         """从收敛停留段创建 keyframe，并在旧窗口副本上原子求候选。"""
-        snapshot = job.snapshot
+        assert job.sampling is not None
+        snapshot = job.sampling.snapshot().quality
         tag = self.config.tags[job.expected_tag_id]
         keyframe = CalibrationKeyframe(
             tag_id=tag.tag_id,
@@ -2053,14 +2011,15 @@ class CorrectionServiceNode(Node):
         )
         self._publish_status()
         if job.shadow is not None:
+            assert job.sampling is not None
             self._shadow.submit(
                 job.shadow.finish, job.journal.path, success, job.outcome, job.candidate,
-                job.snapshot, job.samples_accepted, job.convergence_elapsed_s, job.convergence_capture_s,
+                job.sampling.snapshot().quality, job.samples_accepted, *job.sampling.convergence_times(),
             )
 
     def _make_result(self, job: _Job, success: bool) -> CorrectionResult:
         """把冻结操作状态转换为接口 2.0 可靠结果。"""
-        snapshot = job.snapshot
+        progress = job.sampling.snapshot() if job.sampling is not None else SamplingSnapshot()
         candidate = job.candidate
         message = CorrectionResult()
         message.header.stamp = self.get_clock().now().to_msg()
@@ -2069,7 +2028,7 @@ class CorrectionServiceNode(Node):
         message.job_id = job.job_id
         message.operation = job.operation
         message.expected_tag_id = job.expected_tag_id
-        message.detected_tag_id = job.detected_tag_id
+        message.detected_tag_id = progress.detected_tag_id
         message.apply_requested = job.apply_requested
         message.success = success
         message.window_saved = job.window_saved
@@ -2086,7 +2045,7 @@ class CorrectionServiceNode(Node):
         message.window_size = self._window_size
         message.successful_calibrations = self._successful_calibrations
         message.extnav_revision = job.extnav_revision
-        fill_result_details(message, job, snapshot, candidate)
+        fill_result_details(message, job, progress.quality, candidate)
         return message
 
     def _publish_status(self) -> None:

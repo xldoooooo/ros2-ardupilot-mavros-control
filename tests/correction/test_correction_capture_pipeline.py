@@ -9,7 +9,10 @@ import pytest
 import _correction_native as native
 from types import SimpleNamespace
 
+from correction_service.config import load_config
 from correction_service.node import CorrectionServiceNode
+from correction_service.sampling import SamplingRun
+from tests.support.correction_node import CONFIG_DIR
 
 
 def test_detector_consumes_all_selected_frames_without_second_rate_gate():
@@ -22,10 +25,10 @@ def test_detector_consumes_all_selected_frames_without_second_rate_gate():
             header=SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=nanosec))
         ))
     processed = []
+    config = load_config(CONFIG_DIR)
     job = SimpleNamespace(
         started_monotonic=0.,
-        last_image_stamp_ns=0.,
-        snapshot=SimpleNamespace(diverged=False, converged=False),
+        sampling=SamplingRun(0, config.quality, config.keyframe),
     )
     closing = threading.Event()
 

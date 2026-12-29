@@ -16,6 +16,7 @@ from .application import ExtnavSnapshot
 from .config import WindowSettings
 from .estimator import QualitySnapshot
 from .geometry import wrap_angle
+from .sampling import SamplingSnapshot
 from .window import CalibrationKeyframe, RegistrationResult, WindowCandidate
 
 if TYPE_CHECKING:
@@ -113,7 +114,8 @@ def fill_job_status(message: CorrectionStatus, job: _Job | None, *, odom_release
         message.message = "服务空闲；下视相机和任务 Odin 订阅已关闭"
         return
 
-    snapshot = job.snapshot
+    progress = job.sampling.snapshot() if job.sampling is not None else SamplingSnapshot()
+    snapshot = progress.quality
     message.active = job.active
     message.state = job.state
     message.state_text = STATE_TEXT.get(job.state, "unknown")
@@ -123,13 +125,13 @@ def fill_job_status(message: CorrectionStatus, job: _Job | None, *, odom_release
     message.job_source_id = job.source_id
     message.base_window_revision = job.base_window_revision
     message.expected_tag_id = job.expected_tag_id
-    message.detected_tag_id = job.detected_tag_id
+    message.detected_tag_id = progress.detected_tag_id
     message.apply_requested = job.apply_requested
     message.odin_session_id = job.odin_session_id
     message.base_revision = job.base_revision
     message.frames_received = job.frames_received
-    message.frames_processed = job.frames_processed
-    message.detections_total = job.detections_total
+    message.frames_processed = progress.frames_processed
+    message.detections_total = progress.detections_total
     message.samples_accepted = job.samples_accepted
     message.samples_rejected = job.samples_rejected
     message.elapsed_s = _job_elapsed_s(job)
