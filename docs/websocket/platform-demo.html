@@ -1,0 +1,757 @@
+<!doctype html>
+<!-- 上位机交互参考。工厂、车间、逻辑站和已发布航线均为本地样例，刷新后复原。 -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>巡检调度 · 智慧巡检平台</title>
+<style>
+:root{--ink:#152844;--sub:#61738b;--rule:#dee5ee;--brand:#215eed;--blue:#184dcb;--pale:#eef4ff;--green:#078466;--sidebar:clamp(220px,17.6vw,286px);--gap:clamp(16px,1.45vw,28px);--head:66px}
+*{box-sizing:border-box}
+body{margin:0;background:#f3f6fb;color:var(--ink);font:14px/1.5 "Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}
+button,input,select{font:inherit;color:inherit}
+button,select{cursor:pointer}button{display:inline-flex;align-items:center;justify-content:center;gap:7px;background:none;border:0;font-weight:500;line-height:1.45;padding:0;transition:background .15s,color .15s}
+button:hover{color:var(--blue)}button:disabled{opacity:.54;cursor:default}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #76aafa;outline-offset:2px}
+svg{display:block;flex-shrink:0}
+:is(h1,h2,h3,p,pre){margin:0}
+h1{font-size:clamp(23px,1.75vw,30px);line-height:1.3;letter-spacing:.01em}h2{font-size:17px}h3{font-size:15px}
+small,.sub{color:var(--sub);font-size:13px}b,strong,h2,h3{font-weight:650}
+.row,.between,.bar,.brand,.tabs,.tools,.toolbar,.scene-title,.actions,.choice,.legend,.item-head,.breadcrumb{display:flex;align-items:center;gap:10px}
+.between,.bar,.toolbar,.item-head{justify-content:space-between}
+.mono,code,pre{font-family:Consolas,"Liberation Mono",monospace}
+.mono{font-size:13px;letter-spacing:.015em}
+.btn{font-weight:600;background:white;border:1px solid #d6dfed;border-radius:7px;padding:9px 15px;white-space:nowrap;min-height:38px}
+.btn:hover:not(:disabled){background:#f3f7ff;border-color:#a6c3fd}
+.primary{background:var(--brand);color:white;border-color:var(--brand);box-shadow:0 2px 4px #215eed24}
+.primary:hover:not(:disabled){background:#154fcf;color:white;border-color:#154fcf}
+.link{font-weight:550;color:var(--brand);gap:5px;white-space:nowrap}
+.link:hover{text-decoration:underline}
+.icon-btn{padding:7px;border-radius:6px;color:var(--sub)}
+.icon-btn:hover{background:var(--pale)}
+.tag,.chip{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:3px 9px;background:#eff3f8;color:#526781;border-radius:5px;font-size:12px;font-weight:550;white-space:nowrap}
+.chip{background:#eaf0f7;color:#65758a;border:1px solid #dee6f1;font-weight:500}
+.dot{display:inline-block;border-radius:50%;background:currentColor;width:6px;height:6px;flex-shrink:0}
+.green{background:#e3f7ef;color:#007859}.orange{background:#fff1da;color:#a45b04}.blue{background:#eaf1ff;color:#2459ce}.red{background:#ffeded;color:#b73532}
+aside{position:fixed;inset:0 auto 0 0;width:var(--sidebar);background:linear-gradient(173deg,#132940,#102139 60%,#102138);color:#dfeaf9;display:flex;flex-direction:column;z-index:3}
+.brand{height:var(--head);padding:0 22px;font-size:19px;letter-spacing:.035em;color:white;font-weight:700;flex-shrink:0;border-bottom:1px solid #ffffff12}
+.brand .mark{width:35px;height:35px}
+.tree-title{margin:24px 21px 11px;font-size:12px;color:#a8bed8;font-weight:500;letter-spacing:.07em}
+.tree-title button{color:#bbcee5;font-size:12px;letter-spacing:0}
+.tree{padding:0 12px 12px;overflow:auto;scrollbar-color:#475b73 transparent;scrollbar-width:thin}
+.branch+.branch{margin-top:14px;padding-top:13px;border-top:1px solid #ffffff13}
+.tree button,.overview-link{padding:11px 10px;border-radius:7px;width:100%;justify-content:flex-start;gap:10px;color:#d5e1f3;text-align:left}
+aside button:hover{color:white;background:#ffffff0d}
+.tree .factory{font-size:16px;font-weight:650;color:#fff}
+.factory svg:first-child{color:#90b4e3}
+.tree .end{margin-left:auto;color:#9ab2d1;display:inline-flex;align-items:center;gap:5px;font-size:12px;white-space:nowrap}
+.tree .workshop{padding-left:17px;font-size:14px;font-weight:500}
+.workshop.open{color:white;font-weight:600}
+.tree .stations{position:relative;margin:1px 0 3px 24px;padding-left:12px}
+.stations:before{content:"";position:absolute;left:0;top:1px;bottom:20px;width:1px;background:#405670}
+.tree .station{position:relative;gap:8px;margin:2px 0;padding:10px;font-size:14px}
+.station:before{content:"";height:1px;position:absolute;left:-12px;top:50%;width:12px;background:#405670}
+.tree .station[aria-current=true]{background:#2463e7;color:white;box-shadow:0 3px 10px #06245b45}
+.station[aria-current=true] .end{color:white}
+.status-dot{width:7px;height:7px;border-radius:50%;background:#44d4ae;margin-left:auto}
+.status-dot.off{background:#ffb55a}.status-dot.busy{background:#8aceff;box-shadow:0 0 0 3px #92ceff25}
+.side-foot{margin-top:auto;border-top:1px solid #ffffff1a;padding:12px}
+.overview-link{color:#dce8fa}
+.side-foot small{display:block;padding:6px 10px;color:#a6b9d5;font-size:12px}
+#main{margin-left:var(--sidebar)}
+.bar{min-height:var(--head);background:white;border-bottom:1px solid var(--rule);padding:0 var(--gap)}
+.tabs{gap:clamp(14px,2vw,38px);align-self:stretch}
+.tabs button{font-size:15px;height:100%;color:#53667f;padding:0 2px;position:relative;font-weight:550;white-space:nowrap}
+.tabs button[aria-current=page],.tabs button:hover{color:var(--brand)}
+.tabs button[aria-current=page]:after{position:absolute;content:"";height:3px;border-radius:3px 3px 0 0;inset:auto 0 -1px;background:var(--brand)}
+.tools{gap:8px}.tools .tag{margin-right:8px}
+.wrap{width:min(100%,1750px);margin:auto;padding:0 var(--gap) 25px}
+.toolbar{margin:clamp(19px,2.65vh,31px) 0 18px;align-items:center}
+.breadcrumb{color:var(--sub);gap:8px;font-size:13px;margin-bottom:6px}
+.breadcrumb button{color:#455e7a;gap:5px}
+.scene-title{flex-wrap:wrap;gap:12px}
+.scene-title small{margin-left:3px}
+.box{border:1px solid var(--rule);border-radius:12px;background:#fff;box-shadow:0 2px 5px #172e5104;min-width:0;overflow:hidden}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) clamp(285px,24vw,368px);gap:var(--gap);margin-bottom:var(--gap)}
+.box-head{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:15px 19px}
+.box-head+.line,.line{border-top:1px solid var(--rule)}
+.seg{display:inline-flex;align-items:center;background:#f0f3f8;border-radius:6px;padding:3px;gap:1px}
+.seg button{padding:5px 12px;font-size:13px;color:#5d7087;border-radius:5px;white-space:nowrap}
+.seg button[aria-pressed=true]{background:white;box-shadow:0 1px 4px #20375a20;color:var(--brand);font-weight:650}
+.mapbox{display:flex;flex-direction:column}
+.mapbox .box-head{padding-block:11px}
+.map{position:relative;isolation:isolate;display:flex;align-items:center;justify-content:center;background-color:#f5f9fe;background-image:radial-gradient(#d1deed .75px,transparent .9px);background-size:15px 15px;overflow:hidden;flex:1;min-height:310px}
+.map>svg{width:100%;height:100%;position:absolute;inset:0;display:block}
+.map .home{cursor:pointer}
+.map .home:hover{filter:brightness(1.15)}
+.maplabel{position:absolute;top:16px;left:18px;display:flex;flex-direction:column;align-items:flex-start;gap:2px;pointer-events:none}
+.maplabel span{font-size:13px;font-weight:550;color:#415674}
+.maplabel small{font-size:12px;color:var(--sub)}
+.compass{position:absolute;right:19px;top:14px;font:600 11px/1.4 sans-serif;color:#6b7f9a;display:grid;justify-items:center;gap:3px}
+.legend{padding:13px 18px;gap:19px;font-size:12px;color:#4c617d;flex-wrap:wrap}
+.legend span{display:inline-flex;gap:7px;align-items:center}
+.legend small{margin-left:auto;font-size:12px;color:#7e8ea5}
+.line-key{width:21px;height:3px;border-radius:3px;background:var(--brand)}
+.pt-key{width:11px;height:11px;border:3px solid var(--brand);border-radius:50%;background:#fff}
+.plant-key{width:15px;height:10px;background:repeating-linear-gradient(90deg,#68af8d 0 3px,#dbefe5 3px 5px);border-radius:2px}
+.routes{padding:18px;display:flex;flex-direction:column;gap:14px}
+.routes .between{gap:6px}
+.routes-head .mono{color:#72839a}
+.routes-head>div{margin-top:5px;font-size:13px}
+.routes-head h2{font-size:19px}
+.routes-head span.mono{font-size:13px;font-weight:500}
+.routes-head .sub{margin-top:6px}
+.route-list{display:grid;gap:9px}
+.route-option{width:100%;text-align:left;border:1px solid #dae3ef;padding:12px 10px;border-radius:9px;gap:12px;justify-content:start}
+.route-option:hover{background:#f6f9ff}
+.route-option[aria-pressed=true]{border-color:#3171f0;background:#f1f6ff;box-shadow:inset 0 0 0 .5px #3171f0}
+.route-option[aria-pressed=true] b{color:#1853cf}
+.thumb{width:53px;height:44px;background:#f1f5fa;border-radius:6px}
+.route-option[aria-pressed=true] .thumb{background:#e1ebff}
+.route-option b{display:flex;align-items:center;gap:7px;font-size:14px}
+.route-option small{display:block;font-size:12px;margin-top:6px;font-weight:400}
+.version{font-size:11px;color:#5b7190;font-weight:550}
+.radio{flex-shrink:0;margin-left:auto;width:15px;height:15px;border:1px solid #c3d0e0;border-radius:50%;background:white}
+[aria-pressed=true]>.radio{border:4px solid var(--brand)}
+.routes .bottom{margin-top:auto}
+.routes .bottom button{width:100%;min-height:42px}
+.routes .bottom small{display:block;text-align:center;font-size:12px;margin-top:7px}
+.table-scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap}
+th,td{padding:14px 18px;border-bottom:1px solid #e6ecf4}
+th{font-size:13px;font-weight:500;color:var(--sub);background:#f7f9fc;padding-block:10px}
+tr:last-child td{border-bottom:0}
+tr:hover td{background:#fbfcff}
+td:last-child,th:last-child{text-align:right}
+td small{font-size:12px;display:block;margin-top:2px}
+.empty{padding:40px 12px;text-align:center;color:var(--sub)}
+.table-title{display:flex;align-items:center;gap:10px}
+.table-title small{font-weight:400}
+#drawer,#close-tree,.mobile{display:none}
+@media screen and (max-height:820px) and (min-width:901px){
+ :root{--head:56px;--gap:16px}
+ .toolbar{margin:14px 0}.map{min-height:269px}.routes{padding:15px;gap:11px}.route-option{padding:9px}.routes-head .sub{margin-top:3px}
+ .box-head{padding:12px 16px}.mapbox .box-head{padding:9px 15px}.legend{padding-block:10px}
+ th,td{padding:10px 15px}.routes .bottom button{min-height:38px}
+ .tree button{padding-block:9px}
+}
+@media screen and (min-height:921px) and (min-width:1280px){
+ .routes{padding:22px;gap:18px}.route-option{padding:16px}.map{min-height:clamp(360px,38vh,530px)}.route-list{gap:12px}
+}
+</style>
+<style>
+.overview-grid{display:grid;gap:var(--gap);grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}
+.overview-title{padding:20px;background:linear-gradient(100deg,#f1f6ff,white)}
+.overview-title>span{color:var(--blue);background:#e0ebff;border-radius:10px;padding:12px}
+.area{padding:17px 20px;border-top:1px solid var(--rule)}
+.area .between{margin-bottom:12px}
+.station-slot{padding:11px 12px;margin-left:9px;background:#f7f9fc;border-radius:6px;border-left:3px solid #bbd0f3}
+.station-slot+.station-slot{margin-top:9px}
+.station-slot .between{gap:8px;flex-wrap:wrap;margin-bottom:9px}
+.station-slot .link{color:var(--ink)}
+.station-slot .row{gap:6px;flex-wrap:wrap}
+.route-pill{border:1px solid #d8e2f1;background:#fff;padding:6px 9px;border-radius:5px;font-size:13px;gap:5px}
+.route-pill:hover{border-color:var(--brand)}
+select,input{border-radius:6px;border:1px solid #cfdbea;padding:9px 12px;background:white;min-width:0;min-height:38px}
+select{padding-right:20px}
+.filters{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+dialog{color:var(--ink);padding:0;width:min(540px,94%);border:0;border-radius:15px;box-shadow:0 12px 70px #0a1c3c40;max-height:94svh;overflow-y:auto}
+dialog::backdrop{background:#10294764;backdrop-filter:blur(3px)}
+body:has(dialog[open]){overflow:hidden}
+dialog .box-head{padding:16px 22px;border-bottom:1px solid var(--rule)}
+.dialog-body{padding:20px 23px;display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
+.dialog-body label,.dialog-body .field{display:grid;gap:7px;font-weight:550;font-size:13px}
+.dialog-body label select,.dialog-body input{width:100%;font-size:14px;font-weight:400}
+.dialog-body .seg{width:100%;display:flex}
+.dialog-body .seg button{flex:1;padding:9px 6px;font-size:14px}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:15px}
+.notice{color:#365787;font-size:13px;background:#eff5ff;padding:12px 14px;border-radius:7px;line-height:1.65}
+.notice.error{background:#fff1ea;color:#9d431c}
+.dialog-foot{display:flex;justify-content:flex-end;align-items:center;gap:10px;padding:16px 22px;border-top:1px solid var(--rule)}
+.dialog-foot .link{margin-right:auto}
+.parameters{display:grid;gap:10px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.parameters div{display:grid;gap:3px;overflow-wrap:anywhere}
+.parameters small{font-size:12px}
+.parameters b{font-weight:550}
+.task-log{display:grid;gap:12px}
+.log-item{position:relative;display:flex;gap:10px;align-items:center}
+.log-item:not(:last-child):after{content:"";width:1px;background:#d5e0ee;position:absolute;left:11px;top:23px;height:14px}
+.log-item i{color:#18775e;display:grid;place-items:center;border-radius:50%;background:#e0f5ec;width:23px;height:23px}
+.log-item small{margin-left:auto}
+.log-item i.red{background:#ffeded;color:#b73532}
+details{min-width:0;border:1px solid var(--rule);border-radius:8px;overflow:hidden}
+summary{cursor:pointer;padding:11px 14px;font-weight:550}
+pre{background:#132943;color:#d2efed;padding:14px;font-size:12px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
+.wide{position:fixed;inset:3vh 3vw;background:white;z-index:6;box-shadow:0 0 0 100vmax #102547bf}
+.toast{position:fixed;bottom:27px;left:50%;translate:-50% 0;background:#183152;color:white;border-radius:9px;box-shadow:0 6px 25px #0b1b352b;padding:12px 20px;z-index:7}
+.toast:empty{display:none}
+@media screen and (max-width:1170px){
+ :root{--sidebar:205px;--gap:14px}
+ .brand{font-size:17px;padding-inline:15px}.tree{padding-inline:8px}
+ .routes{padding:12px;gap:11px}.route-option{gap:8px}.hero{grid-template-columns:minmax(0,1fr) 264px}
+ .thumb{width:44px;height:39px}.route-option small{letter-spacing:-.02em}
+ .mapbox .box-head{padding:10px 12px}.legend{padding:10px;gap:11px}.legend small{display:none}
+ .tabs{gap:16px}.tabs button{font-size:14px}.tools{gap:2px}
+ .scene-title small{margin-left:0}.toolbar{gap:12px}.btn{padding-inline:12px}
+ td,th{padding-inline:12px}.overview-grid{grid-template-columns:1fr}
+ .maplabel{top:10px;left:13px}.compass{right:10px;top:9px}
+}
+@media screen and (max-width:1030px){
+ :root{--sidebar:245px;--head:60px}#main{margin:0}
+ aside{transform:translateX(-105%);transition:transform .15s}
+ .unfold aside{transform:none}.unfold #drawer{display:block;position:fixed;inset:0;background:#1127477a;z-index:2}
+ #close-tree,#menubtn{display:inline-flex}#close-tree{margin-left:auto;color:white}
+ .mapbox:not(.wide) .map{min-height:300px}
+}
+@media screen and (max-width:760px){
+ :root{--gap:12px;--head:55px}.hero{grid-template-columns:1fr}.wrap{padding-bottom:30px}
+ .tabs{gap:14px;flex:1;justify-content:space-around}.tabs button{font-size:14px;gap:0}.tabs svg,.tools .icon-btn,.tools .tag .dot{display:none}
+ .tools .tag{margin:0;font-size:11px;padding:3px 5px}
+ .mapbox:not(.wide) .map{min-height:0;aspect-ratio:1.92;flex:auto}
+ .maplabel,.compass,.scene-title small{display:none}
+ .routes{padding:15px}.route-option{padding:10px 14px;gap:14px}.thumb{width:46px;height:37px}
+ .mapbox .box-head{padding:8px 11px}.mapbox h2{font-size:15px}
+ .toolbar{margin:15px 0;flex-wrap:wrap}.breadcrumb{font-size:12px;gap:6px}.scene-title{gap:7px}
+ .scene-title h1{font-size:22px}.scene-title .chip{font-size:11px}.toolbar .btn{font-size:13px;padding:8px 10px}
+ .box-head{padding:13px;flex-wrap:wrap}.box-head h2{font-size:16px}
+ .table-title{gap:6px}.legend{font-size:11px;gap:15px}
+ .area,.overview-title{padding:14px}.station-slot{margin-left:0}.filters{gap:6px}.filters select{padding:7px;font-size:13px}
+ .dialog-body{padding:16px;gap:12px}.dialog-foot{padding:13px}.pair{gap:10px}
+ .dialog-body label select,.dialog-body input{padding:8px;font-size:13px}.dialog-body .seg button{font-size:13px}
+ .wide{inset:2vh 2vw}
+ table,tbody{display:block}thead{display:none}
+ tr{display:grid;grid-template-columns:1fr 1fr;gap:7px 10px;padding:12px 14px;border-top:1px solid var(--rule)}
+ td{border:0;padding:0;display:flex;align-items:center;gap:6px;font-size:13px;flex-wrap:wrap;white-space:normal}
+ td:before{content:attr(data-label);color:var(--sub);font-size:11px}
+ td:last-child{justify-content:flex-end}td:last-child:before{content:none}
+ td:first-child,td[data-label="创建时间"]{grid-column:1/-1}
+ td:first-child{font-weight:600}
+ td .row{flex-wrap:wrap}
+}
+@media screen and (max-width:480px){
+ .tabs{gap:8px}.tabs button{font-size:13px}.bar{gap:6px;padding:0 7px}.bar .icon-btn{padding:3px}.tools .tag{display:none}
+ .mapbox .row,.toolbar .row{gap:4px}.seg button{padding:4px 9px}.toolbar{gap:9px}.routes .bottom button{min-height:40px}
+ .box-head .sub,.table-title small{display:none}.scene-title h1{font-size:20px}
+ .toast{width:90%;text-align:center}.dialog-body select{max-width:100%}
+ .pair>*{min-width:0}tr{grid-template-columns:1fr 1fr}
+ .dialog-body .mono{font-size:11px}.log-item{gap:5px;font-size:12px}.log-item i{flex-shrink:0}
+ .dialog-body .notice{overflow-wrap:anywhere}.dialog-body .parameters{font-size:13px}
+ .legend{gap:10px}.route-option{padding-inline:10px;gap:9px}
+}
+@media print{
+ @page{size:1440px 930px;margin:0}
+ body{print-color-adjust:exact;-webkit-print-color-adjust:exact}
+ .wrap{break-inside:avoid}.tools .icon-btn{display:none}
+}
+</style>
+</head>
+<body>
+<div id="frame">
+  <aside>
+    <div class="brand">
+      <svg class="mark" viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="11" fill="#2564ee"/><path d="M6 19 32 7 21 34l-4-11z" fill="#fff"/><path d="m17 23 15-16-19 13z" fill="#93beff"/><circle cx="10" cy="29" r="2.5" fill="#82efdc"/></svg>
+      智慧巡检平台<button class="icon-btn mobile" id="close-tree" aria-label="关闭场景导航" data-act="sidebar"></button>
+    </div>
+    <div class="between tree-title">工厂与车间<button data-act="expand" id="expand">全部展开</button></div>
+    <nav id="tree" class="tree" aria-label="工厂、车间和地面站"></nav>
+    <div class="side-foot">
+      <button class="overview-link" data-act="reset" id="reset"></button>
+      <small>离线演示 · 仅使用模拟数据</small>
+    </div>
+  </aside>
+  <button id="drawer" aria-label="收起导航" data-act="sidebar"></button>
+  <div id="main">
+    <header class="bar">
+      <button class="mobile icon-btn" id="menubtn" aria-label="选择工厂与车间" data-act="sidebar"></button>
+      <nav class="tabs" aria-label="平台功能" id="tabs"></nav>
+      <div class="tools"><span class="tag"><i class="dot"></i>演示环境</span><button class="icon-btn" id="full" title="切换全屏" aria-label="切换全屏" data-act="full"></button></div>
+    </header>
+    <main class="wrap" id="content"></main>
+  </div>
+</div>
+<dialog id="modal" aria-labelledby="dialog-title"></dialog>
+<div class="toast" id="toast" role="status"></div>
+<noscript>使用支持 JavaScript 的浏览器打开此离线示例。</noscript>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const symbols={
+ factory:'<path d="M3 21V5h4l1 8 6-4v4l7-4v12zM7 17h1m4 0h1m4 0h1"/>',
+ workshop:'<path d="M3 21V9l9-6 9 6v12zM7 21V11h10v10M7 15h10m-10 3h10"/>',
+ station:'<circle cx="12" cy="10" r="1.8"/><path d="m8 21 4-9 4 9m-6-3h4M8 6a6 6 0 0 0 0 8m8 0a6 6 0 0 0 0-8M5 3a10 10 0 0 0 0 14m14 0a10 10 0 0 0 0-14"/>',
+ home:'<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+ globe:'<path d="M4 10h16M4 16h16M4 4h16M7 4v12m10 0v4"/>',
+ route:'<circle cx="5" cy="17" r="3"/><circle cx="19" cy="6" r="3"/><path d="M8 17h9a3 3 0 1 0 0-6H7a2.5 2.5 0 0 1 0-5h9"/>',
+ calendar:'<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18M7 14h3m4 0h3M7 17h3"/>',
+ record:'<rect x="5" y="4" width="14" height="17" rx="2"/><rect x="9" y="2" width="6" height="4" rx="1"/><path d="M9 11h6m-6 4h6"/>',
+ down:'<path d="m6 9 6 6 6-6"/>',right:'<path d="m9 6 6 6-6 6"/>',left:'<path d="m15 6-6 6 6 6"/>',
+ plus:'<path d="M12 4v16M4 12h16"/>',close:'<path d="m6 6 12 12M18 6 6 18"/>',
+ menu:'<path d="M3 6h18M3 12h18M3 18h18"/>',go:'<path d="M4 12h16m-6-6 6 6-6 6"/>',
+ full:'<path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/>',
+ zoom:'<path d="M9 4H4v5m11 11h5v-5M4 4l6 6m10 10-6-6M9 20H4v-5m16-6V4h-5"/>',
+ reset:'<path d="M3 4v6h6m-6 0a9 9 0 1 1 1 7"/>',ok:'<path d="m5 12 5 5L20 7"/>',
+ pin:'<path d="M12 21s7-7 7-12a7 7 0 1 0-14 0c0 5 7 12 7 12Z"/><circle cx="12" cy="9" r="2.5"/>',
+ clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l4 2"/>',
+ stationTree:'<rect x="8" y="3" width="8" height="6" rx="1"/><path d="M12 9v4H5v3m7-3h7v3"/><rect x="2" y="16" width="6" height="5" rx="1"/><rect x="16" y="16" width="6" height="5" rx="1"/>'
+};
+function ico(which,n=18){
+ return `<svg aria-hidden="true" width="${n}" height="${n}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${symbols[which]}</svg>`;
+}
+const button=(act,id,title,cls='',attr='')=>`<button type="button" data-act="${act}" data-id="${id}" class="${cls}" ${attr}>${title}</button>`;
+const badge=(title,tone='')=>`<span class="tag ${tone}"><i class="dot"></i>${title}</span>`;
+const fmt=n=>String(n).padStart(2,'0');
+// 工厂用于平台归组，车间编号在不同工厂间保持唯一。
+const factories={FY:'富阳工厂',JD:'建德工厂'};
+const workshops={
+ 'FY-W01':'1 号车间','FY-W02':'2 号车间','FY-W03':'3 号车间',
+ 'JD-W01':'1 号车间','JD-W02':'2 号车间'
+};
+// 航线由现场分站发布，平台只选择已发布版本。最后一项指定示意图的路径形状。
+const stations=[
+ {id:'ST001',scene:'FY-W01',name:'西区地面站',routes:[['R001','日常巡检',3,8,0],['R003','北侧苗床巡检',2,5,1],['R004','通道巡检',1,4,2]]},
+ {id:'ST003',scene:'FY-W01',name:'东区地面站',routes:[['R005','东区全线巡检',2,9,0],['R006','东侧苗床巡检',1,6,1]]},
+ {id:'ST002',scene:'FY-W02',name:'中央地面站',routes:[['R002','重点区域巡检',2,6,1],['R007','车间全线巡检',4,14,3]]},
+ {id:'ST004',scene:'FY-W03',name:'育苗区地面站',maintenance:true,routes:[['R008','育苗区巡检',1,12,3]]},
+ {id:'ST005',scene:'JD-W01',name:'西区地面站',routes:[['R009','种植架巡检',2,8,0],['R010','西侧通道巡检',1,5,2]]},
+ {id:'ST006',scene:'JD-W01',name:'东区地面站',routes:[['R011','东区日常巡检',3,7,0]]},
+ {id:'ST007',scene:'JD-W02',name:'中央地面站',routes:[['R012','全覆盖巡检',2,16,3],['R013','重点苗床巡检',1,6,1],['R014','南侧通道巡检',1,4,2]]}
+];
+const facility=scene=>scene.split('-')[0];
+const rooms=plant=>Object.keys(workshops).filter(w=>facility(w)===plant);
+const inRoom=scene=>stations.filter(s=>s.scene===scene);
+const byId=id=>stations.find(s=>s.id===id);
+const routeOf=(s,id)=>s.routes.find(r=>r[0]===id);
+const titleOf=s=>factories[facility(s.scene)]+' · '+workshops[s.scene];
+const selectedRoute=()=>routeOf(current,routeId);
+const labels=[['home','巡检调度'],['calendar','巡检计划'],['record','任务记录'],['stationTree','场景总览']];
+let current=stations[0],routeId='R001',view=0,flat=false,scope='all',filter='all';
+let expanded=new Set(['FY','JD','FY-W01']),draft=null,timer;
+const dateStr=d=>d.getFullYear()+'-'+fmt(d.getMonth()+1)+'-'+fmt(d.getDate());
+const now=new Date();
+const dateAt=days=>dateStr(new Date(now.getFullYear(),now.getMonth(),now.getDate()+days));
+const initial=[
+ ['ST001','R001',-1,'16:30','ready'],['ST003','R005',-1,'14:00','ready'],['ST001','R003',-1,'10:30','failed'],
+ ['ST002','R002',-1,'10:10','ready'],['ST006','R011',-1,'09:00','ready'],['ST005','R009',-1,'08:00','ready'],
+ ['ST004','R008',-2,'14:00','ready'],['ST007','R012',-2,'09:20','ready']
+];
+const tasks=initial.map(([station,route,day,t,state],i)=>({id:facility(byId(station).scene)+'-'+dateAt(day).replaceAll('-','')+'-'+(108-i),station,route,time:dateAt(day)+' '+t,state}));
+let plans=[
+ {id:1,station:'ST001',route:'R001',time:'08:30',cycle:'daily',active:true},
+ {id:2,station:'ST003',route:'R005',time:'11:00',cycle:'daily',active:true},
+ {id:3,station:'ST005',route:'R010',time:'14:00',cycle:'daily',active:true},
+ {id:4,station:'ST007',route:'R012',time:'08:00',date:dateAt(1),cycle:'once',active:false}
+];
+let serial=201;
+const live=id=>tasks.find(t=>t.station===id&&['accepted','running'].includes(t.state));
+function stationStatus(s){
+ if(s.maintenance)return badge('维护中','orange');
+ return live(s.id)?badge('执行中','blue'):badge('空闲','green');
+}
+function notify(text){
+ clearTimeout(timer);$('toast').textContent=text;
+ timer=setTimeout(()=>$('toast').textContent='',3200);
+}
+
+// 坐标只供 SVG 预览。每条航线的预览、缩略图和点位数共用同一组示意点。
+function pathFor(s,r){
+ const both=inRoom(s.scene).length>1;
+ const west=[22,99,176,253],east=[397,474,551,628];
+ const lanes=both?(inRoom(s.scene)[0]===s?west:east):[...west,...east];
+ const a=lanes[0],b=lanes.at(-1);
+ if(r[4]===2)return [[a,346],[a,234],[(a+b)/2,234],[b,234],[b,346],[(a+b)/2,346]];
+ if(r[4]===1)return [[a,347],[a,25],[b,25],[b,136],[lanes[2],136],[lanes[2],234],[lanes[1],234],[lanes[1],347]];
+ return lanes.flatMap((x,i)=>i%2?[[x,25],[x,348]]:[[x,348],[x,25]]);
+}
+function thumbnail(s,r,on){
+ const pts=pathFor(s,r), xs=pts.map(p=>p[0]),ys=pts.map(p=>p[1]);
+ const scale=(v,values)=> (v-Math.min(...values))/(Math.max(...values)-Math.min(...values));
+ const dots=pts.map(([x,y])=>[8+37*scale(x,xs),8+28*scale(y,ys)]);
+ return `<svg class="thumb" viewBox="0 0 53 44" aria-hidden="true" stroke="${on?'#2563e7':'#768ba9'}" stroke-width="1.6" fill="white" stroke-linejoin="round">
+ <polyline points="${dots.join(' ')}" fill="none"/>${dots.map(([x,y])=>`<circle cx="${x}" cy="${y}" r="1.85"/>`).join('')}</svg>`;
+}
+
+// 将同一车间投影为立体图或平面图。场地和站点标记均为演示数据。
+function layoutMap(){
+ const project=([x,y,z=0])=>flat?[122+1.04*x,24+y]:[43+1.03*x+.43*y,168-.17*x+.68*y-z];
+ const pts=points=>points.map(project).join(' ');
+ const poly=(points,color,stroke='none',w=1)=>`<polygon points="${pts(points)}" fill="${color}" stroke="${stroke}" stroke-width="${w}" stroke-linejoin="round"/>`;
+ const edge=(a,b,color,w=1,dash='')=>`<polyline points="${pts([a,b])}" fill="none" stroke="${color}" stroke-width="${w}" stroke-dasharray="${dash}"/>`;
+ const rect=(x,y,w,h,z,color,border)=>poly([[x,y,z],[x+w,y,z],[x+w,y+h,z],[x,y+h,z]],color,border);
+ function block(x,y,w,d,z,top,front,side){
+  return (flat?'':poly([[x,y],[x,y+d],[x,y+d,z],[x,y,z]],side)+poly([[x,y+d],[x+w,y+d],[x+w,y+d,z],[x,y+d,z]],front))
+   +rect(x,y,w,d,z,top,'#ffffffac');
+ }
+ let art=`<svg viewBox="0 0 930 476" role="group" aria-label="${titleOf(current)}航线示意图">
+ <defs>
+  <linearGradient id="floor" x2=".35" y2="1"><stop stop-color="#e1ebf5"/><stop offset="1" stop-color="#d6e3f0"/></linearGradient>
+  <linearGradient id="rear" x2="0" y2="1"><stop stop-color="#f9fcff"/><stop offset="1" stop-color="#b4cbe2"/></linearGradient>
+  <pattern id="plants" patternUnits="userSpaceOnUse" width="18" height="22">
+   <rect width="18" height="22" fill="#438761"/><path d="M0 0h3v22H0" fill="#256d55"/>
+   <g fill="#67b37c"><ellipse cx="8" cy="14" rx="8" ry="6"/><ellipse cx="14" cy="4" rx="6" ry="5"/></g>
+   <path d="M6 0q9 2 5 9Q2 9 6 0m7 16q4-8 5-5v5z" fill="#96d889"/>
+   <path d="M2 12q5-5 10-1l-5 3zM7 17l8-1-1 5z" fill="#398f62"/><circle cx="6" cy="16" r="1.6" fill="#ff9175"/>
+  </pattern>
+  <g id="tray"><rect width="42" height="80" rx="3" fill="#eff8fe" stroke="#a5bbcc"/>
+   <rect x="3" y="3" width="36" height="74" rx="1.5" fill="url(#plants)"/>
+   <path d="M21 2v76" stroke="#ebf5e1" stroke-width="1.7"/></g>
+ </defs>`;
+ art+=rect(-8,0,670,420,-10,'#c5d5e67a')+block(-5,-5,660,420,9,'url(#floor)','#a5bcd1','#93acc4');
+ for(let i=0;i<=650;i+=25)art+=edge([i,0,9],[i,410,9],'#c7d8e6',.75);
+ for(let j=0;j<=410;j+=25)art+=edge([0,j,9],[650,j,9],'#c7d8e6',.75);
+ if(!flat){
+  art+=poly([[0,0,9],[650,0,9],[650,0,51],[0,0,51]],'url(#rear)','#a3bbd0');
+  art+=poly([[0,0,9],[0,410,9],[0,410,51],[0,0,51]],'#bfd5e7bd','#a3bbd0');
+  for(let i=0;i<=650;i+=50){
+   art+=edge([i,0,51],[i,0,9],'#94aec5',3);
+   if(i%150===50)art+=poly([[i+5,0,9],[i+45,0,9],[i+45,0,43],[i+5,0,43]],'#8ca7be','#fff',2);
+   else if(i<650)art+=poly([[i+5,0,29],[i+45,0,29],[i+45,0,44],[i+5,0,44]],'#94bfdc','#f6fcff',2);
+  }
+  for(let j=0;j<=410;j+=41)art+=edge([0,j,51],[0,j,9],'#8eabc6',3);
+  art+=edge([0,0,51],[650,0,51],'#9ebbd2',6)+edge([0,0,53],[650,0,53],'white',3);
+  art+=edge([0,0,51],[0,410,51],'#93b2c9',5)+edge([0,0,53],[0,410,53],'white',2);
+ }
+ art+=edge([325,12,9],[325,404,9],'white',3,'12 9');
+ for(const y of [14,357])art+=edge([10,y,9],[640,y,9],'#d7b25c',2,'15 5');
+ for(const x of [40,117,194,271,337,415,492,569]){
+  for(const y of [47,145,243]){
+   art+=rect(x-6,y+9,51,82,9,'#93acbe65');
+   art+=block(x,y,42,80,21,'#fff','#a2b9c6','#85a6b5');
+   const [a,b]=project([x,y,22]);
+   art+=`<use href="#tray" transform="matrix(${flat?'1.04 0 0 1':'1.03 -.17 .43 .68'} ${a} ${b})"/>`;
+  }
+ }
+ for(const x of [8,72,560,605]){
+  art+=block(x,377,28,19,27,'#f6fbff','#8ba7bb','#6c8fab');
+  for(let i=0;i<3;i++)art+=edge([x+6,381+i*4,28],[x+22,381+i*4,28],'#a6bcd0',2);
+ }
+ const route=pathFor(current,selectedRoute()).map(([x,y])=>project([x,y,21]));
+ const track=route.join(' ');
+ art+=`<polyline points="${track}" fill="none" stroke="#fff" stroke-width="10" stroke-linejoin="round"/>
+ <polyline points="${track}" fill="none" stroke="#185bfa" stroke-width="5" stroke-linejoin="round"/>`;
+ route.forEach(([x,y],i)=>{
+  const [u,v]=route[(i+1)%route.length],angle=Math.atan2(v-y,u-x)*180/Math.PI;
+  if(i<route.length-1&&Math.hypot(v-y,u-x)>53)art+=`<path d="M-6 -6 6 0 -6 6" transform="translate(${(u+x)/2} ${(v+y)/2}) rotate(${angle})" fill="#185bfa" stroke="#185bfa" stroke-width="2" stroke-linejoin="round"/>`;
+  art+=`<circle cx="${x}" cy="${y}" r="12" fill="#fff" stroke="#1757e7" stroke-width="3"/><text x="${x}" y="${y+5}" text-anchor="middle" font-family="Arial" font-size="14" font-weight="700" fill="#134acb">${i+1}</text>`;
+ });
+ const group=inRoom(current.scene);
+ group.forEach((s,i)=>{
+  const x0=group.length===1?325:148+(354*i)/(group.length-1);
+  const [x,y]=project([x0,388,10]),on=s===current,color=on?'#1759e5':'#385371';
+  art+=`<g class="home" role="button" tabindex="0" data-act="station" data-id="${s.id}" aria-label="选择${s.name}" transform="translate(${x} ${y})">
+   <ellipse rx="29" ry="12" fill="${color}30"/><ellipse rx="15" ry="7" fill="white" stroke="${color}" stroke-width="3"/>
+   <path d="M-7 13 0 1 7 13" fill="${color}"/>
+   <rect x="-56" y="10" width="112" height="34" rx="9" fill="${color}" stroke="white" stroke-width="2"/>
+   <g transform="translate(-43,16)" fill="none" stroke="white" stroke-width="1.9" stroke-linecap="round">${symbols.station}</g>
+   <text x="10" y="33" font-size="18" fill="white" font-weight="650" text-anchor="middle">${s.id}</text></g>`;
+ });
+ return art+'</svg>';
+}
+
+const countRoutes=list=>list.reduce((n,s)=>n+s.routes.length,0);
+const allNodes=[...Object.keys(factories),...Object.keys(workshops)];
+const isOpen=k=>expanded.has(k);
+const arrow=k=>ico(isOpen(k)?'down':'right',16);
+function treeMenu(){
+ $('expand').textContent=allNodes.every(isOpen)?'全部收起':'全部展开';
+ $('tree').innerHTML=Object.entries(factories).map(([k,name])=>{
+  const plant=button('toggle',k,ico('factory',20)+name+`<span class="end">${rooms(k).length} 车间 ${arrow(k)}</span>`,'factory',`aria-expanded="${isOpen(k)}"`);
+  const areas=rooms(k).map(w=>{
+   const row=button('room',w,arrow(w)+workshops[w]+`<span class="end">${inRoom(w).length} 站</span>`,'workshop '+(current.scene===w?'open':''),`aria-expanded="${isOpen(w)}"`);
+   const items=inRoom(w).map(s=>button('station',s.id,ico('station',16)+s.name+`<i class="status-dot ${s.maintenance?'off':live(s.id)?'busy':''}"></i>`,'station',`aria-current="${view===0&&s===current}" title="${s.id} · ${s.routes.length} 条航线"`)).join('');
+   return row+(isOpen(w)?`<div class="stations">${items}</div>`:'');
+  }).join('');
+  return `<div class="branch">${plant}${isOpen(k)?areas:''}</div>`;
+ }).join('');
+}
+const planBtn=()=>button('plan','',ico('plus',17)+'新建计划','btn '+(view===1?'primary':''));
+// 调度页同时显示本站可用航线和全车间的近期任务。
+function dispatch(){
+ const s=current,k=facility(s.scene),group=inRoom(s.scene),route=selectedRoute();
+ const recent=tasks.filter(t=>byId(t.station).scene===s.scene).slice(0,3);
+ const cards=s.routes.map(r=>button('route',r[0],thumbnail(s,r,r===route)+
+   `<span><b>${r[1]} <span class="version">v${r[2]}</span></b><small>${r[0]} · ${pathFor(s,r).length} 点位 · 约 ${r[3]} 分钟</small></span><i class="radio"></i>`,
+   'route-option',`aria-pressed="${r===route}"`)).join('');
+ const blocked=s.maintenance||live(s.id);
+ return `<div class="toolbar">
+  <div><div class="breadcrumb">${button('tab',3,ico('factory',16)+factories[k])}${ico('right',13)}${workshops[s.scene]}</div>
+   <div class="scene-title"><h1>${workshops[s.scene]}</h1><span class="chip mono">${s.scene}</span><small>${group.length} 个地面站　·　${countRoutes(group)} 条航线</small></div></div>
+  ${planBtn()}
+ </div>
+ <div class="hero">
+  <section class="box mapbox" id="mapbox">
+   <div class="box-head"><h2>车间航线预览</h2><div class="row">
+    <div class="seg">${['立体','平面'].map((txt,i)=>button('map',i,txt,'',`aria-pressed="${flat===!!i}"`)).join('')}</div>
+    ${button('zoom','',ico('zoom',17),'icon-btn','aria-label="放大或还原车间图" title="放大或还原"')}
+   </div></div>
+   <div class="map line">${layoutMap()}
+    <div class="maplabel" style="${flat?'display:none':''}"><span>${route[1]}</span><small>${s.id}　/　${route[0]}　v${route[2]}</small></div>
+    <div class="compass">N<svg width="26" height="30" viewBox="0 0 26 30"><g transform="rotate(${flat?0:-28} 13 15)"><path fill="#3d5875" d="M13 1 4 26l9-6z"/><path fill="#99abc0" d="M13 1v19l9 6z"/></g></svg></div>
+   </div>
+   <div class="legend line"><span><i class="line-key"></i>巡检航线</span><span><i class="pt-key"></i>拍摄点位</span><span><i class="plant-key"></i>种植区</span><span>${ico('station',16)}地面站</span><small>车间示意图</small></div>
+  </section>
+  <section class="box routes">
+   <div class="routes-head"><div class="between"><h2>${s.name} <span class="mono">${s.id}</span></h2>${stationStatus(s)}</div>
+    <p class="sub">已发布航线 · ${s.routes.length} 条</p></div>
+   <div class="route-list">${cards}</div>
+   <div class="bottom">${button('create','',ico('plus')+'创建巡检任务','btn primary',blocked?'disabled':'')}
+    <small>${s.maintenance?'地面站维护中，暂时无法创建任务':blocked?'地面站忙，请在任务记录中查看进度':'仅模拟派单，现场设备不会执行'}</small></div>
+  </section>
+ </div>
+ <section class="box"><div class="box-head"><h2 class="table-title">近期任务 <small>本车间全部地面站</small></h2>${button('recent',s.scene,'全部记录'+ico('right',15),'link')}</div>
+ ${taskTable(recent,true)}</section>`;
+}
+
+// 直接展示工厂、车间、站点与航线之间的完整归属，点击任一航线即可回到调度页。
+function overview(){
+ const columns=Object.entries(factories).map(([k,name])=>{
+  const list=stations.filter(s=>facility(s.scene)===k);
+  return `<section class="box">
+   <div class="overview-title row"><span>${ico('factory',25)}</span><div><h2>${name}</h2>
+   <small>${rooms(k).length} 个车间　/　${list.length} 个地面站　/　${countRoutes(list)} 条航线</small></div></div>
+   ${rooms(k).map(w=>`<div class="area"><div class="between"><h3 class="row">${ico('workshop')}${workshops[w]}</h3><span class="mono sub">${w}</span></div>
+    ${inRoom(w).map(s=>`<div class="station-slot">
+     <div class="between">${button('station',s.id,ico('station',16)+s.name+` <small class="mono">${s.id}</small>`,'link')}${stationStatus(s)}</div>
+     <div class="row">${s.routes.map(r=>button('pick',s.id+'/'+r[0],ico('route',15)+r[1]+` <span class="version">v${r[2]}</span>`,'route-pill')).join('')}</div>
+    </div>`).join('')}</div>`).join('')}
+   </section>`;
+ }).join('');
+ return `<div class="toolbar"><div><h1>场景总览</h1><p class="sub" style="margin-top:6px">${Object.keys(factories).length} 个工厂　/　${Object.keys(workshops).length} 个车间　/　${stations.length} 个地面站　/　${countRoutes(stations)} 条航线</p></div>${planBtn()}</div>
+  <div class="overview-grid">${columns}</div>`;
+}
+const statusMap={accepted:['已受理','blue'],running:['巡检中','blue'],pending:['媒体处理中','orange'],ready:['已完成','green'],failed:['媒体交付失败','red']};
+function table(cols,rows){
+ if(!rows.length)return '<p class="empty">当前范围内暂无记录</p>';
+ return `<div class="table-scroll"><table><thead><tr>${cols.map(c=>`<th>${c}</th>`).join('')}</tr></thead>
+ <tbody>${rows.map(row=>`<tr>${row.map((v,i)=>`<td data-label="${cols[i]}">${v}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+}
+const stationText=s=>s.name+` <span class="mono sub">${s.id}</span>`;
+const routeText=r=>r[1]+` <span class="version">v${r[2]}</span>`;
+function taskTable(list,recent=false){
+ return table(['任务编号','地面站','巡检航线','创建时间','任务状态','操作'],list.map(t=>{
+  const s=byId(t.station);
+  return [`<span class="mono">${t.id}</span>`+(recent?'':`<small>${titleOf(s)}</small>`),stationText(s),routeText(routeOf(s,t.route)),t.time,badge(...statusMap[t.state]),button('detail',t.id,'查看详情','link')];
+ }));
+}
+function planTable(list){
+ return table(['工厂 / 车间','地面站','巡检航线','执行时间','计划状态','操作'],list.map(p=>{
+  const s=byId(p.station);
+  return [titleOf(s),stationText(s),routeText(routeOf(s,p.route)),(p.cycle==='daily'?'每天':p.date)+' '+p.time,
+   p.active?badge('已启用','green'):badge('已停用'),`<div class="row" style="justify-content:flex-end">${button('edit',p.id,'编辑','link')}${button('switch',p.id,p.active?'停用':'启用','link')}</div>`];
+ }));
+}
+const select=(key,label,value,options)=>`<select aria-label="${label}" data-field="${key}">${options.map(([id,name])=>`<option value="${id}" ${id===value?'selected':''}>${name}</option>`).join('')}</select>`;
+function records(){
+ const isPlan=view===1;
+ const list=(isPlan?plans:tasks).filter(t=>{
+  const s=byId(t.station);
+  return ['all',s.id,s.scene,facility(s.scene)].includes(scope)&&
+    (filter==='all'||(isPlan?(t.active?'on':'off'):t.state)===filter);
+ });
+ const choices=[['all','全部工厂']];
+ for(const [k,name] of Object.entries(factories)){
+  choices.push([k,name]);
+  for(const w of rooms(k)){
+   choices.push([w,titleOf(inRoom(w)[0])]);
+   for(const s of inRoom(w))choices.push([s.id,`　${s.id} · ${s.name}`]);
+  }
+ }
+ const states=isPlan?[['on','已启用'],['off','已停用']]:Object.entries(statusMap).map(([k,v])=>[k,v[0]]);
+ return `<div class="toolbar"><h1>${labels[view][1]}</h1>${isPlan?planBtn():button('tab',0,ico('left',16)+'返回调度','btn')}</div>
+ <section class="box">
+  <div class="box-head"><div class="filters">${select('scope','范围',scope,choices)}${select('filter','状态',filter,[['all','全部状态'],...states])}</div><small>共 ${list.length} 条</small></div>
+  ${isPlan?planTable(list):taskTable(list)}
+ </section>
+ <p class="sub" style="margin-top:15px">${isPlan?'计划由上位机管理。演示仅保留设置，不会定时下发任务。':'选择任务详情可查看执行进度、媒体结果和 V3 创建报文。'}</p>`;
+}
+
+const modal=$('modal');
+function dialog(title,body,actions){
+ modal.innerHTML=`<header class="box-head"><h2 id="dialog-title">${title}</h2>${button('close','',ico('close',19),'icon-btn','aria-label="关闭"')}</header>
+ <div class="dialog-body">${body}</div><footer class="dialog-foot">${actions}</footer>`;
+ if(!modal.open)modal.showModal();
+}
+
+// 仅在生成任务时固定创建帧，重新打开详情时沿用相同的编号与时间。
+function createFrame(t){
+ const s=byId(t.station),r=routeOf(s,t.route);
+ const issued=new Date(t.time.replace(' ','T'));
+ return {type:'PUBLISH',topic:`v3/stations/${s.id}/command`,data:{
+  version:'3.0',mode:'SIMULATION',stationId:s.id,sceneId:s.scene,taskId:t.id,
+  commandId:crypto.randomUUID?crypto.randomUUID():`00000000-0000-4000-8000-${t.id.replace(/\D/g,'').padStart(12,'0')}`,
+  action:'CREATE_INSPECTION',issuedAt:issued.toISOString(),expiresAt:new Date(issued.getTime()+30000).toISOString(),
+  routeId:r[0],routeVersion:r[2]
+ }};
+}
+const phases=['accepted','running','pending','ready'];
+function detail(t){
+ const s=byId(t.station),r=routeOf(s,t.route),failed=t.state==='failed';
+ const step=failed?3:phases.indexOf(t.state);
+ const fields=[['工厂与车间',titleOf(s)],['任务编号',t.id],['逻辑地面站',stationText(s)],['巡检航线',r[0]+' · '+routeText(r)]];
+ const events=[['已受理','ACCEPTED'],['巡检中 · 60%','PROGRESS'],['巡检完成 · 已落地','FLIGHT_COMPLETED'],failed?['媒体交付失败','MEDIA_FAILED']:['媒体已交付','MEDIA_READY']];
+ t.frame??=createFrame(t);
+ const note=failed?'媒体上传超时，需核查传输服务。飞行已完成，无需重新巡检。':
+  step===3?`已交付录像与照片清单。示例文件引用<br><code>${t.id}/video.mp4</code><br><code>${t.id}/images.json</code>`:
+  '通过下方按钮模拟现场回传的下一条事件。页面不会发送消息或连接设备。';
+ dialog('巡检任务详情',`<div class="parameters">${fields.map(([k,v])=>`<div><small>${k}</small><b>${v}</b></div>`).join('')}</div>
+  <div class="task-log">${events.slice(0,step+1).map(([title,key],i)=>`<div class="log-item"><i class="${failed&&i===3?'red':''}">${ico(failed&&i===3?'close':'ok',15)}</i>${title}<small class="mono">${key}</small></div>`).join('')}</div>
+  <div class="notice ${failed?'error':''}">${note}</div>
+  <details><summary>查看 V3 创建报文</summary><pre>${JSON.stringify(t.frame,null,2)}</pre></details>`,
+  button('close','','关闭','btn')+(step<3?button('advance',t.id,['模拟巡检进度','模拟巡检完成','模拟媒体交付'][step],'btn primary'):''));
+}
+function startDraft(plan,immediate){
+ draft=plan?{...plan}:{station:current.id,route:routeId,cycle:immediate?'now':'daily',date:dateAt(1),time:'09:00',active:true};
+ draft.date??=dateAt(1);
+ editDraft();
+}
+// 派单和定时计划共用同一组级联选项。
+function editDraft(){
+ const d=draft,s=byId(d.station),k=facility(s.scene),r=routeOf(s,d.route);
+ const nowMode=d.cycle==='now';
+ const field=(key,label,value,choices)=>`<label>${label}${select(key,label,value,choices)}</label>`;
+ const modes=[['now','立即模拟'],['once','指定日期'],['daily','每天重复']].filter(([id])=>!d.id||id!=='now');
+ const blocked=s.maintenance||nowMode&&live(s.id);
+ const hint=blocked?(s.maintenance?'该地面站维护中，请选择其他地面站。':'该地面站已有巡检任务，请等待巡检完成。'):
+  nowMode?'仅在浏览器中模拟受理。创建后可查看 V3 报文并演示进度回传。':'计划由平台保存，执行时生成独立任务号。本演示不会自动创建任务，刷新后清空改动。';
+ dialog(d.id?'编辑巡检计划':nowMode?'创建巡检任务':'新建巡检计划',`
+  <div class="pair">
+   ${field('plant','工厂',k,Object.entries(factories))}
+   ${field('scene','车间',s.scene,rooms(k).map(w=>[w,workshops[w]]))}
+  </div>
+  ${field('station','地面站',s.id,inRoom(s.scene).map(st=>[st.id,st.name+' · '+st.id+(st.maintenance?'　维护中':'')]))}
+  ${field('route','已发布航线',d.route,s.routes.map(([id,name,v,min])=>[id,`${name} · ${id} v${v} · 约 ${min} 分钟`]))}
+  <div class="field">执行方式<div class="seg">${modes.map(([id,name])=>button('cycle',id,name,'',`aria-pressed="${id===d.cycle}"`)).join('')}</div></div>
+  ${nowMode?'':`<div class="pair">${d.cycle==='once'?`<label>执行日期<input type="date" id="date" required min="${dateStr(new Date())}" value="${d.date}"></label>`:''}
+   <label>执行时间<input type="time" required id="time" value="${d.time}"></label></div>`}
+  <div class="notice ${blocked?'error':''}" id="hint"><b>${s.scene}　›　${s.id}　›　${r[0]} v${r[2]}</b><br>${hint}</div>`,
+  button('close','','取消','btn')+button('save','',nowMode?'确认模拟派单':'保存计划','btn primary',blocked?'disabled':''));
+}
+// 立即模式只生成模拟记录，计划模式仅保存设置。
+function saveDraft(){
+ const d=draft,s=byId(d.station);
+ if(s.maintenance||!routeOf(s,d.route))return;
+ if(d.cycle==='now'){
+  if(live(s.id))return;
+  const tm=new Date();
+  const t={station:s.id,route:d.route,id:facility(s.scene)+'-'+dateStr(tm).replaceAll('-','')+'-'+serial++,
+   time:dateStr(tm)+' '+fmt(tm.getHours())+':'+fmt(tm.getMinutes())+':'+fmt(tm.getSeconds()),state:'accepted'};
+  tasks.unshift(t);
+  modal.close();
+  goStation(s.id,d.route);
+  detail(t);
+  return;
+ }
+ for(const input of modal.querySelectorAll('input')){
+  if(!input.reportValidity())return;
+  d[input.id]=input.value;
+ }
+ if(d.cycle==='once'&&new Date(d.date+'T'+d.time)<=new Date()){
+  $('hint').className='notice error';$('hint').textContent='请为单次计划选择将来的日期和时间。';return;
+ }
+ if(d.id)Object.assign(plans.find(p=>p.id===d.id),d);
+ else plans.unshift({...d,id:serial++});
+ modal.close();navigate(1);notify('巡检计划已保存在当前演示页');
+}
+function render(){
+ treeMenu();
+ $('tabs').innerHTML=labels.map(([icon,name],i)=>button('tab',i,ico(icon)+name,'',i===view?'aria-current="page"':'')).join('');
+ $('content').innerHTML=view===0?dispatch():view===3?overview():records();
+ document.title=labels[view][1]+' · 智慧巡检平台';
+}
+function navigate(next,range='all'){
+ view=next;scope=range;filter='all';
+ $('frame').classList.remove('unfold');
+ render();window.scrollTo(0,0);
+}
+function goStation(id,r){
+ current=byId(id);routeId=r||current.routes[0][0];
+ expanded.add(facility(current.scene));expanded.add(current.scene);
+ navigate(0);
+}
+function toggleNode(id){
+ if(isOpen(id))expanded.delete(id);
+ else expanded.add(id);
+ treeMenu();
+}
+function zoomMap(){
+ const wide=$('mapbox').classList.toggle('wide');
+ document.body.style.overflow=wide?'hidden':'';
+}
+document.addEventListener('change',e=>{
+ const key=e.target.dataset.field,value=e.target.value;
+ if(!key)return;
+ if(key==='scope'||key==='filter'){
+  if(key==='scope')scope=value;
+  else filter=value;
+  render();return;
+ }
+ // 更换上层对象后，重新从该层下的已发布清单中选择，避免沿用其他站的航线。
+ if(key==='route')draft.route=value;
+ else{
+  const s=key==='plant'?inRoom(rooms(value)[0])[0]:key==='scene'?inRoom(value)[0]:byId(value);
+  draft.station=s.id;draft.route=s.routes[0][0];
+ }
+ editDraft();
+});
+modal.addEventListener('input',e=>{
+ if(['time','date'].includes(e.target.id))draft[e.target.id]=e.target.value;
+});
+document.addEventListener('keydown',e=>{
+ if(e.key==='Escape'){
+  if(document.querySelector('.wide'))zoomMap();
+  $('frame').classList.remove('unfold');
+ }
+ if(['Enter',' '].includes(e.key)&&e.target.matches('.home')){e.preventDefault();e.target.dispatchEvent(new MouseEvent('click',{bubbles:true}));}
+});
+document.addEventListener('click',async e=>{
+ const el=e.target.closest('[data-act]');
+ if(!el)return;
+ const {act,id}=el.dataset;
+ const task=()=>tasks.find(t=>t.id===id),plan=()=>plans.find(p=>p.id===Number(id));
+ const wide=!!document.querySelector('.wide');
+ if(wide&&!el.closest('.wide'))zoomMap();
+ switch(act){
+  case 'sidebar':$('frame').classList.toggle('unfold');break;
+  case 'expand':expanded=new Set(allNodes.every(isOpen)?[]:allNodes);treeMenu();break;
+  case 'toggle':toggleNode(id);break;
+  case 'room':
+   if(isOpen(id)&&current.scene===id&&view===0)toggleNode(id);
+   else goStation(current.scene===id?current.id:inRoom(id)[0].id,current.scene===id?routeId:null);
+   break;
+  case 'pick':goStation(...id.split('/'));break;
+  case 'station':goStation(id);if(wide&&el.closest('.wide'))zoomMap();break;
+  case 'route':routeId=id;render();break;
+  case 'tab':navigate(Number(id));break;
+  case 'recent':navigate(2,id);break;
+  case 'map':flat=!!Number(id);render();if(wide)zoomMap();break;
+  case 'zoom':zoomMap();break;
+  case 'plan':startDraft(null,false);break;
+  case 'create':startDraft(null,true);break;
+  case 'edit':startDraft(plan());break;
+  case 'switch':plan().active=!plan().active;render();notify(plan().active?'计划已启用':'计划已停用');break;
+  case 'cycle':draft.cycle=id;editDraft();break;
+  case 'close':modal.close();break;
+  case 'save':saveDraft();break;
+  case 'detail':detail(task());break;
+  case 'advance':{
+   const t=task(),next=phases[phases.indexOf(t.state)+1];
+   if(next){t.state=next;render();detail(t);}
+   break;
+  }
+  case 'reset':dialog('重置演示','<p>本页新增的模拟任务和计划将清空，恢复初始示例。</p>',
+   button('close','','取消','btn')+button('confirm-reset','','确认重置','btn primary'));break;
+  case 'confirm-reset':location.reload();break;
+  case 'full':
+   try{
+    if(document.fullscreenElement)await document.exitFullscreen();
+    else await document.documentElement.requestFullscreen();
+   }catch{notify('浏览器暂不支持全屏，可尝试按 F11');}
+   break;
+ }
+});
+$('reset').innerHTML=ico('reset',17)+'重置演示';
+$('full').innerHTML=ico('full',19);$('menubtn').innerHTML=ico('menu',21);$('close-tree').innerHTML=ico('close');
+render();
+</script>
+</body>
+</html>
