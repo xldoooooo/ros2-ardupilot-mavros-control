@@ -146,6 +146,22 @@ foreach ($id in 'raster','rasterN','hardware','hardwareN') {
 
 单独加 `-ExploreGrid32` 可细化命中点光源网格，无需计时，不改探针间距、光线采样数和反射分辨率。Windows 展示计时另可单独试 `-ExploreAsyncLumen`、`-ExploreSortTraceTiles`、`-ExploreTraceGroup16`、`-ExploreAsyncLightSamples` 或 `-ExploreReflectionTiles4`。在 `explore-cvars.csv` 核实工作队列与分组，结合 GPU 总耗时判断收益。
 
+### R94 硬件光追单项对照
+
+沿用上面的 `$base`、独立 UserDir 和 DPI 设置。共同参数为 `-FarmHardware -FarmNanitePlants -ExploreGrid32 -FarmAsyncBuild -SiteMotionBatch=1`。本地整厂计时每次只追加下表中的一个参数。实验不写画质预设，普通启动不启用。Win64 打包可在 `-Options` 中增加 `"-FarmData=$previous\data"`，指向已验证的完整场地目录。预检、样板和整厂均从同一目录读取，省去中转副本。
+
+| 单项参数 | 与原硬件光追的区别 |
+|---|---|
+| `-FarmCircuitCache` | 混合照明。按灯路复用静态投影和间接光系数，实时更新灯档、运动遮挡与直射着色。关闭原灯池和 Lumen 漫反射，保留独立硬件反射。 |
+| `-FarmBounceCache` | 混合照明。只替换间接光，MegaLights、灯池和体积雾保留。 |
+| `-FarmLayerGrid` | 前向光源网格深度分层从 32 增至 64，沿用层板深度和矩形光源边界筛选。 |
+| `-FarmShelfGrid` | 在既有 6 层世界光源网格前增加半宽 80 cm、单元 5 cm 的一级。 |
+| `-FarmScreenFirst` | 先用全分辨率屏幕深度判断近处遮挡，未决光线仍交硬件追踪。 |
+| `-LightDownsample=1`、`-FarmHalfSamples`、`-ProbeSpacing=48` | 分三轮测试直射光 2×1 采样重建、直射光每像素 2 样本、间接光探针间距 48。核对 `explore-cvars.csv` 的采样、时空滤波和分辨率。 |
+| `-FarmFarIndirect`、`-FarmFarRays` | 分两轮测试静止远景 LOD1 的独立 LOD2 射线网格。前者只用于间接光和反射，后者还用于阴影。主视图、近景、动态批次保持原几何。检查 `crop-batches.csv` 末三列的簇数和实例三角形数。 |
+
+离屏截图用 `-Capture -PlantCache`、原场地路径和 `-FarmGrowthAudit`，不带 `-FarmTiming`。近果、转廊、下洗分别用 free 33.3 秒起 0.36 秒 60 帧/秒、free 31.7 秒起 0.74 秒 30 帧/秒、follow 9 秒起 0.36 秒 60 帧/秒。近果另加 `-BenchLightPulse`，按 0 起始帧编号在第 5 帧全关、第 13 帧复位，并调用与调光界面一致的历史重置。此项只接受至少 18 帧的离屏截图。复用同一 UserDir 可检查 `FarmTransfer hit`，加 `-SiteLightCheck` 核对灯路隔离、输出与复位。
+
 ### 诊断开关
 
 使用新输出目录，从同一场地、同一源时刻、同一机位和灯档起跑。保持曝光及画质不变，每次只改一项。正常交付和正式实显测量均不用以下开关。

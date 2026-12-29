@@ -26,7 +26,7 @@ public:
     double Vigor = .5;
     int32 Scale = 100, Limit = 0, CaptureFPS = 0, Images = 0;
     FIntPoint Size = FIntPoint(1920, 1080);
-    bool bFull = false, bOffscreen = false;
+    bool bFull = false, bOffscreen = false, bPulse = false;
     bool bStarted = false, bReady = false, bHot = false;
     enum class EStage { Warmup, Run, Drain, Finish };
     EStage Stage = EStage::Warmup;
@@ -125,6 +125,8 @@ bool FFarmExplore::PrepareBenchmark()
     if (B.From < 0. || B.Duration < 0. || (!B.CaptureFPS && B.Duration == 0.) ||
         B.From + B.Duration > End) return false;
     if (B.CaptureFPS) B.Images = FMath::Max(1, FMath::CeilToInt(B.Duration * B.CaptureFPS - 1.e-9));
+    B.bPulse = FParse::Param(Cmd, TEXT("BenchLightPulse"));
+    if (B.bPulse && (B.Images < 18 || B.bFull)) return false;
     CheckMode = TEXT("benchmark");
     Selected[0] = Scene == TEXT("jiande") ? 2 : 1;
     Selected[1] = 2;
@@ -247,6 +249,16 @@ void FFarmExplore::UpdateBenchmark()
     const double Elapsed = Warm ? 0. : FPlatformTime::ToSeconds64(QPC - B.StartQPC);
     const double Cursor = Writer ? double(B.Ordinal) / B.CaptureFPS : Elapsed;
     const double Time = B.From + FMath::Min(Cursor, B.Duration);
+    // Fixed camera path and exposure. Exercise the same history invalidation
+    // as the dimmer, only in untimed captures. No state survives the clip.
+    if (Run && B.bPulse && (B.Ordinal == 5 || B.Ordinal == 13))
+    {
+        if (B.Ordinal == 5) Site->Lights.Set(INDEX_NONE, INDEX_NONE, 0.f);
+        else Site->Lights.Reset();
+        Farm.ResetViewHistory();
+        UE_LOG(LogFarm, Display, TEXT("BenchLightPulse frame=%d power=%.6f"), B.Ordinal,
+               Site->Lights.Level(INDEX_NONE, INDEX_NONE));
+    }
     const double Target = B.SourceStart + Time;
     const int32 Next = Algo::UpperBoundBy(Farm.Replay, Target, &FFarmFrame::Time) - 1;
     if (Warm && !B.Tick) Farm.LastIndex = INDEX_NONE; // Rewind invalidates the previous take's motion.

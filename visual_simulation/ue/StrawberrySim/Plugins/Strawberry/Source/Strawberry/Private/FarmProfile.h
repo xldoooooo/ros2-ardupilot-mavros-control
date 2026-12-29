@@ -9,6 +9,10 @@ const TCHAR* FarmArguments();
 // Actual presentation path after RHI initialisation, including unsupported hardware.
 bool FarmRaster();
 
+// Process-local experiments for the built-in site benchmark only.
+bool FarmTraceTrial(const TCHAR* Switch);
+bool FarmTransferTrial();
+
 // Off, screen space, local probe, or filtered local probe. Presentation only.
 void FarmRasterReflections(int32 Level);
 

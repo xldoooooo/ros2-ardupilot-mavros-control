@@ -196,6 +196,36 @@ void FFarmSettings::ApplyRendering() const
     // changes the saved preset, screen percentage or scientific cameras.
     const TCHAR* Cmd = FCommandLine::Get();
     int32 Updates;
+    if (FarmTransferTrial())
+    {
+        // FFarmSiteLights routes all circuits into the transfer field. Keep
+        // standalone ray-traced reflections, but no second diffuse solution.
+        Set(TEXT("r.DynamicGlobalIlluminationMethod"), 0);
+        if (FarmTraceTrial(TEXT("FarmCircuitCache"))) Set(TEXT("r.MegaLights.Allowed"), 0);
+        Set(TEXT("r.Lumen.HardwareRayTracing.LightingMode"), 2);
+    }
+    if (FarmTraceTrial(TEXT("FarmLayerGrid")))
+    {
+        // Finer Z bins for the HZB and rect-light planes at shelf boundaries.
+        // World-space light lists for off-screen hits are unchanged.
+        Set(TEXT("r.Forward.LightGridSizeZ"), 64);
+    }
+    if (FarmTraceTrial(TEXT("FarmHalfSamples")))
+        Set(TEXT("r.MegaLights.NumSamplesPerPixel"), 2);
+    if (FarmTraceTrial(TEXT("FarmScreenFirst")))
+    {
+        // Test close blockers in current full-resolution depth first.
+        // Leave world tracing enabled for unresolved and off-screen rays.
+        Set(TEXT("r.MegaLights.ScreenTraces.Quality"), 1);
+        Set(TEXT("r.MegaLights.ScreenTraces"), 1);
+    }
+    if (FarmTraceTrial(TEXT("FarmShelfGrid")))
+    {
+        // RackGrid starts at 160 cm. Prepend a 5 cm cell level at
+        // resolution 32. Keep the original six levels and per-cell budget.
+        Set(TEXT("r.Forward.WorldLightGrid.ClipmapWorldExtent"), 80);
+        Set(TEXT("r.Forward.WorldLightGrid.NumClipmaps"), 7);
+    }
     if (FParse::Param(Cmd, TEXT("Explore")) && !FParse::Param(Cmd, TEXT("Research")) &&
         FParse::Value(Cmd, TEXT("ExploreProbeUpdates="), Updates) && Updates >= 8 && Updates <= 350)
         Set(TEXT("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget"), Updates);

@@ -431,8 +431,8 @@ UTexture2D* JointTable(TArray<float>& Entries)
 }
 }
 
-void FFarmSite::FCrop::AddLevel(int32 Level, AActor& Owner, UStaticMesh* Mesh, UMaterialInterface* Skin,
-                                UMaterialInterface* Fruit, bool Rest, bool Recorded)
+static UInstancedStaticMeshComponent* MakeCropBatch(AActor& Owner, UStaticMesh* Mesh, UMaterialInterface* Skin,
+                                                   UMaterialInterface* Fruit, bool Rest, bool Recorded)
 {
     auto* Batch = NewObject<UInstancedStaticMeshComponent>(&Owner);
     Batch->SetMobility(Rest ? EComponentMobility::Static : EComponentMobility::Movable);
@@ -447,6 +447,27 @@ void FFarmSite::FCrop::AddLevel(int32 Level, AActor& Owner, UStaticMesh* Mesh, U
     Batch->bEvaluateWorldPositionOffset = Recorded && !Rest;
     Batch->bEvaluateWorldPositionOffsetInRayTracing = false;
     Batch->SetBoundsScale(FarmBoundsScale);
+    return Batch;
+}
+
+void FFarmSite::FCrop::AddLevel(int32 Level, AActor& Owner, UStaticMesh* Mesh, UMaterialInterface* Skin,
+                                UMaterialInterface* Fruit, bool Rest, bool Recorded,
+                                UStaticMesh* RayMesh, bool TraceShadows)
+{
+    auto* Batch = MakeCropBatch(Owner, Mesh, Skin, Fruit, Rest, Recorded);
+    if (RayMesh)
+    {
+        // UE's shadow, indirect and reflection masks are independent. Keep
+        // the primary Nanite shell and exclude duplicate hits from the TLAS.
+        if (TraceShadows) Batch->SetVisibleInRayTracing(false);
+        else Batch->SetAffectDynamicIndirectLighting(false);
+        auto* Proxy = MakeCropBatch(Owner, RayMesh, Skin, Fruit, true, false);
+        Proxy->SetHiddenInGame(true);
+        Proxy->SetAffectIndirectLightingWhileHidden(true);
+        Proxy->SetCastHiddenShadow(TraceShadows);
+        Proxy->RegisterComponent();
+        Levels[Level].RayProxy = Proxy;
+    }
     Levels[Level].Component = Batch;
     Levels[Level].Model = Level;
     Batch->RegisterComponent();
@@ -785,7 +806,7 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     const int32 Addresses = Binding.Indices.Num();
     auto* Indices = JointTable(Binding.Indices);
     if (!Indices) { Error = TEXT("场景关节总数超出贴图容量"); return false; }
-    if (FarmRaster() && Map.Lights)
+    if ((FarmRaster() || (!bExternal && FarmTransferTrial())) && Map.Lights)
     {
         Error = TEXT("照明布局与当前场地不一致，请重新应用布局");
         if (!LightingData) return false;
@@ -885,9 +906,12 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     const int32 WarmLevels = DeferredCrops ? 2 : 4;
     const auto* RayMode = IConsoleManager::Get().FindConsoleVariable(TEXT("r.RayTracing.Nanite.Mode"));
     const bool FullFallback = bHardwareCrops && RayMode && RayMode->GetInt() == 0;
-    const bool NanitePlants = Exhibit && (Raster || FullFallback) && bRestBatches &&
+    const bool NanitePlants = Exhibit && ((Raster && !bHardwareCrops) || FullFallback) && bRestBatches &&
         FParse::Param(FarmArguments(), TEXT("FarmNanitePlants")) && UseNanite(GMaxRHIShaderPlatform);
     int32 Candidates = 0, Loaded = 0;
+    const bool FarRays = FarmTraceTrial(TEXT("FarmFarRays"));
+    const bool FarProxy = FarRays || FarmTraceTrial(TEXT("FarmFarIndirect"));
+    if (FarProxy && (!NanitePlants || !bHardwareCrops || bExternal)) return false;
     TMap<FString, UStaticMesh*> Meshes;
     int64 FullTriangles = 0;
     for (auto& Entry : Groups)
@@ -931,7 +955,7 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
                 // single face. Keep the open recess and its occlusion until
                 // the whole two-metre unit subtends a much smaller angle.
                 float Override = 0.f;
-                if (Raster && (Name == TEXT("bed") || Name.StartsWith(TEXT("bed-"))) &&
+                if (Raster && !bHardwareCrops && (Name == TEXT("bed") || Name.StartsWith(TEXT("bed-"))) &&
                     !FParse::Value(FarmArguments(), TEXT("CloseLOD="), Override))
                 {
                     auto* LOD = Mesh->GetRenderData();
@@ -945,7 +969,16 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
             }
             if (Crop)
             {
-                Family->AddLevel(Level, *Root, Mesh, Skin, HasFruit ? RestFruit : nullptr, bRestBatches, bRecorded);
+                UStaticMesh* RayMesh = nullptr;
+                if (FarProxy && Strawberry && Level == 1)
+                {
+                    RayMesh = Prototype(*Group.Part, *Library, *Geometry, Leaves, HasFruit ? Fruit : nullptr,
+                                        2, nullptr, Seasons.Find(Name));
+                    if (!RayMesh || !RayMesh->GetRenderData() || !RayMesh->GetRenderData()->RayTracingProxy ||
+                        !Mesh->HasValidNaniteData()) return false;
+                }
+                Family->AddLevel(Level, *Root, Mesh, Skin, HasFruit ? RestFruit : nullptr, bRestBatches, bRecorded,
+                                 RayMesh, FarRays);
                 if (Mesh->HasValidNaniteData())
                 {
                     Family->MovingLeaves.Reset(Leaves);
@@ -993,12 +1026,12 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
             Candidates, Loaded, Candidates - Loaded), *(Owner.Output / TEXT("plant-meshes.csv")),
             FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)) return false;
         CropAuditPath = Owner.Output / TEXT("crop-batches.csv");
-        CropAudit = TEXT("step,x_cm,y_cm,z_cm,lod0,lod1,lod2,lod3,rest,view_motion,trace_motion,models,instance_triangles,changed,instance_cards\n");
+        CropAudit = TEXT("step,x_cm,y_cm,z_cm,lod0,lod1,lod2,lod3,rest,view_motion,trace_motion,models,instance_triangles,changed,instance_cards,ray_rest,ray_source_triangles,ray_proxy_triangles\n");
     }
     if (!FFarmMarkings::Build(*Root, Map, DataRoot, Error) ||
         !Ambient.Open(*Root, Binding.Flowers, Map.Seed, Map.Display.Bees, Map.Display.Petals)) return false;
     // This only filters primary draws. Off-camera instances stay in the ray tracing scene.
-    if ((Raster || (bHardwareCrops && FParse::Param(FarmArguments(), TEXT("FarmHardwareOcclusion")))) &&
+    if (((Raster && !bHardwareCrops) || (bHardwareCrops && FParse::Param(FarmArguments(), TEXT("FarmHardwareOcclusion")))) &&
         !FParse::Param(FarmArguments(), TEXT("NoFarmOcclusion")))
         Occlusion = FSceneViewExtensions::NewExtension<FFarmOcclusion>(Owner.GetWorld());
     UE_LOG(LogFarm, Display, TEXT("Built site %s parts=%d instances=%d batches=%d LOD0=%lld organs=%d joints=%d flowers=%d recorded=%d seconds=%.3f"),
@@ -1117,14 +1150,16 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
     // Preserve curled leaves and their own shadows within the local
     // three-tube footprint. A simpler shell can unfold under an oblique
     // tube and expose a whole leaf at once. Move BOTH passes together.
-    double Near = Raster ? 362. : 0.;
-    if (Raster && FParse::Value(FarmArguments(), TEXT("FarmDetail="), Near))
+    double Near = Raster && !bHardwareCrops ? 362. : 0.;
+    if (Raster && !bHardwareCrops && FParse::Value(FarmArguments(), TEXT("FarmDetail="), Near))
         Near = FMath::Clamp(Near, 0., 480.);
     int32 Totals[4] = {};
     int32 Moves = 0;
     int32 Active = 0, Pages = 0, Pool = 0, Largest = 0;
     int32 RestCount = 0, ViewMotion = 0, TraceCount = 0;
     int64 InstanceTriangles = 0, InstanceCards = 0;
+    int32 RayRest = 0;
+    int64 RaySource = 0, RayProxy = 0;
     TArray<FTransform> Places;
     TArray<float> InstanceData;
     TArray<int32,TInlineAllocator<32>> PendingMotion;
@@ -1202,6 +1237,11 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
                 auto* Component = Old.Component.Get();
                 if (!Component || !Old.Members.IsValidIndex(Patch.Slot) || Old.Members[Patch.Slot] != I ||
                     !Component->RemoveInstance(Patch.Slot)) return false;
+                if (auto* Proxy = Old.RayProxy.Get())
+                {
+                    if (!Proxy->RemoveInstance(Patch.Slot)) return false;
+                    if (Proxy->GetInstanceCount() == 0) Proxy->MarkRenderStateDirty();
+                }
                 Old.Members.RemoveAtSwap(Patch.Slot,1,EAllowShrinking::No);
                 if (Old.Members.IsValidIndex(Patch.Slot))
                     Family.Patches[Old.Members[Patch.Slot]].Slot = Patch.Slot;
@@ -1234,6 +1274,8 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
                 continue;
             }
             auto* Batch = Level.Component.Get();
+            auto* Proxy = Level.RayProxy.Get();
+            if (Level.RayProxy.IsStale() || (Proxy && Proxy->GetInstanceCount() != Level.Members.Num())) return false;
             if (!Batch || Batch->GetInstanceCount() != Level.Members.Num()) return false;
             if (!Level.Arriving.IsEmpty())
             {
@@ -1251,10 +1293,15 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
                     InstanceData.Add(Patch.Tone.X);
                     InstanceData.Add(Patch.Tone.Y);
                 }
-                Batch->AddInstances(Places,false,false,false);
-                if (Batch->GetInstanceCount() != Level.Members.Num() ||
-                    !Batch->SetCustomData(First,Level.Members.Num()-1,InstanceData,false)) return false;
-                if (!First) Batch->MarkRenderStateDirty(); // Previously empty, possibly no scene proxy.
+                auto Upload = [&](UInstancedStaticMeshComponent* Target)
+                {
+                    Target->AddInstances(Places,false,false,false);
+                    if (Target->GetInstanceCount() != Level.Members.Num() ||
+                        !Target->SetCustomData(First,Level.Members.Num()-1,InstanceData,false)) return false;
+                    if (!First) Target->MarkRenderStateDirty(); // Previously empty, possibly no scene proxy.
+                    return true;
+                };
+                if (!Upload(Batch) || (Proxy && !Upload(Proxy))) return false;
                 Level.Arriving.Reset();
             }
             if (!CropAuditPath.IsEmpty() && !Level.Members.IsEmpty())
@@ -1265,6 +1312,13 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
                 else RestCount += Count;
                 const auto& Model = Batch->GetStaticMesh()->GetRenderData()->LODResources[0];
                 InstanceTriangles += int64(Count) * Model.GetNumTriangles();
+                if (Proxy)
+                {
+                    RayRest += Count;
+                    RaySource += int64(Count) * Model.GetNumTriangles();
+                    RayProxy += int64(Count) * Proxy->GetStaticMesh()->GetRenderData()->LODResources[0].GetNumTriangles();
+                    if (Proxy->PerInstanceSMCustomData != Batch->PerInstanceSMCustomData) return false;
+                }
                 // Read after registration as editor card generation can be asynchronous.
                 if (const auto* Cards = Model.CardRepresentationData)
                     InstanceCards += int64(Count) * Cards->MeshCardsBuildData.CardBuildData.Num();
@@ -1298,10 +1352,10 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
         }
     }
     if (!CropAuditPath.IsEmpty() && (Moves > 0 || Cut))
-        CropAudit.Appendf(TEXT("%d,%.3f,%.3f,%.3f,%d,%d,%d,%d,%d,%d,%d,%d,%lld,%d,%lld\n"),
+        CropAudit.Appendf(TEXT("%d,%.3f,%.3f,%.3f,%d,%d,%d,%d,%d,%d,%d,%d,%lld,%d,%lld,%d,%lld,%lld\n"),
                           CropStep, Eye.X, Eye.Y, Eye.Z, Totals[0], Totals[1], Totals[2], Totals[3],
                           RestCount, ViewMotion, TraceCount, Crops.Num()*(DeferredCrops ? 2 : 4), InstanceTriangles, Moves,
-                          InstanceCards);
+                          InstanceCards, RayRest, RaySource, RayProxy);
     if (Test && Moves > 0)
     {
         UE_LOG(LogFarm, Display, TEXT("Site crop batches LOD=%d/%d/%d/%d changed=%d views=%d cut=%d"),

@@ -36,6 +36,8 @@ struct FFarmViewTrace
     FString Options = TEXT("qpc,gi,hwrt,cache,cache_side,cache_updates,world_grid,probe_spacing,probe_side,")
                       TEXT("megalights,light_downsample,light_spp,mirror_divisor,")
                       TEXT("sort_probe_tiles,async_light_samples,trace_group,async_rdg,async_lumen,async_diffuse,")
+                      TEXT("grid_z,grid_hzb,grid_rect,light_temporal,light_spatial,gi_temporal,hit_lighting,")
+                      TEXT("world_extent_cm,world_levels,world_capacity,screen_first,screen_quality,")
                       TEXT("light_level,light_min,light_max,light_count,plants_per_m,vigor,")
                       TEXT("raster,no_ray_tracing,rhi_rt,rhi_inline,rhi_shaders,rt_active,rt_shadows,reflections,mega_project,vsm,")
                       TEXT("local_probes,ssr_quality,upload_pool_bytes,instance_occlusion,instance_queries,")
@@ -149,7 +151,13 @@ public:
                  TEXT("r.MegaLights.AsyncCompute.GenerateSamples"),
                  TEXT("r.MegaLights.TraceCompaction.ThreadGroupSize"),
                  TEXT("r.RDG.AsyncCompute"), TEXT("r.Lumen.AsyncCompute"),
-                 TEXT("r.Lumen.DiffuseIndirect.AsyncCompute")})
+                 TEXT("r.Lumen.DiffuseIndirect.AsyncCompute"), TEXT("r.Forward.LightGridSizeZ"),
+                 TEXT("r.Forward.LightGridHZBCull"), TEXT("r.Forward.LightGridDebug.RectLightBounds"),
+                 TEXT("r.MegaLights.Temporal"), TEXT("r.MegaLights.Spatial"),
+                 TEXT("r.Lumen.ScreenProbeGather.Temporal"), TEXT("r.Lumen.HardwareRayTracing.LightingMode"),
+                 TEXT("r.Forward.WorldLightGrid.ClipmapWorldExtent"), TEXT("r.Forward.WorldLightGrid.NumClipmaps"),
+                 TEXT("r.Forward.WorldLightGrid.MaxCount"), TEXT("r.MegaLights.ScreenTraces"),
+                 TEXT("r.MegaLights.ScreenTraces.Quality")})
                 Trace->Options += FString::Printf(TEXT(",%d"), Read(CVar));
             // Read actual dimmer values. The event's lights field is only the UI selection.
             int32 Count = 0;

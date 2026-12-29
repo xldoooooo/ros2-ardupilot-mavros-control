@@ -563,7 +563,8 @@ void FFarmExplore::Start()
 
 void FFarmExplore::PrepareLighting(TSharedPtr<FFarmSite> Next)
 {
-    if (!FarmRaster() || (Next && !Next->Map.Lights)) return EnterSite(MoveTemp(Next));
+    const bool Cached = FarmRaster() || (Next && !Next->bExternal && FarmTransferTrial());
+    if (!Cached || (Next && !Next->Map.Lights)) return EnterSite(MoveTemp(Next));
     FModuleManager::LoadModuleChecked<IImageWrapperModule>(TEXT("ImageWrapper"));
     PendingSite = MoveTemp(Next);
     LightingJob = MakeShared<FFarmLightingJob>();

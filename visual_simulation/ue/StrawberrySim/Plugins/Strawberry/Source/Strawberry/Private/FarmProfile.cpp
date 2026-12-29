@@ -13,6 +13,20 @@ bool FarmRaster()
            !GRHISupportsRayTracing || !IsRayTracingEnabled();
 }
 
+bool FarmTraceTrial(const TCHAR* Switch)
+{
+    const TCHAR* Cmd = FCommandLine::Get();
+    FString Route;
+    return FParse::Param(Cmd, Switch) && FParse::Param(Cmd, TEXT("Explore")) &&
+           FParse::Param(Cmd, TEXT("ExploreTiming")) && FParse::Param(Cmd, TEXT("FarmHardware")) &&
+           !FParse::Param(Cmd, TEXT("Research")) && FParse::Value(Cmd, TEXT("FarmBenchmark="), Route) && !FarmRaster();
+}
+
+bool FarmTransferTrial()
+{
+    return FarmTraceTrial(TEXT("FarmCircuitCache")) || FarmTraceTrial(TEXT("FarmBounceCache"));
+}
+
 void FarmRasterReflections(int32 Level)
 {
     const TCHAR* Cmd = FCommandLine::Get();

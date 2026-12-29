@@ -58,6 +58,8 @@ private:
         struct FBatch
         {
             TWeakObjectPtr<UInstancedStaticMeshComponent> Component;
+            // Optional RT-only copy of the resting far batch. Same slots and fruit data.
+            TWeakObjectPtr<UInstancedStaticMeshComponent> RayProxy;
             TArray<int32> Members, Arriving;
             int32 Model = INDEX_NONE;
             bool bTraceMotion = false;
@@ -70,7 +72,8 @@ private:
         TArray<FVector2f> JointLimits;
         TArray<FBatch> Levels; // Four model slots, then independent raster-only and RT motion pages.
         void AddLevel(int32 Level, AActor& Owner, UStaticMesh* Mesh, UMaterialInterface* Skin,
-                      UMaterialInterface* Fruit, bool Rest, bool Recorded);
+                      UMaterialInterface* Fruit, bool Rest, bool Recorded,
+                      UStaticMesh* RayMesh = nullptr, bool TraceShadows = false);
         int32 MotionBatch(int32 Level, int32 Capacity, bool RayTracing);
     };
     struct FDeferredCrops;

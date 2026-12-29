@@ -300,6 +300,7 @@ UExponentialHeightFogComponent* AddHaze(AActor& Owner, float Density)
 struct FPool
 {
     TSharedPtr<FFarmRaster> Raster;
+    bool bCachedDirect = false;
     TWeakObjectPtr<AActor> Owner;
     TWeakObjectPtr<UExponentialHeightFogComponent> Fog;
     TArray<TWeakObjectPtr<URectLightComponent>> All, Idle[4];
@@ -371,7 +372,8 @@ struct FPool
         Circuit.Value = Value;
         for (auto& Face : Circuit.Faces)
             if (auto* Lens = Face.Get()) Lens->SetScalarParameterValue(TEXT("Drive"),Value * Circuit.Luminance);
-        if (Raster) return Raster->Set(Circuit.Index, Value);
+        if (Raster) Raster->Set(Circuit.Index, Value);
+        if (bCachedDirect) return;
         for (auto& Bank : Circuit.Banks)
             for (auto& Beam : Bank.Beams) Power(Bank, Beam, Value);
     }
@@ -673,7 +675,9 @@ bool FFarmSiteLights::Open(AActor& Owner, const FFarmMap& Map)
                 Circuit.Initial = Circuit.Value = Settings.Levels[Original];
             }
         }
-        if (!FarmRaster()) S->Pool.Fog = FarmSiteLight::AddHaze(Owner,Settings.Haze);
+        // The transfer pass integrates the fixture haze itself.
+        if (!FarmRaster() && !FarmTraceTrial(TEXT("FarmCircuitCache")))
+            S->Pool.Fog = FarmSiteLight::AddHaze(Owner,Settings.Haze);
     }
     State = MoveTemp(S);
     return true;
@@ -716,8 +720,9 @@ bool FFarmSiteLights::Attach(TSharedRef<FFarmRaster> Renderer, TSharedRef<FFarmT
     const auto& S = P.Settings;
     if (Grid->ThrowCm != FVector2f(S.Throw, S.InnerThrow) * 100.f) return false;
     P.Raster = Renderer;
+    P.bCachedDirect = FarmRaster() || FarmTraceTrial(TEXT("FarmCircuitCache"));
     Renderer->Install(Grid, S.Colour(false) * S.RackCd, S.Colour(true) * S.TopCd, S.Shoulder,
-                      S.Haze, S.Throw, S.InnerThrow, S.Opal);
+                      P.bCachedDirect ? S.Haze : 0.f, S.Throw, S.InnerThrow, S.Opal);
     for (auto& Circuit : State->Circuits) P.Drive(Circuit, Circuit.Value);
     return true;
 }
@@ -819,7 +824,7 @@ bool FFarmSiteLights::FState::Verify(FFarmSiteLights& Site)
                 for (const auto& Beam : Bank.Beams)
                 {
                     const auto* Light = Beam.Light.Get();
-                    if (Pool.Raster)
+                    if (Pool.bCachedDirect)
                     {
                         if (Light) return false;
                         if (Beam.Type == FarmSiteLight::EBeam::Ceiling || Beam.Type == FarmSiteLight::EBeam::Tube)
@@ -836,7 +841,7 @@ bool FFarmSiteLights::FState::Verify(FFarmSiteLights& Site)
                         !FMath::IsNearlyEqual(Light->SourceHeight,Beam.Height,.001f)) return false;
                     if (Beam.Type != FarmSiteLight::EBeam::Shoulder) Direct += Light->Intensity;
                 }
-                const double Expected = double(C.Value) * Bank.Rated * (Pool.Raster ? 1 : Bank.Coverage);
+                const double Expected = double(C.Value) * Bank.Rated * (Pool.bCachedDirect ? 1 : Bank.Coverage);
                 if (FMath::Abs(Direct - Expected) > .001 + Expected*1.e-5) return false;
             }
         }
@@ -886,7 +891,7 @@ void FFarmSiteLights::Update(const FVector& Eye, TConstArrayView<FVector> Others
     S.Eyes.Reset();
     S.Eyes.Add(Eye);
     for (const auto& P : Others) if (!P.ContainsNaN()) S.Eyes.Add(P);
-    if (!S.Pool.Raster) S.Refresh();
+    if (!S.Pool.bCachedDirect) S.Refresh();
     if (S.FirstFrame)
     {
         S.FirstFrame = false;

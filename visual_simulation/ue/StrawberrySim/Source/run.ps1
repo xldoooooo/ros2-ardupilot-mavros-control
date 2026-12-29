@@ -47,8 +47,15 @@ if ($Capture -or $Game) {
 if ($Package) {
     # Development binaries can be much larger than Shipping. Include full site data twice.
     $GameBytes = 8GB
+    $PackageData = "$Runs\data"
+    # Reuse a verified data tree as input across benchmark builds. Size and
+    # stage the same source, even when its parent is a previous Win64 package.
+    if ($Package -eq 'Win64' -and $Params.ContainsKey('FarmData')) {
+        $PackageData = (Get-Item -LiteralPath $Params.FarmData -ErrorAction Stop).FullName
+        if (!(Test-Path -LiteralPath $PackageData -PathType Container)) { throw 'FarmData must be a directory.' }
+    }
     if ($Options -contains '-Sites') {
-        $GameBytes += (Get-ChildItem -LiteralPath "$Runs\data" -File -Recurse |
+        $GameBytes += (Get-ChildItem -LiteralPath $PackageData -File -Recurse |
             Measure-Object -Property Length -Sum).Sum
     }
     $Bytes += 2 * $GameBytes
@@ -270,7 +277,7 @@ if ($Package) {
         $WindowScript = $WindowScript.Replace('@RUNNER@', $PSCommandPath).Replace('@RUNS@', $Runs)
         if ($Options -contains '-Sample') {
             # The short bay is a self-contained archive. Never include another hall or a full flight.
-            $Source = "$Runs\data\fuyang"
+            $Source = Join-Path $PackageData 'fuyang'
             $Farm = "$Root\data\fuyang"
             New-Item -ItemType Directory -Path "$Farm\sample","$Root\samples" -Force | Out-Null
             Get-ChildItem -Path $Source -File | Where-Object {
@@ -291,7 +298,7 @@ if ($Package) {
                     }
                 }
                 if ($Options -contains '-Sites') {
-                    & 'F:\UE\Workspace\Env9\Scripts\python.exe' -B "$PSScriptRoot\site_data.py" "$Runs\data" $Root
+                    & 'F:\UE\Workspace\Env9\Scripts\python.exe' -B "$PSScriptRoot\site_data.py" $PackageData $Root
                     if ($LASTEXITCODE) { throw 'Failed to verify and stage site data' }
                     Copy-Item "$Project\Source\Fuyang.cmd" $Root
                     Copy-Item "$Project\Source\ExploreFast.cmd" $Root

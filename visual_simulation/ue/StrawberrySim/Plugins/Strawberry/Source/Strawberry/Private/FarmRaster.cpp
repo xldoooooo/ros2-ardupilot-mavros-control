@@ -103,7 +103,8 @@ void FFarmRaster::Install(TSharedRef<FFarmTransfer> Data, FLinearColor Rack, FLi
     State->Step = Data->Step;
     State->Optics = FVector4f(Shoulder, Haze, 100 * Throw, 100 * InnerThrow);
     const TCHAR* Cmd = FarmArguments();
-    State->Factors = FVector4f(!FParse::Param(Cmd, TEXT("NoFarmDirect")),
+    const bool BounceOnly = FarmTraceTrial(TEXT("FarmBounceCache")) && !FarmTraceTrial(TEXT("FarmCircuitCache"));
+    State->Factors = FVector4f(!BounceOnly && !FParse::Param(Cmd, TEXT("NoFarmDirect")),
                               !FParse::Param(Cmd, TEXT("NoFarmBounce")),
                               !FParse::Param(Cmd, TEXT("NoFarmContact")),
                               !FParse::Param(Cmd, TEXT("NoFarmGlints")));
