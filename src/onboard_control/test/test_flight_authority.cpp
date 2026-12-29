@@ -73,6 +73,31 @@ TEST(FlightAuthority, OnlyOrderedOwnerHeartbeatsChangeTheClockAndDeadline)
   EXPECT_TRUE(authority.request({peer, 11, 300}, false, stamp, no_jump).granted);
 }
 
+/** Exercise both sides of the exact deadline, including same-source reacquisition. */
+TEST(FlightAuthority, OnlyContinuousGrantsKeepDeferredActionsAuthorized)
+{
+  Clock::time = Clock::time_point{} + 10s;
+  Authority authority;
+  ASSERT_TRUE(authority.request({pilot, 1, 300}, false, stamp, no_jump).granted);
+  const auto first = authority.generation();
+  Clock::time += 300ms - 1ns;
+  authority.heartbeat({pilot, 2, 300}, stamp, no_jump);
+  Clock::time += 1ns;
+  ASSERT_TRUE(authority.request({pilot, 3, 300}, false, stamp, no_jump).granted);
+  EXPECT_TRUE(authority.controls(pilot, first));
+  EXPECT_FALSE(authority.request({peer, 1, 300}, false, stamp, no_jump).granted);
+  EXPECT_TRUE(authority.controls(pilot, first));
+  Clock::time += 300ms;
+  EXPECT_FALSE(authority.controls(pilot, first));
+  ASSERT_TRUE(authority.request({pilot, 4, 300}, false, stamp, no_jump).granted);
+  EXPECT_FALSE(authority.controls(pilot, first));
+  const auto second = authority.generation();
+  ASSERT_TRUE(authority.request({pilot, 5, 300}, true, stamp, no_jump).granted);
+  ASSERT_TRUE(authority.request({pilot, 6, 300}, false, stamp, no_jump).granted);
+  EXPECT_FALSE(authority.controls(pilot, second));
+  EXPECT_TRUE(authority.controls(pilot, authority.generation()));
+}
+
 TEST(FlightAuthority, RebootAndFieldGatesPrecedeTimestampConversion)
 {
   Clock::time = Clock::time_point{} + 10s;

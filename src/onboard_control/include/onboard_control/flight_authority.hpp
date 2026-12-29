@@ -37,8 +37,16 @@ public:
   : max_clock_skew_seconds_(max_clock_skew_seconds) {}
 
   const std::string & owner() const {return owner_;}
+  /** A renewal can extend one continuous grant but cannot revive work from a previous grant. */
+  std::uint64_t generation() const {return generation_;}
   bool active() const {return !owner_.empty() && Clock::now() < deadline_;}
   bool controls(const std::string & source) const {return active() && owner_ == source;}
+
+  /** Check a deferred operation against the grant that admitted it. */
+  bool controls(const std::string & source, std::uint64_t generation) const
+  {
+    return generation == generation_ && controls(source);
+  }
 
   std::uint32_t remaining_ms() const
   {
@@ -64,9 +72,14 @@ public:
       anchor_ = {};
       return {true, "控制权已主动释放"};
     }
-    if (active() && owner_ != event.source) {return {false, "控制权正由另一客户端持有"};}
+    const auto received = Clock::now();
+    if (owner_.empty() || received >= deadline_) {
+      ++generation_;
+    } else if (owner_ != event.source) {
+      return {false, "控制权正由另一客户端持有"};
+    }
     owner_ = event.source;
-    deadline_ = Clock::now() + std::chrono::milliseconds(event.ttl_ms);
+    deadline_ = received + std::chrono::milliseconds(event.ttl_ms);
     align(event.source, stamp_ns, warn);
     return {true, "控制权已授予"};
   }
@@ -80,8 +93,11 @@ public:
     {
       return;
     }
+    const auto received = Clock::now();
+    // Even a legacy heartbeat accepted after expiry cannot extend the previous term.
+    if (received >= deadline_) {++generation_;}
     align(event.source, stamp_ns, warn);
-    deadline_ = Clock::now() + std::chrono::milliseconds(event.ttl_ms);
+    deadline_ = received + std::chrono::milliseconds(event.ttl_ms);
   }
 
   /** All flight inputs share one per-source sequence, independent of lease traffic. */
@@ -192,6 +208,7 @@ private:
 
   double max_clock_skew_seconds_;
   std::string owner_;
+  std::uint64_t generation_{};  // Local only. Wire sequences remain monotonic per source.
   Time deadline_{};
   SenderClock anchor_;
   std::unordered_map<std::string, std::uint64_t> lease_sequences_;
