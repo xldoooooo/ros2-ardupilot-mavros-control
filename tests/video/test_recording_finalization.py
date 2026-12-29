@@ -156,11 +156,12 @@ def test_snapshot_rechecks_recording_while_waiting_and_reading(media, tmp_path, 
     def read_frame(command, **kwargs):
         if not str(command[-1]).endswith('.tmp.jpg'):
             return run(command, **kwargs)
+        camera._ffmpeg.poll.return_value = 1
         restart()
         Path(command[-1]).write_bytes(b'unknown recording')
         return subprocess.CompletedProcess(command, 0)
 
-    with (patch.object(camera, '_ffmpeg_running', return_value=True),
+    with (patch.object(camera._ffmpeg, 'poll', return_value=None),
           patch.object(subprocess, 'run', side_effect=read_frame) as reader):
         with pytest.raises(CameraServiceError, match='录像'):
             camera.request_snapshot(kind='gcs', photo_no='old', recording_id=original)
