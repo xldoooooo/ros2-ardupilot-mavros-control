@@ -64,7 +64,7 @@ from .candidate import CandidateRejection, fit_candidate, make_keyframe
 from .shared_camera import Frame, Reader
 from .tag_watch import TagObserver
 from .native_odometry import NativeOdometrySynchronizer
-from .config import ServiceConfig, format_tag_csv, load_config, save_tag_config
+from .config import ServiceConfig, format_tag_csv, load_config, read_tag_config, save_tag_config
 from .detector import AprilTagDetector
 from .geometry import compute_planar_correction, transform_from_pose
 from .journal import JobJournal, configure_service_logger
@@ -792,8 +792,8 @@ class CorrectionServiceNode(Node):
             else:
                 # 默认读取磁盘，面板不依赖地面站自身所选的 aircraft 档案。
                 try:
-                    response.csv = (self.config.config_dir / "tag_pose.csv").read_text(encoding="utf-8")
-                except OSError as exc:
+                    response.csv = read_tag_config(self.config)
+                except (ValueError, OSError) as exc:
                     response.message = f"读取 Tag 配置失败：{exc}"
                     return response
                 response.message = "已读取当前飞机 tag_pose.csv"

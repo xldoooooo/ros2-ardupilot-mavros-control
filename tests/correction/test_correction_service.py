@@ -72,6 +72,108 @@ def test_shared_odin_geometry_changes_reference_and_fingerprint(tmp_path: Path) 
         load_config(root)
 
 
+def test_config_snapshot_never_hashes_new_intrinsics_with_old_geometry(tmp_path, monkeypatch):
+    """解析内参后外部改焦距，单次加载的内存和指纹必须仍属于同一份输入。"""
+    from correction_service import config as settings
+
+    root = tmp_path / "correction"
+    shutil.copytree(CONFIG_DIR, root)
+    shutil.copy2(CONFIG_DIR.parent / "odin_extrinsics.yaml", tmp_path / "odin_extrinsics.yaml")
+    before = load_config(root)
+    read_intrinsics = settings._load_intrinsics
+
+    def edit_during_load(*args, **kwargs):
+        """在校验内参和形成整个档案指纹之间触发外部修改。"""
+        calibration = read_intrinsics(*args, **kwargs)
+        path = root / "intrinsics.yaml"
+        values = yaml.safe_load(path.read_text())
+        values["camera_matrix"]["data"][0] += 1.
+        path.write_text(yaml.safe_dump(values))
+        return calibration
+
+    with monkeypatch.context() as patch:
+        patch.setattr(settings, "_load_intrinsics", edit_during_load)
+        snapshot = load_config(root)
+    after = load_config(root)
+    assert np.array_equal(snapshot.intrinsics.camera_matrix, before.intrinsics.camera_matrix)
+    assert snapshot.config_fingerprint == before.config_fingerprint != after.config_fingerprint
+    assert snapshot.intrinsics.camera_matrix[0, 0] != after.intrinsics.camera_matrix[0, 0]
+
+
+@pytest.mark.parametrize("edit", ["intrinsics", "concurrent_csv"])
+def test_tag_save_rechecks_external_changes_before_replace(tmp_path, monkeypatch, edit):
+    """服务运行期间外部改配置或在临时文件写满时另存 Tag，不允许用旧内存覆盖。"""
+    import os
+
+    root = tmp_path / "correction"
+    shutil.copytree(CONFIG_DIR, root)
+    shutil.copy2(CONFIG_DIR.parent / "odin_extrinsics.yaml", tmp_path / "odin_extrinsics.yaml")
+    config = load_config(root)
+    path = root / "tag_pose.csv"
+    original = path.read_bytes()
+    external = b"tag_id,x,y,z,yaw_deg,size_m\n7,1,0,0,0,0.1\n"
+    if edit == "intrinsics":
+        calibration = root / "intrinsics.yaml"
+        values = yaml.safe_load(calibration.read_text())
+        values["camera_matrix"]["data"][0] += 1.
+        calibration.write_text(yaml.safe_dump(values))
+    else:
+        sync = os.fsync
+
+        def concurrent_save(fd):
+            """在同目录临时文件完成写入后保存外部编辑。"""
+            sync(fd)
+            path.write_bytes(external)
+
+        monkeypatch.setattr(os, "fsync", concurrent_save)
+    with pytest.raises(ValueError, match="重新加载"):
+        save_tag_config(config, "tag_id,x,y,z,yaw_deg,size_m\n5,1,0,0,0,0.1\n")
+    assert path.read_bytes() == (original if edit == "intrinsics" else external)
+    assert not list(root.glob(".tag_pose-*"))
+
+
+def test_tag_writers_cannot_both_replace_the_same_snapshot(tmp_path, monkeypatch):
+    """两个写入者使用同一旧快照，只有首个可提交；角度单位往返也不应重写原文。"""
+    import os
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from correction_service.config import format_tag_csv
+
+    root = tmp_path / "correction"
+    shutil.copytree(CONFIG_DIR, root)
+    shutil.copy2(CONFIG_DIR.parent / "odin_extrinsics.yaml", tmp_path / "odin_extrinsics.yaml")
+    path = root / "tag_pose.csv"
+    original = "tag_id,x,y,z,yaw_deg,size_m\n4,1,0,0,1.5,0.2\n"
+    path.write_text(original)
+    config = load_config(root)
+    assert save_tag_config(config, format_tag_csv(config.tags)) is config
+    assert path.read_text() == original
+    ready = threading.Barrier(2, timeout=5.)
+    sync = os.fsync
+
+    def align_writers(fd):
+        """两份临时文件都准备好后才让任意一方提交。"""
+        sync(fd)
+        ready.wait()
+
+    def save(tag):
+        """与另一写入者共用原始指纹。"""
+        try:
+            return save_tag_config(config, f"tag_id,x,y,z,yaw_deg,size_m\n{tag},0,0,0,0,0.2\n")
+        except ValueError as exc:
+            assert "重新加载" in str(exc)
+            return None
+
+    monkeypatch.setattr(os, "fsync", align_writers)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        checked = list(pool.map(save, [5, 6]))
+    winner, = [item for item in checked if item is not None]
+    reloaded = load_config(root)
+    assert winner.tags == reloaded.tags and winner.config_fingerprint == reloaded.config_fingerprint
+    assert not list(root.glob(".tag_pose-*"))
+
+
 def test_tag_snapshot_is_installed_only_after_atomic_replace(tmp_path, monkeypatch):
     """Tag 更新失败保留旧配置和文件，成功时规范化 CSV 与重载指纹一致。"""
     root = tmp_path / "correction"

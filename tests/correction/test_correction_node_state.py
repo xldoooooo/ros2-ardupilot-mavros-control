@@ -24,7 +24,7 @@ from correction_service.window import (
     WindowCandidate,
 )
 
-from tests.support.correction_node import CONFIG_DIR, correction_node
+from tests.support.correction_node import correction_node
 
 # These cases create real ROS contexts and subscriptions.
 pytestmark = pytest.mark.integration
@@ -1477,18 +1477,41 @@ def test_finished_job_elapsed_time_remains_frozen(
     assert statuses[-1].elapsed_s == pytest.approx(finished_elapsed, abs=1e-6)
 
 
-def test_tag_config_save_is_atomic_and_invalidates_old_geometry_only(
-    correction_node, tmp_path: Path
-) -> None:
+def test_tag_config_same_values_preserve_bytes_and_window(correction_node):
+    """规范化同值 CSV 不改文件或滑窗，外部编辑不能与旧服务指纹混用。"""
+    from correction_interfaces.srv import ConfigureTags
+    from correction_service.config import format_tag_csv
+
+    node = correction_node
+    path = node.config.config_dir / "tag_pose.csv"
+    original = path.read_bytes()
+    candidate = _candidate(node, saved=True)
+    _seed_window(node, saved=candidate, keyframes=candidate.keyframes)
+    config = node.config
+    request = ConfigureTags.Request(
+        save=True, source_id="panel", sequence=1, expected_service_instance_id=node._service_instance_id,
+        csv=format_tag_csv(config.tags),
+    )
+    assert request.csv.encode() != original
+    response = node._on_configure_tags(request, ConfigureTags.Response())
+    assert response.accepted and response.window_revision == 0
+    assert node.config is config and path.read_bytes() == original
+    assert node._window.snapshot().saved is candidate
+    path.write_bytes(original + b"5,0,0,0,0,0.2\n")
+    read = node._on_configure_tags(ConfigureTags.Request(), ConfigureTags.Response())
+    assert not read.accepted and "重新加载" in read.message
+    request.sequence += 1
+    response = node._on_configure_tags(request, ConfigureTags.Response())
+    assert not response.accepted and "重新加载" in response.message
+    assert node._window.snapshot().saved is candidate and node.config is config
+
+
+def test_tag_config_save_is_atomic_and_invalidates_old_geometry_only(correction_node) -> None:
     """真实服务回调保存到临时档案，失败保留文件，成功换几何且不动 active。"""
-    import shutil
     from correction_interfaces.srv import ConfigureTags
     node = correction_node
-    root = tmp_path / "correction"
-    shutil.copytree(CONFIG_DIR, root)
-    shutil.copy2(CONFIG_DIR.parent / "odin_extrinsics.yaml", tmp_path / "odin_extrinsics.yaml")
-    node.config = replace(node.config, config_dir=root)
-    path = root / "tag_pose.csv"
+    # 夹具已使用本例私有档案。只改目录会让日志配置与指纹来自不同的副本。
+    path = node.config.config_dir / "tag_pose.csv"
     original = path.read_bytes()
     candidate = _candidate(node, saved=True)
     _seed_window(node, keyframes=candidate.keyframes, saved=candidate)
