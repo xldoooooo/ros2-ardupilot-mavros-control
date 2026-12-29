@@ -785,11 +785,7 @@ class GroundMedia:
             if check.returncode or check.stderr.strip():
                 raise ValueError(check.stderr[-500:])
             record = self.store.get(record_id)
-            with self.lock:
-                if self._session_failed(record['aircraft_id'], record['session_id']):
-                    return
-                self.store.register_processed(target, record['aircraft_id'], record['session_id'], metadata,
-                                              record_id=record_id)
+            self._publish_recording(target, record_id, record, metadata)
         except Exception as exc:
             self.store.update(record_id, state='error', error=f'实时片段合并失败，保留单独可播放片段：{exc}')
             logging.warning('Live fragment assembly failed: %s', exc)
@@ -987,11 +983,7 @@ class GroundMedia:
             if check.returncode or check.stderr.strip():
                 raise RuntimeError('重建文件不能完整解码：' + check.stderr[-500:])
             metadata.update(state='ready', variant='rebuilt', rebuilt_from=record['id'])
-            with self.lock:
-                if self._session_failed(record['aircraft_id'], record['session_id']):
-                    return
-                self.store.register_processed(target, record['aircraft_id'], record['session_id'], metadata,
-                                              record_id=record_id)
+            self._publish_recording(target, record_id, record, metadata)
         except Exception as exc:
             self.store.update(record_id, state='error', error=str(exc))
             self.fail_delivery(dict(aircraft_id=record['aircraft_id'], session_id=record['session_id'],
