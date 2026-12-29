@@ -1,7 +1,9 @@
 """用 Qt 嵌套事件循环和控制器替身检验人工确认期间的航线一致性。"""
 
+from copy import copy
 from dataclasses import replace
 from threading import Thread
+from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QTimer
@@ -256,3 +258,97 @@ def test_id_only_and_simulation_routes_do_not_write_cache(manual_window, simulat
     window.waypoints.replace_waypoints(points, "测试", tags={0: RouteTag(0., 0., 0., 0., .15)} if simulation else {})
     window.waypoints.send_button.click()
     assert [args[0] for name, args in ros.calls if name == "waypoints"] == [points]
+
+
+@pytest.mark.parametrize(("first", "reason"), [
+    (0, "连接会话已改变"), (1, "控制权已改变"), (2, "导航坐标系或地图已改变"),
+    (3, "当前飞行任务已改变"), (4, "航点配置已改变"), (5, "当前飞行状态不允许发送航点"),
+])
+def test_nested_refresh_keeps_first_refusal_even_after_recovery(manual_window, first, reason):
+    """同一帧多个条件同时失效，只显示首个原因。确认返回时恢复也不能再提交。"""
+    window, ros = manual_window
+    original = ros.current_snapshot
+    prompts = []
+    failures = [
+        {}, {"lease_owner": "other"}, {"navigation_map": "other"},
+        {"active_command_sequence": 91}, {"waypoint_configuration_locked": True},
+        {"setpoint_conflict": True},
+    ]
+
+    def confirm(title, *_args, **_kwargs):
+        prompts.append(title)
+        if first == 0:
+            ros.domain_id = 227
+        ros.current_snapshot = replace(original, **{k: v for item in failures[first:] for k, v in item.items()})
+        window._refresh()
+        ros.domain_id = None
+        ros.current_snapshot = original
+        window._refresh()
+        return True
+
+    window._confirm_action = confirm
+    assert window._send_waypoints(window.waypoints.waypoints) is None
+    cancelled = [entry.message for entry in window.event_log.snapshot()
+                 if entry.source == "waypoints" and entry.message.startswith("已取消航点提交")]
+    assert cancelled == [f"已取消航点提交：{reason}，请重新核对后发送。"]
+    assert prompts == ["确认执行航点任务"] and not ros.calls
+    assert window._waypoint_confirmation is None and window.waypoints.send_button.isEnabled()
+
+
+def test_each_manual_prompt_rechecks_once_without_countdown_deadline(manual_window, monkeypatch):
+    """初次门控复用发送前快照，每道确认返回后各取一次新值，不按位姿变化或时长失效。"""
+    window, ros = manual_window
+    panel = window.waypoints
+    panel.tracking_combo.setCurrentIndex(WaypointTrackingController.POSITION_PD_DOB.value)
+    clock = SimpleNamespace(now=10.)
+    monkeypatch.setattr("ground_station_core.qt_ui.main_window.time", SimpleNamespace(monotonic=lambda: clock.now))
+    reads = []
+    prompts = []
+
+    def snapshot():
+        reads.append(ros.current_snapshot.x)
+        return ros.current_snapshot
+
+    def confirm(title, *_args, **kwargs):
+        prompts.append((title, len(reads), kwargs["critical"]))
+        clock.now += 600.
+        ros.current_snapshot = replace(
+            ros.current_snapshot, x=float(len(prompts)), task_to_local=(0, 0, len(prompts), 0, 0, 0, 1),
+        )
+        return True
+
+    ros.snapshot = snapshot
+    window._confirm_action = confirm
+    assert window._send_waypoints(panel.waypoints, refresh_after_queue=False) == 1
+    assert prompts == [("实验组合警告", 1, True), ("确认执行航点任务", 2, True)]
+    assert reads == [0., 1., 2.]
+    assert window._waypoint_confirmation is None
+    assert [name for name, _ in ros.calls] == ["waypoints"]
+
+
+def test_identical_client_fields_do_not_resume_a_replaced_connection(manual_window):
+    """相同 source_id、domain 与遥测值不能让另一个客户端承接旧确认。"""
+    window, ros = manual_window
+
+    def confirm(*_args, **_kwargs):
+        window._ros = copy(ros)
+        return True
+
+    window._confirm_action = confirm
+    try:
+        assert window._send_waypoints(window.waypoints.waypoints) is None
+        assert not ros.calls and not window._ros.calls
+        assert "连接会话已改变" in window.activity_banner.message_label.text()
+    finally:
+        window._ros = ros
+
+
+def test_initial_list_mismatch_wins_over_configuration_before_dialog(manual_window):
+    """调用方的列表和控制器选项同时过期时，不得弹出任何确认。"""
+    window, ros = manual_window
+    window._confirm_action = lambda *_a, **_kw: pytest.fail("无效列表不应打开弹窗")
+    assert window._send_waypoints(
+        _route(20).waypoints, tracking_controller=WaypointTrackingController.POSITION_PD_DOB,
+    ) is None
+    assert "航点列表已改变" in window.activity_banner.message_label.text()
+    assert not ros.calls and window._waypoint_confirmation is None

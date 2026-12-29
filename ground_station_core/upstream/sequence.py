@@ -15,8 +15,9 @@ from ..models import (
 )
 from ..waypoint_io import RouteTag, Waypoint
 from .admission import FlightGates
-from .inspection import Failure, Inspection, failure_summary, interruption_reason
+from .inspection import Failure, Inspection, InspectionState, failure_summary, interruption_reason
 from .models import UpstreamAction, UpstreamCommand
+from .route_adapter import AdaptedRoute
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,23 @@ class ExecutionPlan:
     flight_type: int | None = None
     # 本地执行没有 02；协议允许无业务编号的 02，须区分 None 与空串。
     staged_command_id: str | None = None
+
+    @classmethod
+    def for_inspection(
+        cls, state: InspectionState, command: UpstreamCommand, *, waypoints: tuple[Waypoint, ...],
+        coordinate_frame: str, strategy: WaypointFlightStrategy, reference_generator: WaypointReferenceGenerator,
+        tracking_controller: WaypointTrackingController, tag_search: bool,
+    ) -> ExecutionPlan:
+        """03 的点号和照片来自本轮映射，执行身份来自 03，另保留 02 业务号供确认。"""
+        staged = state.command
+        indexes, photos = state.mapping(len(waypoints))
+        return cls(
+            coordinate_frame=coordinate_frame, client_no=command.client_no, flight_type=command.flight_type,
+            staged_command_id=staged.command_id if staged and staged.command_no == "02" else None,
+            command_id=command.command_id, waypoints=waypoints, point_indexes=indexes, photo_nos=photos,
+            strategy=strategy, reference_generator=reference_generator, tracking_controller=tracking_controller,
+            tag_search=tag_search,
+        )
 
 
 @dataclass(frozen=True)
@@ -194,13 +212,38 @@ class FlightSequence:
             return Action.CHECK_HANGAR
         return None
 
-    def hangar_checked(
-        self, snapshot: VehicleSnapshot, *, in_hangar: bool, mode: str,
-    ) -> Action | Complete | None:
+
+@dataclass(frozen=True)
+class WaypointRequest:
+    """航点提交前锁定本轮身份。返航允许覆盖在途任务，并使用 FCU local 坐标。"""
+
+    sequence: FlightSequence
+    returning: bool
+
+    @property
+    def mission_kind(self) -> str:
+        return "return" if self.returning else "inspection"
+
+
+@dataclass(frozen=True)
+class LandingRequest:
+    sequence: FlightSequence
+
+    def link(self, ticket: int) -> LinkLanding:
+        """在确认原轮次取得票据后，按当时的序列种类决定反馈归属。"""
+        return LinkLanding(ticket, self.sequence.plan.command_id, inspection=self.sequence.kind == "inspection")
+
+
+@dataclass(frozen=True)
+class HangarCheck:
+    sequence: FlightSequence
+    snapshot: VehicleSnapshot
+
+    def resolve(self, *, in_hangar: bool, mode: str) -> Action | Complete | None:
         """沿用仿真库外完成规则，实机仍须满足机库阈值。"""
         if not in_hangar and mode != "simulation":
             return None
-        if self.kind == "abnormal" and snapshot.vehicle_abnormal:
+        if self.sequence.kind == "abnormal" and self.snapshot.vehicle_abnormal:
             return Action.CLEAR_ABNORMAL
         return Complete("已降落且位于机库阈值内")
 
@@ -210,7 +253,17 @@ class TaskSignal(Enum):
 
     BLOCK_STANDBY = auto()
     RELEASE_STANDBY = auto()
-    INVALIDATE_ROUTE = auto()
+
+
+@dataclass(frozen=True)
+class RouteInvalidated:
+    reason: str
+
+
+@dataclass(frozen=True)
+class RouteStaged:
+    command: UpstreamCommand
+    route: AdaptedRoute
 
 
 @dataclass(frozen=True)
@@ -241,7 +294,7 @@ class SequenceEnded:
     aborted: bool
 
 
-Notice = Failure | TaskSignal | WaypointsStopped | LinkLanding | Landed | SequenceEnded
+Notice = Failure | TaskSignal | RouteInvalidated | RouteStaged | WaypointsStopped | LinkLanding | Landed | SequenceEnded
 
 
 class StationTask:
@@ -251,7 +304,7 @@ class StationTask:
         self._commands = CommandState()
         self._sequence: FlightSequence | None = None
         self._abnormal_return_latched = False
-        self.inspection = Inspection()
+        self._inspection = Inspection()
 
     @property
     def sequence(self) -> FlightSequence | None:
@@ -261,30 +314,84 @@ class StationTask:
     def inspecting(self) -> bool:
         return self._sequence is not None and self._sequence.kind == "inspection"
 
+    @property
+    def inspection(self) -> InspectionState:
+        return self._inspection.state
+
     def replace_route(self) -> Iterator[Notice]:
         """先终结旧 02，再撤销执行副本。新 02 适配失败也不能回退。"""
         yield from self.fail("航线已被替换", "收到新的 02 航线")
-        self.inspection.invalidate("本轮航线尚未成功适配，请重新下发 02")
+        self._inspection.invalidate("本轮航线尚未成功适配，请重新下发 02")
+
+    def adaptation_failed(self, reason: str) -> Iterator[Notice]:
+        """保留失败原因供 03 拒绝，同时停用原工作区副本。"""
+        self._inspection.invalidate(reason)
+        yield RouteInvalidated(reason)
+
+    def route_staged(self, command: UpstreamCommand, route: AdaptedRoute) -> Iterator[Notice]:
+        """编辑表已替换。绑定 02 原始点号后先投影工作区，再锁定待机。"""
+        self._inspection.stage(command, route)
+        yield RouteStaged(command, route)
+        yield TaskSignal.BLOCK_STANDBY
+
+    def editor_synced(self, source: int | AdaptedRoute) -> None:
+        """表格修改默认按本地点数编号；03 切换执行副本后再恢复其业务映射。"""
+        if isinstance(source, int):
+            self._inspection.local_order(source)
+        else:
+            self._inspection.use_route(source)
 
     def editor_changed(self, detail: str) -> Iterator[Notice]:
         """手动修改保留当前表格，但 03 必须重新接收业务身份映射。"""
-        state = self.inspection.state
+        state = self._inspection.state
         if state.route is None:
             return
         if state.command and state.command.command_no == "02":
             yield from self.fail("航线已被修改", detail)
-        self.inspection.invalidate("本地航点已编辑，原上位机点号和照片映射已失效")
-        yield TaskSignal.INVALIDATE_ROUTE
+        self._inspection.invalidate("本地航点已编辑，原上位机点号和照片映射已失效")
+        yield RouteInvalidated("点号及照片映射已失效")
 
     def begin_inspection(self, command: UpstreamCommand, plan: ExecutionPlan) -> FlightSequence:
         """起飞确认之前，03 接手本轮失败归属及执行副本。"""
-        self.inspection.execute(command)
+        self._inspection.execute(command)
         self._sequence = FlightSequence("inspection", "takeoff", plan)
         return self._sequence
 
     def begin_return(self, kind: str, plan: ExecutionPlan) -> FlightSequence:
         self._sequence = FlightSequence(kind, "waypoints_pending", plan)
         return self._sequence
+
+    def prepare_waypoints(self, sequence: FlightSequence) -> WaypointRequest | None:
+        """直接返航和自动进段使用同一个入口，先锁定提交阶段再允许外部刷新。"""
+        if self._sequence is not sequence:
+            return None
+        sequence.begin_waypoints()
+        return WaypointRequest(sequence, returning=sequence.kind != "inspection")
+
+    def advance(
+        self, snapshot: VehicleSnapshot, gates: FlightGates, *, countdown: bool, now: float,
+    ) -> WaypointRequest | LandingRequest | HangarCheck | Complete | None:
+        """同一刷新至多交付一次操作，请求携带原轮次供嵌套刷新后的票据核对。"""
+        sequence = self._sequence
+        if sequence is None:
+            return None
+        step = sequence.drive(snapshot, gates, countdown=countdown, now=now)
+        if step is Action.WAYPOINTS:
+            return self.prepare_waypoints(sequence)
+        if step is Action.LAND:
+            return LandingRequest(sequence)
+        if step is Action.CHECK_HANGAR:
+            return HangarCheck(sequence, snapshot)
+        return step
+
+    def abnormal_clear_queued(self, sequence: FlightSequence, ticket: int) -> None:
+        """保留已有顺序，先登记名称互锁，再把异常清除票交给发起轮次。"""
+        self.queued("clear_abnormal")
+        sequence.clearing_abnormal(ticket)
+
+    def standby_delay_read(self, landed: Landed, *, now: float, delay: float) -> None:
+        """可靠落地已移交巡检，读取延时策略和时钟后只更新原轮次。"""
+        landed.sequence.wait_until(now + delay)
 
     def submitted(self, sequence: FlightSequence, ticket: int | None) -> Abort | Submission:
         """确认和排队都可能触发嵌套刷新。即使两轮计划相同，也只能由原轮认领。"""
@@ -304,7 +411,7 @@ class StationTask:
             yield from self.complete(step.reason)
         elif step is Action.LANDED:
             if sequence.kind == "inspection":
-                self.inspection.finish()
+                self._inspection.finish()
             sequence.landed()
             yield Landed(sequence)
 
@@ -363,14 +470,14 @@ class StationTask:
             yield TaskSignal.RELEASE_STANDBY
 
     def reject(self, command: UpstreamCommand, detail: str) -> Iterator[Notice]:
-        yield from self._report(self.inspection.reject(command, detail))
+        yield from self._report(self._inspection.reject(command, detail))
 
     def fail(self, summary: str, detail: str) -> Iterator[Notice]:
-        yield from self._report(self.inspection.fail(summary, detail))
+        yield from self._report(self._inspection.fail(summary, detail))
 
     def interrupt(self, summary: str, detail: str) -> Iterator[Notice]:
         """接管只终止巡检编排，不向飞控发操作，也不影响已落地的媒体任务。"""
-        if self.inspection.state.command is None:
+        if self._inspection.state.command is None:
             return
         sequence = self._sequence
         yield from self.fail(summary, detail)
@@ -383,7 +490,7 @@ class StationTask:
 
     def observe(self, snapshot: VehicleSnapshot) -> Iterator[Notice]:
         """由调用方先投影可靠终态，再处理可能永远没有终态的中断。"""
-        if self.inspection.state.command is None:
+        if self._inspection.state.command is None:
             return
         phase = self._sequence.phase if self.inspecting else None
         reason = interruption_reason(snapshot, phase)

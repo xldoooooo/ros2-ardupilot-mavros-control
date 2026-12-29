@@ -157,7 +157,7 @@ def test_upstream_commands_route_only_to_active_environment_and_sync_gui(strateg
         window._handle_upstream_command(task)
         assert not window.waypoints.waypoints
         assert not ros.calls
-        assert not window._task.inspection.state.point_indexes
+        assert not window._task.inspection.point_indexes
 
         window._initialize_simulation()
         window.waypoints.strategy_combo.setCurrentIndex(strategy)
