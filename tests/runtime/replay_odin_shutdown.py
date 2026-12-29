@@ -204,7 +204,8 @@ target_link_options(host_sdk_sample PRIVATE -Wl,--wrap=system -Wl,--wrap=kill)
     (root / "project_configuration.py").touch()
     profile = root / "config/aircraft/simulation"
     (profile / "odin").mkdir(parents=True)
-    (profile / "odin/odom.yaml").write_text("register_keys: {custom_map_mode: 0}\n")
+    (profile / "odin/odom.yaml").write_text(
+        "register_keys: {custom_map_mode: 0, senddepth: 0, sendreprojection: 0}\n")
     (profile / "odin_extrinsics.yaml").write_text(
         "/**:\n  ros__parameters: {pitch_cam: 0, odin_x: 0, odin_y: 0, odin_z: 0}\n")
     build = root / "build"
@@ -214,6 +215,65 @@ target_link_options(host_sdk_sample PRIVATE -Wl,--wrap=system -Wl,--wrap=kill)
                     "odin_ros_driver__rosidl_typesupport_fastrtps_cpp",
                     "odin_ros_driver__rosidl_typesupport_introspection_cpp", "--parallel"], check=True)
     return build / "host_sdk_sample"
+
+
+@pytest.fixture(scope="module")
+def relocation_binaries(driver):
+    """Only the relocation replay needs to compile both auxiliary ROS readers."""
+    subprocess.run(["cmake", "--build", driver.parent, "--target", "pcd2depth_ros2_node",
+                    "cloud_reprojection_ros2_node", "--parallel"], check=True)
+    return driver.parent
+
+
+@pytest.mark.parametrize("binary", ["host_sdk_sample", "pcd2depth_ros2_node", "cloud_reprojection_ros2_node"])
+@pytest.mark.parametrize("profile", ["simulation", "other"])
+def test_relocated_driver_reads_its_own_profile(relocation_binaries, tmp_path, binary, profile):
+    """Keep the build checkout accessible. Only the relocated executable's project owns its files."""
+    project = tmp_path / "relocated"
+    destination = project / "drivers/odin/install/odin_ros_driver/lib/odin_ros_driver" / binary
+    destination.parent.mkdir(parents=True)
+    shutil.copy(relocation_binaries / binary, destination)
+    (project / "project_configuration.py").touch()
+    selected = project / "config/aircraft" / profile
+    shutil.copytree(relocation_binaries.parent / "config/aircraft/simulation", selected)
+    if profile != "simulation":
+        (project / "config/aircraft.local.env").write_text(f"AIRCRAFT_ID={profile}")
+    env = dict(os.environ, ODIN_TEST_CASE="waiting", ODIN_CALIB_DIR=str(tmp_path))
+    env["LD_LIBRARY_PATH"] = os.pathsep.join([str(relocation_binaries), env["LD_LIBRARY_PATH"]])
+    result = subprocess.run([destination], cwd=relocation_binaries, env=env, capture_output=True,
+                            text=True, timeout=10)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert str(selected / "odin/odom.yaml") in output
+    assert str(relocation_binaries.parent / "config/aircraft") not in output
+    if binary == "host_sdk_sample":
+        assert str(selected / "odin_extrinsics.yaml") in output
+
+
+def test_orphaned_driver_reaches_filesystem_root_without_reading_build_tree(driver, tmp_path):
+    """Missing project ownership must fail without spinning or entering the SDK."""
+    destination = tmp_path / driver.name
+    shutil.copy(driver, destination)
+    env = dict(os.environ, ODIN_TEST_CASE="waiting", ODIN_CALIB_DIR=str(tmp_path))
+    env["LD_LIBRARY_PATH"] = os.pathsep.join([str(driver.parent), env["LD_LIBRARY_PATH"]])
+    result = subprocess.run([destination], cwd=driver.parent, env=env, capture_output=True,
+                            text=True, timeout=10)
+    assert result.returncode > 0 and "Project configuration root not found" in result.stderr
+    assert "SDK:init" not in result.stderr
+
+
+def test_missing_compiled_source_package_does_not_loop_at_root(driver, tmp_path):
+    """A synthetic installation remains usable when its compile-time source no longer exists."""
+    env = dict(os.environ, ODIN_TEST_CASE="waiting", ODIN_CALIB_DIR=str(tmp_path))
+    env["LD_LIBRARY_PATH"] = os.pathsep.join([str(driver.parent), env["LD_LIBRARY_PATH"]])
+    source = driver.parent.parent / "drivers/odin/src/odin_ros_driver"
+    moved = source.rename(tmp_path / "old-source")
+    try:
+        result = subprocess.run([driver], cwd=tmp_path, env=env, capture_output=True,
+                                text=True, timeout=5)
+    finally:
+        moved.rename(source)
+    assert result.returncode == 0 and "SDK:init" in result.stderr
 
 
 @pytest.mark.parametrize(("scenario", "expected"), [
