@@ -163,6 +163,9 @@ class CommandTransport:
                 raise RuntimeError("机载飞行命令服务不可用")
             request = command_codec.flight_request(port.request_type, command, self._source_id, ports.stamp)
 
+        # 组装期间也可能收到 LAND 或断开，必须在实际发送前复查。
+        if tags_verified and (not self._commands.empty() or not self._lease.enabled):
+            raise RuntimeError("Tag 已保存，收到接管或断开请求，航点未发送")
         future = port.client.call_async(request)
         command_results.track_service(self._pending, command, future)
 
@@ -191,10 +194,7 @@ class CommandTransport:
         if isinstance(payload, dict) and payload.get("route_tags") and not tags_verified:
             self._tags.start(command)
             return None
-        request = command_codec.waypoint_request(
+        return command_codec.waypoint_request(
             port.request_type, self._ports.waypoint_type, command, self._source_id,
             self._ports.stamp, search_enabled=search_enabled,
         )
-        if tags_verified and (not self._commands.empty() or not self._lease.enabled):
-            raise RuntimeError("Tag 已保存，收到接管或断开请求，航点未发送")
-        return request
