@@ -62,6 +62,36 @@ def extracted(*, window):
     assert report["functions"][path]["window_members"] == {"_state": {"extracted"}}
 
 
+def test_container_edits_and_external_attributes_are_reported_separately():
+    path = "video_service/example.py"
+    report = audit({path: """
+class Service:
+    def start(self, job):
+        self.sessions[job.key] = job
+        job.active = True
+        seen = self.seen
+        seen.add(job.key)
+
+    def stop(self, job):
+        del self.sessions[job.key]
+        self.seen.discard(job.key)
+        self.sessions.get(job.key)
+        job.active = False
+        self.history.records.append(job)
+
+def close(job):
+    job.outcome = "closed"
+"""})
+    info = report["classes"][f"{path}:Service"]
+    assert not info["writers"]
+    assert info["container_edits"] == {
+        "self.sessions": {"start", "stop"}, "self.seen": {"start", "stop"},
+        "self.history.records": {"stop"},
+    }
+    assert info["external_writes"] == {"job.active": {"start", "stop"}}
+    assert report["functions"][path]["external_writes"] == {"job.outcome": {"close"}}
+
+
 def test_local_sliding_window_and_nested_class_have_distinct_owners():
     path = "ground_station_core/example.py"
     report = audit({path: """
@@ -119,3 +149,43 @@ void OnboardControlNode::adjust() { reference_.position[axis] -= 1; }
         "reference_": {"step", "stop", "adjust"}, "index_": {"step", "stop"},
         "stage_": {"step"}, "idle_": set(),
     }
+
+
+def test_cpp_owner_calls_do_not_count_as_direct_assignments():
+    cpp = audit({
+        NODE_HEADER: "Task task_;",
+        "sample.cpp": """
+void OnboardControlNode::start() {
+    task_.begin();
+    other.task_.finish();
+    log("task_.finish();");
+    read(task_.current());
+}
+void OnboardControlNode::update() { this->task_.next(value); read(task_.current()); }
+void free_function() { task_.finish(); }
+""",
+    })["cpp"]
+    assert cpp["writers"]["task_"] == set()
+    assert cpp["owner_calls"]["task_"] == {
+        "begin": {"start"}, "current": {"start", "update"}, "next": {"update"},
+    }
+
+
+def test_source_graph_resolves_python_reexports_and_local_cpp_headers_only():
+    module = "correction_service/correction_service/"
+    header = "src/onboard_control/include/onboard_control/state.hpp"
+    graph = audit({
+        module + "__init__.py": "from .state import Snapshot",
+        module + "state.py": "from dataclasses import dataclass",
+        module + "service.py": "from correction_service import Snapshot\nfrom . import state",
+        module + "adapter.py": "from .service import Runner",
+        NODE_HEADER: '#include "onboard_control/state.hpp"',
+        header: '#include <vector>',
+        "sample.cpp": '#include "onboard_control/onboard_control_node.hpp"',
+    })["dependencies"]
+    assert graph[module + "adapter.py"] == {module + "service.py"}
+    assert graph[module + "service.py"] == {module + "__init__.py", module + "state.py"}
+    assert graph[module + "__init__.py"] == {module + "state.py"}
+    assert not graph[module + "state.py"]
+    assert graph["sample.cpp"] == {NODE_HEADER} and graph[NODE_HEADER] == {header}
+    assert not graph[header]
