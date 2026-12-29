@@ -23,6 +23,7 @@ public:
   {
     Eigen::Vector3d position{Eigen::Vector3d::Zero()};
     double yaw{};
+    Eigen::Vector2d line_start{Eigen::Vector2d::Zero()};  // Projected with this exact endpoint.
   };
   struct RetargetLimits
   {
@@ -35,6 +36,10 @@ public:
   bool initialized() const {return index_.has_value();}
   bool needs_start(std::size_t index) const {return index_ != index;}
   bool step() const {return method_ == ReferenceGeneratorType::kStepPosition;}
+  /** Use one accepted map projection for both the profile and the optional line adjustment. */
+  const Goal & accepted_goal() const {return latest_;}
+  /** A large correction waiting for its join must not finish the old line segment. */
+  bool retarget_pending() const {return retarget_pending_;}
 
   /** The node selects both profiles before attempting to construct the generator. */
   void select(ReferenceGeneratorType method) {method_ = method;}
@@ -55,6 +60,7 @@ public:
   {
     base_ = goal;
     latest_ = goal;
+    retarget_pending_ = false;
     join_.clear();
   }
 
@@ -81,7 +87,9 @@ public:
   {
     const bool moved = (goal.position - latest_.position).norm() > limits.distance ||
       std::abs(normalize_angle(goal.yaw - latest_.yaw)) > limits.yaw;
-    if (moved && std::chrono::duration<double>(now - last_retarget_).count() >= limits.interval) {
+    const bool due = std::chrono::duration<double>(now - last_retarget_).count() >= limits.interval;
+    retarget_pending_ = moved && !due;
+    if (moved && due) {
       last_retarget_ = now;
       latest_ = goal;
       return true;
@@ -174,6 +182,7 @@ private:
   NavigationReferenceJoin join_;
   Goal base_, latest_;
   Time last_retarget_{};  // The retarget interval spans point, task and calibration boundaries.
+  bool retarget_pending_{};  // Larger than the existing threshold, but still inside the cooldown.
   bool pending_line_{};
 };
 }  // namespace onboard_control

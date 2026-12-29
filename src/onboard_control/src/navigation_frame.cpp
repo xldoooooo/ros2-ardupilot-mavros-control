@@ -182,8 +182,7 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
       reason = "重定位后航点转换到本地系的高度超出 [0.1, 50] 米";
     }
     if (ready && segment_.initialized() && waypoint_task_.current()) {
-      const auto & goal = *waypoint_task_.current();
-      const WaypointSegment::Goal target{{goal.position.x, goal.position.y, goal.position.z}, goal.yaw};
+      const auto target = projected_waypoint_goal();
       if (segment_.accept_retarget(now, target,
           {navigation_retarget_distance_, navigation_retarget_yaw_, navigation_retarget_interval_}))
       {

@@ -1186,15 +1186,28 @@ void OnboardControlNode::reset_waypoint_reference_state()
   segment_.retire();
 }
 
+/** Snapshot the current and previous projections together before accepting a map segment. */
+WaypointSegment::Goal OnboardControlNode::projected_waypoint_goal() const
+{
+  const auto & point = *waypoint_task_.current();
+  const auto & p = point.position;
+  WaypointSegment::Goal goal{{p.x, p.y, p.z}, point.yaw};
+  if (line_run_.active()) {
+    const auto * previous = waypoint_task_.previous();
+    goal.line_start = previous ?
+      line::Vec2(previous->position.x, previous->position.y) : line_run_.start();
+  }
+  return goal;
+}
+
+/** Start the nominal generator only after freezing its segment geometry. */
 void OnboardControlNode::initialize_waypoint_segment()
 {
   if (!segment_.has_profile() || !waypoint_task_.current()) {
     return;
   }
   const auto & waypoint = *waypoint_task_.current();
-  const Eigen::Vector3d target(
-    waypoint.position.x, waypoint.position.y, waypoint.position.z);
-  segment_.anchor({target, waypoint.yaw});
+  segment_.anchor(projected_waypoint_goal());
   Eigen::Vector3d start = reference_state_.current().position;
   if (search_.enabled() && waypoint.is_calibration) {prepare_tag_search(start);}
   if (line_run_.active()) {
@@ -1710,10 +1723,17 @@ void OnboardControlNode::update_waypoint_executor(
 OnboardControlNode::Mission::Arrival OnboardControlNode::update_waypoint_arrival(
   const SteadyTime & now, bool reference_finished)
 {
+  std::optional<Eigen::Vector3d> accepted;
+  if (line_run_.active() && waypoint_task_.has_map_source()) {
+    accepted = segment_.accepted_goal().position;
+    accepted->head<2>() = line_adjustment_.goal;
+    reference_finished = reference_finished && !segment_.retarget_pending();
+  }
   const auto arrival = waypoint_task_.check_arrival(
     now, measurements_.motion().position, measurements_.motion().velocity, reference_finished,
-    line_run_.active() ? &line_adjustment_.goal : nullptr,
-    {waypoint_tolerance_, waypoint_arrival_speed_tolerance_, waypoint_hold_seconds_});
+    line_run_.active() ? &line_adjustment_.observed_goal : nullptr,
+    {waypoint_tolerance_, waypoint_arrival_speed_tolerance_, waypoint_hold_seconds_},
+    accepted ? &*accepted : nullptr);
   if (arrival.new_failure && arrival.state != WaypointArrivalState::kAbnormal) {
     std::ostringstream retry;
     retry << "航点 " << waypoint_task_.number() << "/" << waypoint_task_.count()

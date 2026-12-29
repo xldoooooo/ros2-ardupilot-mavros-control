@@ -24,6 +24,18 @@ struct Input : RawObservation
   Vec2 start{Vec2::Zero()}, goal{Vec2::Zero()};
   double ground_z{};  // Local ground datum. The raw plane is ground_z - origin.z.
   bool waiting_camera{}, searching{};
+  struct Projection {Vec2 start, goal;};
+  std::optional<Projection> observed{};  // Live map projection, for validation only.
+
+  /** Steer on the accepted segment while keeping a different live target for arrival checks. */
+  void follow(const Vec2 & accepted_start, const Vec2 & accepted_goal)
+  {
+    observed.reset();
+    if (start == accepted_start && goal == accepted_goal) {return;}
+    observed = Projection{start, goal};
+    start = accepted_start;
+    goal = accepted_goal;
+  }
 };
 
 /** A physical line, never a previous control correction or a corrected-world point. */
@@ -51,6 +63,7 @@ struct Adjustment
 {
   bool accepted{}, usable{}, neutral{true}, settled{true}, mapped{}, guard{};
   Vec2 goal{Vec2::Zero()}, task_offset{Vec2::Zero()};
+  Vec2 observed_goal{Vec2::Zero()};  // The same raw anchor applied to the latest map projection.
   double longitudinal{}, uncertainty{};
   double station{}, residual{}, cross_track{}, heading{}, age_s{-1.}, travel{}, distance{};
   double position{}, velocity{}, acceleration{};

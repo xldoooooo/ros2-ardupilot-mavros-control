@@ -148,6 +148,8 @@ TEST_F(LineTest, SubthresholdMapMotionDoesNotRestartTheFinalLineServo)
       in.goal.y() = i >= 400 && i < stop && (i / 50) % 2 == 0 ? shift : 0.;
       const WaypointSegment::Goal projection{{8., in.goal.y(), .9}, 0.};
       ASSERT_FALSE(segment.accept_retarget(now, projection, {.05, .035, 1.}));
+      const auto & accepted = segment.accepted_goal();
+      in.follow(accepted.line_start, accepted.position.head<2>());
       const auto sample = segment.advance(.01);
       auto nominal = sample.control;
       in.raw.x() = nominal.position.x();
@@ -162,7 +164,8 @@ TEST_F(LineTest, SubthresholdMapMotionDoesNotRestartTheFinalLineServo)
       max_error = std::max(max_error, std::abs(nominal.position.y()));
       const bool finished = sample.finished && a.settled;
       if (complete < 0 && finished) {complete = i;}
-      const bool candidate = finished && (in.raw.head<2>() - a.goal).norm() < .3;
+      const bool candidate = finished && (in.raw.head<2>() - a.goal).norm() < .3 &&
+        (in.raw.head<2>() - a.observed_goal).norm() < .3;
       if (arrival.update(now, candidate, candidate, .3) == WaypointArrivalState::kReached) {
         reached = i;
         break;

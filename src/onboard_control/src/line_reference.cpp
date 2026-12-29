@@ -111,6 +111,8 @@ void Reference::prepare(Input & in)
   const Vec2 delta = in.goal - in.start;
   const Vec2 axis = delta.norm() > .02 ? Vec2(delta.normalized()) : Vec2::Zero();
   const bool changed = task_ != in.task || segment_ != in.segment;
+  // A new origin or direction invalidates old station coordinates even on the same leg.
+  const bool retargeted = !changed && (start_ != in.start || !axis_.isApprox(axis));
   if (changed) {
     if (task_ != in.task || in.segment != segment_ + 1 ||
       std::abs(axis_.dot(axis)) < .99939 || std::abs(left(axis_).dot(in.start - start_)) > .025)
@@ -130,7 +132,7 @@ void Reference::prepare(Input & in)
   const bool known = valid_raw_ && in.basis.known && in.basis.origin.allFinite() &&
     (!in.basis.corrected || (std::isfinite(in.basis.yaw) && in.basis.translation.allFinite())) &&
     in.start.allFinite() && in.goal.allFinite() && axis_.squaredNorm() > .99 && std::isfinite(in.ground_z);
-  if (changed || known != known_ || revision_ != in.basis.revision) {
+  if (changed || retargeted || known != known_ || revision_ != in.basis.revision) {
     ++generation_;
     first_ns_ = in.now_ns;
     frame_ns_ = 0;
@@ -252,8 +254,31 @@ Adjustment Reference::apply(
   // actual station until braking, then settle to the same mapped endpoint as a profile.
   const double current = (out.station - mapping.origin.x()) / (1. + mapping.rate.x());
   out.task_offset = mapping.offset(step && !ending_ ? current : station);
-  const Vec2 endpoint = mapping.offset(axis_.dot(in.goal - start_));
-  out.goal += axis_ * endpoint.x() + normal * endpoint.y();
+  out.goal = mapping.endpoint(start_, in.goal, axis_);
+  out.observed_goal = out.goal;
+  if (in.observed) {
+    out.observed_goal = in.observed->goal;
+    // Keep the original live mapping and guard checks without driving the servo with TF noise.
+    if (frame_.active()) {
+      auto live = in;
+      live.start = in.observed->start;
+      live.goal = in.observed->goal;
+      const Vec2 delta = live.goal - live.start;
+      if (delta.norm() <= .02) {
+        out.guard = true;
+        out.reason = "巡线任务坐标基准失效";
+        return out;
+      }
+      const Vec2 direction = delta.normalized();
+      const auto projection = frame_.project(live, direction);
+      if (!projection.fault.empty()) {
+        out.guard = true;
+        out.reason = projection.fault;
+        return out;
+      }
+      out.observed_goal = projection.endpoint(live.start, live.goal, direction);
+    }
+  }
   if (lost_frame_ || !mapping.fault.empty() || std::abs(out.task_offset.y()) > kMaxTotal) {
     out.guard = true;
     out.reason = lost_frame_ ? "巡线任务原始定位不连续" :
