@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 
 import pytest
 import yaml
@@ -84,9 +85,17 @@ def test_navigation_dispatch_from_flight_unit(tmp_path: Path, mode: str, denied:
         assert "Access denied" in marker.read_text()
 
 
-@pytest.mark.parametrize("idle", [True, False])
-def test_navigation_worker_restarts_idle_flight_service(tmp_path: Path, idle: bool) -> None:
-    """Run the flight-only restart with local stand-ins for ROS and systemd."""
+@pytest.mark.parametrize("scenario,stage", [
+    ("idle", "success"), ("busy", "before"), ("tag", "before"),
+    ("idle-busy", "before"), ("busy-idle", "before"), ("two-tag", "before"),
+    ("stale", "before"), ("no-control", "before"), ("two-drivers", "after"),
+    ("split", "after"), ("bad-type", "after"), ("no-session", "after"),
+    ("same-session", "after"), ("reconnected", "success"),
+])
+def test_navigation_worker_restarts_idle_flight_service(
+    tmp_path: Path, scenario: str, stage: str,
+) -> None:
+    """Run both real evidence checks against fake publishers and record every restart."""
     (tmp_path / "scripts").mkdir()
     (tmp_path / "scripts/lib").symlink_to(ROOT / "scripts/lib")
     (tmp_path / "scripts/onboard").mkdir()
@@ -101,7 +110,6 @@ def test_navigation_worker_restarts_idle_flight_service(tmp_path: Path, idle: bo
                       'else echo "$*" >> "$CALLS"; fi'),
         "pgrep": "exit 1",
         "sudo": "exit 99",
-        "python": 'cat >/dev/null; [[ "$IDLE" == 1 ]] || { echo "Aircraft busy"; exit 1; }',
         "scripts/onboard/stop_onboard_control.sh": 'echo "flight $*" >> "$CALLS"',
     }.items():
         stub = tmp_path / path
@@ -109,20 +117,27 @@ def test_navigation_worker_restarts_idle_flight_service(tmp_path: Path, idle: bo
         stub.chmod(0o755)
     calls = tmp_path / "calls"
     marker = tmp_path / "result"
+    (tmp_path / "rclpy.py").symlink_to(Path(__file__).with_name("navigation_stub.py"))
     marker.write_text("previous failure")
     result = subprocess.run(
         [SWITCH, "--worker", "odom"], capture_output=True, text=True, check=False,
         env=dict(PATH=f"{tmp_path}:/usr/bin", ONBOARD_WORKSPACE=str(tmp_path),
                  ROS_INSTALL_ROOT=str(tmp_path), ONBOARD_LOG_ROOT=str(tmp_path),
-                 ONBOARD_PYTHON=str(tmp_path / "python"), CALLS=str(calls), IDLE=str(int(idle)),
+                 ONBOARD_PYTHON=sys.executable, CALLS=str(calls), SCENARIO=scenario,
                  NAVIGATION_SWITCH_RESULT_FILE=str(marker)),
+        timeout=10,
     )
-    if not idle:
-        assert result.returncode != 0 and "Aircraft busy" in marker.read_text()
+    if stage == "before":
+        assert result.returncode != 0 and "fresh ground and idle status" in marker.read_text()
+        if scenario == "busy":
+            assert "Aircraft must be connected" in marker.read_text()
         assert not calls.exists() and not (profile / "navigation.env").exists()
         return
-    assert result.returncode == 0, result.stdout
-    assert not marker.exists()
+    if stage == "after":
+        assert result.returncode != 0 and "restarted Odin driver" in marker.read_text()
+    else:
+        assert result.returncode == 0, result.stdout
+        assert not marker.exists()
     assert calls.read_text().splitlines() == [
         "--no-ask-password stop ros2-ardupilot-onboard.service",
         "flight --skip-service",
