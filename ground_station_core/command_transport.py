@@ -39,6 +39,12 @@ class CommandEndpoints:
         return self.node.get_clock().now().to_msg()
 
 
+def check_confirmed_navigation(snapshot: VehicleSnapshot, expected: tuple[str, str] | None) -> None:
+    """界面确认后到实际发送之间，不能把旧坐标送入新地图。"""
+    if expected is not None and expected != (snapshot.navigation_frame, snapshot.navigation_map):
+        raise ValueError("导航坐标系或地图已改变，请重新确认")
+
+
 def check_line_protocol(snapshot: VehicleSnapshot, strategy: int) -> None:
     """提交和实际发送均需确认本次连接的巡线能力。"""
     if strategy == WaypointFlightStrategy.LINE_FOLLOW:
@@ -125,6 +131,7 @@ class CommandTransport:
     def _send(self, command: CommandRequest, snapshot: VehicleSnapshot, tags_verified: bool) -> None:
         """按独立协议通道检查可用性并装配消息，只有真正提交后才计服务超时。"""
         ports = self._ports
+        check_confirmed_navigation(snapshot, command.confirmed_navigation)
         if command.name in {"takeoff", "waypoints"} and isinstance(command.argument, dict):
             strategy = int(command.argument.get("strategy", 0))
             check_line_protocol(snapshot, strategy)

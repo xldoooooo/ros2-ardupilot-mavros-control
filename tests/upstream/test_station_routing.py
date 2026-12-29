@@ -180,6 +180,23 @@ def test_switch_after_receipt_before_delivery_cannot_launch(staged):
     assert _events(service) == [("0D", *STATION_A, uid)]
 
 
+@pytest.mark.parametrize("number", ["01", "03", "06"])
+def test_switch_during_upstream_countdown_cancels_unsent_command(staged, number):
+    """G3：收件后进入倒计时的动作在切站时取消，已经提交的动作另按 G1 追踪。"""
+    window, ros, service, receive = staged
+    ros.current_snapshot = _operational_snapshot(armed=number == "06")
+
+    def switch(*args, **kwargs):
+        """模拟倒计时中由面板切换连接。"""
+        _switch(service, STATION_B)
+        return True
+
+    window._confirm_action = switch
+    uid = receive(number)
+    assert not ros.calls and window._upstream_sequence is None
+    assert _events(service) == ([("0D", *STATION_A, uid)] if number == "03" else [])
+
+
 @pytest.mark.parametrize("kind", ["same-id", "new-id", "legacy"])
 def test_takeoff_acknowledges_duplicates_without_reentry(staged, kind):
     """G2：每帧均确认，未决票禁止重入，落地后仅接受新指令。"""

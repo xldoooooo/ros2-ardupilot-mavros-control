@@ -10,7 +10,7 @@ import time
 import uuid
 
 from . import command_results
-from .command_transport import CommandEndpoints, CommandTransport, check_line_protocol
+from .command_transport import CommandEndpoints, CommandTransport, check_confirmed_navigation, check_line_protocol
 from .config import (
     HARDWARE_DOMAIN_ID,
     INTERFACE_VERSION,
@@ -207,6 +207,7 @@ class GroundStationRosController:
     def request_takeoff(
         self, altitude: float, strategy: object = 0,
         reference_generator: object = 0, tracking_controller: object = 0,
+        *, confirmed_navigation: tuple[str, str] | None = None,
     ) -> int:
         """请求起飞并原子提交本次飞行锁定的策略及跟踪配置。"""
         strategy_value = int(WaypointFlightStrategy(int(strategy)))
@@ -214,12 +215,14 @@ class GroundStationRosController:
         controller_value = int(WaypointTrackingController(int(tracking_controller)))
         if generator_value == WaypointReferenceGenerator.PLANNER_TRAJECTORY.value:
             raise ValueError("规划器带时间轨迹仅用于状态回读，不能作为起飞输入")
-        check_line_protocol(self.snapshot(), strategy_value)
+        snapshot = self.snapshot()
+        check_confirmed_navigation(snapshot, confirmed_navigation)
+        check_line_protocol(snapshot, strategy_value)
         return self._enqueue("takeoff", {
             "altitude": float(altitude), "strategy": strategy_value,
             "reference_generator": generator_value,
             "tracking_controller": controller_value,
-        })
+        }, confirmed_navigation=confirmed_navigation)
 
     def request_reboot_fcu(self) -> int:
         """请求机载未解锁重启事务；服务端复核落地和待机条件。"""
@@ -260,6 +263,7 @@ class GroundStationRosController:
         local_coordinates: bool = False,
         route_tags: dict[int, RouteTag] | None = None,
         tag_search: bool = False,
+        confirmed_navigation: tuple[str, str] | None = None,
     ) -> int:
         """上传航点和起飞时锁定的三项配置，由机载端复核一致性。"""
         strategy_value = int(WaypointFlightStrategy(int(strategy)))
@@ -269,6 +273,7 @@ class GroundStationRosController:
             raise ValueError("规划器带时间轨迹仅用于状态回读，不能作为上传输入")
         records = tuple(waypoints)
         snapshot = self.snapshot()
+        check_confirmed_navigation(snapshot, confirmed_navigation)
         points = validate_waypoint_task(
             records, coordinate_frame=snapshot.navigation_frame,
             strategy=strategy_value, local_coordinates=local_coordinates,
@@ -301,6 +306,7 @@ class GroundStationRosController:
                 "tag_search": search_enabled,
                 **tag_payload,
             },
+            confirmed_navigation=confirmed_navigation,
         )
 
     def publish_waypoint_preview(self, waypoints) -> bool:
@@ -313,12 +319,12 @@ class GroundStationRosController:
         """请求机载端向其本机 MAVROS 发布 GPS 原点。"""
         return self._enqueue("set_gp_origin", (latitude, longitude, altitude))
 
-    def _enqueue(self, name: str, argument=None) -> int:
+    def _enqueue(self, name: str, argument=None, *, confirmed_navigation: tuple[str, str] | None = None) -> int:
         """为所有高层输入分配同一单调序号并投递给 ROS 线程。"""
         with self._ticket_lock:
             ticket = self._next_ticket
             self._next_ticket += 1
-        self._command_queue.put(CommandRequest(ticket, name, argument))
+        self._command_queue.put(CommandRequest(ticket, name, argument, confirmed_navigation))
         self._events.debug("command", f"命令已排队：{name} (ticket={ticket})")
         return ticket
 

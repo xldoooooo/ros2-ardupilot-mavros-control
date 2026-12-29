@@ -48,6 +48,7 @@ class ExecutionPlan:
     # 适配航线只使用机载缓存。本地航线保留原始 Tag 表副本，避免引用可变编辑器。
     route_tags: tuple[tuple[int, RouteTag], ...] = ()
     coordinate_frame: str = ""
+    navigation_map: str = ""
     command_id: str = ""
     client_no: str = ""
     flight_type: int | None = None
@@ -66,14 +67,14 @@ class ExecutionPlan:
     def for_inspection(
         cls, state: InspectionState, command: UpstreamCommand, *, waypoints: tuple[Waypoint, ...],
         coordinate_frame: str, strategy: WaypointFlightStrategy, reference_generator: WaypointReferenceGenerator,
-        tracking_controller: WaypointTrackingController, tag_search: bool,
+        tracking_controller: WaypointTrackingController, tag_search: bool, navigation_map: str = "",
     ) -> ExecutionPlan:
         """03 的点号和照片来自本轮映射，执行身份来自 03，另保留 02 业务号供确认。"""
         staged = state.command
         indexes, photos = state.mapping(len(waypoints))
         return cls(
             coordinate_frame=coordinate_frame, client_no=command.client_no, flight_type=command.flight_type,
-            station_url=command.station_url,
+            station_url=command.station_url, navigation_map=navigation_map,
             staged_command_id=staged.command_id if staged and staged.command_no == "02" else None,
             command_id=command.command_id, waypoints=waypoints, point_indexes=indexes, photo_nos=photos,
             strategy=strategy, reference_generator=reference_generator, tracking_controller=tracking_controller,

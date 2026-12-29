@@ -267,6 +267,8 @@ class CommandRequest:
     ticket: int
     name: str
     argument: object = None
+    # 仅本地核对确认时的坐标系和地图，不扩展 ROS 线协议。
+    confirmed_navigation: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)

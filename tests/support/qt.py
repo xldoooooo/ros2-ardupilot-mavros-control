@@ -82,6 +82,7 @@ class _FakeRosController:
     def request_takeoff(
         self, altitude: float, strategy: object = 0,
         reference_generator: object = 0, tracking_controller: object = 0,
+        *, confirmed_navigation: tuple[str, str] | None = None,
     ) -> int:
         """保留起飞三项配置，验证 GUI 与上位机均提交同一锁定选择。"""
         return self._record("takeoff", (
@@ -108,7 +109,9 @@ class _FakeRosController:
         reference_generator: object = 0,
         tracking_controller: object = 0,
         photo_nos: object = (),
+        *, confirmed_navigation: tuple[str, str] | None = None,
     ) -> int:
+        """Record waypoint values independently of optional local frame checks."""
         return self._record(
             "waypoints",
             (

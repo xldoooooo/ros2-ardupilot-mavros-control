@@ -1,9 +1,12 @@
 """V5 人工确认和回票保护，使用内存队列，不启动 ROS 通信线程。"""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
+from ground_station_core.command_transport import CommandEndpoints, ServiceEndpoint
+from ground_station_core.config import INTERFACE_VERSION
 from ground_station_core.models import FlightMode
 from ground_station_core.ros_controller import GroundStationRosController
 from ground_station_core.upstream.mapping import parse_command
@@ -43,6 +46,7 @@ def test_g3_manual_takeoff_rechecks_after_confirmation(editor, changed):
     observed = []
 
     def confirm(*args, **kwargs):
+        """在模态确认返回前模拟遥测更新。"""
         if changed:
             ros.current_snapshot = replace(ros.current_snapshot, armed=True, active_mode=FlightMode.TAKEOFF)
             window._refresh()
@@ -53,6 +57,40 @@ def test_g3_manual_takeoff_rechecks_after_confirmation(editor, changed):
     window.operations.takeoff_button.click()
     assert observed == [not changed]
     assert [name for name, _ in ros.calls] == ([] if changed else ["takeoff"])
+
+
+@pytest.mark.parametrize("change", ["authority", "mode", "domain", "frame", "map", "profile", "height", "01"])
+def test_g3_takeoff_binds_the_confirmed_intent(editor, change):
+    """起飞确认期间插入 01 或改变配置、坐标和会话，最多只能执行原确认一次。"""
+    window, ros, _, _ = editor
+    ros.current_snapshot = _operational_snapshot(armed=False)
+    window._refresh()
+    prompts = []
+
+    def confirm(title, *_args, **_kwargs):
+        """不刷新控件，确保提交前重新读取输入。"""
+        prompts.append(title)
+        if change == "01" and len(prompts) == 1:
+            command = parse_command({"clientNo": "UAV01001", "commandNo": "01"}, "UAV01001")
+            window._handle_upstream_command(command)
+        elif change == "mode":
+            window._connection_mode = "simulation"
+        elif change == "domain":
+            ros.domain_id = 99
+        elif change == "profile":
+            window.waypoints.reference_combo.setCurrentIndex(0)
+        elif change == "height":
+            window.operations.takeoff_altitude_input.setValue(1.9)
+        elif change != "01":
+            changed = {"authority": dict(control_authority=False), "frame": dict(navigation_frame="map"),
+                       "map": dict(navigation_map="other")}
+            ros.current_snapshot = replace(ros.current_snapshot, **changed[change])
+        return True
+
+    window._confirm_action = confirm
+    window.operations.takeoff_button.click()
+    assert prompts == ["确认起飞"]
+    assert [name for name, _ in ros.calls] == (["takeoff"] if change == "01" else [])
 
 
 @pytest.mark.parametrize("source", ["manual", "03"])
@@ -74,6 +112,7 @@ def test_g3_only_submit_confirmed_coordinates(editor, source, switch):
         client._command_results.record(takeoff.ticket, "takeoff", True, "起飞完成")
 
     def confirm(title, text, **options):
+        """只同意首次展示给用户的坐标系。"""
         prompts.append(text)
         if switch:
             ros.current_snapshot = replace(ros.current_snapshot, navigation_frame="map", navigation_map="other")
@@ -94,6 +133,48 @@ def test_g3_only_submit_confirmed_coordinates(editor, source, switch):
         sent = client._command_queue.get_nowait()
         assert sent.name == "waypoints" and sent.argument["coordinate_frame"] == "odom"
         assert client._command_queue.empty()
+
+
+@pytest.mark.parametrize("operation", ["takeoff", "waypoints"])
+@pytest.mark.parametrize("change", ["before_enqueue", "after_enqueue", "unchanged"])
+def test_g3_navigation_stays_bound_through_ros_submission(editor, operation, change):
+    """在 GUI 已确认后切图，检查真实请求队列和替身服务收到的调用次数。"""
+    from builtin_interfaces.msg import Time
+    from guided_interfaces.msg import ControlStatus, Waypoint as RosWaypoint
+    from guided_interfaces.srv import ExecuteWaypoints, FlightCommand
+
+    window, ros, client, points = editor
+    ros.current_snapshot = _operational_snapshot(armed=operation == "waypoints")
+    ros.request_takeoff = client.request_takeoff
+    window._confirm_action = lambda *args, **kwargs: True
+    window._refresh()
+    if change == "before_enqueue":
+        client.snapshot = lambda: replace(ros.current_snapshot, navigation_frame="map", navigation_map="other")
+    ticket = window._takeoff() if operation == "takeoff" else window._send_waypoints(points)
+    if change == "before_enqueue":
+        assert ticket is None and client._command_queue.empty()
+        return
+    assert ticket is not None
+    client._state.update(ControlStatus(
+        interface_version=INTERFACE_VERSION, lease_owner=client.source_id, lease_active=True,
+        navigation_frame="odom", navigation_map="other" if change == "after_enqueue" else "",
+    ))
+    client.enable_control()
+    received = []
+    service = SimpleNamespace(service_is_ready=lambda: True, call_async=received.append)
+    clock = SimpleNamespace(now=lambda: SimpleNamespace(to_msg=Time))
+    transport = client._command_transport(CommandEndpoints(
+        node=SimpleNamespace(get_clock=lambda: clock), waypoint_type=RosWaypoint,
+        flight=ServiceEndpoint(service, FlightCommand.Request),
+        waypoints=ServiceEndpoint(service, ExecuteWaypoints.Request),
+    ))
+    transport.send_one()
+    if change == "unchanged":
+        assert len(received) == 1 and received[0].sequence == ticket
+    else:
+        assert not received
+        result = client.wait_for_result(ticket, 0)
+        assert result.final and not result.success and "地图" in result.message
 
 
 @pytest.mark.parametrize("later", [511, 512, 513])
