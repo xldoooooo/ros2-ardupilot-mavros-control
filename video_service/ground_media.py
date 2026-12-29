@@ -36,6 +36,8 @@ DEFAULT_DELIVERY_TIMEOUT_SECONDS = 600.0
 REMOTE_FTP_RETRY_SECONDS = 5.0
 # A failed launch and an interrupted relay use the same per-aircraft retry interval.
 RELAY_RETRY_SECONDS = 3.0
+# Only a confirmed absent raw stream makes stale aircraft notices a reason to close.
+NOTICE_LOSS_SECONDS = 30.0
 
 
 def load_settings(path=None):
@@ -413,10 +415,16 @@ class GroundMedia:
 
     def _poll_stream(self, aircraft, session, paths):
         """Check one aircraft while holding the session lock."""
+        raw_ready = f'{aircraft}/raw' in paths
+        if not raw_ready and time.time() - session['last_seen'] > NOTICE_LOSS_SECONDS:
+            self._finish(session, '飞机原始流和会话通知中断，结束状态未知')
+            self.sessions.pop(aircraft, None)
+            self._save_sessions()
+            return
         if time.time() < session['next_retry']:
             return
         if not session['relay']:
-            if f'{aircraft}/raw' in paths:
+            if raw_ready:
                 self._start_stream(session)
             return
         if session['relay'].poll() is not None:
@@ -434,10 +442,6 @@ class GroundMedia:
                 delay = session['record_started'] - session['received_at']
                 if delay > 3:
                     session['interruptions'].append(f'开始通知后约{delay:.1f}秒检测到录像进度，开头覆盖未保证')
-        if f'{aircraft}/raw' not in paths and time.time() - session['last_seen'] > 30:
-            self._finish(session, '飞机原始流和会话通知中断，结束状态未知')
-            self.sessions.pop(aircraft, None)
-            return
         try:
             notice = json.loads(status_path(session['output']).read_text())
             if (notice.get('pid') == session['relay'].pid and notice.get('warning')
