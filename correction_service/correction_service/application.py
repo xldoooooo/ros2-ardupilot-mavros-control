@@ -1,7 +1,8 @@
-"""校准候选与 extnav 的提交证据判定。锁、时限、日志及窗口写回仍由节点管理。"""
+"""校准候选与 extnav 的提交证据判定。锁、请求时限和日志仍由节点管理。"""
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -32,6 +33,25 @@ class ExtnavSnapshot:
     correction_yaw_rad: float = 0.0
     lever_arm_m: np.ndarray = field(default_factory=lambda: np.zeros(3))
     installation_rpy: np.ndarray = field(default_factory=lambda: np.zeros(3))
+
+    def readiness(self, max_age_s: float) -> tuple[bool, str]:
+        """判定滑窗保存也必须依赖的新鲜 2.0 extnav session。"""
+        if self.interface_version and self.interface_version != INTERFACE_VERSION:
+            return False, (
+                f"extnav 接口版本 {self.interface_version} != {INTERFACE_VERSION}，"
+                "禁用写操作"
+            )
+        if (
+            self.received_monotonic <= 0.0
+            or time.monotonic() - self.received_monotonic
+            > max_age_s
+        ):
+            return False, "extnav 状态不可用或过期"
+        if not self.service_available or not self.odin_available:
+            return False, "extnav/Odin 当前明确不可用"
+        if not self.odin_session_id:
+            return False, "extnav 没有可信 Odin session"
+        return True, ""
 
 
 @dataclass(frozen=True)

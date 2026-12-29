@@ -56,6 +56,7 @@ from .application import (
     saved_candidate_rejection,
     status_matches,
 )
+from .calibration_window import CalibrationWindow, WindowSnapshot
 from .shared_camera import Frame, Reader
 from .tag_watch import TagObserver
 from .native_odometry import NativeOdometrySynchronizer
@@ -194,15 +195,7 @@ class CorrectionServiceNode(Node):
         self._resource_fault = ""
 
         self._service_instance_id = uuid.uuid4().hex
-        self._window_revision = 0
-        # 仅去重同一窗口的时间告警，不参与任何窗口/飞行门控。
-        self._window_time_warning: tuple[int, bool, bool] | None = None
-        self._window_size = self.config.window.default_size
-        self._successful_calibrations = 0
-        self._window: tuple[CalibrationKeyframe, ...] = ()
-        self._saved_candidate: WindowCandidate | None = None
-        self._pending_candidate: WindowCandidate | None = None
-        self._window_message = "服务实例启动；窗口为空"
+        self._window = CalibrationWindow(WindowSnapshot(self.config.window.default_size))
         self._audit = JobJournal(
             self.config.logging.directory,
             f"service-{self._service_instance_id[:8]}",
@@ -275,7 +268,7 @@ class CorrectionServiceNode(Node):
             interface_version=INTERFACE_VERSION,
             service_instance_id=self._service_instance_id,
             config_fingerprint=self.config.config_fingerprint,
-            window_size=self._window_size,
+            window_size=self._window.snapshot().size,
             tag_map={key: value.__dict__ for key, value in self.config.tags.items()},
             t_fcu_camera=self.config.t_fcu_camera.tolist(),
         )
@@ -394,7 +387,7 @@ class CorrectionServiceNode(Node):
             self._raise_if_stopping(job)
             with self._lock:
                 self._refresh_odometry_locked()
-                extnav_ready, reason = self._extnav_ready_locked()
+                extnav_ready, reason = self._extnav.readiness(self.EXTNAV_STATUS_MAX_AGE_S)
                 if not extnav_ready:
                     raise RuntimeError(reason)
                 if self._extnav.odin_session_id != job.odin_session_id:
@@ -479,12 +472,13 @@ class CorrectionServiceNode(Node):
                 or not snapshot.odin_available
                 or not snapshot.odin_session_id
             )
+            keyframes = self._window.snapshot().keyframes
             session_changed = bool(
                 (previous_session and snapshot.odin_session_id != previous_session)
-                or (self._window and snapshot.odin_session_id != self._window[0].odin_session_id)
+                or (keyframes and snapshot.odin_session_id != keyframes[0].odin_session_id)
             )
             # 空窗时 session/revision 也可能重置，递增窗口 CAS 拦截旧 FIRST 请求。
-            if session_changed or (self._window and explicit_unavailable):
+            if session_changed or (keyframes and explicit_unavailable):
                 self._invalidate_window_locked(
                     "extnav 明确报告 Odin session 不可用或已改变"
                 )
@@ -502,26 +496,6 @@ class CorrectionServiceNode(Node):
                 )
             ):
                 self._fail_job_locked(job, "extnav 报告接口/session 已改变或失效")
-
-    def _extnav_ready_locked(self) -> tuple[bool, str]:
-        """判定滑窗保存也必须依赖的新鲜 2.0 extnav session。"""
-        extnav = self._extnav
-        if extnav.interface_version and extnav.interface_version != INTERFACE_VERSION:
-            return False, (
-                f"extnav 接口版本 {extnav.interface_version} != {INTERFACE_VERSION}，"
-                "禁用写操作"
-            )
-        if (
-            extnav.received_monotonic <= 0.0
-            or time.monotonic() - extnav.received_monotonic
-            > self.EXTNAV_STATUS_MAX_AGE_S
-        ):
-            return False, "extnav 状态不可用或过期"
-        if not extnav.service_available or not extnav.odin_available:
-            return False, "extnav/Odin 当前明确不可用"
-        if not extnav.odin_session_id:
-            return False, "extnav 没有可信 Odin session"
-        return True, ""
 
     def _job_running_locked(self) -> bool:
         """终态发布期间线程仍可能运行；释放 owner 必须等整个线程结束。"""
@@ -612,7 +586,7 @@ class CorrectionServiceNode(Node):
                     response.message = "owner 正在释放，不能续租恢复已取消任务"
                     return response
                 if not self._automatic_owner:
-                    if self._job_running_locked() or self._pending_candidate is not None:
+                    if self._job_running_locked() or self._window.snapshot().pending is not None:
                         response.message = "已有活动 job 或 application_unknown，不能取得 owner"
                         return response
                     self._automatic_owner = source
@@ -658,14 +632,14 @@ class CorrectionServiceNode(Node):
             return False, reason
         if expected_instance != self._service_instance_id:
             return False, "service instance 已改变，请刷新权威状态"
-        if int(expected_window_revision) != self._window_revision:
+        if int(expected_window_revision) != self._window.snapshot().revision:
             return False, (
                 f"window revision 冲突：期望 {expected_window_revision}，"
-                f"当前 {self._window_revision}"
+                f"当前 {self._window.snapshot().revision}"
             )
         if self._job_running_locked():
             return False, f"已有操作运行：{self._job.job_id}"
-        if self._pending_candidate is not None:
+        if self._window.snapshot().pending is not None:
             return False, "存在 application_unknown；只能用应用当前结果幂等重试/对账"
         if self._resource_fault:
             return False, f"资源故障需重启服务：{self._resource_fault}"
@@ -676,7 +650,7 @@ class CorrectionServiceNode(Node):
         response.accepted = False
         response.job_id = ""
         response.service_instance_id = self._service_instance_id
-        response.window_revision = self._window_revision
+        response.window_revision = self._window.snapshot().revision
         response.message = "请求被拒绝"
         with self._lock:
             accepted, reason = self._validate_common_request_locked(
@@ -688,7 +662,7 @@ class CorrectionServiceNode(Node):
             if not accepted:
                 response.message = reason
                 return response
-            ready, reason = self._extnav_ready_locked()
+            ready, reason = self._extnav.readiness(self.EXTNAV_STATUS_MAX_AGE_S)
             if not ready:
                 response.message = reason
                 return response
@@ -702,32 +676,20 @@ class CorrectionServiceNode(Node):
             ):
                 response.message = "operation 必须为 first 或 next"
                 return response
-            if operation == CorrectionStatus.OPERATION_FIRST and self._window:
-                response.message = "首次校准仅允许在空窗口执行"
-                return response
-            if operation == CorrectionStatus.OPERATION_NEXT and not self._window:
-                response.message = "后续校准需要同 session 的已有 keyframe"
-                return response
-            if self._window and self._window[0].odin_session_id != self._extnav.odin_session_id:
-                response.message = "已有滑窗 Odin session 已失效，必须显式清空后首次校准"
-                return response
             window_size = int(request.window_size)
-            if not 2 <= window_size <= self.config.window.maximum_size:
-                response.message = "滑窗长度超出配置范围"
-                return response
-            if self._window and window_size != self._window_size:
-                response.message = "窗口非空时滑窗长度已锁定"
-                return response
             expected_tag_id = int(request.expected_tag_id)
-            if expected_tag_id not in self.config.tags:
-                response.message = f"tag_pose.csv 未配置 Tag {expected_tag_id}"
-                return response
-            if any(item.tag_id == expected_tag_id for item in self._window):
-                response.message = "当前窗口已含相同 Tag ID，不能增加独立基线"
+            reason = self._window.snapshot().sampling_rejection(
+                first=operation == CorrectionStatus.OPERATION_FIRST,
+                odin_session_id=self._extnav.odin_session_id,
+                size=window_size, maximum_size=self.config.window.maximum_size,
+                tag_id=expected_tag_id, configured=expected_tag_id in self.config.tags,
+            )
+            if reason:
+                response.message = reason
                 return response
             self._warn_window_time_limits_locked()
-
-            self._window_size = window_size
+            self._window.select_size(window_size)
+            window = self._window.snapshot()
             job_id = uuid.uuid4().hex[:12]
             journal = JobJournal(self.config.logging.directory, job_id)
             sampling = SamplingRun(
@@ -745,7 +707,7 @@ class CorrectionServiceNode(Node):
                 apply_requested=bool(request.apply),
                 odin_session_id=self._extnav.odin_session_id,
                 base_revision=self._extnav.revision,
-                base_window_revision=self._window_revision,
+                base_window_revision=window.revision,
                 started_monotonic=time.monotonic(),
                 started_ros_ns=self.get_clock().now().nanoseconds,
                 sampling=sampling,
@@ -757,7 +719,7 @@ class CorrectionServiceNode(Node):
                 # 固定启动时的正式窗口，避免任务结束或换窗后再读活动状态。
                 job.shadow = ShadowRun(
                     job_id, expected_tag_id, job.odin_session_id, self.config,
-                    self._window, window_size, self._saved_candidate,
+                    window.keyframes, window_size, window.saved,
                 )
             self._job = job
             try:
@@ -777,7 +739,7 @@ class CorrectionServiceNode(Node):
                 expected_tag_id=expected_tag_id,
                 apply=job.apply_requested,
                 service_instance_id=self._service_instance_id,
-                window_revision=self._window_revision,
+                window_revision=window.revision,
                 window_size=window_size,
                 odin_session_id=job.odin_session_id,
                 extnav_revision=job.base_revision,
@@ -787,7 +749,7 @@ class CorrectionServiceNode(Node):
                 },
                 t_fcu_camera=self.config.t_fcu_camera.tolist(),
                 window_before=[
-                    item.audit_dict(self.config.window) for item in self._window
+                    item.audit_dict(self.config.window) for item in window.keyframes
                 ],
             )
             job.thread = threading.Thread(
@@ -799,7 +761,7 @@ class CorrectionServiceNode(Node):
             job.thread.start()
             response.accepted = True
             response.job_id = job_id
-            response.window_revision = self._window_revision
+            response.window_revision = window.revision
             response.message = "单次收敛校准已异步启动"
             self._service_logger.info(
                 "任务启动 job=%s op=%s tag=%d apply=%s session=%s",
@@ -848,7 +810,7 @@ class CorrectionServiceNode(Node):
         with self._lock:
             response.accepted = False
             response.service_instance_id = self._service_instance_id
-            response.window_revision = self._window_revision
+            response.window_revision = self._window.snapshot().revision
             response.config_path = str(self.config.config_dir / "tag_pose.csv")
             if request.save:
                 accepted, reason = self._validate_common_request_locked(
@@ -868,7 +830,7 @@ class CorrectionServiceNode(Node):
                 self.config = updated
                 if changed:
                     self._invalidate_window_locked("Tag 配置已更新，请从首次校准开始")
-                response.window_revision = self._window_revision
+                response.window_revision = self._window.snapshot().revision
                 response.message = (
                     "Tag 配置已保存并应用；旧滑窗/候选已清空，当前生效修正保持"
                     if changed else "Tag 配置已保存并应用；内容未变"
@@ -891,7 +853,7 @@ class CorrectionServiceNode(Node):
         """清空窗口/N/候选并递增 revision，但不调用 extnav maintenance clear。"""
         response.accepted = False
         response.service_instance_id = self._service_instance_id
-        response.window_revision = self._window_revision
+        response.window_revision = self._window.snapshot().revision
         response.message = "请求被拒绝"
         with self._lock:
             accepted, reason = self._validate_common_request_locked(
@@ -903,17 +865,17 @@ class CorrectionServiceNode(Node):
             if not accepted:
                 response.message = reason
                 return response
-            before = [item.audit_dict(self.config.window) for item in self._window]
+            before = [item.audit_dict(self.config.window) for item in self._window.snapshot().keyframes]
             self._invalidate_window_locked("用户显式清空滑窗")
             self._audit.write(
                 "window_cleared",
                 source_id=str(request.source_id),
                 window_before=before,
-                window_revision=self._window_revision,
+                window_revision=self._window.snapshot().revision,
                 extnav_untouched=True,
             )
             response.accepted = True
-            response.window_revision = self._window_revision
+            response.window_revision = self._window.snapshot().revision
             response.message = "滑窗、候选和累计次数已清空；extnav active 未改变"
         self._publish_status()
         return response
@@ -923,7 +885,7 @@ class CorrectionServiceNode(Node):
         response.accepted = False
         response.job_id = ""
         response.service_instance_id = self._service_instance_id
-        response.window_revision = self._window_revision
+        response.window_revision = self._window.snapshot().revision
         response.message = "请求被拒绝"
         with self._lock:
             accepted, reason = self._validate_owner_locked(str(request.source_id))
@@ -939,27 +901,28 @@ class CorrectionServiceNode(Node):
             if str(request.expected_service_instance_id) != self._service_instance_id:
                 response.message = "service instance 已改变"
                 return response
-            if int(request.expected_window_revision) != self._window_revision:
+            if int(request.expected_window_revision) != self._window.snapshot().revision:
                 response.message = "window revision 已改变"
                 return response
             if self._job_running_locked():
                 response.message = f"已有操作运行：{self._job.job_id}"
                 return response
-            ready, reason = self._extnav_ready_locked()
+            ready, reason = self._extnav.readiness(self.EXTNAV_STATUS_MAX_AGE_S)
             if not ready:
                 response.message = reason
                 return response
             if int(request.expected_extnav_revision) != self._extnav.revision:
                 response.message = "extnav revision 已改变，请刷新并重新显式确认"
                 return response
-            retrying_unknown = self._pending_candidate is not None
-            candidate = self._pending_candidate or self._saved_candidate
+            window = self._window.snapshot()
+            retrying_unknown = window.pending is not None
+            candidate = window.current_candidate()
             if candidate is None or not candidate.valid:
                 response.message = "当前没有已保存的合格候选"
                 return response
             reason = saved_candidate_rejection(
                 candidate, self._extnav, self.config, now=time.monotonic(),
-                window_revision=self._window_revision, retrying_unknown=retrying_unknown,
+                window_revision=window.revision, retrying_unknown=retrying_unknown,
             )
             if reason:
                 response.message = reason
@@ -971,11 +934,11 @@ class CorrectionServiceNode(Node):
                 source_id=str(request.source_id).strip(),
                 operation=CorrectionStatus.OPERATION_APPLY_SAVED,
                 expected_tag_id=-1,
-                window_size=self._window_size,
+                window_size=window.size,
                 apply_requested=True,
                 odin_session_id=candidate.odin_session_id,
                 base_revision=self._extnav.revision,
-                base_window_revision=self._window_revision,
+                base_window_revision=window.revision,
                 started_monotonic=time.monotonic(),
                 started_ros_ns=self.get_clock().now().nanoseconds,
                 sampling=None,
@@ -983,9 +946,7 @@ class CorrectionServiceNode(Node):
                 candidate=replace(
                     candidate,
                     expected_extnav_revision=self._extnav.revision,
-                    application_state=(
-                        "unknown" if self._pending_candidate is not None else "pending"
-                    ),
+                    application_state="unknown" if retrying_unknown else "pending",
                 ),
                 temporary_window=candidate.keyframes,
                 application_state="pending",
@@ -1006,7 +967,7 @@ class CorrectionServiceNode(Node):
                 "apply_saved_started",
                 retry_unknown=retrying_unknown,
                 candidate=self._candidate_audit(job.candidate),
-                window_revision=self._window_revision,
+                window_revision=window.revision,
                 extnav_revision=self._extnav.revision,
             )
             job.thread = threading.Thread(
@@ -1365,6 +1326,7 @@ class CorrectionServiceNode(Node):
             config_fingerprint=self.config.config_fingerprint,
             source_job_id=job.job_id,
         )
+        window = self._window.snapshot()
         if job.operation == CorrectionStatus.OPERATION_FIRST:
             registration = RegistrationResult(
                 valid=True,
@@ -1386,7 +1348,7 @@ class CorrectionServiceNode(Node):
             )
             quality_reason = registration.reason
         else:
-            prior = self._saved_candidate
+            prior = window.saved
             if prior is not None:
                 prior_residual = residual_under_correction(
                     keyframe, (prior.x_m, prior.y_m, prior.yaw_rad)
@@ -1400,7 +1362,7 @@ class CorrectionServiceNode(Node):
                         prior_model_residual_m=prior_residual,
                         threshold_m=self.config.window.max_prior_model_residual_m,
                         window_before=[
-                            item.audit_dict(self.config.window) for item in self._window
+                            item.audit_dict(self.config.window) for item in window.keyframes
                         ],
                     )
                     raise RuntimeError(
@@ -1408,7 +1370,7 @@ class CorrectionServiceNode(Node):
                         "不自动删除旧锚点"
                     )
             temporary_window, registration, pre_registration = build_temporary_window(
-                self._window, keyframe, job.window_size, self.config.window
+                window.keyframes, keyframe, job.window_size, self.config.window
             )
             job.pre_eviction_registration = pre_registration
             if not registration.valid:
@@ -1417,7 +1379,7 @@ class CorrectionServiceNode(Node):
                     reason=registration.reason,
                     new_keyframe=keyframe.audit_dict(self.config.window),
                     window_before=[
-                        item.audit_dict(self.config.window) for item in self._window
+                        item.audit_dict(self.config.window) for item in window.keyframes
                     ],
                     pre_eviction_registration=self._registration_audit(
                         pre_registration
@@ -1484,7 +1446,7 @@ class CorrectionServiceNode(Node):
             ],
             evicted_tag_ids=[
                 item.tag_id
-                for item in self._window
+                for item in window.keyframes
                 if all(item.tag_id != kept.tag_id for kept in temporary_window)
             ],
             pre_eviction_registration=(
@@ -1509,7 +1471,7 @@ class CorrectionServiceNode(Node):
     ) -> WindowCandidate:
         """核对物理参数并在同一新鲜 raw 上计算实际 FCU 中心跳变。"""
         self._refresh_odometry_locked()
-        ready, reason = self._extnav_ready_locked()
+        ready, reason = self._extnav.readiness(self.EXTNAV_STATUS_MAX_AGE_S)
         if not ready:
             return replace(candidate, can_apply=False, apply_reason=reason)
         extnav = self._extnav
@@ -1633,7 +1595,7 @@ class CorrectionServiceNode(Node):
             job.message = "资源已释放；正在提交冻结候选并等待 ACK/权威状态对账"
             job.application_state = "pending"
             job.candidate = replace(job.candidate, application_state="pending")
-            self._pending_candidate = job.candidate
+            self._window.begin_application(job.candidate)
         outcome = self._apply_to_extnav(job, job.candidate)
         success = False
         try:
@@ -1657,35 +1619,18 @@ class CorrectionServiceNode(Node):
                         )
                         job.candidate = candidate
                     else:
-                        self._saved_candidate = replace(
-                            candidate,
-                            saved=True,
-                            saved_window_revision=self._window_revision,
-                            expected_extnav_revision=outcome.revision,
-                        )
-                        job.candidate = self._saved_candidate
-                    self._pending_candidate = None
+                        job.candidate = self._window.confirm_saved(candidate, outcome.revision)
+                    self._window.application_confirmed()
                     job.outcome = outcome.state
                     # 自动任务只有权威状态确认才成功；ACK 事实仍保存，不撤销已生效修正。
                     success = not self._job_is_automatic_locked(job) or outcome.confirmed_by_status
                     if not success:
                         job.outcome = "applied_ack_without_status"
                 elif outcome.state == "rejected":
-                    if (
-                        self._pending_candidate is not None
-                        and self._pending_candidate.saved
-                    ):
-                        self._saved_candidate = replace(
-                            self._pending_candidate, application_state="rejected"
-                        )
-                    self._pending_candidate = None
+                    self._window.application_rejected()
                     job.outcome = "application_rejected"
                 else:
-                    self._pending_candidate = replace(
-                        candidate, application_state="unknown"
-                    )
-                    if candidate.saved:
-                        self._saved_candidate = self._pending_candidate
+                    self._window.application_unknown(candidate)
                     job.outcome = "application_unknown"
         except RuntimeError as exc:
             # extnav 已确认后本地保存失败不能伪装成未应用或自动回滚。
@@ -1697,11 +1642,7 @@ class CorrectionServiceNode(Node):
                     application_state=outcome.state,
                     application_confirmed_by_status=outcome.confirmed_by_status,
                 )
-                # pending 只表示应用事实未知；这里应用已由 ACK/状态确认，不能误报 unknown。
-                self._pending_candidate = None
-                self._window_message = (
-                    "extnav 已确认应用，但临时窗口未保存；正式窗口保持原状"
-                )
+                self._window.commit_failed_after_apply()
             self._finish_job(
                 job,
                 success=False,
@@ -1721,42 +1662,22 @@ class CorrectionServiceNode(Node):
         application_state: str,
         extnav_revision: int | None = None,
     ) -> WindowCandidate:
-        """CAS 保存临时窗口并且仅在此处增加 N/window revision。"""
-        if self._window_revision != job.base_window_revision:
-            raise RuntimeError("保存前 window revision 已改变，旧窗口保持不变")
-        ready, reason = self._extnav_ready_locked()
-        if not ready or self._extnav.odin_session_id != job.odin_session_id:
-            raise RuntimeError(reason or "保存前 Odin session 已改变")
-        if candidate.config_fingerprint != self.config.config_fingerprint:
-            raise RuntimeError("保存前配置指纹已改变")
-        self._window = candidate.keyframes
-        self._successful_calibrations += 1
-        self._window_revision += 1
+        """持锁提交临时窗口，随后记录作业事实和窗口审计。"""
+        saved = self._window.commit(
+            candidate, base_revision=job.base_window_revision,
+            odin_session_id=job.odin_session_id, config_fingerprint=self.config.config_fingerprint,
+            extnav=self._extnav, max_age_s=self.EXTNAV_STATUS_MAX_AGE_S,
+            application_state=application_state, extnav_revision=extnav_revision,
+        )
         job.window_saved = True
-        applied_revision = (
-            int(extnav_revision)
-            if extnav_revision is not None
-            else self._extnav.revision
-        )
-        saved = replace(
-            candidate,
-            saved=True,
-            saved_window_revision=self._window_revision,
-            expected_extnav_revision=applied_revision,
-            application_state=application_state,
-        )
-        self._saved_candidate = saved
-        self._window_message = (
-            f"已保存第 {self._successful_calibrations} 次校准；"
-            f"窗口 {len(self._window)}/{self._window_size}"
-        )
+        window = self._window.snapshot()
         job.journal.write(
             "window_committed",
-            window_revision=self._window_revision,
-            successful_calibrations=self._successful_calibrations,
+            window_revision=window.revision,
+            successful_calibrations=window.successful_calibrations,
             application_state=application_state,
-            extnav_revision=applied_revision,
-            window=[item.audit_dict(self.config.window) for item in self._window],
+            extnav_revision=saved.expected_extnav_revision,
+            window=[item.audit_dict(self.config.window) for item in window.keyframes],
         )
         return saved
 
@@ -1766,7 +1687,7 @@ class CorrectionServiceNode(Node):
         """提交一次幂等 job；丢 ACK 后只凭新鲜权威状态有限对账。"""
         failure_state = "unknown" if job.retrying_unknown else "rejected"
         with self._lock:
-            ready, reason = self._extnav_ready_locked()
+            ready, reason = self._extnav.readiness(self.EXTNAV_STATUS_MAX_AGE_S)
             if not ready:
                 return _ApplicationOutcome(failure_state, self._extnav.revision, reason)
             if (
@@ -1818,11 +1739,11 @@ class CorrectionServiceNode(Node):
                 return _ApplicationOutcome(
                     state, candidate.expected_extnav_revision, "提交前操作已停止；未发送新的 extnav 请求"
                 )
-            ready, reason = self._extnav_ready_locked()
+            ready, reason = self._extnav.readiness(self.EXTNAV_STATUS_MAX_AGE_S)
             if (
                 not ready or self._extnav.odin_session_id != candidate.odin_session_id
                 or self._extnav.revision != candidate.expected_extnav_revision
-                or self._window_revision != job.base_window_revision
+                or self._window.snapshot().revision != job.base_window_revision
             ):
                 state = "unknown" if job.retrying_unknown else "rejected"
                 return _ApplicationOutcome(
@@ -1933,45 +1854,25 @@ class CorrectionServiceNode(Node):
 
     def _invalidate_window_locked(self, reason: str) -> None:
         """清空所有可继续原始 Q 状态并递增 revision；不改 extnav active。"""
-        had_state = bool(
-            self._window
-            or self._saved_candidate is not None
-            or self._pending_candidate is not None
-            or self._successful_calibrations
-        )
-        self._window = ()
-        self._saved_candidate = None
-        self._pending_candidate = None
-        self._successful_calibrations = 0
-        self._window_revision += 1
-        self._window_message = reason
+        had_state = self._window.invalidate(reason)
         self._audit.write(
             "window_invalidated",
             reason=reason,
             had_state=had_state,
-            window_revision=self._window_revision,
+            window_revision=self._window.snapshot().revision,
             extnav_untouched=True,
         )
 
     def _warn_window_time_limits_locked(self) -> None:
         """窗口间隔/跨度超过配置时仅记录告警，保留窗口与事务状态。"""
-        if not self._window:
-            return
-        ordered = tuple(sorted(self._window, key=lambda item: item.created_monotonic))
-        gap = time.monotonic() - ordered[-1].created_monotonic
-        span = ordered[-1].created_monotonic - ordered[0].created_monotonic
-        warning = (
-            self._window_revision,
-            gap > self.config.window.maximum_keyframe_gap_seconds,
-            span > self.config.window.maximum_window_span_seconds,
-        )
-        if any(warning[1:]) and warning != self._window_time_warning:
+        warning = self._window.time_warning(self.config.window)
+        if warning is not None:
+            gap, span = warning
             self._service_logger.warning(
                 "滑窗时间超过配置，仅告警：间隔 %.1f/%.1fs，跨度 %.1f/%.1fs；保留窗口和修正",
                 gap, self.config.window.maximum_keyframe_gap_seconds,
                 span, self.config.window.maximum_window_span_seconds,
             )
-        self._window_time_warning = warning
 
     def _finish_job(self, job: _Job, *, success: bool, message: str) -> None:
         """冻结互相独立的保存、应用、资源事实并发布可靠终态。"""
@@ -2040,10 +1941,11 @@ class CorrectionServiceNode(Node):
         message.application_confirmed_by_status = job.application_confirmed_by_status
         message.applied = job.application_state in ("applied_ack", "applied_status")
         message.odin_session_id = job.odin_session_id
-        message.window_revision = self._window_revision
-        message.window_count = len(self._window)
-        message.window_size = self._window_size
-        message.successful_calibrations = self._successful_calibrations
+        window = self._window.snapshot()
+        message.window_revision = window.revision
+        message.window_count = len(window.keyframes)
+        message.window_size = window.size
+        message.successful_calibrations = window.successful_calibrations
         message.extnav_revision = job.extnav_revision
         fill_result_details(message, job, progress.quality, candidate)
         return message
@@ -2066,21 +1968,18 @@ class CorrectionServiceNode(Node):
                     job.candidate, application_state="applied_status",
                     application_confirmed_by_status=True,
                 )
-                if (
-                    self._saved_candidate is not None
-                    and self._saved_candidate.application_job_id == job.candidate.application_job_id
-                ):
-                    self._saved_candidate = job.candidate
+                self._window.confirm_by_status(job.candidate)
                 if job.outcome == "applied_ack":
                     job.outcome = "applied_status"
                 job.journal.write("extnav_applied_status", revision=job.extnav_revision)
                 self._result_pub.publish(self._make_result(
                     job, job.state == CorrectionStatus.STATE_SUCCEEDED
                 ))
+            window = self._window.snapshot()
             candidate = (
                 job.candidate
                 if job is not None and job.active and job.candidate is not None
-                else self._pending_candidate or self._saved_candidate
+                else window.current_candidate()
             )
             message = CorrectionStatus()
             message.tag_search_protocol = 1
@@ -2088,20 +1987,20 @@ class CorrectionServiceNode(Node):
             message.interface_version = INTERFACE_VERSION
             message.service_available = not bool(self._resource_fault)
             message.service_instance_id = self._service_instance_id
-            message.window_revision = self._window_revision
+            message.window_revision = window.revision
             message.config_fingerprint = self.config.config_fingerprint
             message.automatic_owner = self._automatic_owner
             message.automatic_owner_releasing = self._owner_releasing
             message.configured_tag_ids = sorted(self.config.tags)
             message.service_odin_session_id = self._extnav.odin_session_id
-            message.window_odin_session_id = self._window[0].odin_session_id if self._window else ""
-            message.window_size = self._window_size
-            message.window_count = len(self._window)
-            message.successful_calibrations = self._successful_calibrations
-            message.next_calibration_number = self._successful_calibrations + 1
-            message.keyframes = [keyframe_message(item, self.config.window) for item in self._window]
+            message.window_odin_session_id = window.keyframes[0].odin_session_id if window.keyframes else ""
+            message.window_size = window.size
+            message.window_count = len(window.keyframes)
+            message.successful_calibrations = window.successful_calibrations
+            message.next_calibration_number = window.successful_calibrations + 1
+            message.keyframes = [keyframe_message(item, self.config.window) for item in window.keyframes]
             message.window_state = self._window_state_locked()
-            message.window_message = self._window_message
+            message.window_message = window.message
             fill_job_status(message, job, odom_released=self._odom_subscription is None)
             self._fill_candidate_status(message, candidate)
             if job is not None:
@@ -2120,22 +2019,14 @@ class CorrectionServiceNode(Node):
     ) -> None:
         """在原锁内传入同一版本的配置、候选与权威状态。"""
         fill_candidate_status(
-            message, candidate, window=self.config.window, pending=self._pending_candidate,
+            message, candidate, window=self.config.window, pending=self._window.snapshot().pending,
             extnav=self._extnav, max_age_s=self.EXTNAV_STATUS_MAX_AGE_S,
         )
 
     def _window_state_locked(self) -> str:
         """生成 GUI 门控所需的权威窗口状态。"""
         self._warn_window_time_limits_locked()
-        if self._pending_candidate is not None:
-            return "application_unknown"
-        if not self._window:
-            return "empty"
-        if len(self._window) == 1:
-            return "rough"
-        if len(self._window) == 2:
-            return "two_point_limited"
-        return "refined"
+        return self._window.snapshot().state()
 
     def _candidate_audit(
         self, candidate: WindowCandidate | None

@@ -1,0 +1,120 @@
+"""在合成时钟和冻结候选上验证服务端校准状态迁移，无需 ROS、相机和线程。"""
+
+from dataclasses import FrozenInstanceError, replace
+
+import pytest
+
+from correction_service.application import ExtnavSnapshot
+from correction_service.calibration_window import CalibrationWindow, WindowSnapshot
+from correction_service.config import load_config
+from correction_service.window import CalibrationKeyframe, RegistrationResult, WindowCandidate
+from tests.support.correction_node import CONFIG_DIR
+
+
+@pytest.fixture
+def candidate():
+    """一个已通过质量门、尚未写入窗口的首次标定。"""
+    frame = CalibrationKeyframe(
+        tag_id=3, world_x_m=1., world_y_m=2., odin_x_m=.9, odin_y_m=1.8,
+        capture_start_ns=1, capture_end_ns=3_000_000_001, created_monotonic=10., created_ros_ns=4,
+        samples_accepted=30, samples_rejected=1, independent_blocks=10, position_std_m=.01,
+        effective_sigma_m=.012, reprojection_error_px=.2, odom_match_error_ms=1.,
+        max_sync_motion_error_m=.001, correction_tilt_rad=.02, single_tag_yaw_rad=0.,
+        odom_time_source="header", odin_session_id="A", config_fingerprint="config",
+        source_job_id="first",
+    )
+    return WindowCandidate(
+        keyframes=(frame,), x_m=.1, y_m=.2, yaw_rad=0., stage="rough_single_tag",
+        odin_session_id="A", config_fingerprint="config", source_job_id="first",
+        application_job_id="first-apply", base_window_revision=0, expected_extnav_revision=7,
+        created_monotonic=10., created_ros_ns=4, valid=True, quality_reason="ok",
+        position_std_m=.012, yaw_std_rad=.01, correction_tilt_rad=.02,
+        reprojection_error_px=.2, odom_match_error_ms=1., odom_time_source="header",
+        registration=RegistrationResult(True, "ok", .1, .2, 0.),
+    )
+
+
+def test_window_checks_revision_before_freshness_session_and_config(candidate, monkeypatch):
+    """提交失败不消费旧版本，外部对账版本与窗口版本保持独立。"""
+    monkeypatch.setattr("time.monotonic", lambda: 12.)
+    extnav = ExtnavSnapshot(
+        interface_version="2.0", received_monotonic=10., service_available=True,
+        odin_available=True, odin_session_id="A", revision=7,
+    )
+    window = CalibrationWindow(WindowSnapshot(5))
+    initial = window.snapshot()
+    options = dict(
+        base_revision=0, odin_session_id="A", config_fingerprint="config",
+        extnav=extnav, max_age_s=2., application_state="not_requested", extnav_revision=None,
+    )
+    for conflict, error in [
+        (dict(base_revision=1, max_age_s=1.), "window revision"),
+        (dict(max_age_s=1., odin_session_id="B"), "过期"),
+        (dict(odin_session_id="B", config_fingerprint="other"), "Odin session"),
+        (dict(config_fingerprint="other"), "配置指纹"),
+    ]:
+        with pytest.raises(RuntimeError, match=error):
+            window.commit(candidate, **(options | conflict))
+        assert window.snapshot() is initial
+    saved = window.commit(candidate, **options)
+    committed = window.snapshot()
+    assert committed.revision == committed.successful_calibrations == saved.saved_window_revision == 1
+    assert committed.saved is saved and committed.keyframes == candidate.keyframes
+    assert saved.expected_extnav_revision == 7 and committed.state() == "rough"
+    assert initial.state() == "empty" and not initial.revision
+    with pytest.raises(FrozenInstanceError):
+        committed.revision = 2
+    assert window.invalidate("clear")
+    assert not window.invalidate("empty")
+    assert window.snapshot() == WindowSnapshot(5, revision=3, message="empty")
+
+
+def test_window_pending_and_saved_have_distinct_lifetimes(candidate):
+    """临时候选未决或拒绝不能覆盖上次保存，应用已保存候选只更新记录。"""
+    saved = replace(candidate, saved=True, saved_window_revision=2)
+    original = WindowSnapshot(5, 2, 1, candidate.keyframes, saved)
+    window = CalibrationWindow(original)
+    pending = replace(candidate, application_job_id="next", application_state="pending")
+    window.begin_application(pending)
+    assert window.snapshot().state() == "application_unknown"
+    assert window.snapshot().current_candidate() is pending
+    window.application_unknown(pending)
+    assert window.snapshot().saved is saved
+    assert window.snapshot().pending.application_state == "unknown"
+    window.application_rejected()
+    assert window.snapshot() == original
+    window.begin_application(saved)
+    window.application_rejected()
+    assert window.snapshot().saved.application_state == "rejected"
+    window.begin_application(saved)
+    confirmed = window.confirm_saved(replace(saved, application_state="applied_ack"), 8)
+    assert window.snapshot().pending is saved
+    window.application_confirmed()
+    assert confirmed.expected_extnav_revision == 8
+    assert window.snapshot() == replace(original, saved=confirmed)
+    window.confirm_by_status(pending)
+    assert window.snapshot().saved is confirmed
+    late = replace(confirmed, application_state="applied_status", application_confirmed_by_status=True)
+    window.confirm_by_status(late)
+    assert window.snapshot() == replace(original, saved=late)
+
+
+def test_window_time_warnings_are_deduplicated_without_rejecting_sampling(candidate, monkeypatch):
+    """间隔、跨度仅告警，切换告警组合时重新提示。"""
+    settings = replace(
+        load_config(CONFIG_DIR).window, maximum_keyframe_gap_seconds=2., maximum_window_span_seconds=5.,
+    )
+    frame, = candidate.keyframes
+    state = WindowSnapshot(5, keyframes=(frame, replace(frame, tag_id=4, created_monotonic=1.)))
+    window = CalibrationWindow(state)
+    monkeypatch.setattr("time.monotonic", lambda: 12.)
+    assert window.time_warning(settings) == (2., 9.)
+    assert window.time_warning(settings) is None
+    monkeypatch.setattr("time.monotonic", lambda: 13.)
+    assert window.time_warning(settings) == (3., 9.)
+    assert window.snapshot() is state and state.state() == "two_point_limited"
+    options = dict(first=False, odin_session_id="A", size=5, maximum_size=6, tag_id=2, configured=True)
+    assert state.sampling_rejection(**options) == ""
+    assert "首次" in state.sampling_rejection(**(options | dict(first=True, odin_session_id="B")))
+    assert "锁定" in state.sampling_rejection(**(options | dict(size=4, tag_id=3)))
+    assert "相同 Tag" in state.sampling_rejection(**(options | dict(tag_id=3)))
