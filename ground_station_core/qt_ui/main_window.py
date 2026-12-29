@@ -80,6 +80,7 @@ from ..upstream.inspection import InspectionFeedback, failure_summary
 from ..upstream.route_adapter import AdaptedRoute, adapt_route
 from ..waypoint_io import (
     WaypointCollection,
+    WaypointExportCancelled,
     WaypointExportError,
     WaypointImportError,
     default_waypoint_export_path,
@@ -2695,11 +2696,20 @@ class GroundStationWindow(NavigationRestartMixin, QMainWindow):
             "导出航点到文件",
             str(initial_path),
             waypoint_export_dialog_filter(),
+            # 保存器补全 .csv 后再确认实际目标，避免漏问或重复询问。
+            options=QFileDialog.Option.DontConfirmOverwrite,
         )
         if not selected_path:
             return
         try:
-            destination = save_waypoint_file(selected_path, waypoints, tags=route.tags)
+            destination = save_waypoint_file(
+                selected_path, waypoints, tags=route.tags,
+                confirm_overwrite=lambda path: self._confirm_action(
+                    "确认覆盖航点文件", f"文件已存在，是否覆盖？\n{path}"
+                ),
+            )
+        except WaypointExportCancelled:
+            return
         except WaypointExportError as exc:
             self._show_waypoint_export_error(str(exc))
             return

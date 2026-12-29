@@ -11,7 +11,8 @@ from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit
 
-from ground_station_core.models import FlightMode, VehicleSnapshot
+from ground_station_core.config import MAX_WAYPOINT_COUNT
+from ground_station_core.models import CommandResult, FlightMode, VehicleSnapshot
 from ground_station_core.qt_ui.state import derive_availability
 from ground_station_core.qt_ui.theme import apply_theme
 from ground_station_core.qt_ui.waypoint_panel import WaypointPanel
@@ -38,6 +39,197 @@ def simulation_window(tmp_path: Path):
         yield window, ros
     finally:
         _close_window(window)
+
+
+def test_waypoint_limit_protects_both_inputs_and_recovers(simulation_window) -> None:
+    """手动和当前位置共用上限，刷新不解锁，删除后按当前姿态有效性恢复。"""
+    window, ros = simulation_window
+    panel = window.waypoints
+    initial = tuple(
+        Waypoint(i + .123456, 0., 1., .345678, True, True, i, True)
+        for i in range(MAX_WAYPOINT_COUNT - 1)
+    )
+    pose = Waypoint(1.234567, -2.345678, 3.456789, -.456789)
+    ros.current_snapshot = replace(ros.current_snapshot, x=pose.x, y=pose.y, z=pose.z, yaw=pose.yaw)
+    panel.replace_waypoints(initial, "CSV")
+    window._refresh()
+    panel.add_button.click()
+    expected = initial + (Waypoint(0., 0., 1., 0.),)
+    assert panel.waypoints == expected
+    assert window.preview.canvas.points == expected and not ros.calls
+    changes = []
+    panel.waypoints_changed.connect(changes.append)
+    for _ in range(3):
+        window._refresh()
+    for button in (panel.add_button, panel.add_current_button):
+        button.click()
+    assert panel.waypoints == expected
+    assert not changes and not ros.calls
+    for button in (panel.add_button, panel.add_current_button):
+        assert not button.isEnabled() and "上限" in button.toolTip()
+        assert str(MAX_WAYPOINT_COUNT) in button.toolTip()
+    panel._add_waypoint()
+    panel._add_current_waypoint()
+    assert not changes and panel.waypoints == expected and not ros.calls
+
+    ros.current_snapshot = replace(ros.current_snapshot, local_position_valid=False)
+    window._refresh()
+    panel.remove_button.click()
+    assert window.preview.canvas.points == panel.waypoints == initial
+    assert panel.add_button.isEnabled() and not panel.add_current_button.isEnabled()
+    assert "上限" not in panel.add_button.toolTip()
+    ros.current_snapshot = replace(ros.current_snapshot, local_position_valid=True)
+    window._refresh()
+    assert panel.add_current_button.isEnabled() and "上限" not in panel.add_current_button.toolTip()
+    panel.add_current_button.click()
+    assert panel.waypoints == initial + (pose,)
+    assert panel.table.currentRow() == MAX_WAYPOINT_COUNT - 1
+    assert panel.table.item(0, 8).checkState() == Qt.CheckState.Checked
+    assert len(changes) == 2
+    assert window.preview.canvas.points == panel.waypoints and not ros.calls
+
+
+def test_waypoint_limit_follows_csv_replacement_and_clear(simulation_window, tmp_path) -> None:
+    """从文件导入满额列表，拒绝超长替换，换为短列表和清空后恢复添加。"""
+    window, ros = simulation_window
+    panel = window.waypoints
+    points = (Waypoint(0., 0., 1., 0.),) * MAX_WAYPOINT_COUNT
+    path = save_waypoint_file(tmp_path / "full.csv", points)
+    notices = []
+    window._show_notice = lambda title, message, icon: notices.append(message)
+    window._confirm_action = lambda *args, **kwargs: True
+    window._import_waypoint_file(path)
+    assert not notices and window.preview.canvas.points == panel.waypoints == points
+    assert not panel.add_button.isEnabled() and not panel.add_current_button.isEnabled()
+
+    with path.open("a", encoding="utf-8") as csv:
+        csv.write(f"{MAX_WAYPOINT_COUNT + 1},1,0,1,0,false,false,0,false\n")
+    window._import_waypoint_file(path)
+    assert len(notices) == 1 and str(MAX_WAYPOINT_COUNT) in notices[0]
+    assert panel.waypoints == points
+
+    panel.replace_waypoints(points[:-1], "CSV")
+    assert panel.add_button.isEnabled() and panel.add_current_button.isEnabled()
+    panel.add_current_button.click()
+    assert len(panel.waypoints) == MAX_WAYPOINT_COUNT
+    assert not panel.add_button.isEnabled() and not panel.add_current_button.isEnabled()
+    panel.clear_waypoints()
+    assert not panel.waypoints and not window.preview.canvas.points
+    assert panel.add_button.isEnabled() and panel.add_current_button.isEnabled()
+    assert not ros.calls
+
+
+@pytest.mark.parametrize("action", ["edit", "flags", "add", "remove", "replace", "clear"])
+def test_draft_changes_preserve_execution_feedback(simulation_window, action) -> None:
+    """编辑记录走 V5 的航点日志，不能顶掉执行区的校准信息、可靠失败及其原因。"""
+    window, ros = simulation_window
+    panel = window.waypoints
+    ros.current_snapshot = _operational_snapshot(armed=True)
+    panel.add_button.click()
+    window._refresh()
+    panel.send_button.click()
+    assert [name for name, _ in ros.calls] == ["waypoints"]
+    ros.results.append(CommandResult(1, 1, "waypoints", False, "航点失败：相机离线"))
+    ros.current_snapshot = replace(
+        ros.current_snapshot, waypoint_index=1, waypoint_count=1, calibration_active=True,
+        calibration_job_id="job-42", calibration_detail="等待融合",
+    )
+    window._refresh()
+    status = panel.status_label.text()
+    assert panel.status_label.isVisible()
+    assert "job-42" in status and "等待融合" in status and "相机离线" in status
+    if action == "edit":
+        panel._edit_waypoint(0, 1, 1.25)
+        assert panel.waypoints[0].x == 1.25
+    elif action == "flags":
+        panel.table.item(0, 5).setCheckState(Qt.CheckState.Checked)
+        assert panel.waypoints[0].is_inspection
+    elif action == "add":
+        panel.add_button.click()
+        assert len(panel.waypoints) == 2
+    elif action == "remove":
+        panel.remove_button.click()
+        assert not panel.waypoints
+    elif action == "replace":
+        panel.replace_waypoints(panel.waypoints, "CSV")
+    else:
+        panel.clear_waypoints()
+    edits = [e.message for e in window.event_log.snapshot() if e.source == "waypoint-editor"]
+    assert "添加" in edits[-2]
+    expected = {"edit": "修改", "flags": "修改", "add": "添加", "remove": "删除",
+                "replace": "导入", "clear": "清空"}
+    assert expected[action] in edits[-1]
+    assert panel.status_label.isVisible() and panel.status_label.text() == status
+    ros.current_snapshot = replace(ros.current_snapshot, calibration_active=False, calibration_detail="")
+    window._refresh()
+    assert panel.status_label.isVisible() and panel.status_label.text() == "航点失败：相机离线"
+    assert [name for name, _ in ros.calls] == ["waypoints"]
+
+
+@pytest.mark.parametrize("final_count", [0, 1])
+def test_retry_replaces_failure_and_new_draft_retires_success(simulation_window, final_count) -> None:
+    """旧失败保留至重新提交；无论回执有无最终计数，不能用旧成功标识同等长的新草稿。"""
+    window, ros = simulation_window
+    panel = window.waypoints
+    ros.current_snapshot = _operational_snapshot(armed=True)
+    panel.add_button.click()
+    window._refresh()
+    panel.send_button.click()
+    ros.results.append(CommandResult(1, 1, "waypoints", False, "相机离线"))
+    window._refresh()
+    panel._edit_waypoint(0, 1, 1.25)
+    window._refresh()
+    assert panel.status_label.text() == "相机离线"
+    assert "相机离线" in panel.execution_card.toolTip()
+
+    panel.send_button.click()
+    assert window._active_waypoint_ticket == 2
+    assert "相机离线" not in panel.status_label.text() + panel.execution_card.toolTip()
+    ros.results.extend([
+        CommandResult(2, 1, "waypoints", False, "迟到旧失败"),
+        CommandResult(3, 2, "waypoints", True, "航点任务完成", True, final_count, final_count),
+    ])
+    window._refresh()
+    assert "航点任务完成" in panel.execution_card.toolTip()
+    assert "迟到旧失败" not in panel.status_label.text() + panel.execution_card.toolTip()
+    assert panel.completed_count == panel.table.completed_count == final_count
+
+    replacement = (Waypoint(4., 0., 1., 0.),)
+    panel.replace_waypoints(replacement, "CSV")
+    assert window.preview.canvas.points == replacement
+    assert panel.completed_count == panel.table.completed_count == 0
+    assert "航点任务完成" not in panel.status_label.text() + panel.execution_card.toolTip()
+    ros.results.append(CommandResult(4, 2, "waypoints", True, "迟到旧成功", True, 1, 1))
+    window._refresh()
+    assert panel.progress_summary == "尚未执行"
+    assert panel.table.row_status(0) != "已完成"
+    assert not panel.status_label.isVisible()
+    assert "迟到旧成功" not in panel.execution_card.toolTip()
+    assert [name for name, _ in ros.calls] == ["waypoints", "waypoints"]
+
+
+def test_unmapped_return_success_does_not_follow_draft_edits(simulation_window) -> None:
+    """返航没有表格行关联，编辑本地列表也要清掉执行区的返航成功计数。"""
+    window, ros = simulation_window
+    panel = window.waypoints
+    assert not panel.waypoints and not panel.status_label.isVisible()
+    ros.current_snapshot = _operational_snapshot(armed=True)
+    panel.add_button.click()
+    window._refresh()
+    ticket = window._send_waypoints(
+        (Waypoint(1., 2., 1., 0.),), local_coordinates=True, upstream=True,
+    )
+    assert ticket is not None
+    ros.results.append(CommandResult(1, ticket, "waypoints", True, "返航任务完成", True, 1, 1))
+    window._refresh()
+    assert "返航任务完成" in panel.execution_card.toolTip()
+    assert panel.completed_count == 1 and panel.table.completed_count == 0
+    panel._edit_waypoint(0, 1, 1.25)
+    window._refresh()
+    assert panel.waypoints[0].x == 1.25
+    assert panel.progress_summary == "尚未执行" and panel.completed_count == 0
+    assert "返航任务完成" not in panel.execution_card.toolTip()
+    assert not panel.status_label.isVisible()
 
 
 @pytest.mark.parametrize("column, text", [(1, ""), (1, "12.45"), (7, ""), (7, "27")])
