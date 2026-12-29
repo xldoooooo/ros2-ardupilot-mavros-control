@@ -90,13 +90,28 @@ def test_relocation_map_is_checked_before_starting_components(tmp_path: Path) ->
     assert existing.returncode == 0, existing.stderr
 
 
-@pytest.mark.parametrize("mode,denied", [("odom", False), ("map", True)])
-def test_navigation_dispatch_from_flight_unit(tmp_path: Path, mode: str, denied: bool) -> None:
-    """Reproduce the service cgroup and report launch failures to the old control node."""
+@pytest.mark.parametrize("mode,denied,foreign,terminal", [
+    ("odom", False, False, False), ("map", True, False, False), ("map", False, False, True),
+    ("odom", False, True, False), ("map", False, True, True),
+])
+def test_navigation_dispatch_from_flight_unit(tmp_path, mode, denied, foreign, terminal):
+    """Verify worker ownership before dispatch from a service cgroup or a terminal."""
     marker = tmp_path / "result"
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts/lib").symlink_to(ROOT / "scripts/lib")
     for name, body in {
-        "grep": '[[ "${@: -1}" == /proc/self/cgroup ]]',
-        "systemctl": 'echo "$*"; if [[ "$DENIED" == 1 ]]; then echo "Access denied" >&2; exit 1; fi',
+        "grep": '[[ "$TERMINAL" == 0 && "${@: -1}" == /proc/self/cgroup ]]',
+        "systemctl": '''
+case "$1" in
+  show)
+    if [[ "$2" == --property=WorkingDirectory ]]; then
+      if [[ "$FOREIGN" == 1 ]]; then echo /other; else echo "$ONBOARD_WORKSPACE"; fi
+    else
+      echo "{ path=/bin/bash ; argv[]=/bin/bash scripts/onboard/switch_navigation_mode.sh --worker $MODE ; }"
+    fi;;
+  is-active) exit 0;;
+  *) echo "$*"; if [[ "$DENIED" == 1 ]]; then echo "Access denied" >&2; exit 1; fi;;
+esac''',
         "sudo": "exit 99",
     }.items():
         stub = tmp_path / name
@@ -105,13 +120,19 @@ def test_navigation_dispatch_from_flight_unit(tmp_path: Path, mode: str, denied:
     result = subprocess.run(
         [SWITCH, mode], capture_output=True, text=True, check=False,
         env=dict(os.environ, PATH=f"{tmp_path}:/usr/bin", ONBOARD_WORKSPACE=str(tmp_path),
-                 CALLS=str(tmp_path / "calls"), DENIED=str(int(denied)),
+                 CALLS=str(tmp_path / "calls"), DENIED=str(int(denied)), MODE=mode,
+                 FOREIGN=str(int(foreign)), TERMINAL=str(int(terminal)),
                  NAVIGATION_SWITCH_RESULT_FILE=str(marker)),
     )
-    assert result.returncode == int(denied), result.stderr
-    assert (tmp_path / "calls").read_text().splitlines()[-1] == (
-        f"systemctl --no-ask-password start ros2-ardupilot-navigation-switch@{mode}.service")
-    assert marker.exists() == denied
+    assert result.returncode == int(denied or foreign), result.stderr
+    calls = (tmp_path / "calls").read_text()
+    assert marker.exists() == (denied or foreign)
+    if foreign:
+        assert " start " not in calls
+        return
+    wait = "--wait " if terminal else ""
+    assert calls.splitlines()[-1] == (
+        f"systemctl --no-ask-password {wait}start ros2-ardupilot-navigation-switch@{mode}.service")
     if denied:
         assert "Access denied" in marker.read_text()
 
@@ -127,6 +148,8 @@ def test_navigation_dispatch_from_flight_unit(tmp_path: Path, mode: str, denied:
     ("foreign-flight", "snapshot"), ("editor-only", "snapshot"),
     ("foreign-avoidance", "success"), ("manual-avoidance", "success"),
     ("service-avoidance", "success"),
+    ("foreign-command", "snapshot"), ("editor-command", "snapshot"),
+    ("wrong-env", "snapshot"), ("service-variable", "success"),
 ])
 def test_navigation_worker_restarts_idle_flight_service(
     tmp_path: Path, scenario: str, stage: str,
@@ -178,6 +201,15 @@ case "$1" in
   show)
     if [[ "$2" == --property=WorkingDirectory ]]; then
       if [[ "$SCENARIO" == foreign-flight ]]; then echo /other; else echo "$ONBOARD_WORKSPACE"; fi
+    elif [[ "$2" == --property=Environment ]]; then
+      if [[ "$SCENARIO" == wrong-env ]]; then echo ONBOARD_WORKSPACE=/other
+      else echo "HOME=/tmp ONBOARD_WORKSPACE=$ONBOARD_WORKSPACE"; fi
+    elif [[ "$SCENARIO" == foreign-command ]]; then
+      echo "/other/scripts/onboard/start_onboard_control.sh"
+    elif [[ "$SCENARIO" == editor-command ]]; then
+      echo "/usr/bin/editor $ONBOARD_WORKSPACE/scripts/onboard/start_onboard_control.sh"
+    elif [[ "$SCENARIO" == service-variable || "$SCENARIO" == wrong-env ]]; then
+      echo '{ path=/bin/bash ; argv[]=/bin/bash -lc exec "${ONBOARD_WORKSPACE}/scripts/onboard/start_onboard_control.sh" ; }'
     elif [[ "${@: -1}" == ros2-ardupilot-avoidance.service ]]; then
       echo "$ONBOARD_WORKSPACE/scripts/onboard/start_avoidance.sh"
     else
