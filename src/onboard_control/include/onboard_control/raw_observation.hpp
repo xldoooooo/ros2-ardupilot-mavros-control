@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <Eigen/Geometry>
 
@@ -39,5 +40,21 @@ struct RawObservation
   Eigen::Quaterniond attitude{Eigen::Quaterniond::Identity()};
   RawBasis basis;
   bool raw_valid{};
+  bool repeated_jump{};  // A conflicting duplicate can invalidate a mapped line, never move its anchor.
+
+  /** Classify the two clocks at receipt, independent of image delay or time spent in history. */
+  static bool separate_clocks(std::int64_t stamp, std::int64_t arrival)
+  {
+    constexpr std::int64_t kEpochToleranceNs = 5'000'000'000;  // Same epoch as correction capture.
+    return std::abs(stamp - arrival) > kEpochToleranceNs;
+  }
+
+  /** Preserve the raw-origin discontinuity bounds used by the line and Tag histories. */
+  bool jumped_from(const Eigen::Vector3d & position, const Eigen::Quaterniond & rotation,
+    double seconds) const
+  {
+    return (raw - position).norm() > .12 + 3. * seconds ||
+      attitude.angularDistance(rotation) > .30 + 4. * seconds;
+  }
 };
 }  // namespace onboard_control

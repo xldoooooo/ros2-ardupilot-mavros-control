@@ -13,6 +13,7 @@
 
 #include "onboard_control/calibration_run.hpp"
 #include "onboard_control/dob_controller.hpp"
+#include "onboard_control/local_measurements.hpp"
 #include "onboard_control/raw_observation.hpp"
 
 namespace onboard_control
@@ -40,16 +41,17 @@ public:
   {
     const VehicleKinematics & vehicle;
     double yaw;
-    Time pose_time, velocity_time;
-    bool pose_valid, velocity_valid;
+    LocalMeasurements<>::Evidence pose, velocity;
   };
 
   const Samples & samples() const {return samples_;}
   void observe(const Status & message);
   void observe(const Extnav & message);
-  void observe(const geometry_msgs::msg::PoseStamped & message);
-  void observe(const geometry_msgs::msg::TwistStamped & message);
-  void observe(nav_msgs::msg::Odometry::ConstSharedPtr message, std::int64_t arrival_ns);
+  // Report even a transient clock interruption to the owner of the fusion dwell.
+  bool observe(const geometry_msgs::msg::PoseStamped & message);
+  bool observe(const geometry_msgs::msg::TwistStamped & message);
+  void observe(nav_msgs::msg::Odometry::ConstSharedPtr message, std::int64_t arrival_ns,
+    Time received = std::chrono::steady_clock::now(), bool anchored = false);
 
   bool available(Time now) const;
   bool can_claim(Time now, bool searching, unsigned protocol) const;
@@ -58,11 +60,13 @@ public:
   bool released(const Run & run, Time since) const;
   bool velocity_ready(Time now, double timeout) const;
   bool applied(const Run & run) const;
-  bool fused(Time now, const Run & run, const Fcu & fcu, double pose_timeout,
+  bool fused(Time now, std::int64_t ros_now_ns, const Run & run, const Fcu & fcu, double pose_timeout,
     double distance_tolerance, double speed_tolerance) const;
   RawObservation raw_observation(Time now, std::int64_t stamp, double timeout) const;
 
 private:
   Samples samples_;
+  // Keep continuity faults visible to consumers without replacing the last usable raw sample.
+  bool raw_reversed_{}, repeated_jump_{};
 };
 }  // namespace onboard_control

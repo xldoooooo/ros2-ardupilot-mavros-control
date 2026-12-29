@@ -51,6 +51,32 @@ TEST(LocalMeasurements, StampFollowsPositionAndAttitudeConversion)
   EXPECT_DOUBLE_EQ(samples.attitude().yaw, .4);
 }
 
+/** Decoding must not move a queued callback past a calibration or erase a known source clock. */
+TEST(LocalMeasurements, CallbackEntryAndSourceAreIndependentOfDecodeTime)
+{
+  const auto entered = Clock::time = Clock::time_point{} + 1s;
+  Samples samples;
+  Clock::time += 1ms;
+  samples.observe_pose({0., 0., 1.}, level, entered, 101);
+  samples.observe_velocity({0., 0., 0.}, entered);
+  EXPECT_EQ(samples.pose().entered, entered);
+  EXPECT_EQ(samples.pose().received, Clock::time);
+  EXPECT_EQ(samples.pose().source_ns, 101);
+  EXPECT_FALSE(samples.velocity().source_ns);
+  for (auto stamp : {101, 100, 0, 100}) {
+    samples.observe_pose({0., 0., 1.}, level, entered, stamp);
+    EXPECT_FALSE(samples.pose().progressing);
+    EXPECT_TRUE(samples.pose().valid);
+  }
+  samples.observe_pose({0., 0., 1.}, level, entered, 1000);
+  samples.observe_pose({0., 0., 1.}, level, entered, 101);
+  EXPECT_FALSE(samples.pose().progressing);
+  samples.observe_pose({0., 0., 1.}, level, entered, 102);
+  EXPECT_TRUE(samples.pose().progressing);
+  samples.invalidate_after_boot();
+  EXPECT_FALSE(samples.pose().source_ns);
+}
+
 TEST(LocalMeasurements, BothStreamsNeedIndependentEvidenceThroughTheExactDeadline)
 {
   const auto start = Clock::time = Clock::time_point{} + 5s;

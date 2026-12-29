@@ -5,7 +5,6 @@
 
 #include <cmath>
 #include <utility>
-#include <rclcpp/time.hpp>
 #include <tf2/LinearMath/Matrix3x3.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 
@@ -18,6 +17,30 @@ namespace
 using Clock = std::chrono::steady_clock;
 // A yaw mismatch above five degrees cannot certify that FCU fusion has settled.
 constexpr double kFusionYawTolerance = 5.0 * 3.14159265358979323846 / 180.0;
+// A restarted device clock can rejoin after the bridge's default accepted-sample gap.
+constexpr auto kOdinSessionGap = std::chrono::seconds(2);
+
+/** Keep signed source times without throwing on a negative ROS header. */
+std::int64_t stamp_ns(const builtin_interfaces::msg::Time & stamp)
+{
+  return static_cast<std::int64_t>(stamp.sec) * 1'000'000'000LL + stamp.nanosec;
+}
+
+/** A mapped line must still see a discontinuous origin on a rejected duplicate. */
+bool conflicting_repeat(const geometry_msgs::msg::Pose & current, const geometry_msgs::msg::Pose & previous)
+{
+  const auto & p = current.position;
+  const auto & q = current.orientation;
+  const auto & last = previous.position;
+  const auto & rotation = previous.orientation;
+  RawObservation observation;
+  observation.raw = {p.x, p.y, p.z};
+  observation.attitude = {q.w, q.x, q.y, q.z};
+  return !observation.raw.allFinite() || !observation.attitude.coeffs().allFinite() ||
+    std::abs(observation.attitude.norm() - 1.) >= 1.e-3 ||
+    observation.jumped_from({last.x, last.y, last.z},
+    {rotation.w, rotation.x, rotation.y, rotation.z}, 0.);
+}
 }  // namespace
 
 // Keep receipt time after the copy, distinct from acquisition and ROS callback entry time.
@@ -33,26 +56,48 @@ void CalibrationEvidence::observe(const Extnav & message)
   samples_.extnav_time = Clock::now();
 }
 
-void CalibrationEvidence::observe(const geometry_msgs::msg::PoseStamped & message)
+/** Compare adjacent stamps so a single future outlier cannot poison subsequent jobs. */
+bool CalibrationEvidence::observe(const geometry_msgs::msg::PoseStamped & message)
 {
   samples_.pose = message;
   samples_.pose_time = Clock::now();
-  samples_.pose_stamp = rclcpp::Time(message.header.stamp).nanoseconds();
+  const auto previous = std::exchange(samples_.pose_stamp, stamp_ns(message.header.stamp));
+  return samples_.pose_stamp > previous;
 }
 
-void CalibrationEvidence::observe(const geometry_msgs::msg::TwistStamped & message)
+/** Velocity has its own publisher and may stall independently of pose. */
+bool CalibrationEvidence::observe(const geometry_msgs::msg::TwistStamped & message)
 {
   const auto & v = message.twist.linear;
   samples_.velocity = {v.x, v.y, v.z};
   samples_.velocity_time = Clock::now();
-  samples_.velocity_stamp = rclcpp::Time(message.header.stamp).nanoseconds();
+  const auto previous = std::exchange(samples_.velocity_stamp, stamp_ns(message.header.stamp));
+  return samples_.velocity_stamp > previous;
 }
 
-void CalibrationEvidence::observe(nav_msgs::msg::Odometry::ConstSharedPtr message, std::int64_t arrival_ns)
+/** Order positive source stamps like extnav. Replays must not move or refresh a hover anchor. */
+void CalibrationEvidence::observe(nav_msgs::msg::Odometry::ConstSharedPtr message,
+  std::int64_t arrival_ns, Time received, bool anchored)
 {
+  raw_reversed_ = repeated_jump_ = false;
+  if (samples_.raw && message->header.frame_id == "odom" && message->child_frame_id == "fcu") {
+    const auto stamp = stamp_ns(message->header.stamp);
+    const auto previous = stamp_ns(samples_.raw->header.stamp);
+    // A held origin cannot switch from an established clock to an unstamped or restarted one.
+    if (previous > 0 && (stamp > 0 || anchored)) {
+      if (stamp == previous) {
+        repeated_jump_ = conflicting_repeat(message->pose.pose, samples_.raw->pose.pose);
+        return;
+      }
+      if (stamp < previous && (anchored || received - samples_.raw_time <= kOdinSessionGap)) {
+        raw_reversed_ = true;
+        return;
+      }
+    }
+  }
   samples_.raw = std::move(message);
   samples_.raw_arrival_ns = arrival_ns;
-  samples_.raw_time = Clock::now();
+  samples_.raw_time = received;
 }
 
 bool CalibrationEvidence::available(Time now) const
@@ -110,7 +155,16 @@ bool CalibrationEvidence::applied(const Run & run) const
   if (!samples_.status || !samples_.extnav) {return false;}
   const auto & status = *samples_.status;
   const auto & extnav = *samples_.extnav;
+  // Older status publishers omit the per-job and window session. An explicit mismatch is binding.
+  const auto compatible = [&run](const std::string & session) {
+      return session.empty() || session == run.session;
+    };
   return status.job_id == run.job && status.state == Status::STATE_SUCCEEDED && status.resources_released &&
+    compatible(status.odin_session_id) && compatible(status.window_odin_session_id) &&
+    compatible(status.service_odin_session_id) &&
+    (status.job_source_id.empty() || status.job_source_id == run.source) &&
+    (run.stage != CalibrationStage::kFusion ||
+    (extnav.revision == run.applied_revision && status.window_revision == run.window_revision)) &&
     status.window_saved && status.extnav_applied &&
     (status.application_state == Status::APPLICATION_APPLIED_ACK ||
     status.application_state == Status::APPLICATION_APPLIED_STATUS) &&
@@ -121,10 +175,23 @@ bool CalibrationEvidence::applied(const Run & run) const
     extnav.final_sample_odin_session_id == run.session;
 }
 
-/** Retain the existing two clocks: extnav after application, FCU receipts after arrival. */
-bool CalibrationEvidence::fused(Time now, const Run & run, const Fcu & fcu, double pose_timeout,
-  double distance_tolerance, double speed_tolerance) const
+/** A delayed pre-application packet cannot establish post-application fusion. */
+bool CalibrationEvidence::fused(Time now, std::int64_t ros_now_ns, const Run & run, const Fcu & fcu,
+  double pose_timeout, double distance_tolerance, double speed_tolerance) const
 {
+  // Both control outputs of the bridge use ROS time. Raw Odin may use device uptime.
+  const auto current_source = [&](std::int64_t stamp) {
+      return stamp > run.application_stamp && std::abs(ros_now_ns - stamp) * 1.e-9 <= pose_timeout;
+    };
+  const auto follows = [&](const LocalMeasurements<>::Evidence & sample) {
+      return sample.valid && sample.progressing && sample.entered > run.application_time &&
+        (!sample.source_ns || current_source(*sample.source_ns));
+    };
+  if (!follows(fcu.pose) || !follows(fcu.velocity) ||
+    !current_source(samples_.pose_stamp) || !current_source(samples_.velocity_stamp))
+  {
+    return false;
+  }
   const auto & pose = samples_.pose.pose;
   tf2::Quaternion attitude;
   tf2::fromMsg(pose.orientation, attitude);
@@ -132,10 +199,8 @@ bool CalibrationEvidence::fused(Time now, const Run & run, const Fcu & fcu, doub
   tf2::Matrix3x3(attitude).getRPY(roll, pitch, yaw);
   const double distance = std::hypot(fcu.vehicle.position.x() - pose.position.x,
     fcu.vehicle.position.y() - pose.position.y);
-  return samples_.pose_stamp > run.application_stamp && samples_.velocity_stamp > run.application_stamp &&
-    fcu.pose_time > run.started && fcu.velocity_time > run.started &&
-    std::chrono::duration<double>(now - samples_.pose_time).count() < pose_timeout &&
-    fcu.pose_valid && fcu.velocity_valid && std::isfinite(distance) &&
+  return std::chrono::duration<double>(now - samples_.pose_time).count() < pose_timeout &&
+    std::isfinite(distance) &&
     distance <= distance_tolerance && std::abs(normalize_angle(fcu.yaw - yaw)) <= kFusionYawTolerance &&
     fcu.vehicle.velocity.norm() <= speed_tolerance &&
     samples_.velocity.head<2>().norm() <= speed_tolerance &&
@@ -167,18 +232,19 @@ RawObservation CalibrationEvidence::raw_observation(Time now, std::int64_t stamp
     const auto & odom = *samples_.raw;
     const auto & p = odom.pose.pose.position;
     const auto & q = odom.pose.pose.orientation;
-    input.raw_ns = static_cast<std::int64_t>(odom.header.stamp.sec) * 1000000000LL + odom.header.stamp.nanosec;
+    input.raw_ns = stamp_ns(odom.header.stamp);
+    input.repeated_jump = repeated_jump_;
     input.raw_arrival_ns = samples_.raw_arrival_ns;
     input.raw = {p.x, p.y, p.z};
     input.attitude = {q.w, q.x, q.y, q.z};
     // The refresh Odin header uses device uptime. Preserve it to detect resets, but match
     // such samples by callback arrival, exactly as the independent correction synchronizer does.
-    constexpr double epoch_tolerance_s = 5.;
-    const double delta = std::abs((input.now_ns - input.raw_ns) * 1.e-9);
-    input.raw_valid = odom.header.frame_id == "odom" && odom.child_frame_id == "fcu" &&
+    const auto sample = RawObservation::separate_clocks(input.raw_ns, input.raw_arrival_ns) ?
+      input.raw_arrival_ns : input.raw_ns;
+    input.raw_valid = !raw_reversed_ && odom.header.frame_id == "odom" && odom.child_frame_id == "fcu" &&
       std::chrono::duration<double>(now - samples_.raw_time).count() <= timeout &&
       input.raw_ns > 0 && input.raw_arrival_ns > 0 &&
-      (delta <= timeout || delta > epoch_tolerance_s);
+      std::abs(input.now_ns - sample) * 1.e-9 <= timeout;
   }
   return input;
 }

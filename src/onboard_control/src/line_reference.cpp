@@ -86,8 +86,7 @@ void Reference::observe_raw(const RawObservation & in)
   const double seconds = (in.raw_ns - raw_ns_) * 1.e-9;
   // Allow normal translation, yaw and timestamp quantization; reject a discontinuous raw origin.
   if (valid_raw_ && (session_ != in.basis.session || seconds < 0. || seconds > .50 ||
-    (in.raw - last_raw_).norm() > .12 + 3. * seconds ||
-    in.attitude.angularDistance(last_attitude_) > .30 + 4. * seconds))
+    in.repeated_jump || in.jumped_from(last_raw_, last_attitude_, seconds)))
   {
     invalidate();
   }

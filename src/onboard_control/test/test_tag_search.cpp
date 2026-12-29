@@ -1,6 +1,7 @@
 /** @file test_tag_search.cpp
  * @brief Exercise watch fencing, approach memory, braking and fresh rechecks without ROS.
  */
+#include <algorithm>
 #include <chrono>
 #include <gtest/gtest.h>
 
@@ -48,6 +49,50 @@ protected:
     return search.decide(t0 + offset, offset.count(), config, {vehicle, reference, .3, .1, blocked});
   }
 };
+
+/** A perfect header match can still name a pose delivered long before the image. */
+TEST_F(TagVisit, MatchChecksTheSelectedArrivalAndTheActualClockPair)
+{
+  const auto sample = [this](std::chrono::nanoseconds arrival, std::chrono::nanoseconds lead,
+    std::chrono::nanoseconds image) {
+      Evidence evidence;
+      raw.now_ns = raw.raw_arrival_ns = arrival.count();
+      raw.raw_ns = (arrival + lead).count();
+      EXPECT_TRUE(evidence.append(raw));
+      evidence.observe(image.count(), std::max(arrival, image).count(), true, true);
+      return evidence.hits;
+    };
+  EXPECT_EQ(sample(10s, 30ms, 10030ms), 1);
+  EXPECT_EQ(sample(10s, 30ms + 1ns, 10030ms + 1ns), 0);
+  EXPECT_EQ(sample(10s, 150ms, 10150ms), 0);
+  EXPECT_EQ(sample(10055ms, -55ms, 10s), 1);  // Late delivery is still a valid header match.
+  EXPECT_EQ(sample(10s, 5s, 9990ms), 0);  // A delayed image must not switch clocks.
+  EXPECT_EQ(sample(10s, 5s + 1ns, 10010ms), 1);
+  EXPECT_EQ(sample(100s, -90s, 100030ms), 1);
+  EXPECT_EQ(sample(100s, -90s, 100030ms + 1ns), 0);
+}
+
+/** An arrival clock reset must not reuse old poses or the previous approach direction. */
+TEST_F(TagVisit, ShortHostRollbackStartsNewApproachEvidence)
+{
+  Evidence evidence;
+  for (const auto i : {0, 1, 2}) {
+    raw.raw_ns = 10'000'000'000 + i * 100'000'000;
+    raw.now_ns = raw.raw_arrival_ns = 100'000'000'000 + (i % 2) * 100'000'000;
+    raw.raw.x() = .03 * i;
+    ASSERT_TRUE(evidence.append(raw));
+    if (i < 2) {evidence.observe(raw.now_ns, raw.now_ns, true, true);}
+    if (i == 1) {ASSERT_TRUE(evidence.seen_enroute);}
+  }
+  EXPECT_FALSE(evidence.seen_enroute);
+  EXPECT_FALSE(evidence.last_seen_pose);
+  EXPECT_EQ(evidence.frames, 0);
+  ASSERT_EQ(evidence.raw.size(), 1U);
+  EXPECT_EQ(evidence.raw.front().position.x(), .06);
+  evidence.observe(raw.now_ns + 1, raw.now_ns + 1, true, true);
+  ASSERT_TRUE(evidence.last_seen_pose);
+  EXPECT_EQ(evidence.last_seen_pose->position.x(), .06);
+}
 
 TEST_F(TagVisit, WatchAndEpochFenceEveryVisit)
 {

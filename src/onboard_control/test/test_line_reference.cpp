@@ -492,6 +492,18 @@ TEST_F(LineTest, MappedReferenceCannotReturnBlindlyAfterResetOrLeaveTheEnvelope)
   }
 }
 
+/** A dropped duplicate may still carry evidence of a discontinuous raw frame. */
+TEST_F(LineTest, ReplayedRawJumpStillGuardsTheMappedFrame)
+{
+  auto obs = observation(0.);
+  obs.geometry->anchor = Anchor{obs.geometry->point, obs.geometry->direction};
+  ASSERT_TRUE(update(obs).accepted);
+  in.raw_ns -= kTick;
+  in.repeated_jump = true;
+  EXPECT_TRUE(update().guard);
+  EXPECT_FALSE(line.history());
+}
+
 TEST_F(LineTest, RebasedHoverApproachIsNotAnotherLineOffset)
 {
   in.basis.corrected = true;

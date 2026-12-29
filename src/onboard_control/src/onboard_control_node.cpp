@@ -538,7 +538,13 @@ void OnboardControlNode::on_extended_state(
   }
 }
 
-/** Update flight state unchanged; retain constant-size receive timing for fault diagnosis. */
+/** Keep invalid negative source times observable without throwing on the telemetry thread. */
+static std::int64_t local_stamp_ns(const builtin_interfaces::msg::Time & stamp)
+{
+  return static_cast<std::int64_t>(stamp.sec) * 1'000'000'000LL + stamp.nanosec;
+}
+
+/** Record callback entry before the lock so a pending FCU sample cannot cross an application. */
 void OnboardControlNode::on_pose(const geometry_msgs::msg::PoseStamped::SharedPtr message,
   const rclcpp::MessageInfo & info)
 {
@@ -552,14 +558,16 @@ void OnboardControlNode::on_pose(const geometry_msgs::msg::PoseStamped::SharedPt
       LocalMeasurements<SteadyClock>::Attitude angles;
       tf2::Matrix3x3(attitude).getRPY(angles.roll, angles.pitch, angles.yaw);
       return angles;
-    });
+    }, entered, local_stamp_ns(message->header.stamp));
+  // A later callback in the same control tick must not hide a clock rollback.
+  if (!measurements_.pose().progressing) {calibration_.interrupt_fusion();}
   record_receive(pose_diagnostic_, info, message->header.stamp, entered, acquired);
   if (pose_fault_event_ns_ != 0 && !post_fault_pose_) {
     post_fault_pose_ = pose_diagnostic_;
   }
 }
 
-/** Update flight state unchanged; retain constant-size receive timing for fault diagnosis. */
+/** Velocity and pose must independently follow the application observation. */
 void OnboardControlNode::on_velocity(const geometry_msgs::msg::TwistStamped::SharedPtr message,
   const rclcpp::MessageInfo & info)
 {
@@ -567,7 +575,8 @@ void OnboardControlNode::on_velocity(const geometry_msgs::msg::TwistStamped::Sha
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   const auto acquired = SteadyClock::now();
   const auto & linear = message->twist.linear;
-  measurements_.observe_velocity({linear.x, linear.y, linear.z});
+  measurements_.observe_velocity({linear.x, linear.y, linear.z}, entered, local_stamp_ns(message->header.stamp));
+  if (!measurements_.velocity().progressing) {calibration_.interrupt_fusion();}
   if (flight_.collecting_feedback(fcu_.state().armed)) {
     if (std::abs((this->now() - rclcpp::Time(message->header.stamp)).seconds()) > TakeoffWindow::kMaxGap) {
       flight_.discard_feedback();

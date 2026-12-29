@@ -38,9 +38,9 @@ void OnboardControlNode::initialize_calibration()
       const auto arrival_ns = get_clock()->now().nanoseconds();
       std::lock_guard<std::recursive_mutex> lock(mutex_);
       const auto acquired = SteadyClock::now();
-      calibration_evidence_.observe(std::move(message), arrival_ns);
-      record_receive(raw_diagnostic_, info, calibration_evidence_.samples().raw->header.stamp,
-        entered, acquired);
+      // Diagnostics include rejected packets; only the accepted source refreshes the hold.
+      record_receive(raw_diagnostic_, info, message->header.stamp, entered, acquired);
+      calibration_evidence_.observe(std::move(message), arrival_ns, entered, calibration_hold_.anchored());
       if (raw_fault_event_ns_ != 0 && !post_fault_raw_) {post_fault_raw_ = raw_diagnostic_;}
     }, telemetry_subscription_options_);
   calibration_owner_client_ = create_client<CalibrationOwner>("/correction_service/set_calibration_owner");
@@ -52,18 +52,19 @@ void OnboardControlNode::initialize_calibration()
     [this](correction_interfaces::msg::CorrectionStatus::SharedPtr message) {
       std::lock_guard<std::recursive_mutex> lock(mutex_);
       calibration_evidence_.observe(*message);
+      check_fusion_identity();
     }, telemetry_subscription_options_);
   calibration_pose_subscription_ = create_subscription<geometry_msgs::msg::PoseStamped>(
     "/extnav/pose_fcu", rclcpp::QoS(10),
     [this](geometry_msgs::msg::PoseStamped::SharedPtr message) {
       std::lock_guard<std::recursive_mutex> lock(mutex_);
-      calibration_evidence_.observe(*message);
+      if (!calibration_evidence_.observe(*message)) {calibration_.interrupt_fusion();}
     }, telemetry_subscription_options_);
   calibration_velocity_subscription_ = create_subscription<geometry_msgs::msg::TwistStamped>(
     "/extnav/velocity_fcu", rclcpp::QoS(10),
     [this](geometry_msgs::msg::TwistStamped::SharedPtr message) {
       std::lock_guard<std::recursive_mutex> lock(mutex_);
-      calibration_evidence_.observe(*message);
+      if (!calibration_evidence_.observe(*message)) {calibration_.interrupt_fusion();}
     }, telemetry_subscription_options_);
 }
 
@@ -211,6 +212,17 @@ void OnboardControlNode::start_waypoint_calibration(const SteadyTime & now)
   calibration_.claim_sent();
 }
 
+/** Even a mismatch between consecutive control ticks breaks continuous confirmation. */
+void OnboardControlNode::check_fusion_identity()
+{
+  const auto & run = calibration_.state();
+  if (run.stage == CalibrationStage::kFusion &&
+    (!calibration_evidence_.same_session(run) || !calibration_evidence_.applied(run)))
+  {
+    calibration_.interrupt_fusion();
+  }
+}
+
 /** Reconcile application with new bridge samples and the actual MAVROS EKF output. */
 void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, double dt)
 {
@@ -339,16 +351,17 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     }
   } catch (const std::exception & error) {fail(error.what()); return;}
 
-  if (!calibration_.tracks(status.job_id)) {return;}
-  // STOPPING also means normal capture cleanup before applying a frozen candidate.
-  // Wait for the terminal result; the existing total timeout still covers stalled cleanup.
-  if (status.state == Status::STATE_FAILED ||
+  if (run.stage != CalibrationStage::kRun && run.stage != CalibrationStage::kFusion) {return;}
+  const bool same_job = calibration_.tracks(status.job_id);
+  // STOPPING can be normal capture cleanup. Only a failure of our own job is terminal.
+  if (same_job && (status.state == Status::STATE_FAILED ||
     status.application_state == Status::APPLICATION_REJECTED ||
-    status.application_state == Status::APPLICATION_UNKNOWN)
+    status.application_state == Status::APPLICATION_UNKNOWN))
   {
     fail(status.last_error.empty() ? status.message : status.last_error); return;
   }
-  calibration_.observe_application(status.state == Status::STATE_APPLYING, extnav.revision);
+  // An unrelated heartbeat must not freeze the raw hover anchor or mask a loss of odometry.
+  calibration_.observe_application(same_job && status.state == Status::STATE_APPLYING, extnav.revision);
   if (run.follow_fusion && !calibration_evidence_.velocity_ready(now, pose_timeout_seconds_)) {
     fail("修正后 extnav 速度不可用，无法安全衔接飞控融合"); return;
   }
@@ -357,8 +370,12 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     fail("原始Odin位姿/速度无效或超时，无法保持校准悬停点"); return;
   }
   if (!calibration_evidence_.applied(run)) {return;}
-  if (run.stage != CalibrationStage::kFusion) {
-    calibration_.applied(get_clock()->now().nanoseconds());
+  const bool first_application = run.stage != CalibrationStage::kFusion;
+  if (first_application || run.application_time == SteadyTime{}) {
+    calibration_.applied(SteadyClock::now(), get_clock()->now().nanoseconds(),
+      extnav.revision, status.window_revision);
+  }
+  if (first_application) {
     record_line_event("applied");
     // A first-point calibration may precede any need for a line reader.
     if (line_run_.active() && waypoint_task_.next() != nullptr) {line_worker_.prime();}
@@ -371,15 +388,14 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     std::min(waypoint_tolerance_, search_config_.stop_error) : waypoint_tolerance_;
   const auto & pose = measurements_.pose();
   const auto & velocity = measurements_.velocity();
-  const bool fused = calibration_evidence_.fused(now, run,
-    {measurements_.motion(), measurements_.attitude().yaw, pose.received, velocity.received,
-      pose.valid, velocity.valid},
+  const bool fused = calibration_evidence_.fused(now, get_clock()->now().nanoseconds(), run,
+    {measurements_.motion(), measurements_.attitude().yaw, pose, velocity},
     pose_timeout_seconds_, fusion_tolerance, waypoint_arrival_speed_tolerance_);
   const bool check_join = line_run_.active() && line_reference_.history() && waypoint_task_.next() != nullptr;
   const double join_speed = searched ?
     std::min(search_config_.stop_speed, waypoint_arrival_speed_tolerance_) : waypoint_arrival_speed_tolerance_;
   const auto settled = calibration_.settle(now, fused, reference_state_.current().position.head<2>(),
-    waypoint_hold_seconds_, searched || check_join, join_speed, status.window_revision);
+    waypoint_hold_seconds_, searched || check_join, join_speed);
   if (settled == CalibrationRun::Settlement::Waiting) {return;}
   if (settled == CalibrationRun::Settlement::Settling) {
     record_line_event("settling");
