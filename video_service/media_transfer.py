@@ -119,11 +119,15 @@ class UploadQueue:
                 elif delivery[0] == 'ready' and record['kind'] == 'video':
                     record.update(state='retained', error='', retry_at=0,
                                   acknowledged_at=record.get('acknowledged_at') or time.time())
-            self.db.execute('INSERT OR REPLACE INTO uploads VALUES (?, ?)',
-                            (record['id'], json.dumps(record, ensure_ascii=False)))
-            # Count only our own known writes to uploads and delivery. Other changes force a scan.
-            if self._indexable(record):
-                self._known_changes += 1
+            self._write_record(record)
+
+    def _write_record(self, record):
+        """Write inside the caller's locked transaction, without an implicit intermediate commit."""
+        self.db.execute('INSERT OR REPLACE INTO uploads VALUES (?, ?)',
+                        (record['id'], json.dumps(record, ensure_ascii=False)))
+        # Count only our own known writes to uploads and delivery. Other changes force a scan.
+        if self._indexable(record):
+            self._known_changes += 1
 
     def records(self):
         """Return upload states without blocking on hashing or network activity."""
@@ -432,18 +436,36 @@ class UploadQueue:
     def _cleanup(self):
         """Delete originals only after ground delivery or upload ACK and configured retention."""
         for record in self._work_records():
-            if record['state'] not in {'acknowledged', 'retained'} or time.time() - record['acknowledged_at'] < self.retain_seconds:
+            if (record['state'] not in {'acknowledged', 'retained'}
+                    or time.time() - record['acknowledged_at'] < self.retain_seconds):
                 continue
-            try:
-                if record['path']:
-                    Path(record['path']).unlink(missing_ok=True)
+            if self._delete_if_current(record) and record['kind'] != 'event':
+                self.enqueue_event('cache_deleted', record['session_id'], {'record_id': record['id']})
+
+    def _delete_if_current(self, record):
+        """Reserve the SQLite writer only for the final recheck, unlink and record update."""
+        with self.lock:
+            # Never commit a caller's transaction. A rollback cannot restore an unlinked file.
+            if self.db.in_transaction:
+                return False
+            with self.db:
+                self.db.execute('BEGIN IMMEDIATE')
+                self._refresh_owners()
+                if not self._can_process(record):
+                    return False
+                row = self.db.execute('SELECT data FROM uploads WHERE id=?', (record['id'],)).fetchone()
+                if not row or json.loads(row[0]) != record:
+                    return False
+                try:
+                    if record['path']:
+                        Path(record['path']).unlink(missing_ok=True)
+                except OSError as error:
+                    record['error'] = f'Cannot clean acknowledged cache: {error}'
+                    self._write_record(record)
+                    return False
                 record.update(state='cache_deleted', error='')
-                self._save(record)
-                if record['kind'] != 'event':
-                    self.enqueue_event('cache_deleted', record['session_id'], {'record_id': record['id']})
-            except OSError as error:
-                record['error'] = f'Cannot clean acknowledged cache: {error}'
-                self._save(record)
+                self._write_record(record)
+                return True
 
     def tick(self):
         """Perform one transfer iteration; run this on a worker, never a capture callback."""
