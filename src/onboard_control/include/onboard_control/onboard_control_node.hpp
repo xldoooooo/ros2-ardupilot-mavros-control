@@ -257,6 +257,7 @@ private:
   void trigger_failsafe_land(const std::string & reason);
   /** Compute under the state lock; publish outside it while preserving command ordering. */
   void publish_attitude_setpoint(double dt_seconds, std::unique_lock<std::recursive_mutex> & state_lock);
+  WaypointSegment::Goal projected_waypoint_goal() const;
   void initialize_waypoint_segment();
   /** Observe the existing calibration service and create nonblocking service clients. */
   void initialize_calibration();

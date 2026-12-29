@@ -58,10 +58,15 @@ inline std::optional<Observation> decode(
   status.clear();
   Observation result{body.at("task"), body.at("segment"), body.at("generation"),
     body.at("revision"), body.at("session"), body.at("reason"), body.at("stamp_ns"), {}};
+  const auto point = [](const Json & value) -> Vec2 {
+      return {value.at(0).get<double>(), value.at(1).get<double>()};
+    };
   result.unresolved = body.value("unresolved", false);
+  if (result.unresolved && body.contains("unresolved_at")) {
+    result.unresolved_at = point(body.at("unresolved_at"));
+  }
   if (body.contains("geometry")) {
     const auto & g = body.at("geometry");
-    const auto point = [](const Json & value) -> Vec2 {return {value.at(0).get<double>(), value.at(1).get<double>()};};
     result.geometry = Geometry{point(g.at("point")), point(g.at("direction")),
       point(g.at("observed_at")), g.at("position_quality"), g.at("direction_quality"),
       g.at("span"), g.at("sigma_rad"), g.at("stamp_ns")};

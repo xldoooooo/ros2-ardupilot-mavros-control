@@ -7,6 +7,8 @@
 #include "onboard_control/line_reference.hpp"
 #include "onboard_control/line_run.hpp"
 #include "onboard_control/reference_generator.hpp"
+#include "onboard_control/waypoint_arrival_tracker.hpp"
+#include "onboard_control/waypoint_segment.hpp"
 
 namespace onboard_control::line
 {
@@ -114,6 +116,152 @@ TEST_F(LineTest, NoLineOrInvalidSampleLeavesStraightReferenceUntouched)
     ASSERT_EQ(ref.acceleration, Eigen::Vector3d(.04, 0., .03));
     ASSERT_DOUBLE_EQ(ref.yaw, 1.23);
   }
+}
+
+TEST_F(LineTest, SubthresholdMapMotionDoesNotRestartTheFinalLineServo)
+{
+  // Same 8 m profile and perfect tracker. Alternate the live projection every half second.
+  using namespace std::chrono_literals;
+  struct Trial {double shift; int stop;};
+  for (const auto [shift, stop] : {Trial{0., 0}, Trial{.001, 4000}, Trial{.0025, 4000},
+      Trial{.001, 2500}, Trial{.0025, 2500}})
+  {
+    ++in.task;
+    in.raw.x() = 0.;
+    in.goal = {8., 0.};
+    WaypointSegment segment;
+    segment.select(ReferenceGeneratorType::kTrapezoidalProfile);
+    ReferenceGeneratorParameters parameters;
+    parameters.trapezoidal.max_velocity_xy = 1.;
+    parameters.trapezoidal.max_acceleration_xy = .35;
+    parameters.trapezoidal.max_deceleration_xy = .4;
+    segment.prepare(parameters);
+    segment.anchor({{8., 0., .9}, 0.});
+    segment.started(0, segment.initial_sample(in.raw, 0.));
+    WaypointArrivalTracker arrival(1., 10);
+    int complete = -1, reached = -1;
+    double max_error = 0.;
+    for (int i = 0; i < 4000; ++i) {
+      const auto now = WaypointSegment::Time{} + i * 10ms;
+      in.now_ns += kTick;
+      in.raw_ns += kTick;
+      in.goal.y() = i >= 400 && i < stop && (i / 50) % 2 == 0 ? shift : 0.;
+      const WaypointSegment::Goal projection{{8., in.goal.y(), .9}, 0.};
+      ASSERT_FALSE(segment.accept_retarget(now, projection, {.05, .035, 1.}));
+      const auto & accepted = segment.accepted_goal();
+      in.follow(accepted.line_start, accepted.position.head<2>());
+      const auto sample = segment.advance(.01);
+      auto nominal = sample.control;
+      in.raw.x() = nominal.position.x();
+      line.prepare(in);
+      std::optional<Observation> obs;
+      if (!i) {
+        obs = observation(0.);
+        obs->geometry->anchor = Anchor{obs->geometry->point, obs->geometry->direction};
+      }
+      const auto a = line.apply(in, obs, in.raw.head<2>(), false, .3, .01, nominal);
+      ASSERT_TRUE(a.mapped && !a.guard);
+      max_error = std::max(max_error, std::abs(nominal.position.y()));
+      const bool finished = sample.finished && a.settled;
+      if (complete < 0 && finished) {complete = i;}
+      const bool candidate = finished && (in.raw.head<2>() - a.goal).norm() < .3 &&
+        (in.raw.head<2>() - a.observed_goal).norm() < .3;
+      if (arrival.update(now, candidate, candidate, .3) == WaypointArrivalState::kReached) {
+        reached = i;
+        break;
+      }
+    }
+    std::cout << "line shift=" << shift << " stop=" << stop << " complete=" << complete
+              << " arrived=" << reached << " retries=" << arrival.failure_count()
+              << " peak_y=" << max_error << '\n';
+    EXPECT_EQ(complete, 1067);
+    EXPECT_EQ(reached, 1097);
+    EXPECT_EQ(arrival.failure_count(), 0);
+    EXPECT_NEAR(max_error, 0., 1.e-12);
+  }
+}
+
+TEST_F(LineTest, AcceptedLegFencesOldRepliesAndKeepsTheLiveProjection)
+{
+  auto obs = observation(.12);
+  obs.geometry->anchor = Anchor{obs.geometry->point, obs.geometry->direction};
+  ASSERT_TRUE(update(obs).mapped);
+  const auto old = observation(.15);
+  // A subthreshold projection changes the live along-track goal, never the commanded one.
+  in.start = {.02, .01};
+  in.goal = {8.02, .01};
+  in.follow({0., 0.}, {8., 0.});
+  auto a = update();
+  EXPECT_FALSE(a.guard);
+  EXPECT_TRUE(a.goal.isApprox(Vec2(8., .12)));
+  EXPECT_TRUE(a.observed_goal.isApprox(Vec2(8.02, .12)));
+  EXPECT_EQ(in.generation, old.generation);
+  // An accepted translation replaces both endpoints; a queued reply still belongs to the old leg.
+  in.start = {.12, .01};
+  in.goal = {8.12, .01};
+  in.follow(in.start, in.goal);
+  a = update(old);
+  EXPECT_FALSE(a.guard || a.accepted);
+  EXPECT_GT(in.generation, old.generation);
+  EXPECT_TRUE(a.goal.isApprox(Vec2(8.12, .12)));
+  in.goal = {.12, 8.01};
+  EXPECT_TRUE(update().guard);
+}
+
+/** An accepted reorientation changes coordinates, never a physical servo state. */
+TEST_F(LineTest, SameLegTurnAndReversalPreserveWorldCorrection)
+{
+  auto obs = observation(.30);
+  obs.geometry->anchor = Anchor{obs.geometry->point, obs.geometry->direction};
+  ASSERT_TRUE(update(obs).mapped);
+  for (int i = 0; i < 50; ++i) {update();}
+  const auto before = ref;
+  ASSERT_GT(before.position.y(), .005);
+  ASSERT_GT(before.velocity.y(), .01);
+  ASSERT_GT(before.acceleration.y(), .01);
+  for (const double degrees : {2.2, 180., -2.2, 0.}) {
+    // No integration time passes between the two representations of the same correction.
+    const double angle = degrees * std::acos(-1.) / 180.;
+    in.start = in.goal - 8. * Vec2(std::cos(angle), std::sin(angle));
+    const auto a = update({}, false, 0);
+    ASSERT_TRUE(a.mapped && !a.guard);
+    EXPECT_LT((ref.position - before.position).norm(), 1.e-12);
+    EXPECT_LT((ref.velocity - before.velocity).norm(), 1.e-12);
+    EXPECT_LT((ref.acceleration - before.acceleration).norm(), 1.e-12);
+  }
+  in.start = in.goal;
+  EXPECT_TRUE(update().guard);
+}
+
+/** A directionless leg cannot keep a signed correction for a later recovery. */
+TEST_F(LineTest, DegenerateAxisDoesNotResurrectLocalCorrection)
+{
+  ASSERT_TRUE(update(observation()).accepted);
+  for (int i = 0; i < 50; ++i) {update();}
+  ASSERT_GT(ref.position.y(), .005);
+  in.start = in.goal;
+  const auto short_leg = update();
+  EXPECT_FALSE(short_leg.guard);
+  EXPECT_TRUE(short_leg.neutral);
+  in.start.setZero();
+  in.basis.known = true;
+  EXPECT_TRUE(update({}, false, 0).neutral);
+}
+
+TEST_F(LineTest, PendingProjectionCannotHideAnExcessiveLateralCorrection)
+{
+  ++in.task;
+  in.raw.y() = 1.29;
+  line.prepare(in);
+  auto obs = observation(in.raw.y());
+  obs.geometry->anchor = Anchor{obs.geometry->point, obs.geometry->direction};
+  ASSERT_TRUE(update(obs).mapped);
+  in.start = {0., -.02};
+  in.goal = {8., -.02};
+  in.follow({0., 0.}, {8., 0.});
+  const auto a = update();
+  EXPECT_TRUE(a.guard);
+  EXPECT_EQ(a.reason, "巡线参考超出验证范围");
 }
 
 TEST_F(LineTest, TapeWidthSetsDeadbandWithoutHidingTheMeasuredResidual)

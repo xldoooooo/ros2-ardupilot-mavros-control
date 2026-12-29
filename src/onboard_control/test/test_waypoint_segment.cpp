@@ -64,11 +64,18 @@ TEST(WaypointSegment, RetargetUsesStrictMotionAndInclusiveTimeAcrossPoints)
   EXPECT_FALSE(segment.accept_retarget(now, {{1.125, 0., 1.}, .25}, limits));
   EXPECT_TRUE(segment.accept_retarget(now, {{1.25, 0., 1.}, .25}, limits));
   EXPECT_FALSE(segment.accept_retarget(now + 499ms, {{1.5, 0., 1.}, .25}, limits));
+  EXPECT_TRUE(segment.retarget_pending());
+  EXPECT_DOUBLE_EQ(segment.accepted_goal().position.x(), 1.25);
   EXPECT_TRUE(segment.accept_retarget(now + 500ms, {{1.5, 0., 1.}, .25}, limits));
+  EXPECT_FALSE(segment.retarget_pending());
+  EXPECT_DOUBLE_EQ(segment.accepted_goal().position.x(), 1.5);
   segment.next_point();
   segment.anchor(initial);
   segment.started(3, segment.initial_sample(initial.position, initial.yaw));
   EXPECT_FALSE(segment.accept_retarget(now + 999ms, {initial.position, .5}, limits));
+  EXPECT_TRUE(segment.retarget_pending());
+  EXPECT_FALSE(segment.accept_retarget(now + 999ms, initial, limits));
+  EXPECT_FALSE(segment.retarget_pending());  // A withdrawn projection does not leave a stale wait.
   EXPECT_TRUE(segment.accept_retarget(now + 1s, {initial.position, .5}, limits));
   EXPECT_FALSE(segment.accept_retarget(now + 2s, {initial.position, .5 + 2. * std::acos(-1.)}, limits));
 }

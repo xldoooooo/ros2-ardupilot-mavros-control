@@ -27,6 +27,13 @@ struct Mapping
   double uncertainty{};
   std::string fault;
   Vec2 offset(double station) const {return origin + rate * station;}
+
+  /** Express one endpoint in the mapped horizontal frame, preserving its own station. */
+  Vec2 endpoint(const Vec2 & start, const Vec2 & goal, const Vec2 & axis) const
+  {
+    const Vec2 shift = offset(axis.dot(goal - start));
+    return goal + axis * shift.x() + Vec2(-axis.y(), axis.x()) * shift.y();
+  }
 };
 
 class TaskFrame
@@ -34,8 +41,8 @@ class TaskFrame
 public:
   void reset(const Vec2 & pivot);
   void observe(const Geometry & geometry, bool ending);
-  void challenge(const Input & input, bool unresolved);
-  Mapping project(const Input & input, const Vec2 & axis) const;
+  void challenge(std::int64_t stamp_ns, const std::optional<Vec2> & position);
+  Mapping project(const Input & input, const Vec2 & start, const Vec2 & axis) const;
   bool active() const {return anchor_.has_value();}
 
 private:

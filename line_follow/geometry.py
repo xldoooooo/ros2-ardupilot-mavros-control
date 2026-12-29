@@ -33,6 +33,7 @@ _SIGMA_FLOOR = 0.006  # Retain uncertainty even on a long, perfectly straight fi
 _BIN_M = 0.075  # One vote per short stretch, independent of time spent hovering.
 _MAX_BINS = 64
 _LEARN_DISTANCE = 1.2  # Actual FCU progress, not the length visible in a single image.
+_DISTANCE_ROUNDOFF_M = 1.e-12  # Inclusive distances after summing 100 Hz steps; see TaskFrame.
 _LEARN_SLOPE = 0.12  # Metres per metre. Includes a 5 degree heading error (0.0875).
 _LEARN_SPEED = 0.13  # m/s, no faster than the reference servo.
 _MAX_VOTES = 40  # Enough for twice the learning distance at 7.5 cm spacing.
@@ -90,6 +91,12 @@ class _Route:
             return 0.0
         x, y = self.axes @ geometry["direction"]
         return float(y / x) if abs(x) > 1e-6 else math.inf
+
+    def same_basis(self, other: _Route | None) -> bool:
+        """Length alone cannot change the station and lateral coordinates of a vote."""
+        # Normalizing collinear segments of different lengths can round the unit axis.
+        return (other is not None and np.array_equal(self.start, other.start) and self.floor == other.floor and
+                np.allclose(self.axes, other.axes, rtol=0., atol=8 * np.finfo(float).eps))
 
 
 @dataclass(frozen=True)
@@ -191,7 +198,7 @@ def _vote(route: _Route, frame: _Frame, current: _Measurement, votes: tuple) -> 
 
 def _straight(route: _Route, votes: tuple, distance: float) -> dict | None:
     """Promote only sustained, slow, straight motion confirmed at distinct stations."""
-    if len(votes) < 5 or votes[-1][0] - votes[0][0] < distance:
+    if len(votes) < 5 or votes[-1][0] - votes[0][0] + _DISTANCE_ROUNDOFF_M < distance:
         return None
     data = np.asarray(votes)
     center, slope, scatter = _fit(data[:, :2])
@@ -251,9 +258,14 @@ class Estimator:
         self.sync_delta_ms: float | None = None
         self._restore(None)
 
+    @property
+    def unresolved(self) -> bool:
+        """Only an independently confirmed challenge supplies a capture location."""
+        return self.unresolved_at is not None
+
     def _restore(self, seed: dict | None) -> None:
         """Reset estimator state, retaining only evidence echoed by the controller."""
-        self.unresolved = False
+        self.unresolved_at: list[float] | None = None
         self._prior = self._history = seed
         self._track = Track()
         self._bins: dict[int, np.ndarray] = {}
@@ -300,17 +312,23 @@ class Estimator:
                  state["revision"], state["known"], state["corrected"])
         seed = state.get("seed")
         endpoints = (*state["start"], *state["goal"])
-        if epoch != self._epoch or endpoints != self._endpoints:
-            # A map waypoint may be retargeted without an extnav revision. Raw bins
-            # stay fixed; only express them on the new segment when fitting.
+        reset = epoch != self._epoch
+        if reset or endpoints != self._endpoints:
+            # A map retarget can change station coordinates without changing revision.
+            route = _Route.from_state(state) if state["known"] and state["session"] else None
+            reset = reset or (route is not None and not route.same_basis(self._route))
             self._endpoints = endpoints
-            self._votes = self._alternate = ()  # Station coordinates changed.
-            self._route = _Route.from_state(state) if state["known"] and state["session"] else None
-        if epoch != self._epoch:
+            self._route = route
+        if reset:
+            if epoch != self._epoch:
+                self._poses.clear()
+                self._last = 0
+            elif not self.require_ack:
+                seed = self._history
+            # Drop old station votes and pending snapshots together. A delayed echo
+            # can still supply raw geometry, never votes expressed in the old basis.
             self._epoch = epoch
             self._first = self._now
-            self._last = 0
-            self._poses.clear()
             self._frame = None
             if self._route is not None:
                 self._bin_axis = self._route.axes[0]
@@ -517,7 +535,7 @@ class Estimator:
 
     def update(self, detection: Detection) -> tuple[dict | None, str]:
         """Consume one predicted frame. Never reissue an old estimate for a missing line."""
-        self.unresolved = False
+        self.unresolved_at = None
         frame = self._frame
         if frame is None or frame.stamp_ns != detection.stamp_ns:
             return None, "无对应采集帧或基准已变更"
@@ -550,7 +568,8 @@ class Estimator:
                     # After a switch we cold-start inside the ordinary acquisition gate.
                     margin = 2 * max(self.tape_width_m, _CENTER_TOL)
                     if abs(offset) + margin >= prior or abs(offset) > .45:
-                        self.unresolved = True  # An independent challenger also passed the long fit.
+                        # Pair the FCU location with the exposure, not the later control tick.
+                        self.unresolved_at = frame.observed_at.tolist()
                         return None, "保留已确认直线"
                 anchor = None
             elif self._confirm or not self._history or frame.stamp_ns - self._history["stamp_ns"] > _CONFIRM_NS:
