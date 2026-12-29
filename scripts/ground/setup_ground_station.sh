@@ -75,7 +75,7 @@ cd "${project_root}"
 
 required_packages=(tf2_ros)
 if [[ "${setup_ui}" == legacy ]]; then
-  required_packages+=(robot_state_publisher rviz2)
+  required_packages+=("${LEGACY_PREVIEW_PACKAGES[@]}")
 fi
 missing_packages=()
 for package in "${required_packages[@]}"; do
@@ -99,15 +99,13 @@ fi
 echo "[ground-setup] GPU video driver setup: video_service/deploy/GROUND_VIDEO_DEPLOYMENT.md"
 
 "${project_root}/.venv/bin/python3" -m colcon build \
-  --packages-select \
-    guided_interfaces onboard_control guided_sim correction_interfaces correction_native correction_service \
+  --packages-select "${GROUND_BUILD_PACKAGES[@]}" \
   --parallel-workers "$(nproc)" \
   --cmake-args -DCMAKE_BUILD_TYPE=Release -DPython3_EXECUTABLE="${project_root}/.venv/bin/python3"
 
 runtime_source_setup "${project_root}/install/setup.bash"
 "${project_root}/.venv/bin/python3" -m colcon test \
-  --packages-select \
-    guided_interfaces onboard_control guided_sim correction_interfaces correction_native correction_service \
+  --packages-select "${GROUND_BUILD_PACKAGES[@]}" \
   --event-handlers console_direct+
 "${project_root}/.venv/bin/python3" -m colcon test-result --verbose
 

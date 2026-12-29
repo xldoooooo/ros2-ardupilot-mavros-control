@@ -893,7 +893,9 @@ def test_ground_setup_is_checkout_relative_and_never_contacts_hardware() -> None
     script = GROUND_SETUP.read_text(encoding="utf-8")
     assert "runtime_detect_ros_setup" in script
     assert 'project_root}/.venv' in script
-    assert "guided_interfaces onboard_control guided_sim" in script
+    assert '"${GROUND_BUILD_PACKAGES[@]}"' in script
+    assert "guided_interfaces onboard_control guided_sim" in (
+        PROJECT_ROOT / "scripts/lib/build_dependencies.bash").read_text()
     assert "--symlink-install" not in script
     assert "ground_station.py --check-environment" in script
     assert "[ground-setup]" in script
@@ -941,7 +943,8 @@ def test_ground_setup_checks_preview_packages_only_for_legacy(tmp_path) -> None:
             [[ "$3" != "$MISSING" ]]
         }
     """)
-    write_script("scripts/lib/build_dependencies.bash", """
+    write_script("scripts/lib/build_dependencies.bash",
+                 (PROJECT_ROOT / "scripts/lib/build_dependencies.bash").read_text() + """
         build_ensure_control_dependencies() { :; }
         build_ensure_correction_dependencies() { :; }
     """)
