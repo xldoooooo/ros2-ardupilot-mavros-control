@@ -179,17 +179,22 @@ bool DobController::set_hover_throttle(const double hover_throttle) noexcept
   return true;
 }
 
-/** Re-express d=q+L*v for continuous switches; otherwise reset only the observer when slew is active. */
-bool DobController::set_gain_profile(const ControllerParameters & profile,
-  const Eigen::Vector3d * preserve_velocity) noexcept
+/** Validate the switchable gains independently of the velocity and actuator limits. */
+bool valid_gain_profile(const ControllerParameters & profile) noexcept
 {
-  const bool valid = std::isfinite(profile.wn_xy) && profile.wn_xy > 0.0 &&
+  return std::isfinite(profile.wn_xy) && profile.wn_xy > 0.0 &&
     std::isfinite(profile.zeta_xy) && profile.zeta_xy > 0.0 &&
     std::isfinite(profile.wn_z) && profile.wn_z > 0.0 &&
     std::isfinite(profile.zeta_z) && profile.zeta_z > 0.0 &&
     std::isfinite(profile.observer_xy) && profile.observer_xy >= 0.0 &&
     std::isfinite(profile.observer_z) && profile.observer_z >= 0.0;
-  if (!valid || (preserve_velocity && !preserve_velocity->allFinite())) {
+}
+
+/** Re-express d=q+L*v for continuous switches; otherwise reset only the observer when slew is active. */
+bool DobController::set_gain_profile(const ControllerParameters & profile,
+  const Eigen::Vector3d * preserve_velocity) noexcept
+{
+  if (!valid_gain_profile(profile) || (preserve_velocity && !preserve_velocity->allFinite())) {
     return false;
   }
   handover_.reset();

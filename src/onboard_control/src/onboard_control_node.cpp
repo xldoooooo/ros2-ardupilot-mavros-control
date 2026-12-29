@@ -77,16 +77,6 @@ bool finite_waypoint(const guided_interfaces::msg::Waypoint & waypoint)
          std::isfinite(waypoint.position.z) && std::isfinite(waypoint.yaw);
 }
 
-bool valid_gain_profile(const ControllerParameters & parameters)
-{
-  return std::isfinite(parameters.wn_xy) && parameters.wn_xy > 0.0 &&
-    std::isfinite(parameters.zeta_xy) && parameters.zeta_xy > 0.0 &&
-    std::isfinite(parameters.wn_z) && parameters.wn_z > 0.0 &&
-    std::isfinite(parameters.zeta_z) && parameters.zeta_z > 0.0 &&
-    std::isfinite(parameters.observer_xy) && parameters.observer_xy >= 0.0 &&
-    std::isfinite(parameters.observer_z) && parameters.observer_z >= 0.0;
-}
-
 }  // namespace
 
 OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
