@@ -77,3 +77,56 @@ def test_relay_failure_is_local_and_recovers_without_restarting_other_camera(med
     assert not media.inventory()['error']
     assert sorted(row['aircraft_id'] for row in media.store.records() if row['state'] == 'recording') == [
         'uav002', 'uav003']
+
+
+@pytest.mark.parametrize('relay', ['absent', 'retrying', 'running'])
+def test_dual_loss_closes_session_once_without_assuming_landing(media, relay):
+    """Loss of both inputs ends recording even before launch or during relay backoff."""
+    notice = dict(aircraft_id='uav002', session_id='flight', action='start')
+    media.session(notice)
+    session = media.sessions['uav002']
+    session['last_seen'] -= 31
+    if relay == 'retrying':
+        media._spawn.side_effect = OSError('relay unavailable')
+        poll_once(media)
+        assert session['next_retry'] > session['received_at']
+    elif relay == 'running':
+        media._spawn.return_value.poll.return_value = None
+        poll_once(media)
+        assert session['relay'] is media._spawn.return_value
+
+    media._paths.return_value = {}
+    poll_once(media)
+    assert not media.sessions
+    delivery = media.delivery_status('uav002', 'flight')
+    assert delivery['ended_at'] and not delivery.get('landed_at')
+    if relay == 'running':
+        media._spawn.return_value.wait.assert_called_once()
+        media.workers.submit.assert_called_once()
+    else:
+        media.workers.submit.assert_not_called()
+
+    # A durable start replay after interruption must not reopen the recording.
+    recovered = GroundMedia(media.config)
+    with closing(recovered.store), closing(recovered):
+        recovered.session(notice)
+        assert not recovered.sessions
+        recovered._finalize_uploaded_videos()
+        assert recovered.delivery_status('uav002', 'flight')['state'] == 'fallback'
+        assert len(recovered.store.records()) == 1
+
+
+@pytest.mark.parametrize('raw,age', [('present', 31), ('missing', 30), ('unknown', 31)])
+def test_one_live_input_or_failed_discovery_cannot_end_recording(media, raw, age):
+    """A missing stream requires stale notices and a successful path inventory."""
+    media.session(dict(aircraft_id='uav002', session_id='flight', action='start'))
+    media.sessions['uav002']['last_seen'] -= age
+    if raw == 'missing':
+        media._paths.return_value = {}
+    elif raw == 'unknown':
+        media._paths.side_effect = TimeoutError('inventory unavailable')
+    poll_once(media)
+    assert 'uav002' in media.sessions
+    assert media.delivery_status('uav002', 'flight')['ended_at'] is None
+    if raw == 'unknown':
+        assert 'inventory unavailable' in media.inventory()['error']
