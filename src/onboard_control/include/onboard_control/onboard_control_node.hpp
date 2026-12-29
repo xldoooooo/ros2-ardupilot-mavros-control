@@ -141,7 +141,7 @@ private:
   };
 
   // ROS subscription callbacks update the authoritative vehicle state.
-  void on_fcu_state(const mavros_msgs::msg::State::SharedPtr message);
+  void on_fcu_state(const mavros_msgs::msg::State::SharedPtr message, const rclcpp::MessageInfo & info);
   void on_extended_state(const mavros_msgs::msg::ExtendedState::SharedPtr message);
   void on_pose(const geometry_msgs::msg::PoseStamped::SharedPtr message,
     const rclcpp::MessageInfo & info);
@@ -557,7 +557,7 @@ private:
     bool pose_valid{false}, velocity_valid{false}, connected{false}, armed{false};
     double pose_age_ms{0.0}, velocity_age_ms{0.0}, state_age_ms{0.0}, timeout_ms{0.0};
     double period_ms{0.0}, lock_wait_ms{0.0}, previous_work_ms{0.0}, state_timeout_ms{0.0};
-    ReceiveDiagnostic pose, velocity;
+    ReceiveDiagnostic pose, velocity, state;
     RawDiagnostic raw;
     // Last completed status callback: graph, lock wait, maintenance, navigation, fields, publish.
     std::array<double, 6> status_ms{};
@@ -576,7 +576,7 @@ private:
   void record_slow_operation(const char * name, SteadyTime started, SteadyTime finished);
   /** Drain snapshots outside flight locks on an independent, low-frequency callback group. */
   void flush_control_diagnostics();
-  ReceiveDiagnostic pose_diagnostic_, velocity_diagnostic_, raw_diagnostic_;
+  ReceiveDiagnostic pose_diagnostic_, velocity_diagnostic_, raw_diagnostic_, state_diagnostic_;
   std::array<double, 6> status_diagnostic_ms_{};
   // Each stream keeps its first unresolved fault across independent file flushes.
   std::int64_t pose_fault_event_ns_{0}, velocity_fault_event_ns_{0}, raw_fault_event_ns_{0};

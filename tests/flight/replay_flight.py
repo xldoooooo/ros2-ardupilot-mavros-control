@@ -196,6 +196,7 @@ def test_f3_interrupted_waypoint_gets_one_terminal_result(avoidance_node, change
 def test_f4_status_stall_vs_real_state_loss(delay_ms, publish_delay_library, tmp_path, monkeypatch, request):
     """Probe FCU State independently of the native node blocked in status publication."""
     trigger = tmp_path / "trigger"
+    monkeypatch.setenv("ROS_LOG_DIR", str(tmp_path / "ros"))
     if delay_ms is not None:
         monkeypatch.setenv("LD_PRELOAD", str(publish_delay_library))
         monkeypatch.setenv("ONBOARD_TEST_TRIGGER", str(trigger))
@@ -231,6 +232,16 @@ def test_f4_status_stall_vs_real_state_loss(delay_ms, publish_delay_library, tmp
     status = h.status[-1]
     print(f"F4 {delay_ms} ms: State count={len(samples)}, max gap={gap_ms:.2f} ms, "
           f"attitudes={outputs}, modes={modes}, reason={status.failsafe_reason!r}")
+    log, = (tmp_path / "ros").glob("onboard-control-diagnostics-*.log")
+
+    def state_samples():
+        """Use the native callback's monotonic entry, independently of wall-clock offsets."""
+        return [dict(field.split("=", 1) for field in line.split()[1:])
+                for line in log.read_text().splitlines() if "stream=state " in line]
+
+    h.until(lambda: "slow_operation=status_publish" in log.read_text() and state_samples(), 3.)
+    observed = min(state_samples(), key=lambda s: abs(int(s["entered_steady_ns"]) - end))
+    print(f"status_publish={start}..{end}, state={observed}")
     assert end - start >= delay_ms * 1_000_000
     assert len(samples) >= 2 and gap_ms < 2000  # Native State timeout, distinct from pose timeout.
     assert outputs > 0 and status.local_position_valid and status.lease_active

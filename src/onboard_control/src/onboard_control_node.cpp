@@ -292,7 +292,7 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
 
   state_subscription_ = create_subscription<mavros_msgs::msg::State>(
     mavros_prefix_ + "/state", rclcpp::QoS(10).reliable(),
-    std::bind(&OnboardControlNode::on_fcu_state, this, std::placeholders::_1));
+    std::bind(&OnboardControlNode::on_fcu_state, this, std::placeholders::_1, std::placeholders::_2));
   extended_state_subscription_ = create_subscription<mavros_msgs::msg::ExtendedState>(
     mavros_prefix_ + "/extended_state", rclcpp::QoS(10).reliable(),
     std::bind(&OnboardControlNode::on_extended_state, this, std::placeholders::_1));
@@ -421,11 +421,14 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
     video_prefix_.c_str());
 }
 
-void OnboardControlNode::on_fcu_state(const mavros_msgs::msg::State::SharedPtr message)
+/** Capture FCU callback delay independently of the publication and of pose availability. */
+void OnboardControlNode::on_fcu_state(
+  const mavros_msgs::msg::State::SharedPtr message, const rclcpp::MessageInfo & info)
 {
-  // 只记录实际状态变化，避免按遥测频率写日志。
+  const auto entered = SteadyClock::now();
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
+  record_receive(state_diagnostic_, info, message->header.stamp, entered, SteadyClock::now());
   const auto edge = fcu_.observe_state(message->connected, message->armed, message->mode);
   const auto & state = fcu_.state();
   if (edge.changed) {

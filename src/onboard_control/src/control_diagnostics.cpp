@@ -133,6 +133,7 @@ void OnboardControlNode::record_control_diagnostic(
   sample.previous_work_ms = previous_control_work_ms_;
   sample.pose = pose_diagnostic_;
   sample.velocity = velocity_diagnostic_;
+  sample.state = state_diagnostic_;
   sample.slow = slow_operation_;
   sample.status_ms = status_diagnostic_ms_;
   sample.execution_wait_ms = diagnostic_execution_wait_ms_;
@@ -307,9 +308,11 @@ void OnboardControlNode::flush_control_diagnostics()
       std::fprintf(diagnostic_log_.get(),
         "[TELEMETRY_RX] event_ns=%" PRId64 " phase=%s stream=%s count=%" PRIu64
         " header_ns=%" PRId64 " dds_source_ns=%" PRId64 " dds_receive_ns=%" PRId64
-        " callback_wall_ns=%" PRId64 " callback_gap_ms=%.3f callback_lock_wait_ms=%.3f\n",
+        " callback_wall_ns=%" PRId64 " callback_gap_ms=%.3f callback_lock_wait_ms=%.3f"
+        " entered_steady_ns=%" PRId64 "\n",
         event_ns, phase, stream, s.count, s.header_ns, s.dds_source_ns, s.dds_receive_ns,
-        s.callback_wall_ns, s.gap_ms, s.lock_wait_ms);
+        s.callback_wall_ns, s.gap_ms, s.lock_wait_ms,
+        std::chrono::duration_cast<std::chrono::nanoseconds>(s.entered.time_since_epoch()).count());
     };
   const auto log_raw = [this, &log_receive](const ControlDiagnostic & s) {
       const auto & raw = s.raw;
@@ -331,12 +334,14 @@ void OnboardControlNode::flush_control_diagnostics()
     log_raw(*fault);
     log_receive(fault->event_ns, "before", "pose", fault->pose);
     log_receive(fault->event_ns, "before", "velocity", fault->velocity);
+    log_receive(fault->event_ns, "before", "state", fault->state);
   }
   if (after_pose) {log_receive(pose_event_ns, "first_after", "pose", *after_pose);}
   if (after_velocity) {log_receive(velocity_event_ns, "first_after", "velocity", *after_velocity);}
   if (timing) {
     log_snapshot("CONTROL_TIMING", *timing, timing_count);
     log_raw(*timing);
+    log_receive(timing->event_ns, "before", "state", timing->state);
   }
   if (after_raw) {log_receive(raw_event_ns, "first_after", "raw_odin", *after_raw);}
   if (fusion) {
