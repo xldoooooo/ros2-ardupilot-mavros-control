@@ -25,8 +25,8 @@ project_config_load() {
   [[ -d "${AIRCRAFT_CONFIG_DIR}" ]] || {
     echo "[config] Missing aircraft profile: ${AIRCRAFT_CONFIG_DIR}" >&2; return 1;
   }
-  runtime_source_environment_file "${AIRCRAFT_CONFIG_DIR}/onboard.env" || return 1
-  runtime_source_environment_file "${config_project_root}/config/host.local.env" || return 1
+  runtime_source_environment_file "${AIRCRAFT_CONFIG_DIR}/onboard.env" || return
+  runtime_source_environment_file "${config_project_root}/config/host.local.env" || return
   export ONBOARD_WORKSPACE="${config_project_root}"
   export ONBOARD_ENV_FILE="${AIRCRAFT_CONFIG_DIR}/onboard.env"
   export NAVIGATION_ENV_FILE="${AIRCRAFT_CONFIG_DIR}/navigation.env"
