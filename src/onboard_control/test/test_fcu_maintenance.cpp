@@ -134,6 +134,22 @@ TEST(ThrustParameters, StartupRequestsOnlyMissingNamesAndCountsOnlyDispatchedPul
   EXPECT_FALSE(params.priority(start + 10s + 1ns, false, yes));
 }
 
+/** A cache read must not spend recovery rounds without asking for the missing ParamEvents. */
+TEST(ThrustParameters, VerifiedCacheDoesNotReplaceBootEvents)
+{
+  Parameters params;
+  params.reset(start);
+  Clock::time = start + 2s;
+  const auto revision = params.start_check(Clock::time, 2.0, yes);
+  ASSERT_TRUE(revision);
+  ASSERT_EQ(params.complete_check(*revision, true, yes, decode, set_hover), Update::kVerified);
+  auto round = params.priority(Clock::time, true, yes);
+  ASSERT_TRUE(round);
+  EXPECT_STREQ(round->names[0], "GUID_OPTIONS");
+  EXPECT_STREQ(round->names[1], "MOT_THST_HOVER");
+  EXPECT_FALSE(params.priority(Clock::time + 1s, false, yes));
+}
+
 TEST(ThrustParameters, EventTypeErrorsRevokeOneValueAndOnlyTypedEventsProvideRecoveryEvidence)
 {
   Parameters params;
