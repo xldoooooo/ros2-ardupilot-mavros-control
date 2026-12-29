@@ -168,6 +168,13 @@ class ApplicationOutcome:
             False, "applied_but_window_commit_failed", f"{self.message}；但本地窗口保存失败：{reason}",
         )
 
+    def superseded(self) -> JobCompletion:
+        """旧作业保留应用证据，不再影响当前窗口或判为成功。"""
+        return JobCompletion(
+            False, "application_superseded",
+            f"旧作业应用结果为 {self.state}；会话或窗口已更替，未写入当前窗口，请从新窗口开始",
+        )
+
 
 @dataclass(frozen=True)
 class AttemptSnapshot:

@@ -201,6 +201,7 @@ def _job(
     lifecycle.capture_closed(True)
     return _Job(
         job_id="sample-job",
+        service_instance_id=node._service_instance_id,
         source_id="test",
         operation=CorrectionStatus.OPERATION_FIRST,
         expected_tag_id=0,
@@ -728,6 +729,100 @@ class _FakeSetClient:
         return self.future
 
 
+@pytest.mark.parametrize("entry", ["first", "next", "saved", "retry"])
+@pytest.mark.parametrize("reply", ["ack", "denied", "timeout", "status"])
+def test_application_cannot_restore_a_replaced_odin_window(
+    correction_node, tmp_path, entry, reply,
+):
+    """A 的请求已发，B 接管后旧结果只能作为历史证据，不得复活候选或锁住新窗。"""
+    from correction_interfaces.msg import CorrectionStatus, ExtnavCorrectionStatus
+    from correction_interfaces.srv import ApplySavedCorrection, ClearWindow, SetCorrection
+
+    node = correction_node
+    node.config = replace(node.config, timeouts=replace(
+        node.config.timeouts, extnav_apply_seconds=.01, extnav_reconcile_seconds=.01,
+    ))
+    candidate = _candidate(node, saved=entry == "saved")
+    operation = CorrectionStatus.OPERATION_FIRST
+    if entry == "next":
+        prior = replace(candidate.keyframes[0], tag_id=1)
+        _seed_window(node, keyframes=(prior,), successful_calibrations=1)
+        candidate = replace(candidate, keyframes=(prior, *candidate.keyframes))
+        operation = CorrectionStatus.OPERATION_NEXT
+    elif entry == "saved":
+        _seed_window(node, saved=candidate, keyframes=candidate.keyframes, successful_calibrations=1)
+        operation = CorrectionStatus.OPERATION_APPLY_SAVED
+    elif entry == "retry":
+        node._window.application_unknown(candidate)
+        operation = CorrectionStatus.OPERATION_APPLY_SAVED
+    job = replace(_job(
+        node, tmp_path, candidate, retrying_unknown=entry == "retry",
+        increment_window_on_apply=not candidate.saved,
+    ), operation=operation, apply_requested=True, job_id=candidate.application_job_id)
+    node._job = job
+    results, statuses = [], []
+    node._result_pub = SimpleNamespace(publish=results.append)
+    node._status_pub = SimpleNamespace(publish=statuses.append)
+    replacement = ExtnavCorrectionStatus(
+        interface_version="2.0", service_available=True, odin_available=True, odin_session_id="odin-b",
+    )
+
+    def during_submission(request):
+        """在应答前切换会话，或先收到有明确应用证据的 A 状态。"""
+        if reply == "status":
+            node._on_extnav_status(ExtnavCorrectionStatus(
+                interface_version="2.0", service_available=True, odin_available=True,
+                odin_session_id="odin-a", correction_valid=True, revision=1,
+                applied_job_id=request.job_id, correction_x_m=request.correction_x_m,
+                correction_y_m=request.correction_y_m, correction_yaw_deg=math.degrees(request.correction_yaw_rad),
+            ))
+        else:
+            node._on_extnav_status(replacement)
+
+    real_apply = node._apply_to_extnav
+
+    def switch_after_evidence(active):
+        """模拟读到 A 确认证据后，提交本地窗口前恰好转入 B。"""
+        outcome = real_apply(active)
+        if reply == "status":
+            assert outcome.confirmed_by_status
+            node._on_extnav_status(replacement)
+        return outcome
+
+    node._apply_to_extnav = switch_after_evidence
+    future = _NeverFuture() if reply in ("timeout", "status") else _ImmediateFuture(
+        SetCorrection.Response(accepted=reply == "ack", applied=reply == "ack",
+                               odin_session_id="odin-a", revision=1, message=reply)
+    )
+    node._set_client = _FakeSetClient(future, during_submission)
+    node._apply_and_finalize(job)
+
+    result, = results
+    assert result.odin_session_id == "odin-a" and not result.success and not result.window_saved
+    assert result.applied == (reply in ("ack", "status"))
+    assert result.application_confirmed_by_status == (reply == "status")
+    assert result.application_state_text == {
+        "ack": "applied_ack", "status": "applied_status", "timeout": "unknown",
+        "denied": "unknown" if entry == "retry" else "rejected",
+    }[reply]
+    window = node._window.snapshot()
+    assert window.revision == 1 and window.state() == "empty"
+    assert not window.keyframes and window.saved is window.pending is None
+    assert statuses[-1].service_odin_session_id == "odin-b"
+    assert not statuses[-1].candidate_valid and not statuses[-1].extnav_applied
+    assert statuses[-1].application_state == CorrectionStatus.APPLICATION_NONE
+    assert not node._on_apply_saved(ApplySavedCorrection.Request(
+        source_id="panel", sequence=1, expected_service_instance_id=node._service_instance_id,
+        expected_window_revision=1,
+    ), ApplySavedCorrection.Response()).accepted
+    assert node._on_clear_window(ClearWindow.Request(
+        source_id="panel", sequence=2, expected_service_instance_id=node._service_instance_id,
+        expected_window_revision=1,
+    ), ClearWindow.Response()).accepted
+    assert _owner_request(node).accepted
+    assert len(node._set_client.requests) == 1
+
+
 def test_apply_ack_and_lost_ack_status_reconciliation_are_distinct(
     correction_node, tmp_path: Path
 ) -> None:
@@ -743,6 +838,7 @@ def test_apply_ack_and_lost_ack_status_reconciliation_are_distinct(
     )
     candidate = _candidate(node)
     job = _job(node, tmp_path, candidate)
+    node._job = job
     response = SimpleNamespace(
         accepted=True,
         applied=True,
@@ -871,6 +967,7 @@ def test_ack_timeout_without_matching_status_locks_unknown(
     )
     candidate = _candidate(node)
     job = _job(node, tmp_path, candidate)
+    node._job = job
     node._set_client = _FakeSetClient(_NeverFuture())
 
     outcome = node._apply_to_extnav(job)
@@ -942,6 +1039,7 @@ def test_confirmed_apply_with_window_commit_failure_is_not_unknown(
     node = correction_node
     candidate = _candidate(node)
     job = replace(_job(node, tmp_path, candidate), apply_requested=True)
+    node._job = job
     job.lifecycle.capture_closed(True)
     old_window = node._window.snapshot().keyframes
     monkeypatch.setattr(
@@ -1023,6 +1121,7 @@ def test_apply_saved_confirmation_does_not_increment_n_or_open_camera(
         _job(node, tmp_path, saved, increment_window_on_apply=False),
         operation=CorrectionStatus.OPERATION_APPLY_SAVED, apply_requested=True,
     )
+    node._job = apply_job
     monkeypatch.setattr(
         node,
         "_apply_to_extnav",
@@ -1385,6 +1484,7 @@ def test_automatic_ack_requires_matching_authoritative_status(correction_node, t
     assert _owner_request(node).accepted
     candidate = _candidate(node)
     job = replace(_job(node, tmp_path, candidate), source_id=node._session.snapshot().source_id)
+    node._job = job
     response = SimpleNamespace(accepted=True, applied=True, odin_session_id="odin-a", revision=1, message="ACK")
 
     def expose_status(request):
