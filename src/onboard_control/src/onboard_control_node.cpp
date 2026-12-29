@@ -617,12 +617,13 @@ void OnboardControlNode::on_heartbeat(
   }
 }
 
+/** Only deltas from the same continuous grant may accumulate. */
 void OnboardControlNode::on_motion_intent(
   const guided_interfaces::msg::MotionIntent::SharedPtr message)
 {
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  CommandIdentity command{message->source_id, message->sequence, "motion"};
+  CommandIdentity command{message->source_id, message->sequence, "motion", authority_.generation()};
   if (avoidance_land_latched_) {
     publish_result(command, guided_interfaces::msg::CommandResult::STATUS_REJECTED, true,
       "避障等待超时，LAND已锁存，必须实际落地并解除武装后才能接受运动");
@@ -663,7 +664,9 @@ void OnboardControlNode::on_motion_intent(
     return;
   }
 
-  const bool entering_motion = flight_.mode() != FlightMode::kMotion;
+  // Release and reacquisition can both arrive before the next safety tick.
+  const bool entering_motion = flight_.mode() != FlightMode::kMotion ||
+    flight_.command().lease_generation != command.lease_generation;
   cancel_active_task("航点任务已被新的键盘运动意图覆盖");
   if (entering_motion) {
     reference_state_.hover_at(measurements_.motion().position, measurements_.attitude().yaw);
@@ -1677,7 +1680,8 @@ void OnboardControlNode::enforce_safety(const SteadyTime & now)
 {
   const auto & state = fcu_.state();
   const auto & command = flight_.command();
-  const bool lost_grant = flight_.reports_cancellation() &&
+  const bool needs_grant = flight_.reports_cancellation() || flight_.mode() == FlightMode::kMotion;
+  const bool lost_grant = needs_grant &&
     !authority_.controls(command.source, command.lease_generation);
   if (lost_grant && !state.armed) {
     cancel_active_task("启动期间控制权已释放、到期或更替");
