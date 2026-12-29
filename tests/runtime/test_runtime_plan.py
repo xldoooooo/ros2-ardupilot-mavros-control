@@ -260,6 +260,11 @@ def test_bridge_reports_missing_planner_without_running_build(checkout):
     complete_planner(prefix)
     found = check(checkout, "bridge", packages, AVOIDANCE_WORKSPACE=str(planner))
     assert found.returncode == 0, found.stderr
+    alias = checkout / "planner-link"
+    alias.symlink_to(planner, target_is_directory=True)
+    linked = check(checkout, "bridge", [*packages[:-1], alias / "install/path_planning"],
+                   AVOIDANCE_WORKSPACE=str(alias))
+    assert linked.returncode == 0, linked.stderr
     shadowed = check(checkout, "bridge", packages)
     assert shadowed.returncode == 1 and "unexpected prefix" in shadowed.stderr
     assert "dyn_small_obs_avoidance-ros2" in shadowed.stderr
