@@ -28,8 +28,9 @@ int main()
   in.now_ns = kStartNs;
   for (std::string request; std::getline(std::cin, request); in.now_ns += kTickNs) {
     const auto tick = Json::parse(request);
-    in.raw = {tick.at("x").get<double>(), 0., 1.025};
+    in.raw = {tick.at("x").get<double>(), tick.value("y", 0.), 1.025};
     in.raw_arrival_ns = in.raw_ns = in.now_ns;
+    in.raw_ns += tick.value("header_shift_ns", std::int64_t{0});
     if (tick.value("rebase", false)) {
       // New revision, same alignment. Only the observation epoch changes.
       ++in.basis.revision;
