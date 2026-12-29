@@ -10,6 +10,8 @@ def stop_stack(script: Path, workspace: Path, *options: str, other_unit=False, v
     other = workspace / "other"
     primary = workspace / "video_service/onboard_video_node.py"
     launcher = workspace / "scripts/onboard/start_onboard_control.sh"
+    switch = workspace / "scripts/onboard/switch_navigation_mode.sh"
+    manual_switch = "--skip-service" in options
     onboard = "install/onboard_control/lib/onboard_control/onboard_control_node"
     correction = "install/correction_service/lib/correction_service/correction_node"
     (workspace / "correction_service").mkdir()
@@ -21,6 +23,7 @@ def stop_stack(script: Path, workspace: Path, *options: str, other_unit=False, v
         local = workspace / "scripts" / source.relative_to(scripts)
         local.parent.mkdir(parents=True, exist_ok=True)
         local.write_text(source.read_text().replace("/proc/", f"{proc}/"))
+    tree = []
     for pid, parent, root, args in (
         (11101, 1, workspace, ["python3", primary]),
         (11102, 11101, workspace, ["ffmpeg", "-i", "/dev/null"]),
@@ -33,7 +36,7 @@ def stop_stack(script: Path, workspace: Path, *options: str, other_unit=False, v
         (11109, 1, other, ["mediamtx"]),
         (11201, 1, workspace, ["bash", launcher]),
         (11202, 11201, workspace, ["helper"]),
-        (11203, 1, workspace, [workspace / onboard]),
+        (11203, 11201, workspace, [workspace / onboard]),
         (11204, 1, workspace, ["editor", workspace / onboard]),
         (11205, 1, other, [other / onboard]),
         (11206, 1, other, ["/opt/ros/jazzy/lib/mavros/mavros_node"]),
@@ -54,7 +57,13 @@ def stop_stack(script: Path, workspace: Path, *options: str, other_unit=False, v
         (11306, 1, workspace, ["bash", workspace / "scripts/onboard/start_onboard_correction.sh"]),
         (11307, 1, other, ["ros2", "run", "correction_service", "correction_node"]),
         (11308, 11302, workspace, ["worker"]),
+        (11401, 11203, workspace, ["setsid", "--fork", "--wait", "bash", switch, "odom"]),
+        (11402, 11401, workspace, ["bash", switch, "odom"]),
+        (11403, 11402, workspace, ["tee", "-a", "switch.log"]),
     ):
+        if pid >= 11401 and not manual_switch:
+            continue
+        tree.append(f"{pid} {parent}\n")
         entry = proc / str(pid)
         entry.mkdir(parents=True)
         (entry / "cmdline").write_text("\0".join(map(str, args)) + "\0")
@@ -62,9 +71,17 @@ def stop_stack(script: Path, workspace: Path, *options: str, other_unit=False, v
         (entry / "environ").write_text(f"ONBOARD_WORKSPACE={root}\0{marker}")
         (entry / "stat").write_text(f"{pid} (test job) S {parent} " + "0 " * 17 + "1234\n")
         (entry / "cwd").symlink_to(root)
+    (workspace / "tree").write_text("".join(tree))
     calls = workspace / "calls"
     stub = workspace / "commands"
     stub.write_text(r'''
+if [[ "$MANUAL_SWITCH" == 1 ]]; then
+  # This bash process represents the worker's stop helper, including its real shell PID.
+  mkdir -p "$PROC/$$"
+  echo "$$ (stop) S 11402 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1234" > "$PROC/$$/stat"
+  printf 'bash\0%s\0--skip-service\0' "$0" > "$PROC/$$/cmdline"
+  echo "$$ 11402" >> "$WORKSPACE/tree"
+fi
 sudo() { "$@"; }
 systemctl() {
   case "$1" in
@@ -88,7 +105,7 @@ pgrep() {
     tr '\0' ' ' < "$pid/cmdline" | grep -Eq -- "${@: -1}" && echo "${pid##*/}"
   done
 }
-ps() { [[ "$1" != -eo ]] || printf '11102 11101\n11202 11201\n11211 11201\n11302 11301\n11303 11302\n11308 11302\n'; }
+ps() { [[ "$1" != -eo ]] || cat "$WORKSPACE/tree"; }
 compgen() { printf '/dev/null\n/dev/zero\n'; }
 fuser() {
   local pid
@@ -115,6 +132,7 @@ sleep() { :; }
         ["bash", workspace / "scripts/onboard" / script.name, *options],
         cwd=workspace, text=True, capture_output=True, timeout=10,
         env=dict(PATH="/usr/bin", WORKSPACE=str(workspace), UNIT_ROOT=str(other if other_unit else workspace),
+                 MANUAL_SWITCH=str(int(manual_switch)),
                  PROC=str(proc), BASH_ENV=str(stub), CALLS=str(calls), VIDEO_SERVICE_SYSTEMD_UNIT=video_unit),
     )
     return result, calls.read_text().splitlines() if calls.exists() else []
