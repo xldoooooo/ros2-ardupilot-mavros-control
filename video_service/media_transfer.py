@@ -57,11 +57,15 @@ class UploadQueue:
         """Reuse the verified queue scan. The decision table is keyed only by session."""
         foreign = {r.get('session_id') for r in records
                    if r.get('aircraft_id') not in (None, '', self.aircraft_id)}
-        if foreign:
-            # A legacy queue has no labels. In a mixed cache require local session evidence.
-            local = {r.get('session_id') for r in records if r.get('aircraft_id') == self.aircraft_id}
-            foreign.update(r.get('session_id') for r in records if r.get('session_id') not in local)
-        if foreign and foreign != self._blocked_sessions:
+        if not foreign:
+            # A single profile needs no session/path index. Do not pre-empt legacy row errors.
+            self._blocked_sessions = set()
+            self._blocked_paths = set()
+            return
+        # In a mixed cache require local session evidence for unlabelled legacy rows.
+        local = {r.get('session_id') for r in records if r.get('aircraft_id') == self.aircraft_id}
+        foreign.update(r.get('session_id') for r in records if r.get('session_id') not in local)
+        if foreign != self._blocked_sessions:
             logging.warning('媒体缓存有外机或归属不明的会话，已暂停这些会话的传输和清理')
         self._blocked_sessions = foreign
         # enqueue() stores resolved paths. A new recording may reuse an older profile's
@@ -71,8 +75,11 @@ class UploadQueue:
 
     def _can_process(self, record):
         """Keep foreign and ambiguous history readable but out of automatic work."""
-        return (record.get('aircraft_id') in (None, '', self.aircraft_id)
-                and record.get('session_id') not in self._blocked_sessions
+        if record.get('aircraft_id') not in (None, '', self.aircraft_id):
+            return False
+        if not self._blocked_sessions:
+            return True
+        return (record.get('session_id') not in self._blocked_sessions
                 and record.get('path') not in self._blocked_paths)
 
     def _unchanged(self, version):
