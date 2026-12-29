@@ -157,6 +157,8 @@ legacy_isolated bash tests/run.sh --tests tests/flight/replay_odin.py tests/flig
 
 [发送顺序回放](../tests/flight/replay_output_order.py)临时编译 [RCL 探针](../tests/support/output_order.cpp)，核对抓拍、航线清空、进度或终态、姿态及校准中 LAND 的先后。它只观察本地发送入口，不能证明接收端顺序。
 
+调度修改另跑 `legacy_isolated bash tests/run.sh --tests tests/flight/test_flight_protection.py tests/flight/test_publish_isolation.py -- -s --tb=short`。F4 同步对照 State 的 DDS 时间、回调入口及拿锁时间。状态发送阻塞期间注入人工 LAND、第二个姿态发布者、单路与多路真实停发，核对请求时刻、末次姿态与恢复后的状态源戳。正在发送的一帧仍可能晚到，未发送的快照仅保留最新一帧。
+
 按同一份脚本比较两个提交。另查原地修改、间接回写与跨线程调度。时序同时记录发布源时间差和原生超期计数，注明同机负载。变更选测的 `--level unit` 识别直接声明 `pytestmark = pytest.mark.integration` 的整份回放，显式 `--tests` 仍交由 pytest 选取并保留其退出状态。
 
 复算 [P2 结构指标](legacy-progress.md#p2-整体架构验收)时用同一版本的清点器。常规输出按类列出属性和方法。以下补充集合大小，最后一列为字段与直接写入方法的组合数。依赖计入条件导入和类型导入，不能看出包初始化的全部副作用。独立进程回归另查 [V5 工具](../tests/runtime/test_ground_startup.py)与[巡检任务](../tests/upstream/test_sequence.py)。

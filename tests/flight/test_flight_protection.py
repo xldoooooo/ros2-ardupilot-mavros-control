@@ -233,7 +233,8 @@ def test_f4_land_during_status_stall(case, publish_delay_library, tmp_path, requ
     monkeypatch.setenv("LD_PRELOAD", str(publish_delay_library))
     monkeypatch.setenv("ONBOARD_TEST_TRIGGER", str(trigger))
     monkeypatch.setenv("ONBOARD_TEST_TOPIC", "/avoidance_executor_double_onboard/status")
-    monkeypatch.setenv("ONBOARD_TEST_DELAY_MS", "2300")
+    delay_ms = 2300  # Longer than the State timeout and multiple status maintenance periods.
+    monkeypatch.setenv("ONBOARD_TEST_DELAY_MS", str(delay_ms))
     h = request.getfixturevalue("avoidance_node")
     modes = _record_modes(h)
     assert h.execute(strategy=0).accepted
@@ -273,6 +274,8 @@ def test_f4_land_during_status_stall(case, publish_delay_library, tmp_path, requ
           "late_output", trigger.with_suffix(".late_attitude").exists())
     assert modes == ["LAND"]
     assert min(gaps) > 0 and not trigger.with_suffix(".late_attitude").exists()
+    # Source timestamps skip superseded frames instead of replaying the blocked interval.
+    assert max(gaps) > delay_ms / 2 and not h.status[-1].controller_active
     if case == "conflict":
         assert h.status[-1].failsafe_reason == "检测到多个姿态 setpoint 发布者"
     if case == "loss":
