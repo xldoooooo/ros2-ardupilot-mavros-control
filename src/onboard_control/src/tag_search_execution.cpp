@@ -131,7 +131,7 @@ void OnboardControlNode::begin_tag_motion(const SteadyTime & now)
     search_.create_motion(segment_.method(), waypoint_reference_parameters(
       waypoint_task_.strategy(), reference_generator_parameters_, avoidance_motion_limits_), search_config_);
   }
-  const auto origin = line_active_ ? xyz(*waypoint_task_.current()) : s.center;
+  const auto origin = line_run_.active() ? xyz(*waypoint_task_.current()) : s.center;
   search_.move(origin, *stop, reference_state_.current().yaw);
   if (uses_avoidance(waypoint_task_.strategy())) {
     reset_avoidance();  // Every new endpoint needs its own CHECK_LINE result before motion.
@@ -175,9 +175,9 @@ bool OnboardControlNode::update_tag_search(const SteadyTime & now, double dt)
     reference_state_.follow_search(sample);
     segment_.sampled(sample);
   }
-  const auto origin = line_active_ ? xyz(*waypoint_task_.current()) : search_.visit().center;
+  const auto origin = line_run_.active() ? xyz(*waypoint_task_.current()) : search_.visit().center;
   const auto sample = search_.measure(origin);
-  if (line_active_) {
+  if (line_run_.active()) {
     const auto step = adjust_line_reference(now, dt);
     if (!step.failure.empty()) {
       fail_active_task(step.failure, false);

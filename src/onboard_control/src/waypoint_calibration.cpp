@@ -361,7 +361,7 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     calibration_.applied(get_clock()->now().nanoseconds());
     record_line_event("applied");
     // A first-point calibration may precede any need for a line reader.
-    if (line_active_ && waypoint_task_.next() != nullptr) {line_worker_.prime();}
+    if (line_run_.active() && waypoint_task_.next() != nullptr) {line_worker_.prime();}
     set_status_message(run.detail);
   }
   // A search can recover large longitudinal drift. A 30 cm arrival tolerance
@@ -375,7 +375,7 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     {measurements_.motion(), measurements_.attitude().yaw, pose.received, velocity.received,
       pose.valid, velocity.valid},
     pose_timeout_seconds_, fusion_tolerance, waypoint_arrival_speed_tolerance_);
-  const bool check_join = line_active_ && line_reference_.history() && waypoint_task_.next() != nullptr;
+  const bool check_join = line_run_.active() && line_reference_.history() && waypoint_task_.next() != nullptr;
   const double join_speed = searched ?
     std::min(search_config_.stop_speed, waypoint_arrival_speed_tolerance_) : waypoint_arrival_speed_tolerance_;
   const auto settled = calibration_.settle(now, fused, reference_state_.current().position.head<2>(),
@@ -385,10 +385,9 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     record_line_event("settling");
     return;
   }
-  if (line_active_) {
+  if (line_run_.active()) {
     record_line_event("fused");
-    line_wait_tag_ = waypoint_task_.next() != nullptr;
-    line_wait_since_ = now;
+    line_run_.fused(now, waypoint_task_.next() != nullptr);
   }
   stop_waypoint_calibration();
   reset_avoidance();

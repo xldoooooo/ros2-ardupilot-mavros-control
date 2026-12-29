@@ -1065,10 +1065,7 @@ void OnboardControlNode::activate_waypoint_execution(const CommandIdentity & com
   reference_state_.hover_at(measurements_.motion().position, measurements_.attitude().yaw);
   activate_tracking_controller(active_tracking_controller_);
   if (waypoint_task_.strategy() == kLineFollow) {
-    line_active_ = true;
-    line_last_frame_ = SteadyClock::now();
-    ++line_task_;
-    line_start_ = measurements_.motion().position.head<2>();
+    line_run_.activate(SteadyClock::now(), measurements_.motion().position.head<2>());
     record_line_event("start");
   }
   initialize_waypoint_segment();
@@ -1153,7 +1150,7 @@ void OnboardControlNode::initialize_waypoint_segment()
   segment_.anchor({target, waypoint.yaw});
   Eigen::Vector3d start = reference_state_.current().position;
   if (search_.enabled() && waypoint.is_calibration) {prepare_tag_search(start);}
-  if (line_active_) {
+  if (line_run_.active()) {
     start.head<2>() = line_reference_.generator_start(line_input(SteadyClock::now()), start.head<2>());
   }
   const auto generated = segment_.initial_sample(start, reference_state_.current().yaw);
@@ -1540,7 +1537,7 @@ void OnboardControlNode::update_waypoint_executor(
 
   if (!search_.visit().token.empty()) {update_tag_watch(now);}
   if (calibration_.active()) {
-    if (line_active_) {line_reference_.observe_raw(raw_observation(now));}
+    if (line_run_.active()) {line_reference_.observe_raw(raw_observation(now));}
     update_waypoint_calibration(now, dt_seconds);
     return;
   }
@@ -1559,7 +1556,7 @@ void OnboardControlNode::update_waypoint_executor(
     const auto generated = segment_.advance(dt_seconds);
     reference_state_.sample(generated);
     reference_finished = segment_.sampled(generated);
-    if (line_active_) {
+    if (line_run_.active()) {
       const auto step = adjust_line_reference(now, dt_seconds);
       if (!step.failure.empty()) {
         fail_active_task(step.failure, false);
@@ -1597,7 +1594,7 @@ OnboardControlNode::Mission::Arrival OnboardControlNode::update_waypoint_arrival
 {
   const auto arrival = waypoint_task_.check_arrival(
     now, measurements_.motion().position, measurements_.motion().velocity, reference_finished,
-    line_active_ ? &line_adjustment_.goal : nullptr,
+    line_run_.active() ? &line_adjustment_.goal : nullptr,
     {waypoint_tolerance_, waypoint_arrival_speed_tolerance_, waypoint_hold_seconds_});
   if (arrival.new_failure && arrival.state != WaypointArrivalState::kAbnormal) {
     std::ostringstream retry;
