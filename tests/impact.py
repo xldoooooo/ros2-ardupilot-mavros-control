@@ -7,6 +7,8 @@ ROOT = Path(__file__).resolve().parents[1]
 # 功能分组与地面公共依赖的消费组。
 GROUPS = ("runtime", "flight", "waypoints", "upstream", "video", "correction", "ui", "visual_simulation")
 GROUND = ("runtime", "flight", "waypoints", "upstream", "ui")
+# 传输分层后，逐个改动仍要覆盖相同的租约、任务与实际 Tag 回读。
+COMMAND_TRANSPORT = ("flight", "waypoints", "runtime", "upstream", "route-upload")
 # 面板和主窗口行为只验证实际界面调用链，不附带原生控制/媒体传输套件。
 WAYPOINT_GUI = (
     "tests/waypoints/test_route_preview.py",
@@ -123,13 +125,10 @@ RULES = {
     "system/*": ("runtime", "video", "correction"),
     "ground_station_core/models.py": (*GROUND, "route-upload", "inspection-media"),
     "ground_station_core/__init__.py": GROUND,
-    "ground_station_core/ros_controller.py": (
-        "flight",
-        "waypoints",
-        "runtime",
-        "upstream",
-        "route-upload",
-    ),
+    "ground_station_core/ros_controller.py": COMMAND_TRANSPORT,
+    "ground_station_core/command_codec.py": COMMAND_TRANSPORT,
+    "ground_station_core/command_results.py": COMMAND_TRANSPORT,
+    "ground_station_core/control_lease.py": COMMAND_TRANSPORT,
     "ground_station_core/waypoint_io.py": ("waypoints", "upstream", "route-upload"),
     # 带标记的示例同时是机载配置回读集成测试的输入。
     "examples/route-with-tags.csv": ("waypoints", "correction"),
