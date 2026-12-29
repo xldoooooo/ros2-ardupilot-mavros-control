@@ -109,7 +109,9 @@ class UploadQueue:
             if self._index_version is not None and valid_key:
                 row = None
                 if key is not None:
-                    row = self.db.execute('SELECT data FROM uploads WHERE id=?', (key,)).fetchone()
+                    # Defer UTF-8 decoding until the snapshot is verified. Otherwise a damaged
+                    # active row could mask the first unreadable TEXT in the original scan.
+                    row = self.db.execute('SELECT CAST(data AS BLOB) FROM uploads WHERE id=?', (key,)).fetchone()
                 # total_changes is connection-local. Check data_version after the read for
                 # commits by other connections, including commits during the lookup.
                 if (self.db.total_changes == self._known_changes
