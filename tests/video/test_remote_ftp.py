@@ -48,8 +48,9 @@ def test_ground_delivery_waits_for_remote_publication_and_recovers_receipts(tmp_
         assert not media._remote_path(media.store.get(video_id))
         assert media.store.get(video_id)['state'] == 'ready'
         assert '公网 FTP' in media.inventory()['error']
-        media._remote_ftp_retry.clear()
-        media._publish_remote()
+        with patch('video_service.ground_media.time') as clock:
+            clock.monotonic.return_value = time.monotonic() + 5
+            media._publish_remote()
         media._finalize_uploaded_videos()
         delivery = media.delivery_status('uav002', 'mission-one')
         assert delivery['state'] == 'ready' and delivery['record_id'] == video_id
@@ -382,7 +383,42 @@ def test_deletion_before_upload_claim_does_not_queue_a_missing_file(tmp_path):
             return False
 
         media._session_failed = delete_after_selection
+        media._remote_ftp.upload = Mock()
         media._publish_remote()
         row = media.store.get(record_id)
         assert row['state'] == 'deleted' and 'remote_ftp' not in row['metadata']
-        assert not media._remote_ftp_retry and not media.inventory()['error']
+        media._remote_ftp.upload.assert_not_called()
+        assert not media.inventory()['error']
+
+
+def test_retry_is_per_file_and_receipts_follow_the_destination_on_restart(tmp_path):
+    """A failed photo may retry at five seconds. The next file may proceed immediately."""
+    settings = dict(root=str(tmp_path / 'ground'), intrinsics=str(calibration_file(tmp_path)),
+                    public_host='localhost', remote_ftp=dict(enabled=True, host='offline.invalid'))
+    media = GroundMedia(settings)
+    with closing(media.store), closing(media), patch('video_service.ground_media.time') as clock:
+        photo = tmp_path / 'photo.jpg'
+        photo.write_bytes(b'fixture')
+        first = media.store.register_processed(photo, 'a', 'flight', kind='image')
+        video = tmp_path / 'video.mp4'
+        video.write_bytes(b'fixture')
+        other = media.store.register_processed(video, 'b', 'flight')
+        upload = media._remote_ftp.upload = Mock(side_effect=[OSError('offline'), '/b/video.mp4', '/a/photo.jpg'])
+        clock.monotonic.return_value = 10.0
+        media._publish_remote()
+        assert media.inventory()['error'] == '公网 FTP 上传失败，将重试：offline'
+        media._publish_remote()
+        assert media._remote_path(media.store.get(other)) == '/b/video.mp4'
+        assert not media.inventory()['error']
+        clock.monotonic.return_value = 14.99
+        media._publish_remote()
+        assert upload.call_count == 2 and not media._remote_path(media.store.get(first))
+        clock.monotonic.return_value = 15.0
+        media._publish_remote()
+        assert media._remote_path(media.store.get(first)) == '/a/photo.jpg'
+
+    settings['remote_ftp']['directory'] = '/different'
+    recovered = GroundMedia(settings)
+    with closing(recovered.store), closing(recovered):
+        assert not any(row['ftp_path'] for row in recovered.inventory()['records'])
+        assert not recovered._remote_path(recovered.store.get(first))
