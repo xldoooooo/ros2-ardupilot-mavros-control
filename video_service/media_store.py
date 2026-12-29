@@ -127,6 +127,17 @@ class MediaStore:
             self._save(record)
             return record
 
+    def update_recording(self, record_id, **values):
+        """Fail fast on another SQLite writer so a retryable handoff cannot block all notices."""
+        with self.lock:
+            # The timeout belongs to the shared connection, including unrelated media jobs.
+            timeout, = self.db.execute('PRAGMA busy_timeout').fetchone()
+            self.db.execute('PRAGMA busy_timeout=0')
+            try:
+                return self.update(record_id, **values)
+            finally:
+                self.db.execute(f'PRAGMA busy_timeout={timeout}')
+
     def _inside(self, path, prefix):
         """Resolve every managed path beneath its expected private/public directory."""
         path = Path(path).resolve()

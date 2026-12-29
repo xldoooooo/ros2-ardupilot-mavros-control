@@ -143,6 +143,8 @@ class GroundMedia:
         # Slow recording shutdown must not queue behind long decodes or hold the API lock.
         self._relay_stops = ThreadPoolExecutor(thread_name_prefix='relay-stop')
         self._closing_relays = {}
+        # A failed catalog handoff must not repeat a signal or a process wait.
+        self._pending_fragments = {}
         self.mtx = None
         self.ftp = None
         self._seen_events = set()
@@ -293,6 +295,7 @@ class GroundMedia:
                         metadata.update(source_id=payload['source_id'], mission_sequence=payload['mission_sequence'])
                         self.store.update(record['id'], metadata=metadata)
             if key in self._ended:
+                self._retry_fragments(key)
                 self._save_sessions()
                 return
             session = self.sessions.get(aircraft)
@@ -403,6 +406,7 @@ class GroundMedia:
             if item['aircraft_id'] and item['session_id']:
                 self._claim_pending_failure(item)
                 self.store.stop_session(item['aircraft_id'], item['session_id'])
+                self._retry_fragments((item['aircraft_id'], item['session_id']))
                 active = self.sessions.get(item['aircraft_id'])
                 if active and active['session_id'] == item['session_id']:
                     self._finish_fragment(active)
@@ -577,27 +581,48 @@ class GroundMedia:
 
     def _stop_fragment(self, snapshot, relay_group):
         """Wait outside the catalog lock, then recheck any failure received during close."""
-        relay, record_id = snapshot['relay'], snapshot['record_id']
-        aircraft, session_id = snapshot['aircraft_id'], snapshot['session_id']
+        relay, aircraft = snapshot['relay'], snapshot['aircraft_id']
+        reason = ''
         try:
             interruption = stop_process(relay, RELAY_STOP_SECONDS, relay_group=relay_group)
-        except (OSError, subprocess.TimeoutExpired) as exc:
+            if interruption:
+                snapshot['interruptions'].append(interruption)
+        except Exception as exc:
             # Retain the staged file and retry process cleanup at service shutdown.
             reason = f'无法确认录像中继已停止，未校验片段：{exc}'
             logging.error('%s: %s', aircraft, reason)
-            with self.lock:
-                if record_id and not self._session_failed(aircraft, session_id):
-                    self.store.update(record_id, state='error', error=reason)
-            return
         with self.lock:
-            self._processes.pop(relay, None)
-            self._closing_relays.pop(aircraft, None)
-            if not record_id or self._session_failed(aircraft, session_id):
-                return
-            if interruption:
-                snapshot['interruptions'].append(interruption)
-            self.store.update(record_id, state='processing')
-            self.workers.submit(self._validate_recording, snapshot)
+            if not reason:
+                self._processes.pop(relay, None)
+                self._closing_relays.pop(aircraft, None)
+            if snapshot['record_id']:
+                self._commit_fragment(snapshot, reason)
+
+    def _commit_fragment(self, snapshot, reason):
+        """Commit one stop result under the session lock, keeping failed handoffs retryable."""
+        aircraft, session_id = snapshot['aircraft_id'], snapshot['session_id']
+        record_id = snapshot['record_id']
+        try:
+            if not self._session_failed(aircraft, session_id):
+                if reason:
+                    self.store.update_recording(record_id, state='error', error=reason)
+                else:
+                    self.store.update_recording(record_id, state='processing')
+                    self.workers.submit(self._validate_recording, snapshot)
+        except Exception as exc:
+            warning = f'{aircraft}/{session_id} 录像收尾失败，待重试：{exc}'
+            previous = self._pending_fragments.get(record_id)
+            if not previous or previous[2] != warning:
+                logging.exception('%s: %s', record_id, warning)
+            self._pending_fragments[record_id] = snapshot, reason, warning
+        else:
+            self._pending_fragments.pop(record_id, None)
+
+    def _retry_fragments(self, identity=None):
+        """Retry only unpublished results, never the stop or a successful submission."""
+        for snapshot, reason, _ in list(self._pending_fragments.values()):
+            if identity is None or identity == (snapshot['aircraft_id'], snapshot['session_id']):
+                self._commit_fragment(snapshot, reason)
 
     def _finish(self, session, error=''):
         """Finish a session even if no corrected frame ever reached the recorder."""
@@ -652,7 +677,8 @@ class GroundMedia:
                 logging.warning('Deliverable live recording has gaps: session=%s: %s',
                                 session['session_id'], metadata['error'])
         except Exception as exc:
-            self.store.update(record_id, state='error', error=f'录像保存检查失败：{exc}')
+            with self.lock:
+                self._commit_fragment(session, f'录像保存检查失败：{exc}')
             if isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.ENOSPC, errno.EROFS}:
                 self.fail_delivery(dict(aircraft_id=session['aircraft_id'], session_id=session['session_id'],
                                         error=f'本地保存需要人工处理：{exc}'))
@@ -687,6 +713,7 @@ class GroundMedia:
         with self.lock:
             if self.stop.is_set():
                 return
+            self._retry_fragments()
             records = self.store.records()
             for delivery in list(self._deliveries.values()):
                 if delivery['state'] in {'ready', 'failed'} or delivery.get('ended_at') is None:
@@ -924,13 +951,14 @@ class GroundMedia:
         storage = self.store.storage()
         with self.lock:
             deliveries = [dict(item) for item in self._deliveries.values()]
+            fragment_error = '；'.join(warning for _, _, warning in self._pending_fragments.values())
         public_streams = self.public_stream.status()
         public_error = ('公网直播连接中断，正在重试' if any(
             item['state'] == 'retrying' for item in public_streams.values()) else '')
         return dict(records=records, storage=storage, streams=streams, deliveries=deliveries,
                     public_streams=public_streams,
                     delivery_timeout_seconds=self.delivery_timeout_seconds,
-                    error='；'.join(filter(None, [self._stream_error, self._ingest_error,
+                    error='；'.join(filter(None, [self._stream_error, fragment_error, self._ingest_error,
                                                  self._photo_error, storage.get('error', ''),
                                                  self._remote_ftp_queue_error, self._remote_ftp_error,
                                                  public_error])))
@@ -1007,6 +1035,8 @@ class GroundMedia:
             self._save_sessions()
         # Close tasks can still enqueue validation until they have all returned.
         self._relay_stops.shutdown(wait=True)
+        with self.lock:
+            self._retry_fragments()
         self._closing_relays.clear()
         for process, relay_group in list(self._processes.items()):
             try:
@@ -1018,6 +1048,13 @@ class GroundMedia:
             except (OSError, subprocess.TimeoutExpired) as exc:
                 logging.error('媒体进程未能确认停止：%s', exc)
         self.workers.shutdown(wait=True)
+        with self.lock:
+            # A final decode can fail after the handoff retry. Only error writes remain safe.
+            for snapshot, reason, _ in list(self._pending_fragments.values()):
+                if reason:
+                    self._commit_fragment(snapshot, reason)
+            for record_id, (_, _, warning) in self._pending_fragments.items():
+                logging.error('媒体服务关闭时录像仍未完成收尾，已保留片段 %s：%s', record_id, warning)
         if self.ftp:
             self.ftp.close_all()
 
