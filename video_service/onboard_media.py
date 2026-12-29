@@ -1,5 +1,6 @@
 """Forward onboard video and persist uploads without changing the flight lifecycle."""
 
+from collections import deque
 from datetime import datetime, timedelta
 import json
 import logging
@@ -15,6 +16,34 @@ from video_service.media_transfer import UploadQueue
 
 # Bound offline polling so old video rounds cannot delay session notices indefinitely.
 DELIVERY_POLL_BATCH = 5
+# Match the existing ground HTTP request limit, including the JSON envelope.
+NOTICE_BYTES = 1024 * 1024
+
+
+def _history_requests(fields, records, *, split=False):
+    """Try the legacy snapshot first, or encode bounded batches after negotiation."""
+    # Include JSON escaping, UTF-8 and the exact packet envelope in the byte budget.
+    prefix = json.dumps(fields, ensure_ascii=False).encode()[:-1] + b', "upload_records": ['
+    suffix = b']}'
+    budget = NOTICE_BYTES - len(prefix) - len(suffix)
+    packets, parts = [], []
+    used = 0  # Row bytes only. Each earlier row adds one comma before a new row.
+    skipped = ''
+    for record in records:
+        row = json.dumps(record, ensure_ascii=False).encode()
+        if used + len(row) + len(parts) > budget:
+            if not split:
+                return [], ''
+            if len(row) > budget:
+                skipped = skipped or record['id']
+                continue
+            packets.append(prefix + b','.join(parts) + suffix)
+            parts, used = [], 0
+        used += len(row)
+        parts.append(row)
+    if parts or (not records and budget >= 0):
+        packets.append(prefix + b','.join(parts) + suffix)
+    return packets, skipped
 
 
 class OnboardMedia:
@@ -43,6 +72,7 @@ class OnboardMedia:
         self._delivery_poll_offset = 0
         self.error = ''
         self._upload_error = ''
+        self._notice_error = ''
         self._forward = None
         self._lock = threading.RLock()
         self._shutdown = threading.Event()
@@ -167,23 +197,60 @@ class OnboardMedia:
                 # Unreachable HTTP never grants permission to send a whole original.
                 self.error = f'等待地面录像交付决策：{exc}'
 
-    def _notify(self, action, metadata=None):
-        """Best-effort low-latency session notice; the queue provides durable delivery."""
+    def _post(self, endpoint, data, *, negotiate=False):
+        """Send a single bounded request, preserving the legacy response contract."""
+        if len(data) > NOTICE_BYTES:
+            raise ValueError('会话通知本身超过 1 MiB')
+        headers = {'Content-Type': 'application/json'}
+        if negotiate:
+            headers['X-Media-Upload-Batches'] = '1'
+        url = self.settings['ground_api'].rstrip('/') + '/api/' + endpoint
+        with urlopen(Request(url, data, headers), timeout=2) as response:
+            response.read()
+            if negotiate:
+                return response.headers.get('X-Media-Upload-Token')
+
+    def _notice_result(self, error=''):
+        """Clear only the warning from an earlier notification failure."""
+        if error or self.error == self._notice_error:
+            self.error = error
+        self._notice_error = error
+
+    def _notify(self, action, metadata=None, *, batches=None):
+        """Send one lifecycle notice. Only the periodic worker schedules history batches."""
         payload = {'action': action, 'aircraft_id': self.aircraft_id,
-                   **(metadata or self.session or self._last_session or {}),
-                   'upload_records': self.queue.summary()}
+                   **(metadata or self.session or self._last_session or {})}
         if not payload.get('session_id'):
             return
         if action == 'update' and payload.get('ended_at') is not None:
             # A receiver that missed the end would otherwise reopen this session.
             payload['action'] = 'end'
         try:
-            request = Request(self.settings['ground_api'].rstrip('/') + '/api/session',
-                              json.dumps(payload).encode(), {'Content-Type': 'application/json'})
-            with urlopen(request, timeout=2) as response:
-                response.read()
+            if batches:
+                self._post('session', json.dumps(payload, ensure_ascii=False).encode())
+                return
+            records = self.queue.summary()
+            full, _ = _history_requests(payload, records)
+            if full:
+                self._post('session', full[0])
+                self._notice_result()
+                return
+            data = json.dumps(payload, ensure_ascii=False).encode()
+            token = self._post('session', data, negotiate=batches is not None)
+            if batches is None:
+                return
+            if not token:
+                self._notice_result('地面端不支持分批同步机载媒体记录，已发送会话通知，请更新地面服务')
+                return
+            packets, skipped = _history_requests(
+                dict(aircraft_id=self.aircraft_id, token=token), records, split=True)
+            # A successful fragment cannot clear a partial or newer warning.
+            recovering = None if skipped else self._notice_error
+            batches.extend((packet, recovering) for packet in packets)
+            if skipped:
+                self._notice_result(f'机载记录 {skipped} 超过 1 MiB，本次跳过，其他记录继续同步')
         except Exception as exc:
-            self.error = f'地面媒体通知失败，将由上传队列重试：{exc}'
+            self._notice_result(f'地面媒体通知失败，将由上传队列重试：{exc}')
 
     def _stop_forward(self):
         """Stop only this publisher, never the camera or flight processes."""
@@ -199,6 +266,7 @@ class OnboardMedia:
     def _loop(self):
         """Reconnect the one raw publisher and periodically report cache state."""
         notified = 0.0
+        batches = deque()
         while not self._shutdown.wait(1):
             try:
                 status = self.controller.status()
@@ -218,8 +286,19 @@ class OnboardMedia:
                     self.finish()
                 if time.monotonic() - notified > 5:
                     self._poll_delivery()
-                    self._notify('update')
+                    if not self._shutdown.is_set():
+                        self._notify('update', batches=batches)
                     notified = time.monotonic()
+                # One fragment per tick keeps a long history from monopolizing this worker.
+                if batches and not self._shutdown.is_set():
+                    try:
+                        packet, recovering = batches.popleft()
+                        self._post('uploads', packet)
+                        if not batches and recovering == self._notice_error:
+                            self._notice_result()
+                    except Exception as exc:
+                        batches.clear()  # The next periodic notice rebuilds from the durable queue.
+                        self._notice_result(f'机载媒体记录同步失败，将重新分批发送：{exc}')
                 upload_error = next((str(record['error']) for record in self.queue.records()
                                      if record.get('error')), '')
                 if upload_error:
