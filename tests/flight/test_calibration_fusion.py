@@ -186,13 +186,13 @@ def test_unrelated_job_while_applying(calibration_node, stream, bridge_first):
     assert not any(s.waypoint_index == 2 for s in h.status)
 
 
-@pytest.mark.parametrize("avoidance_node,delivery", [
-    ({"waypoint_hold_seconds": hold, "pose_timeout_seconds": .5, "status_frequency": 50.}, case)
+@pytest.mark.parametrize("avoidance_node,delivery,hold", [
+    ({"waypoint_hold_seconds": hold, "pose_timeout_seconds": .5, "status_frequency": 50.}, case, hold)
     # The short paired replay exposes a rollback hidden between consecutive control ticks.
     for case, hold in (("repeat", .6), ("pair", .3), ("future", .3), ("backlog", .6))
 ], indirect=["avoidance_node"])
 @pytest.mark.parametrize("stream", ["pose", "velocity_local", "pose_fcu", "velocity_fcu"])
-def test_one_repeated_post_ack_sample(calibration_node, monkeypatch, stream, delivery):
+def test_one_repeated_post_ack_sample(calibration_node, monkeypatch, stream, delivery, hold):
     """One bad stream must interrupt the dwell even when the other three are current."""
     h = calibration_node
     _start_calibration(h)
@@ -202,7 +202,6 @@ def test_one_repeated_post_ack_sample(calibration_node, monkeypatch, stream, del
     publisher, = [p for p in h.node.publishers if p.topic_name.endswith("/" + stream)]
     send = publisher.publish
     frozen = h.node.get_clock().now().nanoseconds
-    hold = .6 if delivery in ("repeat", "backlog") else .3
     delivered = 0
 
     def repeated(message):
@@ -282,7 +281,8 @@ def test_raw_during_application(calibration_node, monkeypatch, rewind):
         h.until(lambda: h.status[-1].waypoint_index == 2 or h.land_calls)
     else:
         h.spin(.45)
-    print(f"raw_rewind={rewind}ms target_during_replay={error:.6f} early={early} land={h.land_calls}")
+    fault = "unstamped" if rewind is None else f"{rewind}ms"
+    print(f"raw_rewind={fault} target_during_replay={error:.6f} early={early} land={h.land_calls}")
     assert not early and abs(error) < 1e-6
     assert h.land_calls == ([] if rewind else ["LAND"])
     if rewind:

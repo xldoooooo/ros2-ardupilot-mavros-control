@@ -133,6 +133,7 @@ void CalibrationRun::applied(Time observed, std::int64_t stamp,
 /** Keep the original job and revisions. Restoration requires fresh inputs and a full dwell. */
 void CalibrationRun::interrupt_fusion()
 {
+  if (state_.stage != CalibrationStage::kFusion) {return;}
   state_.stable_since = {};
   state_.application_time = {};
 }

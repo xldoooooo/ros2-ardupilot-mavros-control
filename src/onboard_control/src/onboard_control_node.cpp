@@ -559,6 +559,8 @@ void OnboardControlNode::on_pose(const geometry_msgs::msg::PoseStamped::SharedPt
       tf2::Matrix3x3(attitude).getRPY(angles.roll, angles.pitch, angles.yaw);
       return angles;
     }, entered, local_stamp_ns(message->header.stamp));
+  // A later callback in the same control tick must not hide a clock rollback.
+  if (!measurements_.pose().progressing) {calibration_.interrupt_fusion();}
   record_receive(pose_diagnostic_, info, message->header.stamp, entered, acquired);
   if (pose_fault_event_ns_ != 0 && !post_fault_pose_) {
     post_fault_pose_ = pose_diagnostic_;
@@ -574,6 +576,7 @@ void OnboardControlNode::on_velocity(const geometry_msgs::msg::TwistStamped::Sha
   const auto acquired = SteadyClock::now();
   const auto & linear = message->twist.linear;
   measurements_.observe_velocity({linear.x, linear.y, linear.z}, entered, local_stamp_ns(message->header.stamp));
+  if (!measurements_.velocity().progressing) {calibration_.interrupt_fusion();}
   if (flight_.collecting_feedback(fcu_.state().armed)) {
     if (std::abs((this->now() - rclcpp::Time(message->header.stamp)).seconds()) > TakeoffWindow::kMaxGap) {
       flight_.discard_feedback();

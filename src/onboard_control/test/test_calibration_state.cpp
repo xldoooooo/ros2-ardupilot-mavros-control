@@ -265,8 +265,8 @@ TEST(CalibrationEvidence, FusionKeepsDistinctAcquisitionAndReceiptBoundaries)
   vehicle.velocity.x() = .125;
   const LocalMeasurements<>::Evidence fresh{true, application + 1ns, application + 1ns, 101};
   CalibrationEvidence::Fcu fcu{vehicle, 0., fresh, fresh};
-  const auto fused = [&](auto age) {
-      return evidence.fused(samples.pose_time + age, run.state(), fcu, 1., .25, .125);
+  const auto fused = [&](auto age, std::int64_t ros_now = 101) {
+      return evidence.fused(samples.pose_time + age, ros_now, run.state(), fcu, 1., .25, .125);
     };
   EXPECT_FALSE(fused(1ns));
   pose.header.stamp.nanosec = 101;
@@ -278,6 +278,8 @@ TEST(CalibrationEvidence, FusionKeepsDistinctAcquisitionAndReceiptBoundaries)
   evidence.observe(velocity);
   EXPECT_TRUE(fused(1s - 1ns));
   EXPECT_FALSE(fused(1s));
+  EXPECT_TRUE(fused(1ns, 1'000'000'101));
+  EXPECT_FALSE(fused(1ns, 1'000'000'102));
   for (auto * sample : {&fcu.pose, &fcu.velocity}) {
     // A callback may wait for the control lock until after application.
     sample->entered = t0;
@@ -286,6 +288,10 @@ TEST(CalibrationEvidence, FusionKeepsDistinctAcquisitionAndReceiptBoundaries)
     EXPECT_FALSE(fused(1ns));
     *sample = fresh;
     sample->source_ns = 100;
+    EXPECT_FALSE(fused(1ns));
+    sample->source_ns = 1'000'000'101;
+    EXPECT_TRUE(fused(1ns));
+    sample->source_ns = 1'000'000'102;
     EXPECT_FALSE(fused(1ns));
     sample->source_ns.reset();
     EXPECT_TRUE(fused(1ns));
@@ -301,14 +307,14 @@ TEST(CalibrationEvidence, OnlyAdvancingRawSamplesRefreshTheHold)
 {
   CalibrationEvidence evidence;
   const auto offer = [&evidence](std::int64_t stamp, double x, std::int64_t arrival,
-    CalibrationRun::Time received) {
+    CalibrationRun::Time received, bool anchored = false) {
       auto raw = std::make_shared<nav_msgs::msg::Odometry>();
       raw->header.frame_id = "odom";
       raw->child_frame_id = "fcu";
       raw->header.stamp = rclcpp::Time(stamp);
       raw->pose.pose.orientation.w = 1.;
       raw->pose.pose.position.x = x;
-      evidence.observe(raw, arrival, received);
+      evidence.observe(raw, arrival, received, anchored);
     };
   const auto & samples = evidence.samples();
   offer(10'000'000'000, 0., 15'000'000'000, t0);
@@ -329,8 +335,17 @@ TEST(CalibrationEvidence, OnlyAdvancingRawSamplesRefreshTheHold)
   offer(1'000'000'000, .02, 17'010'000'000, t0 + 2010ms);
   offer(10'002'500'000, .03, 17'011'000'000, t0 + 2011ms);
   EXPECT_EQ(samples.raw->pose.pose.position.x, .01);
+  // A held reference cannot outlive its device clock and follow a different origin.
+  offer(0, .13, 17'011'000'001, t0 + 2011ms + 1ns, true);
+  offer(1'000'000'000, .26, 17'011'000'002, t0 + 2011ms + 2ns, true);
+  EXPECT_EQ(samples.raw->pose.pose.position.x, .01);
+  EXPECT_EQ(samples.raw_time, t0 + 10ms);
   offer(1'000'000'000, .04, 17'012'000'000, t0 + 2012ms);
   EXPECT_EQ(samples.raw->pose.pose.position.x, .04);
+  // Retain the unstamped protocol outside the hold and on a purely unstamped feed.
+  offer(0, .05, 17'013'000'000, t0 + 2013ms);
+  offer(0, .06, 17'014'000'000, t0 + 2014ms, true);
+  EXPECT_EQ(samples.raw->pose.pose.position.x, .06);
 }
 
 TEST(CalibrationEvidence, RawClockAndBasisPreserveIndependentLimits)

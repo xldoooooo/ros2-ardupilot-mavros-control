@@ -40,7 +40,7 @@ void OnboardControlNode::initialize_calibration()
       const auto acquired = SteadyClock::now();
       // Diagnostics include rejected packets; only the accepted source refreshes the hold.
       record_receive(raw_diagnostic_, info, message->header.stamp, entered, acquired);
-      calibration_evidence_.observe(std::move(message), arrival_ns, entered);
+      calibration_evidence_.observe(std::move(message), arrival_ns, entered, calibration_hold_.anchored());
       if (raw_fault_event_ns_ != 0 && !post_fault_raw_) {post_fault_raw_ = raw_diagnostic_;}
     }, telemetry_subscription_options_);
   calibration_owner_client_ = create_client<CalibrationOwner>("/correction_service/set_calibration_owner");
@@ -58,13 +58,13 @@ void OnboardControlNode::initialize_calibration()
     "/extnav/pose_fcu", rclcpp::QoS(10),
     [this](geometry_msgs::msg::PoseStamped::SharedPtr message) {
       std::lock_guard<std::recursive_mutex> lock(mutex_);
-      calibration_evidence_.observe(*message);
+      if (!calibration_evidence_.observe(*message)) {calibration_.interrupt_fusion();}
     }, telemetry_subscription_options_);
   calibration_velocity_subscription_ = create_subscription<geometry_msgs::msg::TwistStamped>(
     "/extnav/velocity_fcu", rclcpp::QoS(10),
     [this](geometry_msgs::msg::TwistStamped::SharedPtr message) {
       std::lock_guard<std::recursive_mutex> lock(mutex_);
-      calibration_evidence_.observe(*message);
+      if (!calibration_evidence_.observe(*message)) {calibration_.interrupt_fusion();}
     }, telemetry_subscription_options_);
 }
 
@@ -388,7 +388,7 @@ void OnboardControlNode::update_waypoint_calibration(const SteadyTime & now, dou
     std::min(waypoint_tolerance_, search_config_.stop_error) : waypoint_tolerance_;
   const auto & pose = measurements_.pose();
   const auto & velocity = measurements_.velocity();
-  const bool fused = calibration_evidence_.fused(now, run,
+  const bool fused = calibration_evidence_.fused(now, get_clock()->now().nanoseconds(), run,
     {measurements_.motion(), measurements_.attitude().yaw, pose, velocity},
     pose_timeout_seconds_, fusion_tolerance, waypoint_arrival_speed_tolerance_);
   const bool check_join = line_run_.active() && line_reference_.history() && waypoint_task_.next() != nullptr;

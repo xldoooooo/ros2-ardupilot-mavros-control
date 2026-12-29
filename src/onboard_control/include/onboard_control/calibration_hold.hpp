@@ -42,6 +42,8 @@ public:
   };
 
   const State & state() const {return state_;}
+  /** The acquisition clock is part of the origin until the physical hold is released. */
+  bool anchored() const {return anchor_.has_value();}
   Update project(const Raw & raw, const VehicleKinematics & vehicle, double yaw,
     const ControlReference & reference, bool follow_fusion, bool update_reference);
   // Preserve the last projection for diagnostics until the next sample.
