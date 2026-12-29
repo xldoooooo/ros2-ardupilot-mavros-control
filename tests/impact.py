@@ -66,6 +66,9 @@ CHECKS = {
             "tests/video/test_downcam_panel.py", "tests/correction/test_correction_panel.py"),
     "configuration": ("tests/runtime/test_project_configuration.py",),
     "shared-camera": ("tests/correction/test_shared_camera.py",),
+    "calibration-reader": (
+        "tests/correction/test_correction_node_state.py::test_sitl_image_observer_reads_the_current_job",
+    ),
     # 跨进程依赖 extnav 和原生采集，不能让单跑飞行组也依赖它们。
     "odometry-chain": ("tests/test_odometry_chain.py",),
     "line-samples": (
@@ -91,6 +94,7 @@ SELF_TESTS = ("tests/test_selection.py", "tests/test_build_native.py", "tests/te
 # 同一个文件可命中多条规则，取并集；跨模块调用点必须包含消费方闭环。
 RULES = {
     "visual_simulation/*": ("visual_simulation",),
+    "visual_simulation/sitl/calibration.py": ("calibration-reader",),
     "ground_station.py": ("runtime", "ground-gui"),
     "requirements-gui.txt": ("runtime", "upstream"),
     "ground_station_core/bootstrap.py": ("runtime",),

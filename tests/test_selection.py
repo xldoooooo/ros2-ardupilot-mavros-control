@@ -14,6 +14,7 @@ from tests import run
     [
         ("visual_simulation/scene.py", {"visual_simulation"}),
         ("visual_simulation/sitl/mission.py", {"visual_simulation"}),
+        ("visual_simulation/sitl/calibration.py", {"visual_simulation", "calibration-reader"}),
         ("visual_simulation/scenes/broken.yaml", {"visual_simulation"}),
         ("visual_simulation/workbench/up.svg", {"visual_simulation"}),
         ("video_service/camera_app/controller.py", {"video"}),

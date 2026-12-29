@@ -327,6 +327,45 @@ def test_job_status_view_is_independent_of_worker_and_pending_stop(correction_no
     assert status.samples_accepted == 1 and status.message == "停留段收敛，正在冻结滑窗候选"
 
 
+def test_sitl_image_observer_reads_the_current_job(correction_node, tmp_path, monkeypatch):
+    """只执行仿真读者的帧前后钩子，验证独立作业状态与任务身份。"""
+    import json
+    import sys
+
+    from correction_service.node import CorrectionServiceNode
+
+    # 观测模块导入时会插入其工作区路径，不能让选中的 overlay 影响后续测试。
+    monkeypatch.setenv("VISUAL_SIM_STACK", str(PROJECT_ROOT))
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    from visual_simulation.sitl.calibration import CalibrationNode
+
+    job = replace(_job(correction_node, tmp_path, _candidate(correction_node)), lifecycle=JobLifecycle())
+    job.lifecycle.camera_ready()
+    observed = []
+    reader = CalibrationNode.__new__(CalibrationNode)
+    reader._job = job
+    reader.virtual_camera = True
+    reader.trace = SimpleNamespace(publish=lambda msg: observed.append(json.loads(msg.data)))
+    reader._detector = SimpleNamespace(last=SimpleNamespace(
+        processing_time_ms=1., decode_time_ms=.2, roi_used=True, marker_ids=[], detections=[]))
+
+    def process(_node, active_job, image, _stamp):
+        if image:
+            active_job.lifecycle.accepted_sample()
+            active_job.lifecycle.quality_published("accepted")
+        else:
+            active_job.lifecycle.rejected_sample("rejected")
+
+    monkeypatch.setattr(CorrectionServiceNode, "_process_image", process)
+    reader._process_image(job, False, 10)
+    reader._process_image(job, True, 20)
+    assert [(m["valid"], m["accepted"], m["rejected"], m["detail"], m["reason"]) for m in observed] == [
+        (False, 0, 1, "rejected", "rejected"), (True, 1, 1, "accepted", None)]
+    for event in observed:
+        assert (event["job"], event["tag_id"], event["session"], event["revision"], event["window_revision"]) == (
+            job.job_id, job.expected_tag_id, job.odin_session_id, job.base_revision, job.base_window_revision)
+
+
 def test_sampling_drops_reordered_images_without_failing(correction_node, tmp_path, monkeypatch):
     """大幅倒序和重复相机帧不终止采样，下一条新帧仍能正常收敛。"""
     import queue
