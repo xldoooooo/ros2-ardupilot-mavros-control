@@ -37,7 +37,7 @@ def driver_frame(message):
     return frame if isinstance(frame, dict) else {}
 
 
-def check_before(node):
+def check_before(node, requested):
     """Require one fresh idle control source, no active Tag task and unambiguous ownership."""
     sources = {CONTROL: set(), TAG: set(), DRIVER: set()}
     sessions = set()
@@ -73,7 +73,10 @@ def check_before(node):
     status_time, status = received.get(CONTROL, (0, None))
     if not observe(CONTROL) or status is None or time.monotonic() - status_time > MAX_AGE_SECONDS:
         raise SystemExit("No fresh onboard status; switch refused")
-    if (not status.fcu_connected or not status.local_position_valid or status.armed or
+    # A same-mode restart may be needed to restore the missing local position.
+    if not status.local_position_valid and status.navigation_frame != requested:
+        raise SystemExit("A mode change requires a valid local position")
+    if (not status.fcu_connected or status.armed or
             not status.on_ground or status.reboot_in_progress or status.controller_active or
             status.control_mode not in (status.MODE_IDLE, status.MODE_HOVER) or status.waypoint_count):
         raise SystemExit("Aircraft must be connected, unarmed, landed and idle without an active task")
@@ -117,12 +120,12 @@ def confirm_after(node, requested, previous):
 def main():
     """Carry only the observed pre-restart identities into the confirmation process."""
     evidence = Path(sys.argv[1])
-    checking = len(sys.argv) == 2
+    checking = sys.argv[2] == "--before"
     rclpy.init()
     node = rclpy.create_node("navigation_switch_ground_check" if checking else "navigation_switch_result")
     try:
         if checking:
-            evidence.write_text(json.dumps(check_before(node)))
+            evidence.write_text(json.dumps(check_before(node, sys.argv[3])))
             print("[navigation-switch] fresh unarmed/on-ground/idle evidence verified")
         else:
             confirm_after(node, sys.argv[2], json.loads(evidence.read_text()))

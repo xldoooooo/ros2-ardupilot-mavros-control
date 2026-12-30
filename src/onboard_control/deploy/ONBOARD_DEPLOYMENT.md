@@ -33,7 +33,7 @@ Jetson 另设匹配 OpenCV ABI 的 `ODIN_CV_BRIDGE_SETUP`，见
 [共享采集](../../../docs/downcam-sharing.md)由同用户的第一个读者启动，无需新增常驻服务。
 请配套升级 `correction_interfaces`、`correction_service`、`correction_native`、`line_follow/` 和本机录像脚本，
 保留逐机镜头、外参及 Tag 表。启用前按[航点工作流](../../../docs/tag-waypoint-workflow.md)核对前后净空。
-接口 3.8 须在控制器、避障桥及地面站分别重建，巡线还需核对双向能力字段。
+接口 3.9 须在控制器、避障桥及地面站分别重建，巡线还需核对双向能力字段。
 见[巡线设计与边界](../../../docs/line-follow.md)。
 
 ```bash
@@ -49,7 +49,7 @@ Jetson 另设匹配 OpenCV ABI 的 `ODIN_CV_BRIDGE_SETUP`，见
 不加 `--verify` 时只构建；底层 `onboard_workspace.sh` 可单独执行 `build/test/smoke/verify`。
 
 隔离 smoke 使用 localhost、非零独立 ROS domain 和专用 MAVROS 前缀，不连接硬件。
-当前成功摘要必须为 `interface=3.8, fcu_connected=false, armed=false, setpoint_messages=0`。
+当前成功摘要必须为 `interface=3.9, fcu_connected=false, armed=false, setpoint_messages=0`。
 构建不重启任何已运行服务；需在维护窗口重启对应进程使新产物生效。
 
 ## 四组件飞控服务
@@ -143,8 +143,8 @@ Humble 使用 `ROS_LOCALHOST_ONLY=0`，跨发行版 DDS 不保证兼容，不能
 解锁前等待系统时钟与 MAVROS TIMESYNC 稳定并复核定位。
 
 台架保持拆桨、未解锁：先读 `/onboard_control/status` 和 `/mavros/state`，再核对外部定位、
-参数、位置/速度实测速率。GUI 独立 Wi-Fi 图标只做被动通信检查；“连接实机服务”会申请租约、
-维护遥测并写入确认的 GPS 原点，不等于只读检查。请求 ACK 不能替代实际频率或定位精度。
+参数、位置/速度实测速率。GUI 独立 Wi-Fi 图标只做被动通信检查。“连接实机”取得租约后即保持会话，
+满足地面维护条件时自动配置消息频率并确认 GPS 原点。展开“飞行自检”核对结果。请求 ACK 不能替代实际频率或定位精度。
 
 ## 更新与 MAVROS 维护
 
@@ -156,7 +156,7 @@ Humble 使用 `ROS_LOCALHOST_ONLY=0`，跨发行版 DDS 不保证兼容，不能
 ```
 
 更新使用 `git pull --ff-only`，不覆盖本地修改；完整 checkout 直接使用 Git 同步。
-接口变更必须同时更新地面站、接口与消费端并原生重建，当前飞行接口为 3.8、独立视频为3.2、
+接口变更必须同时更新地面站、接口与消费端并原生重建，当前飞行接口为 3.9、独立视频为3.2、
 correction 接口包为 2.1.0，事务协议仍为 2.0。旧进程须重启。仅拉取源码不会更新已安装 unit；入口路径改变时重跑相应安装器。
 
 Jazzy MAVROS 2.15.1/2.16.0 的参数重试及插件参数加载修复由以下入口安装独立 overlay：
@@ -182,7 +182,7 @@ GitHub 直连受限可从可联网开发机建立临时反向 SOCKS 隧道，例
 
 ## 飞控热重启
 
-GUI“重启机载飞控”和机载 `scripts/onboard/reboot_fcu.sh` 共用 FlightCommand，仅允许新鲜
+GUI“飞行自检”中的“重启飞控”和机载 `scripts/onboard/reboot_fcu.sh` 共用 FlightCommand，仅允许新鲜
 未解锁、已落地、空闲无任务状态。脚本使用项目 `.venv` 和短租约，地面站已持权时需先断开。
 重启只作用于飞控，不重启计算机，不恢复旧任务。
 

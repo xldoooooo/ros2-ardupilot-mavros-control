@@ -102,6 +102,7 @@ from ..waypoint_io import (
 from ..waypoint_preflight import inspection_error, waypoint_errors
 from ..waypoint_submission import SubmissionSettings, prepare_inspection, prepare_waypoints
 from .cached_shadow import CachedShadowEffect
+from .flight_checks import FlightCheckPanel
 from .log_panel import LogPanel
 from .module_status import (
     ModuleButton,
@@ -212,6 +213,7 @@ class GroundStationWindow(QMainWindow):
         self._hardware_abnormal_notice_latched = False
         self._last_video_result_sequence = 0
         self._last_ros_error = ""
+        self._connection_note = ""
         self._cleanup_thread: threading.Thread | None = None
         self._shutdown_thread: threading.Thread | None = None
         self._shutdown_cleanup_lock = threading.Lock()
@@ -727,7 +729,7 @@ class GroundStationWindow(QMainWindow):
         self.auto_connect_checkbox = QCheckBox("自动连接")
         self.auto_connect_checkbox.setObjectName("autoConnectAircraftCheckbox")
         self.auto_connect_checkbox.setToolTip(
-            "启动及运行期间自动连接实机，使用原点齿轮中的坐标申请控制租约、配置消息频率和原点；"
+            "启动及运行期间自动连接实机并申请控制权，满足地面维护条件时配置消息频率和原点。"
             "连接动作不会解锁或起飞。手动断开会关闭此选项。"
         )
         self.auto_connect_checkbox.setChecked(
@@ -742,11 +744,12 @@ class GroundStationWindow(QMainWindow):
         self.reboot_fcu_button.setProperty("compact", True)
         self.reboot_fcu_button.setToolTip("仅实机已落地、未解锁、待机且无任务时允许重启，需再次确认")
         self.reboot_fcu_button.setEnabled(False)
-        self.reboot_fcu_button.clicked.connect(self._reboot_fcu)
-        left.addWidget(self.reboot_fcu_button)
         self.restart_onboard_button = make_restart_onboard_button()
+        self.preflight = FlightCheckPanel(self, self.restart_onboard_button, self.reboot_fcu_button)
+        self.preflight.recheck.clicked.connect(self._recheck_flight)
+        left.addWidget(self.preflight.button)
+        self.reboot_fcu_button.clicked.connect(self._reboot_fcu)
         self.restart_onboard_button.clicked.connect(lambda: self._request_navigation_restart(same_mode=True))
-        left.addWidget(self.restart_onboard_button)
         menu_bar.setCornerWidget(self.nav_left, Qt.Corner.TopLeftCorner)
 
         self._page_buttons = {}
@@ -1097,6 +1100,13 @@ class GroundStationWindow(QMainWindow):
         if enabled:
             QTimer.singleShot(0, self, self._auto_connect_hardware)
 
+    def _recheck_flight(self) -> None:
+        """只在已连接的实机会话中重试维护，绝不从自检入口建立控制会话。"""
+        self._refresh()
+        if self._workflow.state.hardware_active:
+            self._workflow.preference_changed()
+            self._auto_connect_hardware()
+
     def _auto_connect_hardware(self) -> None:
         """补齐首次/失败连接与未解锁时的重启维护，不发送任何飞行动作。"""
         if (
@@ -1113,7 +1123,7 @@ class GroundStationWindow(QMainWindow):
             read_snapshot=self._ros.snapshot, enabled=self.auto_connect_checkbox.isChecked,
         )
         if action is AutomaticAction.MAINTAIN:
-            self._events.info("startup", "自动维护已恢复的实机连接；保留租约，恢复已有预览")
+            self._events.info("startup", "已持有实机控制权，检查消息频率和 GPS 原点")
             self._begin_environment_workflow("hardware", "正在补齐实机消息频率与原点…")
             started = self._environment.maintain_hardware_connection(
                 self.operations.origin(), self._queue_environment_status, self._queue_environment_done,
@@ -1160,13 +1170,13 @@ class GroundStationWindow(QMainWindow):
             self._refresh()
 
     def _initialize_hardware(self) -> None:
-        """经过明确实机风险确认后建立可正常控制的远端连接。"""
+        """确认实机连接及自动维护风险，起飞另行自检和确认。"""
         origin = self.operations.origin()
         message = (
             "即将连接可能对应真实飞行器的机载服务并申请控制租约。\n\n"
-            "连接流程会发送控制心跳、配置飞控消息频率，并写入飞控原点 "
-            f"{origin[0]:.7f}, {origin[1]:.7f}, {origin[2]:.1f} m；"
-            "完成后将开放地面站控制功能。连接动作本身不会解锁或起飞，"
+            "连接后发送控制心跳，满足地面维护条件时自动配置消息频率并写入飞控原点 "
+            f"{origin[0]:.7f}, {origin[1]:.7f}, {origin[2]:.1f} m。\n"
+            "自检未通过时保留连接并禁止起飞。连接动作本身不会解锁或起飞，"
             "解锁/起飞仍须操作者另行确认。"
         )
         if not self._confirm_action("连接实机服务", message, critical=True):
@@ -1175,10 +1185,10 @@ class GroundStationWindow(QMainWindow):
         self._connect_hardware_workflow()
 
     def _connect_hardware_workflow(self) -> None:
-        """让人工和已启用的自动连接共用同一原点及完整连接流程。"""
+        """人工和自动连接共用同一实机会话入口。"""
         self._begin_environment_workflow("hardware", "正在连接实机机载服务…")
         started = self._environment.initialize_hardware(
-            self.operations.origin(), self._queue_environment_status, self._queue_environment_done
+            self._queue_environment_status, self._queue_environment_done
         )
         if not started:
             self._workflow.setup_declined()
@@ -1242,12 +1252,16 @@ class GroundStationWindow(QMainWindow):
 
     def _on_environment_status(self, level: LogLevel, message: str) -> None:
         """在主线程显示源端已经标级的环境进度。"""
+        self._connection_note = message
         self.activity_banner.set_message(
             message, level, state="error" if level == LogLevel.ERROR else "busy"
         )
 
     def _on_environment_done(self, success: bool, message: str) -> None:
         """完成环境切换并解除互斥锁。"""
+        connected = (success and self._workflow.state.pending_mode == "hardware"
+                     and not self._hardware_maintenance_active)
+        self._connection_note = "" if success else message
         level = LogLevel.INFO if success else LogLevel.ERROR
         for effect in self._workflow.setup_finished(success):
             if effect is SetupEffect.RESET_EDITOR:
@@ -1262,6 +1276,8 @@ class GroundStationWindow(QMainWindow):
                 self._finish_task_session("飞行环境中断", message)
         self.activity_banner.set_message(message, level)
         self._refresh()
+        if connected:
+            self._auto_connect_hardware()
 
     def _on_communication_done(self, success: bool, message: str) -> None:
         """显示 Wi-Fi 检测结果，保持环境与连接模式不变。"""
@@ -1363,6 +1379,7 @@ class GroundStationWindow(QMainWindow):
     def _on_cleanup_done(self, report: CleanupReport) -> None:
         """显示可审计清理结果并恢复环境入口。"""
         self._workflow.cleanup_finished()
+        self._connection_note = ""
         self._finish_task_session("地面站已断开", "飞行会话清理")
         self._hardware_low_power_notice_latched = False
         self._hardware_abnormal_notice_latched = False
@@ -1925,7 +1942,7 @@ class GroundStationWindow(QMainWindow):
             switching=self._backend_switch_target,
         )
 
-    def _can_switch_navigation(self, snapshot: VehicleSnapshot) -> bool:
+    def _navigation_idle(self, snapshot: VehicleSnapshot) -> bool:
         """沿用实机待机和控制权检查。"""
         return bool(
             self._connection_mode == "hardware" and self._availability.reboot_fcu
@@ -1933,13 +1950,17 @@ class GroundStationWindow(QMainWindow):
             and snapshot.on_ground and not snapshot.armed and not snapshot.controller_active
         )
 
+    def _can_switch_navigation(self, snapshot: VehicleSnapshot) -> bool:
+        """切换坐标系仍要求有效定位，同模式重启可用于恢复定位。"""
+        return snapshot.local_position_valid and self._navigation_idle(snapshot)
+
     def _can_restart_onboard(self, snapshot: VehicleSnapshot) -> bool:
         """确认前后检查最新会话和任务状态，机载脚本还会独立复核。"""
         return (
-            self._can_switch_navigation(snapshot)
+            self._navigation_idle(snapshot)
             and snapshot.onboard_available and snapshot.connected and snapshot.control_authority
             and snapshot.navigation_frame in {"odom", "map"}
-            and snapshot.local_position_valid and not snapshot.calibration_active
+            and not snapshot.calibration_active
             and not snapshot.waypoint_count and not self._hardware_maintenance_active
             and self._upstream_countdown is None and self._waypoint_confirmation is None
         )
@@ -2065,22 +2086,12 @@ class GroundStationWindow(QMainWindow):
 
     def _takeoff_preflight_allowed(self, snapshot: VehicleSnapshot, owner: FlightSequence | None) -> bool:
         """按最新输入重算起飞许可，只排除当前 03 自己的组合互锁。"""
-        if self._connection_mode == "hardware" and (
-            self._auto_reconnect_required or not snapshot.onboard_available or not snapshot.connected
-        ):
-            reason = "实机连接恢复初始化尚未完成，等待消息频率与原点确认"
-        else:
-            reason = takeoff_voltage_reason(snapshot, self._connection_mode)
-        if not reason:
-            reason = snapshot.strategy_error(self.waypoints.selected_strategy())
+        gates = self._flight_availability(snapshot, takeoff_owner=owner)
+        reason = "" if gates.takeoff else gates.flight_reason
+        if snapshot.armed or snapshot.active_mode is not FlightMode.IDLE:
+            reason = "当前飞行状态不允许起飞"
         if not reason and self._upstream_sequence and self._upstream_sequence.plan.tag_search:
             reason = snapshot.tag_search_error()
-        if not reason:
-            gates = self._flight_availability(snapshot, takeoff_owner=owner)
-            if not gates.takeoff:
-                reason = gates.flight_reason
-                if snapshot.armed or snapshot.active_mode is not FlightMode.IDLE:
-                    reason = "当前飞行状态不允许起飞"
         if not reason:
             return True
         self._events.warn("takeoff", f"拒绝起飞：{reason}")
@@ -2689,6 +2700,7 @@ class GroundStationWindow(QMainWindow):
                 self._upstream_sequence is not None and self._upstream_sequence is not takeoff_owner
             ),
             selected_strategy=plan.strategy if plan else self.waypoints.selected_strategy(),
+            takeoff_altitude=self.operations.takeoff_altitude(),
         )
         # 01 和 03 都要复用人工按钮的未决起飞互锁，包括没有 UUID 的旧工具。
         if gates.takeoff and (self._takeoff_confirming or "takeoff" in self._pending_commands):
@@ -2771,6 +2783,7 @@ class GroundStationWindow(QMainWindow):
 
         self._sync_shortcut_focus(None, QApplication.focusWidget())
         self._refresh_navigation(snapshot)
+        self.preflight.refresh(snapshot, self._availability, connection_note=self._connection_note)
         self._refresh_avoidance_backend(snapshot)
         self._drive_upstream_sequence(snapshot)
         self._handle_vehicle_abnormal(
@@ -3174,11 +3187,14 @@ class GroundStationWindow(QMainWindow):
             "hardware": "已连实机",
         }
         label = names[self._connection_mode]
-        if self._connection_mode == "hardware" and not (snapshot.onboard_available and snapshot.connected):
-            label = "实机失联"
+        if self._connection_mode == "hardware":
+            if not snapshot.onboard_available:
+                label = "实机失联"
+            elif not snapshot.connected:
+                label = "已连机载"
         if self._communication_busy:
             label = "检测中"
-        elif self._workflow.state.pending_mode != "none" and self._workflow_busy:
+        elif self._workflow.state.pending_mode != "none" and self._workflow_busy and not self._hardware_maintenance_active:
             label = "仿真启动中" if self._workflow.state.pending_mode == "simulation" else "实机连接中"
         elif self._cleanup_thread is not None and self._cleanup_thread.is_alive():
             label = "清理中"

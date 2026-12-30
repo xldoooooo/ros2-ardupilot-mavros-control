@@ -40,7 +40,7 @@ def test_state_is_changed_through_the_owner(report):
 @pytest.mark.parametrize("folder, modules", [
     ("ground_station_core", (
         "command_codec", "command_results", "command_transport", "connection_workflow", "control_lease",
-        "navigation_restart", "service_telemetry", "vehicle_telemetry", "waypoint_confirmation",
+        "flight_checks", "navigation_restart", "service_telemetry", "vehicle_telemetry", "waypoint_confirmation",
         "waypoint_coordinates", "waypoint_preflight", "waypoint_submission",
     )),
     ("ground_station_core/upstream", ("admission", "inspection", "sequence")),

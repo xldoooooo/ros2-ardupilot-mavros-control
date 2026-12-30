@@ -22,8 +22,8 @@ namespace onboard_control
 namespace
 {
 
-// 3.8 adds an opt-in, mutually verified Tag search capability.
-constexpr char kInterfaceVersion[] = "3.8";
+// 3.9 reports the onboard preflight evidence independently of connection state.
+constexpr char kInterfaceVersion[] = "3.9";
 // Fixed reliable progress text shared with V5. Only after both dispatch and FCU readback.
 constexpr char kLandConfirmed[] = "飞控已回读 LAND，等待落地和解除武装";
 constexpr std::size_t kMaximumWaypoints = 256;
@@ -2026,6 +2026,31 @@ void OnboardControlNode::fill_vehicle_status(
   message.battery_voltage = battery.voltage;
   message.battery_current = battery.current;
   message.battery_percentage = battery.percentage;
+
+  // 与起飞复核共用采样时钟。地面端不从任务坐标或独立订阅的 Odin 原始值推算高度差。
+  const auto age = [now](const auto & sample) {
+      return sample.valid && sample.received != SteadyTime{} ?
+             std::chrono::duration<double>(now - sample.received).count() : -1.0;
+    };
+  const auto unavailable = std::numeric_limits<double>::quiet_NaN();
+  message.pose_age_seconds = age(measurements_.pose());
+  message.velocity_age_seconds = age(measurements_.velocity());
+  message.pose_timeout_seconds = pose_timeout_seconds_;
+  message.home_altitude_received = measurements_.home_altitude().received != SteadyTime{};
+  message.origin_confirmed = origin_confirmation_.confirmed();
+  message.origin_pending = origin_confirmation_.active();
+  const auto height = origin_height();
+  message.origin_height_tolerance_m = height.tolerance_m;
+  message.external_z = height.available(now) ? height.external_z : unavailable;
+  message.height_ready = origin_confirmation_.height_agreed(now, height);
+  message.guid_options = thrust_parameters_.options().value_or(-1);
+  message.mot_thst_hover = thrust_parameters_.hover().value_or(unavailable);
+
+  const auto inverse = navigation_.task_to_local().inverse();
+  const double projection = (inverse.rotation * Eigen::Vector3d::UnitZ()).z();
+  message.minimum_takeoff_z = message.task_position.z +
+    (minimum_takeoff_rise_m_ - kTakeoffHeightEpsilonMeters) * projection;
+  message.maximum_takeoff_z = message.task_position.z + kMaximumTakeoffRiseMeters * projection;
 }
 
 /** Report active references, configuration locks and progress independently of the measured state. */

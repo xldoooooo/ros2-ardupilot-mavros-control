@@ -939,3 +939,109 @@ def test_reboot_fcu_confirmation_and_ground_gates() -> None:
         assert not window.reboot_fcu_button.isEnabled()
     finally:
         _close_window(window)
+
+
+def test_preflight_keeps_maintenance_available_during_height_disagreement() -> None:
+    """初次高度超差仍可连接；只在机载确认一致且原点维护完成后放行起飞。"""
+    from ground_station_core.upstream.mapping import parse_command
+
+    fault = replace(
+        _operational_snapshot(armed=False), z=-0.16, external_z=0., origin_height_tolerance_m=.05,
+        origin_confirmed=False, height_ready=False, battery_valid=True, battery_voltage=24.,
+    )
+    window, ros = _window(fault)
+    tickets = []
+    window._environment.maintain_hardware_connection = lambda origin, status, done: tickets.append(done) or True
+    try:
+        window.resize(911, 512)
+        window._connect_hardware_workflow()
+        assert window._environment_active and window._auto_reconnect_required
+        assert not window.preflight.isVisible()
+        assert "1 项异常" in window.preflight.button.text()
+        assert "高度基准不一致" in window.operations.takeoff_button.toolTip()
+        window.preflight.button.click()
+        _application().processEvents()
+        assert window.preflight.isVisible()
+        assert "16.0 cm" in window.preflight.details.text()
+        assert window.preflight.summary.text().startswith("禁止起飞")
+        assert window.restart_onboard_button.isEnabled() and window.reboot_fcu_button.isEnabled()
+        assert not window.operations.takeoff_button.isEnabled()
+        assert window._takeoff() is None
+        window.waypoints.replace_waypoints(((1., 0., .5, 0.),), "自检")
+        for number in ("01", "03"):
+            window._handle_upstream_command(parse_command(
+                {"clientNo": "UAV01001", "commandNo": number}, "UAV01001",
+            ))
+        window.preflight.recheck.click()
+        assert not tickets and not ros.calls and window._upstream_sequence is None
+        # 两路数值相等也不能替代机载稳定窗口。
+        ros.current_snapshot = replace(fault, z=0.)
+        window._refresh()
+        assert not window.operations.takeoff_button.isEnabled()
+        assert window.preflight.button.tone == "warn"
+        ros.current_snapshot = replace(ros.current_snapshot, height_ready=True)
+        window.preflight.recheck.click()
+        assert len(tickets) == 1 and not window.operations.takeoff_button.isEnabled()
+        assert window.connection_label.text() == "已连实机"
+        tickets.pop()(False, "原点确认超时")
+        assert window._environment_active and window.reboot_fcu_button.isEnabled()
+        assert "原点确认超时" in window.preflight.details.text()
+        window.preflight.recheck.click()
+        ros.current_snapshot = replace(ros.current_snapshot, origin_confirmed=True)
+        tickets.pop()(True, "原点已确认")
+        assert window.operations.takeoff_button.isEnabled()
+        assert window.preflight.button.tone == "good" and not ros.calls
+        assert all(row[-1].text() == "通过" for row in window.preflight._rows if row[-1].isVisible())
+        ros.current_snapshot = replace(fault, connected=False)
+        window._refresh()
+        assert window.connection_label.text() == "已连机载"
+        assert not window.operations.takeoff_button.isEnabled()
+        assert not window.reboot_fcu_button.isEnabled() and not window.restart_onboard_button.isEnabled()
+        ros.current_snapshot = replace(fault, onboard_available=False)
+        window._refresh()
+        assert not window.reboot_fcu_button.isEnabled()
+        assert not window.restart_onboard_button.isEnabled()
+        assert not any("16.0 cm" in label.text() for label in window.preflight.findChildren(QLabel)
+                       if label.isVisible())
+        window.preflight.button.click()
+        assert not window.preflight.isVisible()
+        window.preflight.button.click()
+        _application().processEvents()
+        QTest.keyClick(window.preflight, Qt.Key.Key_Escape)
+        assert not window.preflight.isVisible()
+    finally:
+        _close_window(window)
+
+
+def test_maintenance_and_takeoff_recheck_different_conditions() -> None:
+    """自检故障不能锁死同模式重启，确认期间变坏也不能发送起飞。"""
+    idle = _operational_snapshot(armed=False)
+    window, ros = _window(idle)
+    try:
+        window._environment_active = True
+        window._connection_mode = "hardware"
+        for changes in (
+            dict(message_rates_configured=False), dict(thrust_mode_verified=False),
+            dict(home_altitude_received=False), dict(origin_confirmed=False),
+            dict(local_position_valid=False), dict(setpoint_conflict=True),
+            dict(minimum_takeoff_z=.6), dict(navigation_ready=False),
+        ):
+            ros.current_snapshot = replace(idle, **changes)
+            window._refresh()
+            assert not window.operations.takeoff_button.isEnabled()
+            assert window.reboot_fcu_button.isEnabled() and window.restart_onboard_button.isEnabled()
+        ros.current_snapshot = replace(idle, minimum_takeoff_z=.6)
+        window._refresh()
+        assert window.operations.takeoff_altitude_input.isEnabled()
+        window.operations.takeoff_altitude_input.setValue(.8)
+        window._refresh()
+        assert window.operations.takeoff_button.isEnabled()
+
+        def confirm(*args, **kwargs):
+            ros.current_snapshot = replace(idle, height_ready=False, origin_height_tolerance_m=.05)
+            return True
+
+        window._confirm_action = confirm
+        assert window._takeoff() is None and not ros.calls
+    finally:
+        _close_window(window)

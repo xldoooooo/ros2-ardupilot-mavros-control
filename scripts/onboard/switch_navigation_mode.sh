@@ -109,7 +109,7 @@ fi
 switch_step="validating fresh ground and idle status"
 readonly check_script="${project_root}/scripts/lib/navigation_evidence.py"
 readonly previous_driver="${log_file%.log}-driver.json"
-if ground_output="$("${project_python}" "${check_script}" "${previous_driver}" 2>&1)"; then
+if ground_output="$("${project_python}" "${check_script}" "${previous_driver}" --before "${requested_mode}" 2>&1)"; then
   echo "${ground_output}"
 else
   switch_error="${ground_output}"

@@ -396,12 +396,39 @@ def test_endpoint_poll_reconciles_in_flight_status(monkeypatch, conflict) -> Non
     assert store.preview_samples(0) == samples
 
 
+@pytest.mark.parametrize("legacy", [False, True], ids=["configuration", "height-only"])
+def test_preflight_is_rechecked_after_queueing_on_hardware(monkeypatch, legacy):
+    """发令前按最新机载高度判据拒绝，不能沿用按下按钮时的授权。"""
+    from guided_interfaces.msg import ControlStatus
+    from ground_station_core.config import HARDWARE_DOMAIN_ID
+    from ground_station_core.ros_session import RosSession
+
+    monkeypatch.setattr(RosSession, "domain_id", HARDWARE_DOMAIN_ID)
+    controller = GroundStationRosController(source_id="preflight-test")
+    controller.enable_control()
+    status = ControlStatus(
+        interface_version=INTERFACE_VERSION, lease_active=True, lease_owner="preflight-test",
+        fcu_connected=True, on_ground=True, local_position_valid=True, navigation_ready=True,
+        origin_confirmed=True, home_altitude_received=True, message_rates_configured=True,
+        thrust_mode_verified=True, height_ready=True, origin_height_tolerance_m=.05,
+        minimum_takeoff_z=.2, maximum_takeoff_z=20., battery_valid=True, battery_voltage=24.,
+    )
+    controller._state.update(status)
+    ticket = controller._enqueue("takeoff", .5) if legacy else controller.request_takeoff(.5)
+    status.height_ready = False
+    status.external_z = .16
+    controller._state.update(status)
+    controller._command_transport(CommandEndpoints(node=None)).send_one()
+    result = controller.wait_for_result(ticket, timeout=.1)
+    assert not result.success and "高度基准不一致" in result.message
+
+
 def test_previous_interface_version_is_rejected_before_command_transport() -> None:
     """旧机载端不得在飞行接口升级后被误判为兼容。"""
     controller = GroundStationRosController(source_id="gcs-version-gate")
     controller._state._snapshot = VehicleSnapshot(
         onboard_available=True,
-        interface_version="3.7",
+        interface_version="3.8",
         control_authority=True,
         lease_owner="gcs-version-gate",
     )
@@ -412,7 +439,7 @@ def test_previous_interface_version_is_rejected_before_command_transport() -> No
     controller._command_transport(CommandEndpoints(node=None)).send_one()
     result = controller.wait_for_result(ticket, timeout=0.1)
 
-    assert INTERFACE_VERSION == "3.8"
+    assert INTERFACE_VERSION == "3.9"
     assert result is not None
     assert not result.success
     assert "接口版本不兼容" in result.message

@@ -28,12 +28,12 @@ def test_protocol_version_is_synchronized_across_deployments() -> None:
         for package in ("guided_interfaces", "onboard_control", "guided_sim")
     }
 
-    assert INTERFACE_VERSION == "3.8"
-    assert package_versions == {"3.8.0"}
+    assert INTERFACE_VERSION == "3.9"
+    assert package_versions == {"3.9.0"}
 
 
 def test_ground_waypoint_codes_match_protocol() -> None:
-    """按 3.8 协议约定核对地面枚举和能力号，防止两端同步误改。"""
+    """按 3.9 协议约定核对地面枚举和能力号，防止两端同步误改。"""
     assert WaypointFlightStrategy.__members__ == {
         "STRAIGHT": 0, "AVOID": 1, "HOVER_ON_OBSTACLE": 2, "LINE_FOLLOW": 3,
     }
@@ -94,3 +94,12 @@ def test_waypoint_configuration_matches_generated_types(interface: str) -> None:
     loaded_types = generated.get_fields_and_field_types()
     for name in fields:
         assert source_types[name] == loaded_types[name] == "uint8", name
+
+    if interface == "ControlStatus":
+        for name in ("home_altitude_received", "origin_confirmed", "origin_pending", "height_ready"):
+            assert source_types[name] == "bool" and loaded_types[name] == "boolean", name
+        for name in ("pose_age_seconds", "velocity_age_seconds", "pose_timeout_seconds",
+                     "origin_height_tolerance_m", "external_z", "mot_thst_hover",
+                     "minimum_takeoff_z", "maximum_takeoff_z"):
+            assert source_types[name] == "float64" and loaded_types[name] == "double", name
+        assert source_types["guid_options"] == loaded_types["guid_options"] == "int64"

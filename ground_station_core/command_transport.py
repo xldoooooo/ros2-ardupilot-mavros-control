@@ -14,6 +14,7 @@ from . import command_codec, command_results
 from .config import INTERFACE_VERSION
 from .control_lease import ControlLease
 from .event_log import EventLog
+from .flight_checks import flight_checks
 from .models import AvoidanceBackendSnapshot, CommandRequest, FlightMode, VehicleSnapshot, WaypointFlightStrategy
 from .route_tag_upload import RouteTagTransfer
 
@@ -162,9 +163,20 @@ class CommandTransport:
         """按独立协议通道检查可用性并装配消息，只有真正提交后才计服务超时。"""
         ports = self._ports
         check_confirmed_navigation(snapshot, command.confirmed_navigation)
-        if command.name in {"takeoff", "waypoints"} and isinstance(command.argument, dict):
-            strategy = int(command.argument.get("strategy", 0))
+        if command.name in {"takeoff", "waypoints"}:
+            payload = command.argument
+            strategy = int(payload.get("strategy", 0)) if isinstance(payload, dict) else 0
             check_line_protocol(snapshot, strategy)
+            if self._hardware and command.name == "takeoff":
+                # 兼容单高度请求，确认和排队期间都可能收到新遥测。
+                altitude = payload["altitude"] if isinstance(payload, dict) else payload
+                checks = flight_checks(
+                    snapshot, hardware=True, strategy=WaypointFlightStrategy(strategy),
+                    altitude=float(altitude),
+                )
+                for item in checks:
+                    if item.reason:
+                        raise ValueError(item.reason)
             if strategy == WaypointFlightStrategy.LINE_FOLLOW and not all(
                 port.client.service_is_ready() for port in (ports.flight, ports.waypoints)
             ):

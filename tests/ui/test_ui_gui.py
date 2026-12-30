@@ -166,8 +166,11 @@ def test_compact_status_menu_shadow_and_external_entries_are_present() -> None:
         assert not window.menuBar().actions()
         assert window.login_autostart_checkbox.isVisible()
         assert window.auto_connect_checkbox.isVisible()
+        assert window.preflight.button.isVisible() and not window.preflight.isVisible()
+        window.preflight.button.click()
         assert window.reboot_fcu_button.isVisible()
         assert not window.reboot_fcu_button.isEnabled()
+        window.preflight.hide()
         assert window.upstream_panel_button.isVisible()
         assert window.upstream_panel_button.text() == "上位机通讯"
         assert window.camera_panel_button.isVisible()

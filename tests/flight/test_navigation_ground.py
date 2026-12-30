@@ -113,14 +113,18 @@ def test_restart_onboard_waits_for_reconnection(tmp_path, frame, interruption, r
     ros.request_navigation_mode = lambda mode: ros._record("navigation_mode", mode)
     try:
         button = window.restart_onboard_button
+        window.preflight.button.click()
         assert button.isVisible() and not button.isEnabled()
         window._environment_active = True
         window._connection_mode = "hardware"
         for change in (dict(armed=True), dict(on_ground=False), dict(calibration_active=True),
-                       dict(waypoint_count=1), dict(control_authority=False), dict(local_position_valid=False)):
+                       dict(waypoint_count=1), dict(control_authority=False), dict(origin_pending=True)):
             ros.current_snapshot = replace(idle, **change)
             window._refresh()
             assert not button.isEnabled()
+        ros.current_snapshot = replace(idle, local_position_valid=False)
+        window._refresh()
+        assert button.isEnabled() and not window.navigation_switch.isEnabled()
         ros.current_snapshot = idle
         window._refresh()
         assert button.isEnabled()

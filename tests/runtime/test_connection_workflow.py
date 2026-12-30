@@ -9,12 +9,14 @@ from types import SimpleNamespace
 import pytest
 
 from ground_station_core.connection_workflow import AutomaticAction, ConnectionState, ConnectionWorkflow, SetupEffect
+from ground_station_core.config import INTERFACE_VERSION
 from ground_station_core.models import VehicleSnapshot
 
 
 _READY = VehicleSnapshot(
     onboard_available=True, connected=True, on_ground=True, message_rates_configured=True,
-    local_position_valid=True, thrust_mode_verified=True,
+    local_position_valid=True, thrust_mode_verified=True, interface_version=INTERFACE_VERSION,
+    control_authority=True, height_ready=True, origin_confirmed=True,
 )
 
 
@@ -80,7 +82,8 @@ def test_session_switch_waits_for_editor_before_reading_time(workflow):
 
 @pytest.mark.parametrize("change", [
     {"armed": True}, {"on_ground": False}, {"controller_active": True},
-    {"onboard_available": False}, {"connected": False},
+    {"onboard_available": False}, {"connected": False}, {"height_ready": False},
+    {"origin_pending": True}, {"reboot_in_progress": True}, {"control_authority": False},
 ])
 def test_recovery_requires_a_ready_ground_vehicle(workflow, change):
     flow, clock = workflow
@@ -101,7 +104,7 @@ def test_recovery_requires_a_ready_ground_vehicle(workflow, change):
     assert flow.state == ConnectionState(mode="hardware", active=True, retry_at=20.)
 
 
-@pytest.mark.parametrize("field", ["message_rates_configured", "local_position_valid", "thrust_mode_verified"])
+@pytest.mark.parametrize("field", ["message_rates_configured", "origin_confirmed"])
 def test_existing_session_maintenance_is_independent_of_auto_connect(workflow, field):
     flow, _ = workflow
     flow.bind_session(active=True, mode="hardware")

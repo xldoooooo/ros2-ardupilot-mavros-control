@@ -167,6 +167,9 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
             publish_odin = True
             spin(0.8)
             assert not origin_writes
+            assert latest[-1].origin_pending and not latest[-1].height_ready
+            assert latest[-1].external_z == 0.0 and latest[-1].position.z == -0.16
+            assert latest[-1].origin_height_tolerance_m == 0.05
             local_z = 0.0
             until(lambda: origin_writes)
             # A matching echo alone must not confirm a bad post-write datum.
@@ -175,8 +178,10 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
             assert not any(r.final and r.command == "set_gp_origin" for r in results)
             local_z = 0.0
             until(lambda: any(r.final and r.status == 1 and r.command == "set_gp_origin" for r in results))
+            until(lambda: latest[-1].height_ready and latest[-1].origin_confirmed)
             local_z = -0.16
             spin(0.3)
+            assert not latest[-1].height_ready and latest[-1].origin_confirmed
             req = request(FlightCommand)
             req.ttl_ms = 3000
             req.command = FlightCommand.Request.COMMAND_TAKEOFF

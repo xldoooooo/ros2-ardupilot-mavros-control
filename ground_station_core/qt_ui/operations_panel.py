@@ -95,7 +95,7 @@ class OriginConfigDialog(QDialog):
         root.setContentsMargins(14, 12, 14, 12)
         root.setSpacing(10)
         hint = QLabel(
-            "此处仅缓存实机飞控/EKF 原点，完整连接实机服务时才写入。"
+            "此处仅缓存实机飞控/EKF 原点，连接后满足地面维护条件时写入。"
             "本地 SITL 使用自身 Home，Wi-Fi 通讯检测也不会写入该值。"
         )
         hint.setObjectName("mutedLabel")
@@ -363,7 +363,7 @@ class OperationsPanel(QWidget):
             QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
         )
         self.origin_settings_button.setToolTip(
-            "配置实机飞控/EKF 原点（仅本地保存；完整连接实机时写入）"
+            "配置实机飞控/EKF 原点，连接后满足地面维护条件时自动确认"
         )
         # 独立 Wi-Fi 按钮只触发纯订阅检测，位置固定在原点齿轮右侧。
         self.communication_test_button = self._button(
@@ -997,7 +997,7 @@ class OperationsPanel(QWidget):
             )
 
     def origin(self) -> tuple[float, float, float]:
-        """返回仅供完整实机连接工作流写入飞控的本地缓存原点。"""
+        """返回实机连接后用于原点确认的本地坐标。"""
         return self._origin
 
     def takeoff_altitude(self) -> float:
@@ -1153,12 +1153,9 @@ class OperationsPanel(QWidget):
         self.stop_simulation_button.setEnabled(state.stop_simulation)
         self.disconnect_hardware_button.setEnabled(state.disconnect_hardware)
         self.takeoff_button.setEnabled(state.takeoff)
-        # 参数输入与对应动作使用同一门控，禁用时同步显示灰色锁定态。
-        for control in (
-            self.takeoff_altitude_input,
-            self.takeoff_speed_input,
-        ):
-            control.setEnabled(state.takeoff and not closing)
+        # 目标高度超限时必须保留修改入口。
+        self.takeoff_altitude_input.setEnabled((state.takeoff or state.waypoint_configuration) and not closing)
+        self.takeoff_speed_input.setEnabled(state.takeoff and not closing)
         self.land_speed_input.setEnabled(state.land and not closing)
         self.land_button.setEnabled(state.land)
         self.hover_button.setEnabled(state.hover)
@@ -1185,7 +1182,7 @@ class OperationsPanel(QWidget):
                 "启动本机 SITL、MAVROS、仿真机载节点和避障演示，使用 SITL 自身 Home"
             )
             self.hardware_button.setToolTip(
-                "连接远端机载服务：申请控制租约、配置消息频率并写入飞控原点"
+                "连接机载服务并申请控制权，连接后自动检查飞行条件"
             )
         else:
             env_tip = (
@@ -1228,7 +1225,7 @@ class OperationsPanel(QWidget):
 
         if state.origin_settings:
             self.origin_settings_button.setToolTip(
-                "配置飞控/EKF 原点（仅本地保存；完整连接实机时写入）"
+                "配置飞控/EKF 原点，连接后满足地面维护条件时自动确认"
             )
         elif closing:
             self.origin_settings_button.setToolTip("地面站正在安全退出")

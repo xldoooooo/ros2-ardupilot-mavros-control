@@ -154,11 +154,17 @@ class _FakeEnvironment:
         done(True, "仿真测试环境完成")
         return True
 
-    def initialize_hardware(self, origin, status, done) -> bool:
+    def initialize_hardware(self, status, done) -> bool:
         self.mode = "hardware"
-        self.last_origin = tuple(origin)
-        status(LogLevel.INFO, "实机完整测试连接")
+        self.last_origin = None
+        status(LogLevel.INFO, "实机测试连接")
         done(True, "实机测试连接完成")
+        return True
+
+    def maintain_hardware_connection(self, origin, status, done) -> bool:
+        """在独立会话内确认原点，供测试模拟快速回读。"""
+        self.last_origin = tuple(origin)
+        done(True, "实机连接维护完成")
         return True
 
     def test_hardware_communication(self, status, done) -> bool:
@@ -320,6 +326,18 @@ def _operational_snapshot(*, armed: bool) -> VehicleSnapshot:
         interface_version=INTERFACE_VERSION,
         connected=True,
         armed=armed,
+        on_ground=not armed,
+        message_rates_configured=True,
+        origin_confirmed=True,
+        height_ready=True,
+        home_altitude_received=True,
+        pose_timeout_seconds=0.5,
+        pose_age_seconds=0.012,
+        velocity_age_seconds=0.015,
+        guid_options=8,
+        mot_thst_hover=0.32,
+        minimum_takeoff_z=0.2,
+        maximum_takeoff_z=20.0,
         autopilot_mode="GUIDED",
         local_position_valid=True,
         active_mode=FlightMode.HOVER if armed else FlightMode.IDLE,

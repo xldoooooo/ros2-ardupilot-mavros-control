@@ -8,7 +8,19 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from enum import Enum, auto
 
-from .models import VehicleSnapshot
+from .config import INTERFACE_VERSION
+from .models import FlightMode, VehicleSnapshot
+
+
+def can_prepare_hardware(snapshot: VehicleSnapshot) -> bool:
+    """调度和实际请求前共用。高度不一致时不占用原点事务，保留重启入口。"""
+    return (
+        snapshot.onboard_available and not snapshot.endpoint_conflict
+        and snapshot.interface_version == INTERFACE_VERSION and snapshot.control_authority
+        and snapshot.connected and snapshot.on_ground and not snapshot.armed
+        and snapshot.active_mode is FlightMode.IDLE and not snapshot.controller_active
+        and not snapshot.reboot_in_progress and not snapshot.origin_pending and snapshot.height_ready
+    )
 
 
 class AutomaticAction(Enum):
@@ -82,7 +94,8 @@ class ConnectionWorkflow:
     def observe(self, snapshot: VehicleSnapshot) -> None:
         """快速刷新须立即记录掉线；遥测恢复不能代替原点和消息频率维护成功。"""
         if (self._state.hardware_active and not self._state.recovery_required
-                and (not snapshot.onboard_available or not snapshot.connected)):
+                and (not snapshot.onboard_available or not snapshot.connected
+                     or not snapshot.control_authority or snapshot.reboot_in_progress)):
             self._state = replace(self._state, recovery_required=True)
 
     def automatic_action(
@@ -93,14 +106,11 @@ class ConnectionWorkflow:
             return None
         snapshot = read_snapshot()
         if self._state.hardware_active:
-            if not snapshot.onboard_available or not snapshot.connected:
-                self.observe(snapshot)
+            self.observe(snapshot)
+            if not can_prepare_hardware(snapshot):
                 return None
-            ready = (snapshot.message_rates_configured and snapshot.local_position_valid
-                     and snapshot.thrust_mode_verified)
-            if snapshot.armed or not snapshot.on_ground or snapshot.controller_active or (
-                ready and not self._state.recovery_required
-            ):
+            if (not self._state.recovery_required and snapshot.origin_confirmed
+                    and snapshot.message_rates_configured):
                 return None
             self._schedule_retry()
             self._state = replace(self._state, maintenance=True)
@@ -137,7 +147,10 @@ class ConnectionWorkflow:
             self._state, active=success, mode=self._state.pending_mode if success else "none", pending_mode="none",
         )
         self._schedule_retry()
-        if success:
+        if success and self._state.hardware_active:
+            # 首次持权也必须用本次会话配置的原点完成一次维护。
+            self._state = replace(self._state, recovery_required=True, retry_at=0.)
+        elif success:
             self._state = replace(self._state, recovery_required=False)
         else:
             yield SetupEffect.SESSION_ENDED

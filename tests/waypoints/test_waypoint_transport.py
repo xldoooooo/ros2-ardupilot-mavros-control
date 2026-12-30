@@ -452,7 +452,7 @@ def test_line_follow_rejects_old_or_mixed_interfaces_and_revoked_capability() ->
         navigation_frame="odom", flight_strategy=3, line_follow_protocol=1,
     )
     point = Waypoint(1.0, 0.0, 0.9, 0.0)
-    for version, capability, valid in (("3.7", 1, True), ("3.8", 0, True), ("3.8", 2, True), ("3.8", 1, False)):
+    for version, capability, valid in (("3.7", 1, True), ("3.9", 0, True), ("3.9", 2, True), ("3.9", 1, False)):
         status.interface_version, status.line_follow_protocol = version, capability
         controller._state.update(status, line_interfaces_valid=valid)
         with pytest.raises(ValueError, match="巡线协议不兼容"):
@@ -504,7 +504,7 @@ def test_tag_search_requires_matching_types_and_current_capability() -> None:
     point = Waypoint(1.0, 0.0, 0.9, 0.0, True, True, 0)
     status = ControlStatus(interface_version=INTERFACE_VERSION, navigation_frame="odom",
                            lease_active=True, lease_owner="search")
-    for version, capability, valid in (("3.7", 1, True), ("3.8", 0, True), ("3.8", 2, True), ("3.8", 1, False)):
+    for version, capability, valid in (("3.7", 1, True), ("3.9", 0, True), ("3.9", 2, True), ("3.9", 1, False)):
         status.interface_version, status.tag_search_protocol = version, capability
         controller._state.update(status, tag_search_valid=valid)
         with pytest.raises(ValueError, match="自动寻码协议不兼容"):

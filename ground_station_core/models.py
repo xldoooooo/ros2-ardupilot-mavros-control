@@ -211,6 +211,20 @@ class VehicleSnapshot:
     waypoint_arrival_failure_count: int = 0
     vehicle_abnormal: bool = False
     vehicle_abnormal_reason: str = ""
+    # 机载端在同一状态周期判定的自检证据。负年龄表示没有有效观测。
+    pose_age_seconds: float = -1.0
+    velocity_age_seconds: float = -1.0
+    pose_timeout_seconds: float = 0.0
+    home_altitude_received: bool = False
+    origin_confirmed: bool = False
+    origin_pending: bool = False
+    origin_height_tolerance_m: float = 0.0
+    external_z: float = float("nan")
+    height_ready: bool = False
+    guid_options: int = -1
+    mot_thst_hover: float = float("nan")
+    minimum_takeoff_z: float = float("nan")
+    maximum_takeoff_z: float = float("nan")
     message_rates_configured: bool = False
     thrust_mode_verified: bool = False
     hover_throttle: float = 0.0

@@ -161,6 +161,7 @@ esac''',
 
 @pytest.mark.parametrize("scenario,stage", [
     ("idle", "success"), ("busy", "before"), ("tag", "before"),
+    ("lost-position-map", "before"),
     ("idle-busy", "before"), ("busy-idle", "before"), ("two-tag", "before"),
     ("stale", "before"), ("no-control", "before"), ("two-drivers", "after"),
     ("split", "after"), ("bad-type", "after"), ("no-session", "after"),
@@ -330,7 +331,7 @@ def test_navigation_restart_with_private_ros_endpoints(monkeypatch):
     try:
         control = node.create_publisher(ControlStatus, evidence.CONTROL, 1)
         driver = node.create_publisher(String, evidence.DRIVER, 1)
-        state = ControlStatus(fcu_connected=True, local_position_valid=True, on_ground=True)
+        state = ControlStatus(fcu_connected=True, local_position_valid=False, on_ground=True, navigation_frame="odom")
         frame = String(data='{"session_id":"before","mode":"odom","connected":true}')
 
         def publish_status():
@@ -339,7 +340,7 @@ def test_navigation_restart_with_private_ros_endpoints(monkeypatch):
             driver.publish(frame)
 
         node.create_timer(0.1, publish_status)
-        before = evidence.check_before(node)
+        before = evidence.check_before(node, "odom")
         assert before["sessions"] == ["before"]
         assert len(before["publishers"]) == 1
         # Use a separate ROS node for the second phase, just as the worker does.

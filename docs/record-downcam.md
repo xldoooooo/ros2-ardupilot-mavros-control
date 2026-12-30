@@ -23,7 +23,7 @@
 
 已有共享下视录像服务的飞机，新增直播只需同步 `video_service/downcam_{node,api,live}.py` 和 `video_service/deploy/start_downcam.sh`。保留现场配置，确认相机空闲、无录制任务后只重启 `downcam-recorder.service`。确认机载已安装 `ffmpeg`，Intel 硬件加速还需要 `intel-media-va-driver` 和渲染设备权限。地面端 PyAV 已在 `requirements-gui.txt` 中。直播不要求更改飞控或 ROS 接口。
 
-维护窗口内先将[共享采集](downcam-sharing.md)、巡线和校准服务统一升级，按[机载部署说明](../src/onboard_control/deploy/ONBOARD_DEPLOYMENT.md)原生重建接口和消费者。地面站和飞机须匹配飞行协议 3.8、校准包 2.1.0。保留逐机标定，核对 `config/aircraft.local.env`。安装器使用本机 Jazzy、项目 Python、PyAV、`v4l2-ctl` 和 `correction_native`。与校准服务使用同一普通用户，在项目根目录执行。
+维护窗口内先将[共享采集](downcam-sharing.md)、巡线和校准服务统一升级，按[机载部署说明](../src/onboard_control/deploy/ONBOARD_DEPLOYMENT.md)原生重建接口和消费者。地面站和飞机须匹配飞行协议 3.9、校准包 2.1.0。保留逐机标定，核对 `config/aircraft.local.env`。安装器使用本机 Jazzy、项目 Python、PyAV、`v4l2-ctl` 和 `correction_native`。与校准服务使用同一普通用户，在项目根目录执行。
 
 ```bash
 # 环境尚未安装 PyAV 时执行
