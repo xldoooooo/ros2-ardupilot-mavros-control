@@ -625,7 +625,7 @@ void OnboardControlNode::on_battery(
 bool OnboardControlNode::authorize_command(
   const builtin_interfaces::msg::Time & stamp,
   const Authority::Envelope & event,
-  std::string & reason)
+  std::string & reason, const bool can_wait_for_fcu)
 {
   if (!authority_.authorize(
       event, [&stamp] {return rclcpp::Time(stamp).nanoseconds();}, fcu_session_.active(), reason))
@@ -633,7 +633,7 @@ bool OnboardControlNode::authorize_command(
     return false;
   }
   // Consume the sequence even when pilot ownership prevents execution.
-  if (!flight_.has_online_state()) {
+  if (!flight_.has_online_state() && !can_wait_for_fcu) {
     reason = "尚未收到在线飞控状态，暂不能执行飞行命令";
     return false;
   }

@@ -183,7 +183,7 @@ private:
   bool authorize_command(
     const builtin_interfaces::msg::Time & stamp,
     const Authority::Envelope & event,
-    std::string & reason);
+    std::string & reason, bool can_wait_for_fcu = false);
   void warn_clock_jump(double seconds) const;
   /** Resolve task-frame Z along the local vertical and validate the actual climb. */
   bool resolve_takeoff_height(double altitude, double & local_z, std::string & reason) const;
