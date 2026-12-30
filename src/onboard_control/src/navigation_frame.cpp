@@ -322,7 +322,7 @@ void OnboardControlNode::on_set_navigation_mode(const std::shared_ptr<SetNavigat
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   std::string reason;
   if (!authorize_command(
-      request->stamp, {request->source_id, request->sequence, request->ttl_ms}, reason))
+      request->stamp, {request->source_id, request->sequence, request->ttl_ms, request->lease_generation}, reason))
   {
     response->message = reason; return;
   }

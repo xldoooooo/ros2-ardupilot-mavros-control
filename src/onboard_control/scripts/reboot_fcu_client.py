@@ -17,6 +17,8 @@ def main() -> int:
     rclpy.init()
     node = rclpy.create_node("onboard_reboot_client")
     source = "onboard-reboot-" + uuid.uuid4().hex[:12]
+    instance = uuid.uuid4().int >> 64
+    generation = 0
     sequence = 0
     status = None
     final = None
@@ -29,6 +31,9 @@ def main() -> int:
         request.stamp = node.get_clock().now().to_msg()
         request.source_id = source
         request.sequence = sequence
+        request.lease_generation = generation
+        if isinstance(request, AcquireControl.Request):
+            request.client_instance = instance
         return request
 
     def on_status(message):
@@ -37,7 +42,8 @@ def main() -> int:
 
     def on_result(message):
         nonlocal final
-        if message.source_id == source and message.command == "reboot_fcu":
+        if (message.source_id == source and message.command == "reboot_fcu"
+                and message.lease_generation == generation):
             print(message.message, flush=True)
             if message.final:
                 final = message.status == CommandResult.STATUS_SUCCEEDED
@@ -58,6 +64,7 @@ def main() -> int:
         message.source_id = source
         message.sequence = sequence
         message.lease_duration_ms = 3000
+        message.lease_generation = generation
         publisher.publish(message)
 
     node.create_subscription(ControlStatus, prefix + "/status", on_status, qos_profile_sensor_data)
@@ -74,15 +81,16 @@ def main() -> int:
             raise RuntimeError("onboard_control 服务异常或不可用")
         if node.count_publishers(prefix + "/status") != 1:
             raise RuntimeError("机载服务端点不唯一")
-        if status.interface_version != "3.8":
-            raise RuntimeError("机载接口版本不匹配，要求 3.8")
+        if status.interface_version != "3.10":
+            raise RuntimeError("机载接口版本不匹配，要求 3.10")
         if not status.fcu_connected or status.armed or not status.on_ground or status.reboot_in_progress or status.control_mode != ControlStatus.MODE_IDLE:
             raise RuntimeError("飞控不满足在线、未解锁、已落地、待机条件")
         request = envelope(AcquireControl.Request())
         request.lease_duration_ms = 3000
         reply = wait_future(lease.call_async(request))
-        if not reply.granted:
+        if not reply.granted or not reply.lease_generation:
             raise RuntimeError(reply.message)
+        generation = reply.lease_generation
         lease_owned = True
         request = envelope(FlightCommand.Request())
         request.ttl_ms = 3000

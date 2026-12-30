@@ -121,3 +121,6 @@ string tag_search_phase
 float64 tag_search_offset_m
 float64 tag_search_limit_m
 string tag_search_detail
+# 与 lease_owner 一起标识客户端实例和本次连续持权，未持权时只认 lease_active。
+uint64 lease_client_instance
+uint64 lease_generation

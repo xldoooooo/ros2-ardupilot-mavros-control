@@ -32,6 +32,8 @@ uint8 TRACKING_POSITION_PD_DOB=0
 uint8 TRACKING_TRAJECTORY_PD_DOB=1
 uint8 tracking_controller 0
 uint8 line_follow_protocol 0
+# 绑定机载签发的连续持权代次，释放或租约到期后失效。
+uint64 lease_generation
 ---
 bool accepted
 string message
