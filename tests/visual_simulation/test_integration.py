@@ -298,6 +298,8 @@ def test_ground_station_refuses_busy_owner_and_reopens_original_window(monkeypat
         child = owner._inspection_window
         assert child.isVisible() and not owner.isEnabled() and len(started) == 1
         assert not child.session.number and not child.session.worker
+        assert child._upstream.snapshot().state == "离线仿真"
+        assert child._upstream._thread is None and not child._auto_connect_timer.isActive()
         assert owner._upstream.calls[-1] == ("mode", "offline")
         child._on_shutdown_done(child.finalize_process_exit())
         assert owner.isVisible() and owner.isEnabled() and owner._inspection_window is None

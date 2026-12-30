@@ -196,7 +196,8 @@ class GroundStationWindow(QMainWindow):
             event_log=self._events,
             on_command=self._bridge.upstream_command.emit,
         )
-        if isolated_start:
+        offline = isolated_start or getattr(self._environment, "simulation_only", False)
+        if offline:
             self._upstream.set_session_mode("offline")
         self._upstream_panel: UpstreamCommunicationPanel | None = None
         self._startup_preferences_path = startup_preferences_path
@@ -261,7 +262,7 @@ class GroundStationWindow(QMainWindow):
 
         # 插件启动失败不得影响 ROS、仿真或原有本地操作入口。
         try:
-            if not isolated_start:
+            if not offline:
                 self._upstream.start()
         except Exception as exc:
             self._events.warn("upstream", f"上位机通讯模块启动失败：{exc}")
@@ -273,7 +274,7 @@ class GroundStationWindow(QMainWindow):
         self._auto_connect_timer = QTimer(self)
         self._auto_connect_timer.setInterval(self._AUTO_CONNECT_INTERVAL_MS)
         self._auto_connect_timer.timeout.connect(self._auto_connect_hardware)
-        if not isolated_start:
+        if not offline:
             self._auto_connect_timer.start()
         self._events.info("ui", "Qt 地面站界面已创建")
         self._events.info(
@@ -291,7 +292,8 @@ class GroundStationWindow(QMainWindow):
             QTimer.singleShot(0, self, self._simulation.choose)
         elif auto_start:
             QTimer.singleShot(0, self._start_ros)
-        QTimer.singleShot(0, self, self._auto_connect_hardware)
+        if not offline:
+            QTimer.singleShot(0, self, self._auto_connect_hardware)
 
     # 手动仿真入口与导航面板继续按原名称读取会话；既有离屏替身只需绑定模式和有效性。
     @property

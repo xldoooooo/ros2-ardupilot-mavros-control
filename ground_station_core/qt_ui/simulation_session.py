@@ -114,7 +114,7 @@ class IsolatedSimulation:
         w = self.window
         self._title = w.windowTitle()
         self.launch = context.addAction("隔离仿真 · 在本窗口启动…", self.choose)
-        self.replay = context.addAction("回放上次隔离仿真", lambda: self._replay())
+        self.replay = context.addAction("回放上次隔离仿真", lambda: self.replay_record())
         self.replay.setEnabled(False)
         self.open_record = context.addAction("打开隔离仿真记录…", self._open_record)
         self.info = QPushButton("仿真详情")
@@ -381,9 +381,9 @@ class IsolatedSimulation:
     def _open_record(self):
         folder = QFileDialog.getExistingDirectory(self.window, "选择含 manifest.json 的记录", str(self.root))
         if folder:
-            self._replay(Path(folder))
+            self.replay_record(Path(folder))
 
-    def _replay(self, folder=None):
+    def replay_record(self, folder=None):
         """独立进程只读取已结算记录，不继承控制套接字。"""
         path = folder or self.last_record
         if not path or not (path / "manifest.json").is_file():

@@ -2,8 +2,6 @@
 
 import json
 import math
-import subprocess
-import sys
 from pathlib import Path
 
 import yaml
@@ -32,8 +30,6 @@ from ground_station_core.qt_ui.main_window import GroundStationWindow
 from ground_station_core.qt_ui.preview_scene import SceneFrame
 from ground_station_core.qt_ui.preview_tags import PreviewTags
 from ground_station_core.qt_ui.theme import apply_theme
-from ground_station_core.upstream.journal import RawFrameJournal
-from ground_station_core.upstream.models import UpstreamConnectionSnapshot
 from ground_station_core.waypoint_io import Route, RouteTag
 
 from .experiment import experiment_fields, inspection04_imaging
@@ -42,31 +38,6 @@ from .preflight import resources
 from .recording import ROOT
 from .scene import line_paths, load_scene
 from .session import Session
-
-
-class _Offline:
-    """No saved URL, sample media, polling thread or upstream transport in manual mode."""
-
-    def __init__(self):
-        self.journal = RawFrameJournal()
-
-    def snapshot(self):
-        return UpstreamConnectionSnapshot("", "", False, False, "未启用", "仅限隔离巡检")
-
-    def start(self):
-        pass
-
-    def stop(self, timeout=0):
-        pass
-
-    def reset_runtime(self):
-        pass
-
-    def observe_result(self, result):
-        pass
-
-    def observe_vehicle(self, *args, **kwargs):
-        return False
 
 
 class _LocalScene:
@@ -139,13 +110,11 @@ class StationWindow(GroundStationWindow):
         super().__init__(
             ros_controller=session,
             environment=session,
-            upstream_service=_Offline(),
             event_log=EventLog(),
             startup_preferences_path=session.root / "station.json",
         )
         imaging = session.options["video"]["backend"].upper()
         self.setWindowTitle(f"综合仿真 · ground_station 手动 · {imaging} · 上位机关闭")
-        self._auto_connect_timer.stop()
         self.auto_connect_checkbox.hide()
         self.login_autostart_checkbox.hide()
         self.reboot_fcu_button.hide()
@@ -161,7 +130,7 @@ class StationWindow(GroundStationWindow):
         self.view_button = QPushButton("打开工作台")
         self.view_button.clicked.connect(self._open_workbench)
         self.replay_button = QPushButton("回放本轮")
-        self.replay_button.clicked.connect(self._replay)
+        self.replay_button.clicked.connect(lambda: self._simulation.replay_record(self.session.path))
         self.sim_options = QPushButton("仿真选项")
         menu = QMenu(self.sim_options)
         if session.calibration_mode == "multi":
@@ -365,13 +334,6 @@ class StationWindow(GroundStationWindow):
                 session.observe(panel.waypoints, row, profile, self._route_tags(), search=panel.tag_search.isChecked())
             except (OSError, ValueError) as exc:
                 self.activity_banner.set_message(f"观察快照写入失败 · {exc}", LogLevel.WARN)
-
-    def _replay(self):
-        subprocess.Popen(
-            [sys.executable, "-m", "visual_simulation", "workbench", "--record", str(self.session.path)],
-            cwd=ROOT,
-            stdin=subprocess.DEVNULL,
-        )
 
 
 def run(root, scene, experiment, seed, watch):

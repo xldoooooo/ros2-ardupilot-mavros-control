@@ -4,6 +4,7 @@
 
 ## 首版可移除的旁路
 
+- P3 已删除科研子窗的 `_Offline` 替身及重复的回放进程启动逻辑。直接启动和主窗切换共用[通讯模式](../ground_station_core/upstream/service.py)与[回放入口](../ground_station_core/qt_ui/simulation_session.py)。[切换测试](../tests/visual_simulation/test_integration.py)检查离线时未创建通讯线程。
 - P2 已删除隔离子窗的航点发送重载和 Session.tags 临时读写。各入口由[航点提交](../ground_station_core/waypoint_submission.py)一次冻结当前请求的有效表。参见[跨入口用例](../tests/visual_simulation/test_station_submission.py)和[验收记录](simulation-acceptance.md)。
 - P1 已删除[确认快照](../ground_station_core/waypoint_confirmation.py)中跳过仿真持权代次的分支。两种客户端都在入队前复核输入身份，缺项直接拒绝。见[确认测试](../tests/waypoints/test_confirmation_policy.py)和[通道测试](../tests/visual_simulation/test_session_contract.py)。
 
@@ -11,7 +12,7 @@
 
 | 保留项 | 现有调用方与用途 | 迁移和删除条件 |
 | --- | --- | --- |
-| 综合手动子窗 | [主窗](../ground_station_core/qt_ui/main_window.py)的顶栏和仿真按钮菜单调用 [choose_session](../visual_simulation/station.py)。[CLI](../visual_simulation/__main__.py) 的 `station` 直接创建同一 `StationWindow`，用 `_Offline` 隔离外部业务 | 原窗验过自定义布局与装配、Tag 表、共享下视、巡线寻码、扰动、独立观察和回放，再移除子窗、父窗隐藏恢复、`_inspection_window` 收尾和替身。保留 `station` 参数和只读 `watch`，迁移[切换](../tests/visual_simulation/test_integration.py)和[布局](../tests/visual_simulation/test_workbench_layout.py)断言 |
+| 综合手动子窗 | [主窗](../ground_station_core/qt_ui/main_window.py)的顶栏和仿真按钮菜单调用 [choose_session](../visual_simulation/station.py)。[CLI](../visual_simulation/__main__.py) 的 `station` 直接创建同一 `StationWindow`，共用离线通讯模式 | 原窗验过自定义布局与装配、Tag 表、共享下视、巡线寻码、扰动、独立观察和回放，再移除子窗、父窗隐藏恢复、`_inspection_window` 收尾。保留 `station` 参数和只读 `watch`，迁移[切换](../tests/visual_simulation/test_integration.py)和[布局](../tests/visual_simulation/test_workbench_layout.py)断言 |
 | 宿主 SITL | [轻量按钮](../ground_station_core/qt_ui/operations_panel.py)经主窗调用 [EnvironmentInitializer.initialize_simulation](../ground_station_core/environment.py)，沿用原生 GPS、SITL Home、机载定时校准和可选圆柱演示。[旧专项](../tests/flight/sitl_avoidance_scenarios.py)传 `avoidance_demo=False` 自带扫描 | 复测外部定位与原生定位差异，迁完演示及外部消费者后，删除 `_simulation_workflow`、专属参数、等待逻辑和选择菜单。保留实机连接、被动检测和维护。两链均读取[仿真配置](../config/aircraft/simulation/)，禁止删除共享参数 |
 | 圆柱扫描 | [演示启动器](../src/guided_sim/launch/avoidance_demo.launch.py)将[扫描](../src/guided_sim/scripts/simulation_obstacles.py)交给原生规划桥。`/simulation/obstacles` 供[内置预览](../ground_station_core/qt_ui/preview_scene.py)和 [RViz](../src/guided_sim/rviz/quadcopter.rviz)使用。[手册](README-manual.md#航点避障)用 `/simulation/obstacle_enabled` 改变障碍 | 在[隔离场景扫描](../visual_simulation/sitl/lidar.py)验过稳定后自动插入、手动增删、首交点遮挡、未知区与碰撞显示一致，再删旧扫描、演示启动文件及[专属安装项](../src/guided_sim/CMakeLists.txt)。保留模型、TF 和其他预览 |
 | 旧链验证 | [独立构建脚本](../visual_simulation/validate_original.sh)调用[端点检查](../visual_simulation/sitl/legacy_gate.py)和旧专项 `straight`。专项另以 `/task38/scan` 验证刹停、移障恢复、绕行、超时降落和接管取消 | 将最小安装、双向端点归属、抓拍及各场景保护断言迁至[隔离检查](../visual_simulation/sitl/isolation.py)及相应回归，再删旧门控、脚本及重复射线测试装置。第一阶段暂缓避障专项 |
