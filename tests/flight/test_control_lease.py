@@ -272,3 +272,46 @@ def test_status_recovery_detaches_the_retry_before_reacquisition(monkeypatch):
     lease.update(endpoints, state, lambda: idle)
     release = requests[-1][0]
     assert release.release and release.lease_generation == 43 and not release.cancel_acquire_sequence
+
+
+@pytest.mark.parametrize("outcome", ["refused", "lost", "old_status", "granted", "granted_old_status"])
+def test_release_after_grant_hint_expires_before_the_idle_snapshot(monkeypatch, outcome):
+    """The 1 s grant hint expires before a pre-grant status ages out at 2.5 s."""
+    now = 20.
+    monkeypatch.setattr("ground_station_core.control_lease.time", SimpleNamespace(monotonic=lambda: now))
+    lease, state, requests, beats = ControlLease("test", EventLog()), LeaseProgress(), [], []
+    endpoints = replace(
+        _endpoints(requests), heartbeat_type=lambda: SimpleNamespace(header=SimpleNamespace()),
+        heartbeat_publisher=SimpleNamespace(publish=beats.append),
+    )
+    idle = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION)
+    lease.enable()
+    lease.update(endpoints, state, lambda: idle)
+    requests[0][1].set_result(SimpleNamespace(granted=True, lease_generation=41))
+    lease.update(endpoints, state, lambda: idle)
+    assert [beat.lease_generation for beat in beats] == [41]
+    now += 1.2
+    idle = replace(idle, status_age_seconds=1.2)
+    lease.update(endpoints, state, lambda: idle)
+    assert [r.sequence for r, _ in requests] == [1, 3]
+    assert not requests[-1][0].lease_generation and not requests[-1][0].cancel_acquire_sequence
+    if outcome == "refused":
+        requests[-1][1].set_result(SimpleNamespace(granted=False, message="续租须提供当前持权代次"))
+    elif outcome.startswith("granted"):
+        requests[-1][1].set_result(SimpleNamespace(granted=True, lease_generation=42))
+    if outcome.endswith("old_status"):
+        # An old active status proves nothing about the replacement.
+        idle = replace(idle, control_authority=True, lease_active=True, lease_generation=41)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        result = worker.submit(lease.release, True, lambda: idle, 1.)
+        assert lease._release_requested.wait(.5)
+        if outcome == "lost":
+            now += .6
+        lease.update(endpoints, state, lambda: idle)
+        request, reply = requests[-1]
+        assert request.release and not result.done()
+        assert request.lease_generation == (42 if outcome.startswith("granted") else 41)
+        assert request.cancel_acquire_sequence == (3 if outcome in ("lost", "old_status") else 0)
+        reply.set_result(SimpleNamespace(granted=True))
+        lease.update(endpoints, state, lambda: idle)
+        assert result.result(timeout=.5)

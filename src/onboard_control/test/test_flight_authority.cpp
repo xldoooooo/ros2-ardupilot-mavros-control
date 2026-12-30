@@ -288,6 +288,43 @@ TEST(FlightAuthority, WithdrawalSurvivesAnInterveningHeartbeatAndARefusedFirstAt
   }
 }
 
+TEST(FlightAuthority, WithdrawalMatchesTheKnownGrantOrAnUnansweredReplacement)
+{
+  for (const bool replace : {false, true}) {
+    Clock::time = Clock::time_point{} + 10s;
+    Authority authority(2., 40);
+    ASSERT_TRUE(authority.request({pilot, 1, 1500}, {false, 7}, stamp, no_jump).granted);
+    ASSERT_TRUE(authority.heartbeat({pilot, 2, 1500, 41}, stamp, no_jump));
+    Clock::time += 1200ms;
+    ASSERT_FALSE(authority.request({pilot, 3, 1500}, {false, 7}, stamp, no_jump).granted);
+    if (replace) {
+      Clock::time += 300ms;
+      ASSERT_TRUE(authority.request({pilot, 4, 1500}, {false, 7, 3}, stamp, no_jump).granted);
+    }
+    EXPECT_EQ(authority.generation(), replace ? 42U : 41U);
+    ASSERT_TRUE(authority.request({pilot, 5, 1500, 41}, {true, 7, 3}, stamp, no_jump).granted);
+    EXPECT_TRUE(authority.owner().empty());
+    EXPECT_FALSE(authority.request({pilot, 4, 1500}, {false, 7, 3}, stamp, no_jump).granted);
+  }
+}
+
+TEST(FlightAuthority, WithdrawalWithTwoCandidatesDoesNotAffectAnUnrelatedGrant)
+{
+  for (const bool restarted : {false, true}) {
+    Clock::time = Clock::time_point{} + 10s;
+    Authority authority(2., 40);
+    ASSERT_TRUE(authority.request({pilot, 1, 300}, {false, 7}, stamp, no_jump).granted);
+    Clock::time += 300ms;
+    ASSERT_TRUE(authority.request({pilot, 3, 300}, {false, restarted ? 8U : 7U}, stamp, no_jump).granted);
+    const auto first = restarted ? 3U : 5U;
+    EXPECT_FALSE(authority.request({pilot, 7, 300, 41}, {true, 7, first}, stamp, no_jump).granted);
+    ASSERT_TRUE(authority.heartbeat({pilot, 4, 300, 42}, stamp, no_jump));
+    Clock::time += 300ms;
+    EXPECT_FALSE(authority.request({pilot, 6, 300}, {false, 7, first}, stamp, no_jump).granted);
+    EXPECT_TRUE(authority.request({pilot, 8, 300}, {false, 7}, stamp, no_jump).granted);
+  }
+}
+
 TEST(FlightAuthority, FixedNameRestartsUseAnIndependentInstanceAndANewGrant)
 {
   Clock::time = Clock::time_point{} + 10s;
