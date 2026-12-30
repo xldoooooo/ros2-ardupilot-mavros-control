@@ -185,6 +185,17 @@ F1 自动回归使用飞控替身。在线且已武装时，机载端在当前�
 
 用[队列原生测试](../src/onboard_control/test/test_flight_output_queue.cpp)复核旧刷新与到达事件的先后。先让已受理的刷新在交接时限内延迟，紧接着提交抓拍、清路和终态，四项发送顺序须不变。再将刷新阻塞到远超 3 ms，验证释放前抓拍及降落回执都能发出。隔离 ROS 回放另用 `test_reliable_stall_keeps_attitudes_and_arrival_order`，包含录像开关阻塞 200 ms 的到点用例。
 
+机载 CTest 的 `test_dob_controller` 已包含队列单测。需独立检查数据竞争时，可在上面的临时文件系统内另行编译。若 ThreadSanitizer 在进入测试前报 `unexpected memory mapping`，该次没有执行测试，须单记为运行环境问题。检查退出码、每轮结果和运行时诊断，不能只看最后一行。
+
+```bash
+legacy_isolated bash -ec '
+cd src/onboard_control
+g++ -Iinclude -std=c++17 -O1 -g -fno-omit-frame-pointer -fno-sanitize-recover=all -fsanitize=thread \
+    -fno-pie -no-pie -pthread test/test_flight_output_queue.cpp -lgtest_main -lgtest -o /tmp/output_test
+TSAN_OPTIONS=halt_on_error=1 /tmp/output_test --gtest_repeat=15 --gtest_shuffle --gtest_random_seed=17
+'
+```
+
 调度修改另跑 `legacy_isolated bash tests/run.sh --tests tests/flight/test_flight_protection.py tests/flight/test_publish_isolation.py -- -s --tb=short`。F4 同步对照 State 的 DDS 时间、回调入口及拿锁时间。状态发送阻塞期间注入人工 LAND、第二个姿态发布者、单路与多路真实停发，核对请求时刻、末次姿态与恢复后的状态源戳。正在发送的一帧仍可能晚到，未发送的快照仅保留最新一帧。
 
 按同一份脚本比较两个提交。另查原地修改、间接回写与跨线程调度。时序同时记录发布源时间差和原生超期计数，注明同机负载。变更选测的 `--level unit` 识别直接声明 `pytestmark = pytest.mark.integration` 的整份回放，显式 `--tests` 仍交由 pytest 选取并保留其退出状态。
