@@ -5,6 +5,7 @@
 
 #include <cerrno>
 #include <future>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
 
@@ -20,6 +21,52 @@ namespace
 using namespace std::chrono_literals;
 using Queue = FlightOutputQueue;
 using Kind = Queue::Kind;
+
+TEST(FlightOutputQueue, PriorRefreshCannotInterposeBetweenCaptureAndPathClear)
+{
+  std::promise<void> started, captured;
+  auto capture = captured.get_future();
+  std::mutex mutex;
+  std::vector<char> trace;
+  auto record = [&](char event) {
+      std::lock_guard<std::mutex> lock(mutex);
+      trace.push_back(event);
+    };
+  Queue queue(500ms);
+  ASSERT_TRUE(queue.submit(Kind::Refresh, 0, [&] {
+      started.set_value();
+      // Keep the old preview in flight briefly, well inside the test handoff.
+      capture.wait_for(50ms);
+      record('R');
+    }));
+  ASSERT_EQ(started.get_future().wait_for(5s), std::future_status::ready);
+  ASSERT_TRUE(queue.submit(Kind::Capture, 1, [&] {record('C'); captured.set_value();}));
+  ASSERT_TRUE(queue.submit(Kind::Path, 1, [&] {record('P');}));
+  ASSERT_TRUE(queue.submit(Kind::Final, 1, [&] {record('F');}));
+  queue.stop();
+  EXPECT_EQ(trace, (std::vector<char>{'R', 'C', 'P', 'F'}));
+  EXPECT_EQ(queue.failures(), 0u);
+}
+
+TEST(FlightOutputQueue, StalledRefreshDoesNotStrandCaptureOrLand)
+{
+  std::promise<void> started, resume, captured, landed;
+  auto gate = resume.get_future();
+  Queue queue(3ms);
+  ASSERT_TRUE(queue.submit(Kind::Refresh, 0, [&] {
+      started.set_value();
+      if (gate.wait_for(5s) != std::future_status::ready) {throw std::runtime_error("test gate");}
+    }));
+  ASSERT_EQ(started.get_future().wait_for(5s), std::future_status::ready);
+  ASSERT_TRUE(queue.submit(Kind::Capture, 1, [&] {captured.set_value();}));
+  EXPECT_EQ(captured.get_future().wait_for(200ms), std::future_status::ready);
+  ASSERT_TRUE(queue.submit(Kind::Path, 1, [] {}));
+  ASSERT_TRUE(queue.submit(Kind::LandFinal, 2, [&] {landed.set_value();}));
+  EXPECT_EQ(landed.get_future().wait_for(200ms), std::future_status::ready);
+  resume.set_value();
+  queue.stop();
+  EXPECT_EQ(queue.failures(), 0u);
+}
 
 TEST(FlightOutputQueue, FullDiagnosticPipeCannotSuspendAdmission)
 {
