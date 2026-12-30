@@ -95,6 +95,7 @@ class OnboardVideoNode(Node):
             persist_config=False,
             strict_mode_probe=False,
             local_only=True,
+            clock_ns=lambda: self.get_clock().now().nanoseconds,
         )
         self._media = None
         if controller is None and self._settings and self._settings.media:
@@ -107,7 +108,7 @@ class OnboardVideoNode(Node):
                 self._configuration_error = f"媒体传输初始化失败：{exc}"
         self._shutdown = threading.Event()
         self._control_queue: queue.Queue[VideoControl] = queue.Queue(maxsize=64)
-        self._capture_queue: queue.Queue[tuple[VideoCapture, str | None]] = queue.Queue(maxsize=256)
+        self._capture_queue: queue.Queue[tuple[VideoCapture, str | tuple[int, int] | None]] = queue.Queue(maxsize=256)
         self._last_state_sequence: dict[str, int] = {}
         # 每个面板进程以首条命令建立发送端本地时间基准，绝不比较两机绝对墙钟。
         self._state_clock_anchors: dict[str, tuple[int, int]] = {}
@@ -273,7 +274,7 @@ class OnboardVideoNode(Node):
         self._seen_capture_order.append(key)
         self._seen_capture_keys.add(key)
         try:
-            owner = self._media.capture_owner() if self._media else None
+            owner = self._media.capture_owner() if self._media else self._controller.snapshot_owner()
             self._capture_queue.put_nowait((message, owner))
         except queue.Full:
             self._publish_capture_result(message, False, "", "抓拍队列已满")
@@ -338,6 +339,10 @@ class OnboardVideoNode(Node):
                     session, options['recording_id'] = self._media.capture_session(
                         owner, mission=mission, stamp_ns=_stamp_ns(command),
                     )
+                else:
+                    options['recording_id'], started_ns = owner
+                    if mission and _stamp_ns(command) < started_ns:
+                        raise ValueError("航点抓拍早于本轮录像开始")
                 result = self._controller.request_snapshot(**options)
                 if self._media:
                     self._media.capture(result['path'], {

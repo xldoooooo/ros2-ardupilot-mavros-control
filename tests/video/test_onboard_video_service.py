@@ -64,8 +64,12 @@ class _FakeCameraController:
             self.running = False
         return self.status()
 
-    def request_snapshot(self, *, kind: str, photo_no: str) -> dict[str, str]:
+    def snapshot_owner(self) -> tuple[int, int]:
+        return self.start_calls, 0
+
+    def request_snapshot(self, *, kind: str, photo_no: str, recording_id: int) -> dict[str, str]:
         with self._lock:
+            assert recording_id == self.start_calls
             self.capture_calls.append((kind, photo_no))
             position = len(self.capture_calls)
         if photo_no == "fail":
