@@ -132,6 +132,7 @@ def test_waypoint_transport_writes_all_method_fields_to_ros_request() -> None:
     controller._state._snapshot = VehicleSnapshot(
         onboard_available=True,
         interface_version=INTERFACE_VERSION,
+        lease_grant_sequence=controller._lease.next_sequence(),
         control_authority=True, lease_generation=41,
         lease_owner="gcs-waypoint-transport",
     )
@@ -399,6 +400,7 @@ def test_line_follow_uses_negotiated_protocol_for_takeoff_and_waypoints(generato
     status = ControlStatus(
         interface_version=INTERFACE_VERSION, lease_active=True, lease_owner="line-test",
         lease_generation=41, lease_client_instance=controller._lease.client_instance,
+        lease_grant_sequence=controller._lease.next_sequence(),
         navigation_frame="odom", line_follow_protocol=LINE_FOLLOW_PROTOCOL,
         line_follow_detail="相机不可用，直线跟踪", avoidance_ready=False,
     )
@@ -451,6 +453,7 @@ def test_line_follow_rejects_old_or_mixed_interfaces_and_revoked_capability() ->
     status = ControlStatus(
         interface_version=INTERFACE_VERSION, lease_active=True, lease_owner="line-test",
         lease_generation=41, lease_client_instance=controller._lease.client_instance,
+        lease_grant_sequence=controller._lease.next_sequence(),
         navigation_frame="odom", flight_strategy=3, line_follow_protocol=1,
     )
     point = Waypoint(1.0, 0.0, 0.9, 0.0)
@@ -506,7 +509,8 @@ def test_tag_search_requires_matching_types_and_current_capability() -> None:
     point = Waypoint(1.0, 0.0, 0.9, 0.0, True, True, 0)
     status = ControlStatus(interface_version=INTERFACE_VERSION, navigation_frame="odom",
                            lease_active=True, lease_owner="search", lease_generation=41,
-                           lease_client_instance=controller._lease.client_instance)
+                           lease_client_instance=controller._lease.client_instance,
+                           lease_grant_sequence=controller._lease.next_sequence())
     for version, capability, valid in (("3.7", 1, True), ("3.10", 0, True), ("3.10", 2, True), ("3.10", 1, False)):
         status.interface_version, status.tag_search_protocol = version, capability
         controller._state.update(status, tag_search_valid=valid)
@@ -542,6 +546,7 @@ def test_tag_search_roundtrip_preserves_original_waypoints(strategy) -> None:
     status = ControlStatus(
         interface_version=INTERFACE_VERSION, lease_active=True, lease_owner="search",
         lease_generation=41, lease_client_instance=controller._lease.client_instance,
+        lease_grant_sequence=controller._lease.next_sequence(),
         navigation_frame="odom", line_follow_protocol=1, tag_search_protocol=1,
         tag_search_id=0, tag_search_seen=True, tag_search_phase="backward",
         tag_search_offset_m=-0.3, tag_search_limit_m=0.5, tag_search_detail="沿入段后退",
@@ -632,6 +637,7 @@ def test_failed_tag_upload_does_not_submit_waypoints(failure, monkeypatch):
     monkeypatch.setattr(RosSession, "domain_id", HARDWARE_DOMAIN_ID)
     controller._state._snapshot = VehicleSnapshot(
         onboard_available=True, interface_version=INTERFACE_VERSION, connected=True, armed=True,
+        lease_grant_sequence=controller._lease.next_sequence(),
         control_authority=True, lease_generation=41, lease_owner=controller.source_id, lease_active=True,
         thrust_mode_verified=True, local_position_valid=True, active_mode=FlightMode.HOVER,
         active_command_source_id=controller.source_id, active_command_sequence=17, active_command_lease_generation=41,
@@ -695,7 +701,8 @@ def test_failed_tag_upload_does_not_submit_waypoints(failure, monkeypatch):
     elif failure == "authority":
         controller._state._snapshot = replace(controller._state._snapshot, control_authority=False)
     elif failure == "reacquire":
-        controller._state._snapshot = replace(controller._state._snapshot, lease_generation=42)
+        controller._state._snapshot = replace(controller._state._snapshot, lease_generation=42,
+                                              lease_grant_sequence=controller._lease.next_sequence())
     elif failure == "same_ticket_other_source":
         controller._state._snapshot = replace(controller._state._snapshot, active_command_source_id="other")
     elif failure == "same_ticket_other_grant":

@@ -29,8 +29,10 @@ def _endpoints(requests, ready=True):
 def test_late_release_cannot_confirm_another_term():
     """A timed-out release in the same ROS context cannot acknowledge a later grant."""
     lease, state, requests = ControlLease("test", EventLog()), LeaseProgress(), []
-    snapshot = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION,
-                               control_authority=True, lease_generation=41)
+    snapshot = VehicleSnapshot(
+        onboard_available=True, interface_version=INTERFACE_VERSION, control_authority=True,
+        lease_generation=41, lease_grant_sequence=lease.next_sequence(),
+    )
     endpoints = _endpoints(requests)
     lease.enable()
     with ThreadPoolExecutor(max_workers=1) as worker:
@@ -42,7 +44,7 @@ def test_late_release_cannot_confirm_another_term():
         snapshot = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION)
         lease.enable()
         lease.update(endpoints, state, lambda: snapshot)
-        assert [(r.sequence, r.release) for r, _ in requests] == [(1, True), (2, False)]
+        assert [(r.sequence, r.release) for r, _ in requests] == [(2, True), (3, False)]
         requests[1][1].set_result(SimpleNamespace(granted=True, lease_generation=42))
         state.last_heartbeat = float("inf")  # This test has no heartbeat publisher.
         lease.update(endpoints, state, lambda: snapshot)
@@ -52,7 +54,7 @@ def test_late_release_cannot_confirm_another_term():
         if not requests[0][1].cancelled():
             requests[0][1].set_result(SimpleNamespace(granted=True))
         lease.update(endpoints, state, lambda: snapshot)
-        assert [(r.sequence, r.release) for r, _ in requests] == [(1, True), (2, False), (3, True)]
+        assert [(r.sequence, r.release) for r, _ in requests] == [(2, True), (3, False), (4, True)]
         assert [r.lease_generation for r, _ in requests] == [41, 0, 42]
         assert not second.done()
         requests[2][1].set_result(SimpleNamespace(granted=False, message="denied"))
@@ -64,8 +66,10 @@ def test_late_release_cannot_confirm_another_term():
 def test_release_requires_ack(outcome):
     """A completed call or a stopped executor does not necessarily confirm a release."""
     lease, state, requests = ControlLease("test", EventLog()), LeaseProgress(), []
-    snapshot = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION,
-                               control_authority=True, lease_generation=41)
+    snapshot = VehicleSnapshot(
+        onboard_available=True, interface_version=INTERFACE_VERSION, control_authority=True,
+        lease_generation=41, lease_grant_sequence=lease.next_sequence(),
+    )
     endpoints = _endpoints(requests, ready=outcome != "missing")
     lease.enable()
     with ThreadPoolExecutor(max_workers=1) as worker:
@@ -151,9 +155,10 @@ def test_status_can_recover_a_lost_ack_but_expired_authority_requires_a_new_gran
     )
     lease.enable()
     lease.update(endpoints, state, lambda: idle)
-    for generation in (41, 42):
+    for origin, generation in ((1, 41), (2, 42)):
         now += 1.
-        active = replace(idle, control_authority=True, lease_active=True, lease_generation=generation)
+        active = replace(idle, control_authority=True, lease_active=True, lease_generation=generation,
+                         lease_grant_sequence=origin)
         lease.update(endpoints, state, lambda: active)
     assert [beat.lease_generation for beat in beats] == [41, 42]
     assert len(requests) == 1 and requests[0][1].cancelled()
@@ -258,9 +263,10 @@ def test_status_recovery_detaches_the_retry_before_reacquisition(monkeypatch):
     lease.update(endpoints, state, lambda: idle)
     delayed_reply = requests[-1][1]
     assert delayed_reply.set_running_or_notify_cancel()
-    for generation in (41, 42):
+    for origin, generation in ((2, 41), (3, 42)):
         now += .3
-        active = replace(idle, control_authority=True, lease_active=True, lease_generation=generation)
+        active = replace(idle, control_authority=True, lease_active=True, lease_generation=generation,
+                         lease_grant_sequence=origin)
         lease.update(endpoints, state, lambda: active)
     delayed_reply.set_result(SimpleNamespace(granted=True, lease_generation=41))
     now += .5
@@ -301,7 +307,8 @@ def test_release_after_grant_hint_expires_before_the_idle_snapshot(monkeypatch, 
         requests[-1][1].set_result(SimpleNamespace(granted=True, lease_generation=42))
     if outcome.endswith("old_status"):
         # An old active status proves nothing about the replacement.
-        idle = replace(idle, control_authority=True, lease_active=True, lease_generation=41)
+        idle = replace(idle, control_authority=True, lease_active=True,
+                       lease_generation=41, lease_grant_sequence=1)
     with ThreadPoolExecutor(max_workers=1) as worker:
         result = worker.submit(lease.release, True, lambda: idle, 1.)
         assert lease._release_requested.wait(.5)
@@ -324,7 +331,8 @@ def test_previous_status_cannot_override_the_next_grant_on_reenable(acknowledged
     state.last_heartbeat = float("inf")  # No heartbeat publisher for this service-only exchange.
     endpoints = _endpoints(requests)
     idle = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION)
-    old = replace(idle, control_authority=True, lease_active=True, lease_generation=41)
+    old = replace(idle, control_authority=True, lease_active=True, lease_generation=41,
+                  lease_grant_sequence=lease.next_sequence())
     lease.enable()
     assert not lease.release(True, lambda: old, timeout=0)
     lease.update(endpoints, state, lambda: old)
@@ -371,10 +379,8 @@ def test_unknown_old_grant_cannot_displace_a_new_grant(monkeypatch, withdrawal_a
 
     for origin, generation in ((1, 41), (3, 42), (3, 42)):
         now += .25
-        status = SimpleNamespace(
-            onboard_available=True, interface_version=INTERFACE_VERSION, endpoint_conflict=False,
-            control_authority=True, lease_generation=generation, lease_grant_sequence=origin,
-        )
+        status = replace(idle, control_authority=True, lease_active=True, lease_generation=generation,
+                         lease_grant_sequence=origin)
         lease.update(endpoints, state, lambda: status)
     assert [(beat.sequence, beat.lease_generation) for beat in beats] == [
         (sequence, 42) for sequence in range(4, 8 if new_ack else 6)
@@ -417,3 +423,40 @@ def test_denied_reenable_cannot_acknowledge_an_old_withdrawal(monkeypatch, still
         requests[3][1].set_result(SimpleNamespace(granted=still_owned, message="未释放现有控制权"))
         lease.update(endpoints, state, lambda: idle)
         assert result.result(timeout=.5) is still_owned
+
+
+def test_sent_withdrawal_fences_cached_and_delayed_status_before_its_reply():
+    """A still-owning server cannot make a released term eligible for heartbeats or commands."""
+    from guided_interfaces.msg import ControlStatus
+    from ground_station_core.ros_controller import GroundStationRosController
+
+    client = GroundStationRosController(source_id="test")
+    lease, state, requests = client._lease, LeaseProgress(), []
+    endpoints = _endpoints(requests)
+    lease.enable()
+    status = ControlStatus(
+        interface_version=INTERFACE_VERSION, lease_owner="test", lease_active=True,
+        lease_client_instance=lease.client_instance, lease_generation=830,
+        lease_grant_sequence=lease.next_sequence(),
+    )
+    client._state.update(status)
+    assert client.snapshot().control_authority and client.lease_generation == 830
+    assert not lease.release(True, client.snapshot, timeout=0)
+    lease.update(endpoints, state, client.snapshot)
+    assert requests[0][0].sequence == 2 and requests[0][0].release
+    assert not client.snapshot().control_authority and client.lease_generation == 0
+    lease.enable()
+    client._state.update(status)
+    lease.update(endpoints, state, client.snapshot)
+    assert not client.snapshot().control_authority and client.lease_generation == 0
+    assert requests[-1][0].sequence == 3 and not requests[-1][0].release
+    status.lease_generation = 53  # A later generation may have a smaller boot seed.
+    status.lease_grant_sequence = 2
+    client._state.update(status)
+    assert not client.snapshot().control_authority and client.lease_generation == 0
+    status.lease_grant_sequence = 3
+    client._state.update(status)
+    assert client.snapshot().control_authority and client.lease_generation == 53
+    status.lease_generation, status.lease_grant_sequence = 830, 1
+    client._state.update(status)
+    assert not client.snapshot().control_authority and client.lease_generation == 0

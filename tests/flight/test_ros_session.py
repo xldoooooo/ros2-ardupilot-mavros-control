@@ -93,6 +93,7 @@ def test_delayed_put_cannot_replay_intent_in_a_new_context(monkeypatch, restart)
     grant = ControlStatus(
         interface_version=INTERFACE_VERSION, lease_owner="offline", lease_active=True,
         lease_generation=41, lease_client_instance=client._lease.client_instance,
+        lease_grant_sequence=client._lease.next_sequence(),
     )
     client._state.update(grant)
     client.enable_control()
@@ -117,6 +118,8 @@ def test_delayed_put_cannot_replay_intent_in_a_new_context(monkeypatch, restart)
         resume.set()
         producer.join(5)
     assert not producer.is_alive()
+    if restart:
+        grant.lease_grant_sequence = client._lease.next_sequence()
     client._state.update(grant)
     client.enable_control()
     sent = []
@@ -159,6 +162,7 @@ def test_reconnect_during_preparation_cannot_replay_a_request(monkeypatch, opera
             origin_confirmed=True, home_altitude_received=True, message_rates_configured=True,
             thrust_mode_verified=True, height_ready=True, minimum_takeoff_z=.2, maximum_takeoff_z=20.,
             lease_generation=41, lease_client_instance=client._lease.client_instance,
+            lease_grant_sequence=client._lease.next_sequence(),
         ))
 
     def submit():

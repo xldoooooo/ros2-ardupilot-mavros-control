@@ -122,6 +122,7 @@ def test_takeoff_transport_preserves_all_lock_fields() -> None:
     controller = GroundStationRosController(source_id="avoidance-transport")
     controller._state._snapshot = VehicleSnapshot(
         onboard_available=True, interface_version=INTERFACE_VERSION,
+        lease_grant_sequence=controller._lease.next_sequence(),
         control_authority=True, lease_generation=41, lease_owner="avoidance-transport",
     )
     controller._state._last_status_time = time.monotonic()
