@@ -39,7 +39,8 @@ from video_service.archive_jobs import ArchiveJobs
 from video_service.recording_session import RecordingFragment, RecordingSession
 from video_service.stream_processes import StreamProcesses, relay_group_exists
 from video_service.video_delivery import (
-    DeliveryChoice, DeliveryLedger, UploadHistory, choose_live, choose_rebuilt, mission_fields, recording_pending,
+    DeliveryChoice, DeliveryLedger, UploadHistory, accepts_grant, choose_live, choose_rebuilt,
+    mission_fields, recording_pending,
 )
 
 # A landed inspection must finish video delivery within this configurable interval.
@@ -265,6 +266,10 @@ class GroundMedia:
             if self.stop.is_set():
                 return
             payload = self._history.take_notice(aircraft, payload)
+            if payload.get('mission_sequence') and not accepts_grant(
+                    self._ledger.status(key), payload.get('source_id'), payload.get('lease_generation', 0)):
+                logging.warning('忽略另一持权期的录像通知：%s/%s', aircraft, session_id)
+                return
             failure = self._ledger.receive(key, payload)
             if failure:
                 self.fail_delivery(failure)
