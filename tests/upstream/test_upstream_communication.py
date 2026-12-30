@@ -526,9 +526,9 @@ def _land_progress(
 ) -> CommandResult:
     """从实际可靠消息读取入口产生一条非终态回执。"""
     results = CommandResults(EventLog())
-    results.submitted(CommandRequest(ticket, "land"), source)
+    results.submitted(CommandRequest(ticket, "land", lease_generation=41), source)
     results.ingest(SimpleNamespace(
-        sequence=ticket, command="land", source_id=source, message=message, final=False,
+        sequence=ticket, command="land", source_id=source, lease_generation=41, message=message, final=False,
     ), True)
     return results.results_after(0)[0]
 
