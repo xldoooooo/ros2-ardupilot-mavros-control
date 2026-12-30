@@ -74,13 +74,14 @@ public:
     if (!admit(kind, ticket, origin)) {return false;}
     if (idle) {lane.started = Clock::now();}
     const auto id = ++lane.issued;
-    // Only one-way dependencies: a capture precedes its clear and result. Display never
-    // owns a result deadline, and neither display nor result can postpone a capture/stop.
+    // A refresh starts only on idle streams and has no predecessors. Give it the rest
+    // of its handoff before a capture, never waiting on a clear that needs that capture.
     const auto capture = (&lane == &results_ || kind == Kind::Path) ? last_capture_ : 0;
-    const auto path = &lane == &results_ ? last_path_ : 0;
+    const auto path = kind == Kind::Capture ? last_refresh_ : (&lane == &results_ ? last_path_ : 0);
     lane.pending.push_back({kind, ticket, std::move(send), id, capture, path});
     if (kind == Kind::Capture) {last_capture_ = id; ++captures_;}
     if (kind == Kind::Video) {++videos_;}
+    if (kind == Kind::Refresh) {last_refresh_ = id;}
     if (kind == Kind::Path) {last_path_ = id;}
     if (is_path(kind)) {++paths_;}
     if (kind == Kind::Frame) {++frames_;}
@@ -268,8 +269,10 @@ private:
       release_capture_order();
     }
     if (display_.completed < item.path) {
-      // Give a just-unblocked path time to clear, but never renew this budget per result.
-      const auto until = std::max(display_.started, capture_ready_) + handoff_;
+      // Only results can give a just-unblocked clear a handoff after the capture.
+      const auto start = item.kind == Kind::Capture ?
+        display_.started : std::max(display_.started, capture_ready_);
+      const auto until = start + handoff_;
       if (Clock::now() < until) {
         completed_.wait_until(lock, until, [&] {return display_.completed >= item.path;});
       }
@@ -326,7 +329,7 @@ private:
   Lane media_, display_, results_;
   bool closing_{false};
   std::size_t paths_{0}, frames_{0}, videos_{0}, captures_{0};
-  std::uint64_t last_capture_{0}, released_capture_{0}, last_path_{0};
+  std::uint64_t last_capture_{0}, released_capture_{0}, last_refresh_{0}, last_path_{0};
   Clock::time_point capture_ready_{};
   Origin latest_origin_{};
   std::atomic<std::uint64_t> failures_{0}, superseded_{0}, bypasses_{0};
