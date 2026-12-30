@@ -86,7 +86,7 @@ class ControlLease:
         self._grant_generation = 0
         self._release_requested = threading.Event()
         self._release_finished = threading.Event()
-        self._release_confirmed = False
+        self._release_confirmed = True  # 仅观察时没有待释放的授权。
         # ROS 客户端默认只观察，完整仿真/实机工作流明确开启后才允许申请租约。
         self._control_enabled = threading.Event()
         self._control_generation = 0
@@ -99,7 +99,7 @@ class ControlLease:
     def reset_for_start(self) -> None:
         """新连接默认只观察，保留客户端序号。"""
         self._fence_grants()
-        self._release_confirmed = False
+        self._release_confirmed = True
         self._release_requested.clear()
         self._release_finished.clear()
         self.disable()
@@ -126,6 +126,7 @@ class ControlLease:
         """完整仿真/实机工作流显式允许自动申请控制租约。"""
         if not self.enabled:
             self._control_generation += 1
+            self._release_confirmed = False
         self._release_finished.clear()
         self._release_requested.clear()
         self._control_enabled.set()
@@ -137,13 +138,14 @@ class ControlLease:
         """主动释放租约但保持状态订阅运行，实机进程不受影响。"""
         if not running:
             self.disable()
-            return True
+            return self._release_confirmed
         was_enabled = self.enabled
         self.disable()
-        if not was_enabled and not self._release_requested.is_set() and not read_snapshot().control_authority:
-            # 仅观察会话从未持有租约，断开时不得发送多余 release 请求。
+        # 释放失败也会停止控制，不能把它当成从未申请的观察会话。
+        if (not was_enabled and self._release_confirmed
+                and not self._release_requested.is_set() and not read_snapshot().control_authority):
             self._release_finished.set()
-            self._events.debug("lease", "仅观察会话没有控制租约，无需发送释放请求")
+            self._events.debug("lease", "没有待释放的控制租约，无需发送释放请求")
             return True
         self._events.info("lease", "正在主动释放机载控制租约")
         self._release_confirmed = False
