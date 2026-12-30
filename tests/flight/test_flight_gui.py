@@ -888,7 +888,7 @@ def test_reboot_fcu_confirmation_and_ground_gates() -> None:
     """Only fresh, unarmed hardware idle permits reboot; cancel/state race sends nothing."""
     snapshot = replace(_operational_snapshot(armed=False), on_ground=True)
     window, ros = _window(snapshot)
-    ros.request_reboot_fcu = lambda: ros.calls.append(("reboot_fcu", None)) or 99
+    ros.request_reboot_fcu = lambda **options: ros.calls.append(("reboot_fcu", None)) or 99
     try:
         window._environment_active = True
         window._connection_mode = "hardware"

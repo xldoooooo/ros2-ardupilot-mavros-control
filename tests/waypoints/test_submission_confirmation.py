@@ -24,6 +24,7 @@ def editor(tmp_path):
         window._connection_mode = "hardware"
         client = GroundStationRosController(source_id=ros.source_id)
         client.snapshot = ros.snapshot
+        client._session._generation = ros.connection_generation
         ros.request_waypoints = client.request_waypoints
         ros.results_after = client.results_after
         ros.wait_for_result = client.wait_for_result
@@ -214,49 +215,63 @@ def test_active_waypoint_identity_cannot_be_replaced_by_an_identical_ticket(edit
     assert not window.waypoints.matches_task(replace(status, active_command_source_id="other"))
 
 
-@pytest.mark.parametrize("operation", ["takeoff", "waypoints", "land"])
-def test_confirmed_generation_reaches_queue_even_if_ros_restarts_before_call(editor, operation):
-    """确认复核已通过，真正调用客户端时发生重连，旧票仍应绑定原连接。"""
+@pytest.mark.parametrize("operation", ["takeoff", "waypoints", "land", "motion", "hover"])
+@pytest.mark.parametrize("grant_changed", [False, True], ids=["reconnected", "reacquired"])
+def test_confirmed_generation_expires_before_ros_enqueue(editor, operation, grant_changed):
+    """GUI 复核与客户端入口之间换代，禁止把旧意图转交新连接或新持权期。"""
     window, ros, client, points = editor
     ros.current_snapshot = _operational_snapshot(armed=operation != "takeoff")
     ros.connection_generation = client.connection_generation
     ros.lease_generation = 41
-    request = getattr(client, f"request_{operation}")
+    name = "adjust_velocity" if operation == "motion" else f"request_{operation}"
+    request = getattr(client, name)
+    observed = []
 
     def restart_before_call(*args, **kwargs):
         """模拟 GUI 复核与 ROS 方法入口之间发生换代。"""
-        client._session._generation += 1
-        ros.lease_generation = 42
-        ros.connection_generation = client.connection_generation
+        observed.append((kwargs["confirmed_generation"], kwargs["confirmed_lease_generation"]))
+        if grant_changed:
+            ros.lease_generation = 42
+        else:
+            client._session._generation += 1
+            ros.connection_generation = client.connection_generation
         return request(*args, **kwargs)
 
-    setattr(ros, f"request_{operation}", restart_before_call)
+    setattr(ros, name, restart_before_call)
     window._confirm_action = lambda *args, **kwargs: True
     window._refresh()
     if operation == "waypoints":
         ticket = window._send_waypoints(points)
+    elif operation == "motion":
+        ticket = window._send_motion(.1, 0., 0., 0.)
+    elif operation == "hover":
+        ticket = window._hover()
     else:
         ticket = window._takeoff() if operation == "takeoff" else window._land()
-    assert ticket is not None and client.connection_generation == 1
-    queued = client._command_queue.get_nowait()
-    assert queued.ticket == ticket and queued.connection_generation == 0
-    assert queued.lease_generation == 41
+    assert ticket is None and observed == [(1, 41)]
     assert client._command_queue.empty()
+    assert not window._pending_commands
+    assert "持权代次" in window.activity_banner.message_label.text()
 
 
 @pytest.mark.parametrize("operation", ["takeoff", "waypoints", "land"])
-def test_legacy_simulation_does_not_receive_hardware_confirmation_options(editor, operation):
-    """独立仿真客户端只接收旧位置参数，不接受地图和连接代次关键字。"""
+def test_simulation_uses_confirmed_authority_and_navigation(editor, operation):
+    """仿真免弹窗仍须绑定本次连接、授权与导航。"""
     window, ros, _, points = editor
     window._connection_mode = "simulation"
     ros.current_snapshot = _operational_snapshot(armed=operation != "takeoff")
-    setattr(ros, f"request_{operation}", lambda *args: 9)
+    options = {}
+    setattr(ros, f"request_{operation}", lambda *args, **kwargs: options.update(kwargs) or 9)
     window._refresh()
     if operation == "waypoints":
         ticket = window._send_waypoints(points)
     else:
         ticket = window._takeoff() if operation == "takeoff" else window._land()
     assert ticket == 9
+    expected = {"confirmed_generation": 1, "confirmed_lease_generation": 41}
+    if operation != "land":
+        expected["confirmed_navigation"] = ("odom", "")
+    assert options == expected
 
 
 @pytest.mark.parametrize(("later", "command"), [(511, "motion"), (512, "motion"), (513, "motion"), (512, "hover")])

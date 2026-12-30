@@ -246,6 +246,8 @@ def worker_result(path, code):
     if not isinstance(state, dict) or not (state.get("status") or state.get("error")):
         raise ValueError("仿真进程退出后找不到有效的航次清单")
     if state.get("status") == "running":
+        if state.get("station_id"):
+            state["archive_status"] = "interrupted"
         state.update(status="interrupted", finished_ns=time.time_ns(),
                      error=f"隔离进程异常退出，返回码 {code}，缺少终态与清理回执")
         write_json(path, state)

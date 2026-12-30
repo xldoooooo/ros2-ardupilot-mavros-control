@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
@@ -46,6 +47,8 @@ class _FakeRosController:
     def __init__(self, events: EventLog, snapshot: VehicleSnapshot) -> None:
         self.event_log = events
         self.source_id = "qt-test"
+        self.domain_id = None  # 禁止预览或校准面板按替身域建立真实订阅。
+        self.connection_generation = 1
         self.ready = True
         self.error = None
         self.start_calls = 0
@@ -69,6 +72,23 @@ class _FakeRosController:
         """返回测试设置的权威快照。"""
         return self.current_snapshot
 
+    @property
+    def client_instance(self) -> int:
+        return id(self)
+
+    @property
+    def lease_generation(self) -> int:
+        return self.current_snapshot.lease_generation if self.current_snapshot.control_authority else 0
+
+    @lease_generation.setter
+    def lease_generation(self, value: int) -> None:
+        self.current_snapshot = replace(self.current_snapshot, lease_generation=value)
+
+    def command_context(self) -> tuple[VehicleSnapshot, int, int, int]:
+        snapshot = self.snapshot()
+        grant = snapshot.lease_generation if snapshot.control_authority else 0
+        return snapshot, self.client_instance, self.connection_generation, grant
+
     def results_after(self, sequence: int) -> list[CommandResult]:
         """返回指定序号后的测试结果。"""
         return [result for result in self.results if result.sequence > sequence]
@@ -83,7 +103,7 @@ class _FakeRosController:
         self, altitude: float, strategy: object = 0,
         reference_generator: object = 0, tracking_controller: object = 0,
         *, confirmed_navigation: tuple[str, str] | None = None,
-        confirmed_generation: int | None = None,
+        confirmed_generation: int | None = None, confirmed_lease_generation: int | None = None,
     ) -> int:
         """保留起飞三项配置，验证 GUI 与上位机均提交同一锁定选择。"""
         return self._record("takeoff", (
@@ -96,14 +116,14 @@ class _FakeRosController:
         """记录原始降落请求，连接和持权代次由传输测试核对。"""
         return self._record("land")
 
-    def request_clear_abnormal(self) -> int:
+    def request_clear_abnormal(self, *, confirmed_generation: int, confirmed_lease_generation: int) -> int:
         """记录入库后的异常清除请求。"""
         return self._record("clear_abnormal")
 
-    def request_hover(self) -> int:
+    def request_hover(self, *, confirmed_generation: int, confirmed_lease_generation: int) -> int:
         return self._record("hover")
 
-    def adjust_velocity(self, *values: float) -> int:
+    def adjust_velocity(self, *values: float, confirmed_generation: int, confirmed_lease_generation: int) -> int:
         return self._record("motion", values)
 
     def request_waypoints(
@@ -114,7 +134,7 @@ class _FakeRosController:
         tracking_controller: object = 0,
         photo_nos: object = (),
         *, confirmed_navigation: tuple[str, str] | None = None,
-        confirmed_generation: int | None = None,
+        confirmed_generation: int | None = None, confirmed_lease_generation: int | None = None,
     ) -> int:
         """Record waypoint values independently of optional local frame checks."""
         return self._record(
@@ -347,6 +367,7 @@ def _operational_snapshot(*, armed: bool) -> VehicleSnapshot:
         controller_active=armed,
         lease_owner="qt-test",
         lease_active=True,
+        lease_generation=41,
         control_authority=True,
         thrust_mode_verified=True,
         control_rate_hz=100.0,

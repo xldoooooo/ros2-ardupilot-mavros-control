@@ -1,0 +1,335 @@
+"""Station / isolated worker contract over the real socket type, without ROS or an aircraft."""
+
+import socket
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from ground_station_core.command_results import (
+    RESULT_WINDOW,
+    CommandResults,
+    reconcile_gap,
+)
+from ground_station_core.event_log import EventLog
+from ground_station_core.models import CommandResult, VehicleSnapshot
+from ground_station_core.waypoint_io import Waypoint
+from visual_simulation.session import Session
+from visual_simulation.sitl import station_link as link
+from visual_simulation.sitl import station_packets as packets
+
+_PROFILE = (0, 2, 1)
+_CONFIRM = {"confirmed_generation": 3, "confirmed_lease_generation": 45}
+
+
+@pytest.fixture
+def pair(tmp_path):
+    """One grant and an existing session with the ROS endpoints replaced."""
+    client = Session(tmp_path)
+    client.id, client.worker = "station", Mock()
+    mission = Mock(options=client.options, sorties=0)
+    mission.rec.manifest = {"scene": client.scene}
+    mission.rec.seconds.return_value = 0.4
+    mission.node.feed.rig = mission.node.feed.last = None
+    mission.node.feed.error = mission.rec.timeline_error = mission.telemetry.error = None
+    ctrl = mission.ctrl
+    ctrl.source_id, ctrl.client_instance, ctrl.connection_generation = client.source_id, 17, 3
+    ctrl.snapshot.return_value = VehicleSnapshot(
+        connected=True, onboard_available=True, control_authority=True, lease_active=True,
+        lease_owner=ctrl.source_id, lease_client_instance=ctrl.client_instance, lease_generation=45,
+        waypoint_configuration_locked=True, flight_strategy=link.Strategy.STRAIGHT,
+        locked_reference_generator=link.Generator.TRAPEZOIDAL_PROFILE,
+        locked_tracking_controller=link.Tracker.TRAJECTORY_PD_DOB,
+    )
+    ctrl.command_context.side_effect = lambda: (
+        ctrl.snapshot(), ctrl.client_instance, ctrl.connection_generation, ctrl.snapshot().lease_generation,
+    )
+    ctrl.preview_samples.return_value = [(0.3, 14, ctrl.snapshot())]
+    ctrl.results_after.return_value = []
+    local, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with local, worker:
+        local.settimeout(2)
+        client.channel = local
+        server = link._Link(mission, worker, client.id)
+        server.started = True
+        mission.poll_control = server.poll
+        server._display()
+        client._accept(packets.receive(local))
+        yield client, server
+
+
+def test_local_preview_and_authorization_expire_together(pair):
+    client, server = pair
+    snapshot, instance, generation, grant = client.command_context()
+    assert snapshot.control_authority and (instance, generation, grant) == (17, 3, 45)
+    received, stamp, pose = client.preview_samples(0)[0]
+    assert stamp == 14 and pose.lease_generation == 45 and not client.preview_samples(received)
+    client._received_at -= 10
+    assert not client.ready and not client.preview_samples(0)
+    assert not client.snapshot().connected and not client.lease_generation
+    with pytest.raises(ValueError, match="未就绪"):
+        client.request_land(**_CONFIRM)
+    server._display()
+    client._accept(packets.receive(client.channel))
+    assert client.ready and client.snapshot().connected
+    for old in (
+        {"confirmed_generation": 3}, {"confirmed_lease_generation": 45},
+        dict(_CONFIRM, confirmed_generation=2), dict(_CONFIRM, confirmed_lease_generation=0),
+        dict(_CONFIRM, confirmed_lease_generation=44),
+    ):
+        with pytest.raises(ValueError, match="持权"):
+            client.request_hover(**old)
+    with pytest.raises(ValueError, match="地图"):
+        client.request_takeoff(1, *_PROFILE, confirmed_navigation=("map", "old"))
+    assert client.number == 0
+
+
+@pytest.mark.parametrize("change", ["connection", "client", "lease"])
+def test_reconnect_or_new_grant_cannot_reuse_authorization(pair, change):
+    client, server = pair
+    client.request_takeoff(1, *_PROFILE, **_CONFIRM)
+    request = packets.receive(server.channel)
+    ctrl = server.ctrl
+    if change == "connection":
+        ctrl.connection_generation += 1
+    elif change == "client":
+        ctrl.client_instance += 1
+    else:
+        ctrl.snapshot.return_value = replace(ctrl.snapshot(), lease_generation=46)
+    with pytest.raises(ValueError, match="持权"):
+        link._dispatch(server.mission, request, server.channel)
+    ctrl.request_takeoff.assert_not_called()
+    server.mission._gate.assert_not_called()
+
+
+def test_actual_enqueue_receives_original_grant_for_every_command(pair, monkeypatch):
+    client, server = pair
+    monkeypatch.setattr(link, "verify_sockets", lambda *_: None)
+    ctrl = server.ctrl
+    for action, args in (
+        ("request_takeoff", (1.2, *_PROFILE)),
+        ("request_hover", ()), ("adjust_velocity", (0.1, 0, 0, 0)),
+        ("request_land", ()), ("request_clear_abnormal", ()),
+        ("request_waypoints", ((Waypoint(1, 0, 1, 0),), *_PROFILE, ("photo-A",))),
+    ):
+        if action == "request_waypoints":
+            ctrl.snapshot.return_value = replace(ctrl.snapshot(), armed=True)
+        ticket = getattr(client, action)(*args, **_CONFIRM)
+        request = packets.receive(server.channel)
+        assert request["number"] == ticket and request["client_instance"] == ctrl.client_instance
+        link._dispatch(server.mission, request, server.channel)
+        kwargs = getattr(ctrl, action).call_args.kwargs
+        assert _CONFIRM.items() <= kwargs.items()
+        if action in ("request_takeoff", "request_waypoints"):
+            assert kwargs["confirmed_navigation"] == ("odom", "")
+    assert ctrl.request_waypoints.call_args.args[-1] == ["photo-A"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("boundary", ["before_save", "during_readback"])
+def test_tag_transaction_checks_authority_before_save_and_while_waiting(pair, monkeypatch, boundary):
+    client, server = pair
+    monkeypatch.setattr(link, "verify_sockets", lambda *_: None)
+    ctrl, mission = server.ctrl, server.mission
+    ctrl.snapshot.return_value = replace(ctrl.snapshot(), armed=True)
+    mission.node.tag = SimpleNamespace(
+        service_available=True, active=False, automatic_owner="", application_state=0, APPLICATION_UNKNOWN=9,
+        service_instance_id="simulation", window_revision=3,
+    )
+    mission.node.count_services.return_value = 1
+    service = mission.node.create_client.return_value
+    point = Waypoint(1, 0, 1, 0, is_calibration=True, calibration_tag_id=2)
+    client.request_waypoints([point], *_PROFILE, route_tags={2: (1, 0, 0, 0, .15)})
+    server.active = packets.receive(server.channel)
+
+    def waiting(_predicate, _timeout, label):
+        if boundary == "before_save":
+            ctrl.snapshot.return_value = replace(ctrl.snapshot(), lease_generation=46)
+        elif label == "Tag 保存":
+            client.request_hover()
+            mission.poll_control()
+
+    mission.wait.side_effect = waiting
+    with pytest.raises(ValueError, match="持权|接管"):
+        link._dispatch(mission, server.active, server.channel)
+    assert service.call_async.call_count == int(boundary == "during_readback")
+    mission.node.destroy_client.assert_called_once_with(service)
+    ctrl.request_waypoints.assert_not_called()
+
+
+def _finish(server):
+    """Drive the same serve loop with the test thread acting as its private operator."""
+    return link.serve(server.mission, server.channel.detach(), server.session)
+
+
+def test_queued_takeoff_followed_by_stop_is_cancelled_and_settled(pair):
+    client, server = pair
+    ticket = client.request_takeoff(1, *_PROFILE)
+    assert client.cleanup().success and client.cleanup().success
+    assert _finish(server)[0] == "cancelled"
+    server.ctrl.request_takeoff.assert_not_called()
+    server.mission._gate.assert_not_called()
+    client._accept(packets.receive(client.channel))
+    result = client.wait_for_result(ticket, 0)
+    assert not result.success and "未发送" in result.message
+    assert not client._pending and packets.receive(client.channel) is None
+
+
+def test_owner_vanishes_with_queued_request(pair):
+    client, server = pair
+    client.request_takeoff(1, *_PROFILE)
+    client.channel.close()
+    with pytest.raises(ConnectionError, match="断开"):
+        _finish(server)
+    server.ctrl.request_takeoff.assert_not_called()
+
+
+def test_full_writer_still_cancels_with_half_close(pair):
+    client, server = pair
+    client.channel.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2048)
+    with pytest.raises(ValueError, match="未送达"):
+        for _ in range(100):
+            client.request_takeoff(1, *_PROFILE)
+    assert client.number and client.cleanup().success
+    assert _finish(server)[0] == "cancelled"
+    server.ctrl.request_takeoff.assert_not_called()
+    while (row := packets.receive(client.channel)) is not None:
+        client._accept(row)
+    assert not client._pending
+    assert all(not result.success for result in client.results_after(0))
+
+
+def test_close_clears_pending_without_claiming_a_flight_outcome(pair):
+    client, server = pair
+    ticket = client.request_land()
+    server.tickets[67] = packets.receive(server.channel)
+    assert server.stop()[0] == "cancelled"
+    status = Mock()
+    client._settle_unknown(status)
+    assert not client._pending and client.wait_for_result(ticket, 0) is None
+    assert "结果未知" in client.wait_for_result(ticket, 0, require_final=False).message
+    assert "结果未知" in status.call_args.args[-1]
+
+
+def test_explicit_stop_while_mission_is_starting(pair):
+    client, server = pair
+    client._received_at = None
+
+    def waiting():
+        client.cleanup()
+        server.mission.poll_control()
+        pytest.fail("Explicit stop missed in Mission.wait")
+
+    server.mission.start.side_effect = waiting
+    assert _finish(server)[0] == "cancelled"
+    client.worker.stdin.close.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["stop", "hover"])
+def test_slow_gate_pumps_display_and_allows_takeover_or_stop(pair, action):
+    client, server = pair
+    takeoff = client.request_takeoff(1, *_PROFILE)
+    ctrl = server.ctrl
+    receipts = CommandResults(EventLog())
+    ctrl.results_after.side_effect = receipts.results_after
+
+    def waiting():
+        client._accept(packets.receive(client.channel))
+        if action == "hover":
+            client.request_hover(**_CONFIRM)
+        else:
+            client.cleanup()
+        server.mission.poll_control()
+        pytest.fail("Operator takeover did not preempt preflight")
+
+    def hover(**kwargs):
+        assert kwargs == _CONFIRM
+        receipts.record(22, "hover", True, "已悬停", source_id=client.source_id, lease_generation=45)
+        client.cleanup()
+        return 22
+
+    ctrl.request_hover.side_effect = hover
+    server.mission._gate.side_effect = waiting
+    assert _finish(server)[0] == ("cancelled" if action == "stop" else "complete")
+    while (row := packets.receive(client.channel)) is not None:
+        client._accept(row)
+    assert not client.wait_for_result(takeoff, 0).success
+    ctrl.request_takeoff.assert_not_called()
+    assert ctrl.request_hover.call_count == int(action == "hover")
+    if action == "hover":
+        assert client.wait_for_result(takeoff + 1, 0).success
+    assert not client._pending
+
+
+def test_same_number_late_receipts_do_not_cross_owner_or_grant(pair):
+    client, server = pair
+    ticket = client.request_land()
+    server.tickets[123] = packets.receive(server.channel)
+    source = client.source_id
+    final = CommandResult(4, 123, "land", True, "落地", source_id=source, lease_generation=45)
+    server.ctrl.results_after.return_value = [
+        replace(final, sequence=1, source_id="old"), replace(final, sequence=2, lease_generation=44),
+        replace(final, sequence=3, source_id="", lease_generation=0), final,
+    ]
+    for owner, grant in (("old", 45), (source, 44), (source, 45)):
+        snapshot = replace(server.ctrl.snapshot(), active_command_sequence=123, active_command_source_id=owner,
+                           active_command_lease_generation=grant)
+        mapped = link._display_snapshot(snapshot, {(source, 45, 123): ticket})["active_command_sequence"]
+        assert mapped == (ticket if owner == source and grant == 45 else 0)
+    server._receipts()
+    server._flush()
+    assert len(server.outcomes) == server.mission.sorties == 1
+    assert server.outcomes[0]["ticket"] == 123 and server.outcomes[0]["number"] == ticket
+    row = packets.receive(client.channel)
+    with pytest.raises(ValueError, match="会话不一致"):
+        client._accept(dict(row, session="old"))
+    client._accept(dict(row, result=dict(row["result"], lease_generation=44)))
+    assert not client.results_after(0)
+    client._accept(row)
+    assert client.results_after(0)[0] == replace(final, sequence=1, ticket=ticket)
+
+
+def test_reconcile_both_receipt_windows_without_inventing_a_final(pair):
+    client, server = pair
+    ticket = client.request_land()
+    server.tickets[321] = packets.receive(server.channel)
+    server.tickets[322] = {"op": "waypoints", "number": 2, "lease_generation": 45}
+    controller = CommandResults(EventLog())
+    controller.record(321, "land", True, "落地", source_id=client.source_id, lease_generation=45)
+    for index in range(RESULT_WINDOW):
+        controller.record(index + 400, "motion", True, "模拟后续结果")
+    server.ctrl.results_after.side_effect = controller.results_after
+    server.ctrl.wait_for_result.side_effect = controller.wait_for_result
+    server._receipts()
+    server._flush()
+    client._accept(packets.receive(client.channel))
+    assert tuple(server.tickets) == (322,)
+    assert not client.wait_for_result(2, 0)
+    for index in range(RESULT_WINDOW):
+        client._results.record(index + 10, "motion", True, "模拟后续结果")
+    gap, results = reconcile_gap(0, client.results_after(0), (ticket, 2), client.wait_for_result)
+    assert list(gap) == [1] and results[0].ticket == ticket and results[0].success
+    assert all(result.ticket != 2 for result in results)
+
+
+def test_seqpacket_limits_and_output_backpressure(pair, monkeypatch):
+    client, server = pair
+    client.channel.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+    with pytest.raises(ValueError, match="超过上限"):
+        client._send("waypoints", points=["中" * 8192])
+    assert not client.number and not client._pending
+    with monkeypatch.context() as patch:
+        patch.setattr(packets, "MAX_PACKET", 64)
+        client.channel.send(b" " * 96 + b"{}")
+        with pytest.raises(ValueError, match="接收上限"):
+            packets.receive(server.channel)
+    server.channel.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+    for index in range(64):
+        server._reply({"ticket": index, "message": "测试" * 600})
+    server._flush()
+    assert server.replies
+    for index in range(64):
+        assert packets.receive(client.channel)["result"]["ticket"] == index
+        server._flush()
+    assert not server.replies

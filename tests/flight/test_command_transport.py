@@ -666,7 +666,7 @@ def test_queued_command_and_results_cannot_borrow_a_reacquired_grant():
     client, link, sent = _flight_link()
     earlier = client.request_land()
     link.send_one()
-    stale = client.request_hover()
+    stale = client.request_hover(confirmed_generation=client.connection_generation, confirmed_lease_generation=41)
     _observe_grant(client, 42)
     fresh = client.request_hover()
     link.send_one()
@@ -688,3 +688,26 @@ def test_queued_command_and_results_cannot_borrow_a_reacquired_grant():
     client._command_results.ingest(topic, True)
     assert client.wait_for_result(earlier, 0).success
     assert client.wait_for_result(earlier, 0).lease_generation == 41
+
+
+def test_confirmation_cannot_complete_a_missing_grant_or_a_reconnecting_snapshot(monkeypatch):
+    """明确确认的两个代次不可缺失、拼接，也不能在读取快照期间跨越同域重连。"""
+    client, _, _ = _flight_link()
+    snapshot, instance, generation, grant = client.command_context()
+    assert instance == client.client_instance and snapshot.control_authority and grant == 41
+    for options in (
+        {"confirmed_generation": generation},
+        {"confirmed_lease_generation": grant},
+        {"confirmed_generation": generation, "confirmed_lease_generation": 0},
+    ):
+        with pytest.raises(ValueError, match="持权代次"):
+            client.request_clear_abnormal(**options)
+
+    def reconnect():
+        client._session._generation += 1
+        return snapshot
+
+    monkeypatch.setattr(client, "snapshot", reconnect)
+    with pytest.raises(ValueError, match="持权代次"):
+        client.request_clear_abnormal(confirmed_generation=generation, confirmed_lease_generation=grant)
+    assert client._command_queue.empty()

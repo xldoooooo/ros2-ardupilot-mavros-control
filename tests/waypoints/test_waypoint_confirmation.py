@@ -93,6 +93,7 @@ def test_manual_route_frozen_from_warning_through_receipt(manual_window, monkeyp
     assert [args[0] for name, args in ros.calls if name == "waypoints"] == [original]
     ros.current_snapshot = replace(
         ros.current_snapshot, active_mode=FlightMode.WAYPOINT,
+        active_command_source_id=ros.source_id, active_command_lease_generation=ros.lease_generation,
         active_command_sequence=1, waypoint_count=3, waypoint_index=1,
     )
     ros.results.append(CommandResult(1, 1, "waypoints", True, "正在执行", False))
@@ -391,5 +392,8 @@ def test_manual_tags_are_rechecked_before_search_after_confirmation(manual_windo
     else:
         assert ticket == 7 and len(sent) == 1
         assert sent[0][0][0] == points
-        assert sent[0][1] == {"route_tags": tags, "tag_search": True, "confirmed_navigation": ("odom", "")}
+        assert sent[0][1] == {
+            "route_tags": tags, "tag_search": True, "confirmed_navigation": ("odom", ""),
+            "confirmed_generation": 1, "confirmed_lease_generation": 41,
+        }
         assert not panel.tag_search.isChecked()

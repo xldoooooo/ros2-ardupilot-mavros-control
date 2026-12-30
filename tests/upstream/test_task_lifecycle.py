@@ -47,20 +47,21 @@ def _state(window):
 
 @pytest.fixture
 def granted(station):
-    """用真实后端的内存队列观测入队代次，不启动 ROS，后端默认代次均为 0。"""
+    """用真实后端的内存队列复核界面的授权，不启动 ROS。"""
     window, ros, service = station
     ros.connection_generation = 3
     ros.lease_generation = 41
     ros.current_snapshot = replace(ros.current_snapshot, lease_generation=41)
     backend = GroundStationRosController(source_id=ros.source_id)
     backend.snapshot = ros.snapshot
+    backend.command_context = ros.command_context
     for name in ("request_takeoff", "request_waypoints", "request_land", "request_clear_abnormal"):
         setattr(ros, name, getattr(backend, name))
     return window, ros, service, backend._command_queue
 
 
 @pytest.mark.parametrize("mode", ["hardware", "simulation"])
-@pytest.mark.parametrize("change", ["none", "after_takeoff", "after_waypoints", "reconnect", "client"])
+@pytest.mark.parametrize("change", ["none", "after_takeoff", "after_waypoints", "reconnect", "client", "session"])
 def test_inspection_never_renews_the_grant_between_steps(granted, mode, change):
     """03 的可靠终态仍须展示，但它没有授权新客户端、重连或同名重获后的下一步。"""
     window, ros, service, queue = granted
@@ -76,12 +77,14 @@ def test_inspection_never_renews_the_grant_between_steps(granted, mode, change):
             ros.connection_generation += 1
         if change == "client":
             window._ros = copy(ros)
+        if change == "session":
+            ros.id = "another-simulation"
         window._ros.current_snapshot = replace(_operational_snapshot(armed=True), lease_generation=ros.lease_generation)
         result = CommandResult(ticket, ticket, operation, True, "原票完成", source_id=ros.source_id, lease_generation=41)
         ros.results.append(result)
         window._refresh()
         assert ("result", result) in service.calls
-        if change in (f"after_{operation}", "reconnect", "client"):
+        if change in (f"after_{operation}", "reconnect", "client", "session"):
             window._refresh()
             assert queue.empty()
             assert window._upstream_sequence is None and not window._pending_commands
@@ -89,13 +92,28 @@ def test_inspection_never_renews_the_grant_between_steps(granted, mode, change):
             assert window._land() == ticket + 1
             manual = queue.get_nowait()
             assert manual.name == "land"
-            if mode == "hardware":
-                assert manual.lease_generation == ros.lease_generation
+            assert manual.lease_generation == ros.lease_generation
             return
         submitted.append(queue.get_nowait())
     assert [(item.name, item.connection_generation, item.lease_generation) for item in submitted] == [
         ("takeoff", 3, 41), ("waypoints", 3, 41), ("land", 3, 41),
     ]
+
+
+def test_inspection_cannot_borrow_authority_gained_during_refresh(granted):
+    """03 接收后刷新界面时发生交接，不能把相同来源的新租约当作原确认。"""
+    window, ros, service, queue = granted
+    window._handle_upstream_command(_command("02"))
+    refresh = window._refresh
+
+    def reacquire():
+        ros.lease_generation += 1
+        refresh()
+
+    window._refresh = reacquire
+    window._handle_upstream_command(_command("03"))
+    assert queue.empty() and window._upstream_sequence is None
+    assert [name for name, _ in service.calls].count("failure") == 1
 
 
 @pytest.mark.parametrize("change", ["none", "before_land", "before_clear"])

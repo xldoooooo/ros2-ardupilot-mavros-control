@@ -147,6 +147,41 @@ def _rec(tmp_path):
                            update=Mock(), event=Mock(), timeline_error=None)
 
 
+def test_station_cancellation_during_a_ready_service_cannot_start_the_next_request(tmp_path):
+    """The service and a takeover can become ready during the same poll."""
+    owner = mission.Mission.__new__(mission.Mission)
+    owner.rec, owner.stack, owner.node = _rec(tmp_path), Mock(), Mock()
+    owner.cleaning, owner.telemetry, owner.node.feed.error = False, None, None
+    owner.node.feed.rig = None
+    owner._perturb = Mock()
+    owner.poll_control = Mock(side_effect=[None, isolation.StopRequested])
+    with pytest.raises(isolation.StopRequested):
+        owner.wait(lambda: True, 1, "Tag 服务")
+    owner.cleaning = True
+    assert owner.wait(lambda: True, 1, "保护降落确认")
+    assert owner.poll_control.call_count == 2
+
+
+def test_parent_loss_stops_renewing_without_submitting_cleanup_flight_commands(tmp_path):
+    owner = mission.Mission.__new__(mission.Mission)
+    owner.ctrl, owner.rec, owner.log, owner.telemetry = Mock(), _rec(tmp_path), Mock(), None
+    owner.disconnected, owner.gated = True, True
+    owner.log.snapshot.return_value = []
+    air = SimpleNamespace(armed=True, on_ground=False)
+    owner.ctrl.snapshot.return_value = air
+
+    def landed(predicate, timeout, label):
+        owner.ctrl.release_control.assert_called_once()
+        air.armed, air.on_ground = False, True
+        assert predicate()
+
+    owner.wait = landed
+    assert owner.close()
+    owner.ctrl.request_land.assert_not_called()
+    owner.ctrl.stop.assert_called_once()
+    assert [c.args[0] for c in owner.rec.event.mock_calls] == ["lease_lost", "landed"]
+
+
 def _private_stack(tmp_path, monkeypatch):
     rec = _rec(tmp_path)
     private = tmp_path / "private"

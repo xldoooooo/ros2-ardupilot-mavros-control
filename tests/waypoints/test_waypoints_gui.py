@@ -971,6 +971,7 @@ def test_table_distinguishes_selection_target_calibration_and_completion() -> No
         ticket = window._send_waypoints(points)
         assert ticket is not None and not panel.findChildren(QProgressBar)
         flying = replace(ros.current_snapshot, active_mode=FlightMode.WAYPOINT,
+                         active_command_source_id=ros.source_id, active_command_lease_generation=ros.lease_generation,
                          active_command_sequence=ticket, waypoint_count=6, waypoint_index=4)
         ros.current_snapshot = flying
         window._refresh()
@@ -1176,7 +1177,8 @@ def test_gui_rejects_calibration_map_task_before_upstream_takeoff_or_manual_queu
 def test_unknown_tag_service_rejection_is_visible_in_gui() -> None:
     """未知 Tag 的服务拒绝经真实结果队列显示到 GUI，不冒充运行或完成。"""
     window, ros = _window(_operational_snapshot(armed=True))
-    controller = GroundStationRosController(source_id="task12-gui-rejection")
+    controller = GroundStationRosController(source_id=ros.source_id)
+    controller.command_context = ros.command_context
     try:
         window._environment_active = True
         window._connection_mode = "simulation"
@@ -1399,13 +1401,17 @@ def test_tag_search_is_one_shot_and_displays_motion(tmp_path) -> None:
         for text in (prompts[-1], panel.tag_search.toolTip()):
             assert "1.00 m" in text and "1.12 m" in text
         assert send.call_args.args[0] == points
-        assert send.call_args.kwargs == {"tag_search": True, "confirmed_navigation": ("odom", "")}
+        assert send.call_args.kwargs == {
+            "tag_search": True, "confirmed_navigation": ("odom", ""),
+            "confirmed_generation": 1, "confirmed_lease_generation": 41,
+        }
         assert not panel.tag_search.isChecked() and not panel.tag_search.isEnabled()
         for phase, text in (("enroute", "途中观察"), ("observe", "入点观察"), ("backward", "向后寻码"),
                             ("braking", "寻码制动"), ("recheck", "停车复核"), ("forward", "向前寻码"),
                             ("sampling", "校准采样"), ("fusion", "等待融合"), ("failed", "寻码失败")):
             ros.current_snapshot = replace(
                 ros.current_snapshot, active_mode=FlightMode.WAYPOINT, active_command_sequence=71,
+                active_command_source_id=ros.source_id, active_command_lease_generation=ros.lease_generation,
                 waypoint_index=2, waypoint_count=2, tag_search_phase=phase, tag_search_id=0,
                 tag_search_seen=True, tag_search_offset_m=-0.26, tag_search_limit_m=0.52,
                 calibration_active=phase != "enroute", tag_search_detail="相机离线" if phase == "failed" else "",
@@ -1448,7 +1454,10 @@ def test_upstream_search_uses_adapted_route_and_checks_before_takeoff() -> None:
             window._refresh()
         assert send.call_args.args[0] == sequence.plan.waypoints
         assert send.call_args.args[4] == sequence.plan.photo_nos
-        assert send.call_args.kwargs == {"tag_search": True}
+        assert send.call_args.kwargs == {
+            "tag_search": True, "confirmed_navigation": ("odom", ""),
+            "confirmed_generation": 1, "confirmed_lease_generation": 41,
+        }
         assert ("mission", (2, "inspection", sequence.plan.point_indexes)) in window._upstream.calls
         with patch.object(ros, "request_waypoints", return_value=3) as return_home:
             assert window._start_return_sequence("return", ros.current_snapshot)
@@ -1512,6 +1521,7 @@ def test_inspection_wait_preserves_route_and_business_identity() -> None:
         assert len(canvas.centers) == 5 and all(canvas.rect().contains(p.toPoint()) for p in canvas.centers)
         window.workspace.show_page(2)
         ros.current_snapshot = replace(ros.current_snapshot, active_mode=FlightMode.WAYPOINT,
+                                       active_command_source_id=ros.source_id, active_command_lease_generation=ros.lease_generation,
                                        active_command_sequence=2, waypoint_index=2, waypoint_count=5)
         window._refresh()
         assert window.preview.canvas.current == 1
@@ -1629,6 +1639,7 @@ def test_avoidance_execution_supersedes_wait_only_for_its_own_active_task() -> N
         wait = "避障制动等待：等待当前航点的新鲜规划/通道结果"
         ros.results.append(CommandResult(1, ticket, "waypoints", True, wait, False))
         executing = replace(ros.current_snapshot, active_mode=FlightMode.WAYPOINT,
+                            active_command_source_id=ros.source_id, active_command_lease_generation=ros.lease_generation,
                             active_command_sequence=ticket, waypoint_count=1, waypoint_index=1,
                             flight_strategy=1, avoidance_state=2, avoidance_detail="参考有效")
         ros.current_snapshot = replace(executing, active_command_sequence=ticket + 1)

@@ -1,15 +1,18 @@
 """外部进程分组清理与安全匹配规则测试。"""
 
 import os
-from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
-from ground_station_core.process_manager import ProcessSupervisor
+from ground_station_core.config import PROJECT_ROOT
+from ground_station_core.process_manager import ManagedProcess, ProcessSupervisor
 
 
 @pytest.mark.integration
@@ -123,14 +126,15 @@ def test_diagnostic_arguments_are_not_executables(argv):
     assert not ProcessSupervisor._is_related_argv(argv)
 
 
-def test_sweep_requires_local_simulation_or_orphaned_supervisor(tmp_path, monkeypatch):
-    """相同节点名不能把其他工作区、实机栈或仍有管理者的进程纳入残留。"""
+def test_sweep_requires_a_matching_supervisor_or_launcher(tmp_path, monkeypatch):
+    """域、目录、节点乃至项目标记相同，也不能跨启动实例回收。"""
     from ground_station_core import process_manager
 
     root = process_manager.PROJECT_ROOT
     other = tmp_path / "other"
     other.mkdir()
     proc = tmp_path / "proc"
+    monkeypatch.setenv("ROS2_ARDUPILOT_LAUNCH_ID", "this-launch")
     for pid, cwd, args, extra in (
         (12001, root, ["onboard_control_node"], ""),
         (12002, other, ["onboard_control_node"], ""),
@@ -143,15 +147,22 @@ def test_sweep_requires_local_simulation_or_orphaned_supervisor(tmp_path, monkey
          f"ROS2_ARDUPILOT_STACK=ground:{root}\0ROS2_ARDUPILOT_SUPERVISOR=54321"),
         (12008, other, ["onboard_control_node"],
          f"ROS2_ARDUPILOT_STACK=ground:{root}\0ROS2_ARDUPILOT_SUPERVISOR={os.getpid()}"),
-        (12009, root, ["onboard_control_node"], ""),
+        (12009, root, ["onboard_control_node"],
+         f"ROS2_ARDUPILOT_STACK=ground:{root}\0ROS2_ARDUPILOT_SUPERVISOR=54321"),
+        (12010, root, ["onboard_control_node"],
+         f"ROS2_ARDUPILOT_STACK=ground:{root}\0ROS2_ARDUPILOT_SUPERVISOR=54321"),
+        (12011, root, ["onboard_control_node"],
+         f"ROS2_ARDUPILOT_STACK=ground:{root}\0ROS2_ARDUPILOT_SUPERVISOR=54321"),
     ):
         entry = proc / str(pid)
         entry.mkdir(parents=True)
         (entry / "cmdline").write_text("\0".join(args) + "\0")
-        (entry / "environ").write_text(f"ROS_DOMAIN_ID=231\0{extra}\0")
+        launch = "other-launch" if pid == 12010 else "this-launch"
+        marker = "" if pid == 12011 else f"ROS2_ARDUPILOT_LAUNCH_ID={launch}\0"
+        (entry / "environ").write_text(f"ROS_DOMAIN_ID=231\0{extra}\0{marker}")
         (entry / "cwd").symlink_to(cwd)
         (entry / "status").write_text(f"PPid:\t{os.getpid()}\n")
-        (entry / "stat").write_text(f"{pid} (test) S 1 " + "0 " * 17 + "42\n")
+        (entry / "stat").write_text(f"{pid} (test) S 1 {pid} " + "0 " * 16 + "42\n")
     for owner in (12345, os.getpid()):
         (proc / str(owner)).mkdir()
         (proc / str(owner) / "stat").write_text(f"{owner} (owner) S 1 " + "0 " * 17 + "41\n")
@@ -175,30 +186,89 @@ def test_sweep_requires_local_simulation_or_orphaned_supervisor(tmp_path, monkey
 
     monkeypatch.setattr(process_manager, "Path", local_path)
     monkeypatch.setattr(process_manager.os, "kill", fake_kill)
-    report = ProcessSupervisor().terminate_all()
-    assert sorted(signalled) == [12001, 12007, 12008, 12009]
-    assert report.success and report.stale_stopped == (12001, 12007, 12008, 12009)
+    monkeypatch.setattr(process_manager.os, "killpg", lambda pgid, _: pytest.fail(f"误停复用进程组 {pgid}"))
+    # 已被 wait 的旧组长 PID 被未受管的 12001 复用。
+    old = Mock(pid=12001, stdin=None, stdout=None)
+    old.poll.return_value = 0
+    supervisor = ProcessSupervisor()
+    supervisor._managed["old"] = ManagedProcess("old", old, (), tmp_path / "old.log", None, old.pid)
+    report = supervisor.terminate_all()
+    assert sorted(signalled) == [12007, 12008, 12009]
+    assert report.success and report.stale_stopped == (12007, 12008, 12009)
 
 
 @pytest.mark.integration
-def test_historical_unmanaged_ros_process_is_swept() -> None:
-    """即使进程不是当前 GUI 启动，也应按真实 argv 被残留扫描清理。"""
+def test_unmanaged_ros_process_in_same_domain_survives_cleanup() -> None:
+    """与共享工作区内其他测试同名的进程绝不能被 GUI 或启动壳误杀。"""
     process = subprocess.Popen(
         ["onboard_control_node", "60"],
         executable="/bin/sleep",  # 直接 exec，避免扫描发生在 bash 改写 argv 之前。
+        env={"ROS_DOMAIN_ID": "231"},
         start_new_session=True,
     )
     try:
         report = ProcessSupervisor().terminate_all()
-        process.wait(timeout=3.0)
+        assert process.poll() is None
+        assert process.pid not in report.stale_stopped
+        assert report.success
     finally:
         if process.poll() is None:
             process.kill()
             process.wait(timeout=3.0)
 
-    assert process.returncode is not None
-    assert process.pid in report.stale_stopped
-    assert report.success
+
+@pytest.mark.integration
+def test_launcher_waits_for_gui_archive_before_owned_recovery(tmp_path):
+    """用独立替身阻住归档。重复退出信号不得中断归档或提前发起兜底清理。"""
+    launcher = tmp_path / "scripts/ground/start_ground_station.sh"
+    launcher.parent.mkdir(parents=True)
+    shutil.copyfile(PROJECT_ROOT / "scripts/ground/start_ground_station.sh", launcher)
+    helpers = tmp_path / "scripts/lib/runtime_common.bash"
+    helpers.parent.mkdir()
+    (tmp_path / "install").mkdir()
+    (tmp_path / "install/setup.bash").touch()
+    helpers.write_text("""
+runtime_source_environment_file() { :; }
+runtime_detect_ros_setup() { echo "${project_root}/install/setup.bash"; }
+runtime_detect_python() { echo "$TEST_PYTHON"; }
+runtime_source_setup() { :; }
+""")
+    (tmp_path / "ground_station.py").write_text("""
+import os, signal, sys, time
+from pathlib import Path
+launch = os.environ['ROS2_ARDUPILOT_LAUNCH_ID']
+if '--cleanup-local-processes' in sys.argv:
+    assert Path('archived').read_text() == launch
+    Path('recovered').write_text(launch)
+else:
+    signal.signal(signal.SIGTERM, lambda *_: Path('closing').touch())
+    Path('started').write_text(launch)
+    while not Path('release').exists():
+        time.sleep(.01)
+    Path('archived').write_text(launch)
+""")
+
+    def await_marker(name):
+        deadline = time.monotonic() + 5
+        while not (tmp_path / name).exists():
+            assert launcher_process.poll() is None and time.monotonic() < deadline
+            time.sleep(.01)
+
+    env = {"PATH": os.environ["PATH"], "TEST_PYTHON": sys.executable, "ROS2_ARDUPILOT_LAUNCH_ID": "previous"}
+    launcher_process = subprocess.Popen(["bash", str(launcher)], cwd=tmp_path, env=env)
+    try:
+        await_marker("started")
+        launcher_process.terminate()
+        await_marker("closing")
+        launcher_process.terminate()
+        assert not (tmp_path / "recovered").exists()
+    finally:
+        (tmp_path / "release").touch()
+        launcher_process.wait(timeout=5)
+    assert launcher_process.returncode == 143
+    launch = (tmp_path / "started").read_text()
+    assert launch and launch != "previous"
+    assert (tmp_path / "recovered").read_text() == launch
 
 
 @pytest.mark.integration

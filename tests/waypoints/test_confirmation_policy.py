@@ -35,9 +35,9 @@ assert not set(sys.modules).intersection({
 @pytest.fixture
 def intent():
     return ManualConfirmation(
-        WaypointSession("client", 7, "hardware", True),
+        WaypointSession("client", 7, "hardware", True, connection_generation=1, lease_generation=41, client_instance=8),
         VehicleSnapshot(
-            control_authority=True, lease_active=True, lease_owner="client", active_mode=FlightMode.HOVER,
+            control_authority=True, lease_active=True, lease_owner="client", lease_generation=41, active_mode=FlightMode.HOVER,
             active_command_source_id="client", active_command_sequence=17, active_command_lease_generation=41,
         ),
         (Waypoint(1., 2., 3., 0.),),
@@ -55,6 +55,7 @@ def _reject(intent, snapshot=None, **changes):
 
 @pytest.mark.parametrize("change", [
     {"source_id": "other"}, {"domain_id": None}, {"mode": "simulation"}, {"active": False},
+    {"connection_generation": 2}, {"client_instance": 9}, {"lease_generation": 42}, {"session_id": "other"},
 ])
 def test_session_identity_precedes_authority_and_payload(intent, change):
     assert _reject(intent, replace(intent.snapshot, control_authority=False),

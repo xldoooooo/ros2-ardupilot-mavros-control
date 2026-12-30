@@ -36,7 +36,7 @@ def restart_clock(monkeypatch):
 def test_navigation_switch_preserves_waypoints_and_follows_real_status(restart_clock) -> None:
     """Two successive mode changes wait for actual frame and lease recovery."""
     window, ros = _window(replace(_operational_snapshot(armed=False), on_ground=True))
-    ros.request_navigation_mode = lambda mode: ros._record("navigation_mode", mode)
+    ros.request_navigation_mode = lambda mode, **options: ros._record("navigation_mode", mode)
     window._confirm_action = lambda *args, **kwargs: True
     try:
         window._environment_active = True
@@ -82,7 +82,10 @@ def test_map_pose_capture_and_return_keep_their_respective_frames() -> None:
         ros.request_waypoints = lambda *args, **kwargs: calls.append((args, kwargs)) or 77
         assert window._start_return_sequence("return", snapshot)
         assert calls[-1][0][0][0][:3] == (0.0, 0.0, window.operations.takeoff_altitude())
-        assert calls[-1][1] == {"local_coordinates": True}
+        assert calls[-1][1] == {
+            "local_coordinates": True, "confirmed_navigation": ("map", ""),
+            "confirmed_generation": 1, "confirmed_lease_generation": 41,
+        }
         assert window.waypoints.waypoints == (Waypoint(10.0, -4.0, -2.0, 1.2),)
     finally:
         _close_window(window)
@@ -110,7 +113,7 @@ def test_restart_onboard_waits_for_reconnection(tmp_path, frame, interruption, r
     """Restart in place, never hot-reboot the FCU or accept old status as recovery."""
     idle = replace(_operational_snapshot(armed=False), on_ground=True, navigation_frame=frame)
     window, ros = _window(idle, factory=_window_factory(tmp_path))
-    ros.request_navigation_mode = lambda mode: ros._record("navigation_mode", mode)
+    ros.request_navigation_mode = lambda mode, **options: ros._record("navigation_mode", mode)
     try:
         button = window.restart_onboard_button
         window.preflight.button.click()
@@ -184,7 +187,7 @@ def test_navigation_restart_boundaries(restart_clock, elapsed, failed, recovered
     """Match the old strict comparisons and failure, recovery, timeout ordering."""
     idle = replace(_operational_snapshot(armed=False), on_ground=True)
     window, ros = _window(idle)
-    ros.request_navigation_mode = lambda mode: ros._record("navigation_mode", mode)
+    ros.request_navigation_mode = lambda mode, **options: ros._record("navigation_mode", mode)
     window._confirm_action = lambda *args, **kwargs: True
     try:
         window._environment_active = True
@@ -265,13 +268,11 @@ def test_maintenance_confirmation_cannot_borrow_a_later_grant(tmp_path, operatio
             navigation=ServiceEndpoint(service, SetNavigationMode.Request),
         )).send_one()
         assert [r.lease_generation for r in sent] == ([41] if handover == "unchanged" else [])
-        if handover == "confirmation":
+        if handover != "unchanged":
             assert not tickets and not window._pending_commands and window._navigation_restart.target is None
-        elif handover == "before-call":
-            result = client.wait_for_result(tickets[0], 0)
-            assert result.final and not result.success and "持权" in result.message
-            window._refresh()
-            assert not window._pending_commands and window._navigation_restart.target is None
+            assert client._command_queue.empty()
+            if handover == "before-call":
+                assert "持权" in window.activity_banner.message_label.text()
         elif operation == "flight-controller":
             assert sent[0].command == FlightCommand.Request.COMMAND_REBOOT_FCU
         else:

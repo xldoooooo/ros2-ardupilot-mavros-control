@@ -43,6 +43,8 @@ class Mission:
         self.media = None
         self.inspections = []
         self.disconnected = False
+        # A station replaces the pipe check with its ordered STOP/EOF and takeover pump.
+        self.poll_control = check_stop
         self.sorties = 0
         self.next_capture_report = 0.0  # Simulation seconds, independent of the camera workers.
 
@@ -51,7 +53,7 @@ class Mission:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if not self.cleaning:
-                check_stop()
+                self.poll_control()
             self.stack.check()
             # A failed camera aborts the task, but cannot suppress the cleanup
             # landing or observation of the onboard LAND response.
@@ -70,6 +72,8 @@ class Mission:
                     self.next_capture_report = row["t"] + 5
             value = predicate()
             if value:
+                if not self.cleaning:
+                    self.poll_control()
                 return value
             time.sleep(0.01)
         snapshot = self.ctrl.snapshot()
@@ -141,8 +145,8 @@ class Mission:
 
         from ground_station_core.config import INTERFACE_VERSION
 
+        self.poll_control()
         self.stack.check()
-        client = self.node.create_client(GetParameters, "/onboard_control_node/get_parameters")
         names = [
             "simulation_calibration",
             "waypoint_tolerance",
@@ -158,10 +162,14 @@ class Mission:
                           "tag_search_forward_clearance_m", "tag_search_stop_speed_mps", "tag_search_stop_error_m"))
             if self.options["search_step_m"]:
                 names.extend(("tag_search_step_m", "tag_search_dwell_seconds"))
-        self.wait(client.service_is_ready, 10, "机载参数服务")
-        future = client.call_async(GetParameters.Request(names=names))
-        self.wait(future.done, 10, "机载参数读回")
-        values = future.result().values
+        client = self.node.create_client(GetParameters, "/onboard_control_node/get_parameters")
+        try:
+            self.wait(client.service_is_ready, 10, "机载参数服务")
+            future = client.call_async(GetParameters.Request(names=names))
+            self.wait(future.done, 10, "机载参数读回")
+            values = future.result().values
+        finally:
+            self.node.destroy_client(client)
         if (
             len(values) != len(names)
             or values[0].type != ParameterType.PARAMETER_BOOL
@@ -185,7 +193,6 @@ class Mission:
                 or onboard["tag_search_dwell_seconds"] != self.options["search_dwell_s"]
             ):
                 raise RuntimeError("分段步长或停留时间与机载回读不符")
-        self.node.destroy_client(client)
         if not self.telemetry.ready() or not self.telemetry.prearm or not self.node.feed.last:
             raise RuntimeError("缺少独立 FDM 或飞控参数读回")
         snap = self.ctrl.snapshot()
@@ -223,7 +230,9 @@ class Mission:
         if not self.sorties and (ext.correction_valid or ext.revision or ext.final_sample_correction_valid
                                  or (self.node.tag and self.node.tag.window_count)):
             raise RuntimeError("飞前 Odin 会话、滑窗或修正状态与空初始条件不符")
+        self.poll_control()
         gates = verify_sockets(self.stack.processes, self.ctrl, self.node)
+        self.poll_control()
         gates.update(
             interface_version=snap.interface_version,
             offset=origin,
@@ -633,9 +642,10 @@ def run(spec):
 
             try:
                 status, error = serve(mission, station_fd, session)
-            except (StopRequested, ConnectionError):
+            except ConnectionError as exc:
                 mission.disconnected = True
-                raise StopRequested from None
+                status, error = "failed", f"地面站控制通道意外断开 · {exc}"
+                rec.event("disconnected", error)
     except StopRequested:
         error, status = "收到停止请求", "cancelled"
         rec.event("cancelled", error)
@@ -656,6 +666,9 @@ def run(spec):
             landed = False
             with cleanup_step():
                 landed = mission.close()
+            if station_fd is not None:
+                with cleanup_step():
+                    rec.update(flight_status=status, landed=landed, disconnected=mission.disconnected)
             if mission.media:
                 with cleanup_step():
                     rec.update(flight_status=status)
@@ -698,9 +711,11 @@ def run(spec):
         if rclpy.ok():
             with cleanup_step():
                 rclpy.shutdown()
+        archived = False
         if stack:
             with cleanup_step():
                 stack.archive()
+                archived = True
         # Replaying a whole flight's line decisions can exceed the live queue in milliseconds.
         rec.end_live()
         with cleanup_step():
@@ -709,7 +724,10 @@ def run(spec):
             if obs and (rec.manifest["experiment"]["strategy"].startswith("line")
                         or (station_fd is not None and trace_file(rec.path / "logs/line-input.jsonl"))):
                 append_line(rec, obs.feed.frames)
-        rec.close(status, error=error)
+        final = {}
+        if station_fd is not None:
+            final["archive_status"] = "complete" if archived and not rec.timeline_error else "failed"
+        rec.close(status, error=error, **final)
     return {"complete": 0, "failed": 1, "cancelled": 130}[status]
 
 

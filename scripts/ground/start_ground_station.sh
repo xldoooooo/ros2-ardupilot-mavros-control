@@ -51,26 +51,19 @@ fi
 echo "[ground-startup] ROS=${ROS_DISTRO:-unknown}, Python=${preferred_python}"
 echo "[ground-startup] starting ground station on ROS domain ${ROS_DOMAIN_ID}"
 
-# 保留此壳进程作为最后一道生命周期兜底。正常退出时 GUI 已完成清理；若 GUI
-# 被强制结束，EXIT trap 仍会按项目专属 argv 规则清除本机 SITL/RViz 等残留。
+# 正常退出由 GUI 收尾。启动壳与它的兜底清理进程共享本轮标记，不接管其他任务。
+read -r ROS2_ARDUPILOT_LAUNCH_ID < /proc/sys/kernel/random/uuid
+export ROS2_ARDUPILOT_LAUNCH_ID
+
 cleanup_local_processes() {
   local gui_status=$?
   local cleanup_status=0
-  trap - EXIT HUP INT QUIT TERM
+  trap - EXIT
+  trap '' HUP INT QUIT TERM
 
-  # 若只有监督壳收到终止信号，先给 GUI 最多 30 秒完成自身安全清理；
-  # 超时后结束 GUI，再由下方项目专属扫描收尾。
-  if [[ -n "${gui_pid:-}" ]] && kill -0 "${gui_pid}" 2>/dev/null; then
+  # 若壳收到信号，通知 GUI 一次。落地、回执结算及归档的超时由所属会话管理。
+  if [[ -n "${gui_pid:-}" ]]; then
     kill -TERM "${gui_pid}" 2>/dev/null || true
-    for _attempt in $(seq 1 300); do
-      if ! kill -0 "${gui_pid}" 2>/dev/null; then
-        break
-      fi
-      sleep 0.1
-    done
-    if kill -0 "${gui_pid}" 2>/dev/null; then
-      kill -KILL "${gui_pid}" 2>/dev/null || true
-    fi
     wait "${gui_pid}" 2>/dev/null || true
   fi
 
@@ -97,4 +90,5 @@ if wait "${gui_pid}"; then
 else
   gui_status=$?
 fi
+gui_pid=""
 exit "${gui_status}"

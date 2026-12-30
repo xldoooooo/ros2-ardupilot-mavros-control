@@ -646,6 +646,7 @@ def test_log_and_active_calibration_remain_visible_on_short_desktop() -> None:
         ticket = window._send_waypoints(panel.waypoints)
         ros.current_snapshot = replace(
             ros.current_snapshot, active_mode=FlightMode.WAYPOINT, active_command_sequence=ticket,
+            active_command_source_id=ros.source_id, active_command_lease_generation=ros.lease_generation,
             waypoint_count=2, waypoint_index=2, calibration_active=True, calibration_detail="等待融合结果",
         )
         window._refresh()

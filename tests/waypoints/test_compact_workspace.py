@@ -31,8 +31,11 @@ def test_waypoint_execution_and_hover_keep_the_same_workspace_height() -> None:
         ticket = window._send_waypoints(panel.waypoints)
         assert ticket is not None
         hover = replace(ros.current_snapshot, calibration_detail="仿真校准：5 秒等待完成")
-        ros.current_snapshot = replace(hover, active_mode=FlightMode.WAYPOINT,
-                                       active_command_sequence=ticket, waypoint_count=6, waypoint_index=3)
+        ros.current_snapshot = replace(
+            hover, active_mode=FlightMode.WAYPOINT, active_command_sequence=ticket,
+            active_command_source_id=ros.source_id, active_command_lease_generation=ros.lease_generation,
+            waypoint_count=6, waypoint_index=3,
+        )
         ros.results.append(CommandResult(1, ticket, "waypoints", True, "前往航点 3/6", False))
         window._refresh()
         QTest.qWait(40)

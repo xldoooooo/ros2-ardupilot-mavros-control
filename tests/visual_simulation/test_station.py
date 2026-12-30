@@ -2,6 +2,7 @@
 
 import json
 import socket
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -14,15 +15,23 @@ from ground_station_core.waypoint_io import Waypoint
 from visual_simulation import session
 from visual_simulation.sitl import station_link as link
 
+_GRANT = {"client_instance": 23, "connection_generation": 4, "lease_generation": 63, "navigation": ["odom", ""]}
+
 
 def _snapshot(strategy):
     return VehicleSnapshot(
         onboard_available=True, interface_version=INTERFACE_VERSION,
         line_follow_protocol=1, tag_search_protocol=1, armed=True, control_authority=True,
+        lease_owner=session.Session.source_id, lease_client_instance=23, lease_generation=63, lease_active=True,
         waypoint_configuration_locked=True, flight_strategy=link.Strategy(strategy),
         locked_reference_generator=link.Generator.TRAPEZOIDAL_PROFILE,
         locked_tracking_controller=link.Tracker.TRAJECTORY_PD_DOB, avoidance_ready=True,
     )
+
+
+def _controller(mission):
+    mission.ctrl.source_id = session.Session.source_id
+    mission.ctrl.command_context.side_effect = lambda: (mission.ctrl.snapshot(), 23, 4, 63)
 
 
 def test_manual_session_records_default_driver_and_recognizes_previous_runs(tmp_path):
@@ -32,6 +41,7 @@ def test_manual_session_records_default_driver_and_recognizes_previous_runs(tmp_
     mission = Mock(options=session.Session(tmp_path).options)
     mission.node.feed.error = mission.telemetry.error = mission.rec.timeline_error = None
     mission.ctrl.snapshot.return_value = VehicleSnapshot(armed=False)
+    mission.ctrl.results_after.return_value = []
     left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     with left, right:
         right.send(json.dumps({"session": "test", "number": 1, "op": "stop"}).encode())
@@ -68,7 +78,7 @@ def test_preview_cannot_open_a_host_client_on_a_stale_mode(tmp_path, monkeypatch
     client = Mock()
     monkeypatch.setattr(preview_tags, "_client_for_hardware", client)
     visual = session.Session(tmp_path)
-    visual.ready = True
+    visual._received_at, visual._snapshot = time.monotonic(), _snapshot(0)
     tags = _Tags(visual)
     tags.source, tags.table = "previous", {4: object()}
     tags.refresh(replace(_snapshot(0), connected=True), "hardware", HARDWARE_DOMAIN_ID)
@@ -116,8 +126,10 @@ def test_visual_waypoints_recheck_search_availability_and_lock(tmp_path, monkeyp
         automatic_owner="", tag_search_protocol=1, configured_tag_ids=[4],
     )
     mission.node.count_services.return_value = 1
+    _controller(mission)
     mission.ctrl.snapshot.return_value = snapshot
     command = {
+        **_GRANT,
         "op": "waypoints", "number": 3, "profile": [3, 2, 1], "search": True, "photo_nos": [], "tags": {},
         "points": [list(Waypoint(1, 0, 1.25, 0, is_calibration=True, calibration_tag_id=4))],
     }
@@ -149,7 +161,9 @@ def test_layout_dispatch_checks_the_actual_pose_after_tag_readback(tmp_path, mon
     mission.rec.manifest = {"scene": visual.scene}
     mission.rec.update.side_effect = mission.rec.manifest.update
     before = replace(_snapshot(0), task_position=(0, 0, 1.25))
+    _controller(mission)
     command = {
+        **_GRANT,
         "op": "waypoints", "number": 3, "profile": [0, 2, 1], "search": False, "photo_nos": [],
         "tags": {"0": [1, 0, 0, 0, .15]},
         "points": [list(Waypoint(3, 0, 1.25, 0, is_calibration=True, calibration_tag_id=0))],
@@ -174,25 +188,25 @@ def test_disconnect_during_preflight_rejects_buffered_takeoff(tmp_path):
     visual = session.Session(tmp_path)
     mission = Mock(options=visual.options)
     mission.rec.manifest = {"scene": visual.scene}
+    _controller(mission)
     mission.ctrl.snapshot.return_value = replace(_snapshot(0), armed=False)
     left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     with left, right:
-        right.send(b"queued")
+        mission.poll_control = link._Link(mission, left, "test").poll
         mission._gate.side_effect = right.close
         with pytest.raises(ConnectionError, match="断开"):
-            link._dispatch(mission, {"op": "takeoff", "profile": [0, 2, 1], "height": 1.25}, left)
+            link._dispatch(mission, {**_GRANT, "op": "takeoff", "profile": [0, 2, 1], "height": 1.25}, left)
         mission.ctrl.request_takeoff.assert_not_called()
 
 
 def test_active_stop_signals_a_pending_gate_and_reaches_the_command_loop_once(tmp_path):
     visual = session.Session(tmp_path)
-    visual.id, visual.ready, visual.worker = "test", True, Mock()
+    visual.id, visual.worker = "test", Mock()
     left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     with left, right:
         visual.channel = left
         assert visual.cleanup().success and visual.cleanup().success
-        with pytest.raises(ConnectionError, match="断开"):
-            link._require_owner(right)
+        assert not visual.worker.stdin.close.called
         assert json.loads(right.recv(1024)) == {"session": "test", "number": 1, "op": "stop"}
         assert right.recv(1024) == b""
         right.send(b"final receipts still accepted")

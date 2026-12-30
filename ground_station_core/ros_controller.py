@@ -148,6 +148,14 @@ class GroundStationRosController:
         """返回最新机载聚合状态。"""
         return self._state.snapshot()
 
+    def command_context(self) -> tuple[VehicleSnapshot, int, int, int]:
+        """同一份输入快照同时确定客户端、连接和有效持权代次。"""
+        generation = self.connection_generation
+        snapshot = self.snapshot()
+        # 重连时先清空遥测再递增代次。跨过此边界的快照不能给旧输入授予新权限。
+        granted = snapshot.control_authority and generation == self.connection_generation
+        return snapshot, self.client_instance, generation, snapshot.lease_generation if granted else 0
+
     def status_observation(self) -> tuple[int, tuple[float, ...]]:
         """返回状态接收统计；读取本地内存，不产生任何 ROS 传输。"""
         return self._state.observation()
@@ -210,14 +218,22 @@ class GroundStationRosController:
         self._enqueue("cancel")
 
     def adjust_velocity(
-        self, vx: float, vy: float, vz: float, yaw_rate: float
+        self, vx: float, vy: float, vz: float, yaw_rate: float, *,
+        confirmed_generation: int | None = None, confirmed_lease_generation: int | None = None,
     ) -> int:
         """发送一次有序速度增量意图，累加与限幅均在机载端执行。"""
-        return self._enqueue("motion", (vx, vy, vz, yaw_rate))
+        return self._enqueue(
+            "motion", (vx, vy, vz, yaw_rate),
+            connection_generation=confirmed_generation, lease_generation=confirmed_lease_generation,
+        )
 
-    def request_hover(self) -> int:
+    def request_hover(
+        self, *, confirmed_generation: int | None = None, confirmed_lease_generation: int | None = None,
+    ) -> int:
         """请求机载端抓取当前位置并切换统一 PD+DOB 悬停。"""
-        return self._enqueue("hover")
+        return self._enqueue(
+            "hover", connection_generation=confirmed_generation, lease_generation=confirmed_lease_generation,
+        )
 
     def request_takeoff(
         self, altitude: float, strategy: object = 0,
@@ -228,8 +244,7 @@ class GroundStationRosController:
     ) -> int:
         """请求起飞并原子提交本次飞行锁定的策略及跟踪配置。"""
         # 快照读取和参数转换都可能跨越同域重连，不能在入队时重新认领旧意图。
-        generation = self.connection_generation if confirmed_generation is None else confirmed_generation
-        grant = self.lease_generation if confirmed_lease_generation is None else confirmed_lease_generation
+        captured = self.connection_generation, self.lease_generation
         strategy_value = int(WaypointFlightStrategy(int(strategy)))
         generator_value = int(WaypointReferenceGenerator(int(reference_generator)))
         controller_value = int(WaypointTrackingController(int(tracking_controller)))
@@ -238,11 +253,16 @@ class GroundStationRosController:
         snapshot = self.snapshot()
         check_confirmed_navigation(snapshot, confirmed_navigation)
         check_line_protocol(snapshot, strategy_value)
-        return self._enqueue("takeoff", {
-            "altitude": float(altitude), "strategy": strategy_value,
-            "reference_generator": generator_value,
-            "tracking_controller": controller_value,
-        }, confirmed_navigation=confirmed_navigation, connection_generation=generation, lease_generation=grant)
+        return self._enqueue(
+            "takeoff",
+            {
+                "altitude": float(altitude), "strategy": strategy_value,
+                "reference_generator": generator_value,
+                "tracking_controller": controller_value,
+            },
+            confirmed_navigation=confirmed_navigation, captured=captured,
+            connection_generation=confirmed_generation, lease_generation=confirmed_lease_generation,
+        )
 
     def request_reboot_fcu(
         self, *, confirmed_generation: int | None = None, confirmed_lease_generation: int | None = None,
@@ -306,8 +326,7 @@ class GroundStationRosController:
     ) -> int:
         """上传航点和起飞时锁定的三项配置，由机载端复核一致性。"""
         # 同一次提交的航点、标记表和导航快照必须属于同一连接。
-        generation = self.connection_generation if confirmed_generation is None else confirmed_generation
-        grant = self.lease_generation if confirmed_lease_generation is None else confirmed_lease_generation
+        captured = self.connection_generation, self.lease_generation
         strategy_value = int(WaypointFlightStrategy(int(strategy)))
         generator_value = int(WaypointReferenceGenerator(int(reference_generator)))
         controller_value = int(WaypointTrackingController(int(tracking_controller)))
@@ -353,8 +372,8 @@ class GroundStationRosController:
                 "tag_search": search_enabled,
                 **tag_payload,
             },
-            confirmed_navigation=confirmed_navigation,
-            connection_generation=generation, lease_generation=grant,
+            confirmed_navigation=confirmed_navigation, captured=captured,
+            connection_generation=confirmed_generation, lease_generation=confirmed_lease_generation,
         )
 
     def publish_waypoint_preview(self, waypoints) -> bool:
@@ -370,20 +389,29 @@ class GroundStationRosController:
     def _enqueue(
         self, name: str, argument=None, *, confirmed_navigation: tuple[str, str] | None = None,
         connection_generation: int | None = None, lease_generation: int | None = None,
+        captured: tuple[int, int] | None = None,
     ) -> int:
         """为所有高层输入分配同一单调序号并投递给 ROS 线程。"""
-        if connection_generation is None:
-            connection_generation = self.connection_generation
-        if lease_generation is None:
-            lease_generation = self.lease_generation
+        confirmed = connection_generation is not None or lease_generation is not None
+        if confirmed:
+            if connection_generation is None or not lease_generation:
+                raise ValueError("缺少确认时的连接或持权代次")
+            generation, grant = connection_generation, lease_generation
+        else:
+            generation, grant = captured or (self.connection_generation, self.lease_generation)
         with self._ticket_lock:
+            # 入队时拒绝已过期的确认，排队后仍由传输层持原代次再次核对。
+            if confirmed:
+                _, _, current, active = self.command_context()
+                if generation != current or grant != active:
+                    raise ValueError("连接或持权代次已改变，请重新提交")
             ticket = self._next_ticket
             self._next_ticket += 1
             # 环境维护线程和界面可同时提交，取号和投递必须使用同一顺序。
             self._command_queue.put(CommandRequest(
                 ticket, name, argument, confirmed_navigation,
-                connection_generation=connection_generation, queued_at=time.monotonic(),
-                lease_generation=lease_generation,
+                connection_generation=generation, queued_at=time.monotonic(),
+                lease_generation=grant,
             ))
         self._events.debug("command", f"命令已排队：{name} (ticket={ticket})")
         return ticket

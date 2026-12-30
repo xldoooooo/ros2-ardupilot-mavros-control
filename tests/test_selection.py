@@ -15,6 +15,8 @@ from tests import run
     [
         ("visual_simulation/scene.py", {"visual_simulation"}),
         ("visual_simulation/station.py", {"visual_simulation", "ground-gui"}),
+        ("visual_simulation/session.py", {"visual_simulation", "ground-gui"}),
+        ("visual_simulation/sitl/station_packets.py", {"visual_simulation", "ground-gui"}),
         ("visual_simulation/sitl/mission.py", {"visual_simulation"}),
         ("visual_simulation/sitl/calibration.py", {"visual_simulation", "calibration-reader"}),
         ("visual_simulation/scenes/broken.yaml", {"visual_simulation"}),
@@ -297,6 +299,7 @@ def test_station_window_selects_shared_actions(source):
     assert {
         "tests/runtime/test_connection_workflow.py",
         "tests/runtime/test_station_workflow.py",
+        "tests/visual_simulation/test_session_contract.py",
         "tests/waypoints/test_waypoint_submission.py",
         "tests/upstream/test_inspection_feedback.py",
         "tests/upstream/test_sequence.py",

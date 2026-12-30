@@ -6,14 +6,15 @@ The workbench receives snapshots through files and never inherits this socket.
 
 import csv
 import io
-import json
 import math
 import select
 import socket
 import time
+from collections import deque
 from dataclasses import asdict
 from pathlib import Path
 
+from ground_station_core.command_results import reconcile_gap
 from ground_station_core.models import (
     WaypointFlightStrategy as Strategy,
 )
@@ -24,7 +25,7 @@ from ground_station_core.models import (
     WaypointTrackingController as Tracker,
 )
 
-from . import STATION_DRIVER
+from . import STATION_DRIVER, station_packets
 from .isolation import verify_sockets
 
 
@@ -134,6 +135,8 @@ def _configure(mission, points, tags, number):
             expected_service_instance_id=status.service_instance_id,
             expected_window_revision=status.window_revision,
         )
+        # Saving changes the session cache. Do not start it after a takeover or lease change.
+        mission.poll_control()
         future = client.call_async(request)
         mission.wait(future.done, 6, "Tag 保存")
         result = future.result()
@@ -175,12 +178,21 @@ def route_rows(points):
     ]
 
 
-def _require_owner(channel):
-    """A disconnected ground_station may have left requests buffered during a slow service call."""
-    poll = select.poll()
-    poll.register(channel, select.POLLRDHUP)
-    if poll.poll(0):
-        raise ConnectionError("ground_station 已断开，停止投递控制命令")
+def _authorized(ctrl, command):
+    """A reconnection or a new grant invalidates even an otherwise identical command."""
+    snapshot, instance, generation, grant = ctrl.command_context()
+    identity = tuple(command.get(key) for key in ("client_instance", "connection_generation", "lease_generation"))
+    if (any(type(value) is not int or value <= 0 for value in identity)
+            or identity != (instance, generation, grant)
+            or not snapshot.control_authority or snapshot.endpoint_conflict
+            or snapshot.lease_owner != ctrl.source_id or snapshot.lease_client_instance != instance
+            or snapshot.lease_generation != grant):
+        raise ValueError("隔离连接或持权代次已改变，旧命令已取消")
+    if command["op"] in ("takeoff", "waypoints") and command.get("navigation") != [
+        snapshot.navigation_frame, snapshot.navigation_map,
+    ]:
+        raise ValueError("导航坐标系或地图已改变，请重新确认")
+    return snapshot
 
 
 def _check_layout_path(rec, snapshot, rows, *, search=False):
@@ -207,61 +219,77 @@ def _dispatch(mission, command, channel):
     from ground_station_core.waypoint_io import Waypoint
 
     ctrl, node, rec = mission.ctrl, mission.node, mission.rec
-    _require_owner(channel)
+    if select.select([channel], [], [], 0)[0]:
+        mission.poll_control()
     op = command["op"]
     if op == "inject":
         if node.feed.ue and command["action"] == "hide_tags":
             raise ValueError("UE 当前不支持飞行中隐藏 Tag，未施加扰动")
         node.feed.schedule.inject(command["action"], command["duration_s"])
         return None
+    before = _authorized(ctrl, command)
+    confirmed = {
+        "confirmed_generation": command["connection_generation"],
+        "confirmed_lease_generation": command["lease_generation"],
+    }
+    if op in ("takeoff", "waypoints"):
+        confirmed["confirmed_navigation"] = tuple(command["navigation"])
     if op == "takeoff":
-        if ctrl.snapshot().armed:
+        if before.armed:
             raise ValueError("已在执行飞行，拒绝重复起飞")
         mission._gate()
-        snapshot = ctrl.snapshot()
+        snapshot = _authorized(ctrl, command)
+        if snapshot.armed:
+            raise ValueError("自检期间已开始飞行，拒绝重复起飞")
         _ready(mission, command["profile"], snapshot)
         x, y, _, yaw = snapshot.task_pose
         _check_layout_path(rec, snapshot, [{"x": x, "y": y, "z": command["height"], "yaw_deg": math.degrees(yaw)}])
-        _require_owner(channel)
-        return ctrl.request_takeoff(command["height"], *command["profile"])
+        mission.poll_control()
+        return ctrl.request_takeoff(command["height"], *command["profile"], **confirmed)
     if op == "land":
-        return ctrl.request_land()
+        return ctrl.request_land(**confirmed)
     if op == "hover":
-        return ctrl.request_hover()
+        return ctrl.request_hover(**confirmed)
     if op == "motion":
-        return ctrl.adjust_velocity(*command["velocity"])
+        return ctrl.adjust_velocity(*command["velocity"], **confirmed)
+    if op == "clear_abnormal":
+        return ctrl.request_clear_abnormal(**confirmed)
     if op != "waypoints":
         raise ValueError("隔离区不支持该操作")
-    before = ctrl.snapshot()
     if not before.armed or not before.control_authority or before.navigation_frame != "odom":
         raise ValueError("须先起飞并持有控制权，使用 odom 航点")
     profile = command["profile"]
     _ready(mission, profile, before, armed=True, search=command["search"])
     points = validate_waypoint_task(
         (Waypoint(*p) for p in command["points"]), coordinate_frame="odom", strategy=profile[0],
+        local_coordinates=command.get("local_coordinates", False),
     )
     if mission.options["native_planner"] and any(p.is_calibration for p in points):
         raise ValueError("ground_station 原生规划会话不能提交校准航点")
     search = validate_tag_search(before, points, command["search"])
     verify_sockets(mission.stack.processes, ctrl, node)
+    mission.poll_control()
     rows = route_rows(points)
     # Reject an invalid edit before changing the session-local cache. A save
     # and readback can take seconds, so its starting pose may no longer apply.
     checked = _check_layout_path(rec, before, rows, search=search) if command["tags"] else None
     _configure(mission, points, command["tags"], command["number"])
-    after = ctrl.snapshot()
+    after = _authorized(ctrl, command)
     if (
         not after.armed
         or not after.control_authority
         or after.endpoint_conflict
-        or before.active_command_sequence != after.active_command_sequence
+        or before.active_command_identity != after.active_command_identity
     ):
         raise ValueError("核对标记时任务或租约发生变化")
     _ready(mission, profile, after, armed=True, search=search)
     if not checked or before.task_pose != after.task_pose:
         checked = _check_layout_path(rec, after, rows, search=search)
-    _require_owner(channel)
-    ticket = ctrl.request_waypoints(points, *profile, command["photo_nos"], tag_search=search)
+    mission.poll_control()
+    ticket = ctrl.request_waypoints(
+        points, *profile, command["photo_nos"], tag_search=search,
+        local_coordinates=command.get("local_coordinates", False), **confirmed,
+    )
     node.points = rows
     node.waypoint, node.last_leg = -1, None
     execution = {"ticket": ticket, "request": command, "points": rows}
@@ -273,95 +301,243 @@ def _dispatch(mission, command, channel):
 
 
 def _display_snapshot(snapshot, tickets):
-    """Map only the UI copy to the same session ticket space as command receipts."""
+    """Map only the UI copy. Never let a different owner or lease reuse this request."""
     data = asdict(snapshot)
-    # Internal calls such as set_rates consume controller tickets. Unknown or
-    # completed commands must never match an unrelated local waypoint submission.
-    data["active_command_sequence"] = tickets.get(snapshot.active_command_sequence, 0)
+    data["active_command_sequence"] = tickets.get(snapshot.active_command_identity, 0)
     return data
 
 
-def serve(mission, fd, session):
-    """Return complete telemetry snapshots and ordered receipts, until STOP or parent EOF."""
-    ctrl, rec, node = mission.ctrl, mission.rec, mission.node
-    if not session:
-        raise ValueError("缺少 ground_station 会话标识")
-    allowed = strategies(mission.options)
-    rec.update(station_id=session, driver=STATION_DRIVER, reproduce=None)
-    channel = socket.socket(fileno=fd)
-    last = sequence = 0
-    tickets = {}
-    outcomes = []
-    pending = []
-    next_frame = 0
-    try:
+class _Stop(Exception):
+    """The host is cancelling and still owns the response half of the socket."""
+
+
+class _Link:
+    """The mission thread services this same queue during both idle time and ROS waits."""
+
+    def __init__(self, mission, channel, session):
+        self.mission, self.channel, self.session = mission, channel, session
+        self.ctrl, self.rec = mission.ctrl, mission.rec
+        self.last = self.cursor = 0
+        self.started = False
+        self.active = None
+        self.queue = deque()
+        self.tickets = {}  # Raw controller ticket to the frozen station request.
+        self.outcomes = []
+        self.replies = deque()
+        self.next_frame = self.last_pose = 0.0
+        self.stamp_ns = 0
+        self.hangup = select.poll()
+        self.hangup.register(channel, select.POLLRDHUP)
+
+    def _drain(self):
+        """Read through queued requests before dispatch. A STOP takes priority over all of them."""
+        while True:
+            try:
+                request = station_packets.receive(self.channel, socket.MSG_DONTWAIT)
+            except BlockingIOError:
+                return
+            if request is None or request.get("op") == "stop":
+                closed = self.hangup.poll(0)
+                if closed and closed[0][1] & select.POLLHUP:
+                    raise ConnectionError("ground_station 已断开，停止投递控制命令")
+                if request is None:
+                    # A saturated host socket can only signal cancellation with SHUT_WR.
+                    raise _Stop
+            number = request.get("number")
+            if request.get("session") != self.session or type(number) is not int or number <= self.last:
+                raise ValueError("会话 ID 或命令序号无效")
+            self.last = number
+            if request["op"] == "stop":
+                raise _Stop
+            if not self.started:
+                self._reject(request, "隔离会话尚未就绪")
+                continue
+            if request["op"] in ("hover", "motion", "land"):
+                try:
+                    _authorized(self.ctrl, request)
+                except ValueError as exc:
+                    self._reject(request, str(exc))
+                    continue
+                self._preempt(request["op"])
+            self.queue.append(request)
+
+    def _preempt(self, op):
+        """Only an authorized takeover can discard an older preflight or unsent movement."""
+        retained = deque()
+        for queued in self.queue:
+            if (queued["op"] in ("takeoff", "waypoints")
+                    or (queued["op"] == "motion" and op != "motion")):
+                self._reject(queued, "已收到接管指令，旧命令未发送")
+            else:
+                retained.append(queued)
+        self.queue = retained
+
+    def _reply(self, result):
+        """One atomic packet per reliable event. A full socket delays only the writer."""
+        frame = {"session": self.session, "result": result}
+        try:
+            packet = station_packets.encode(self.channel, frame)
+        except ValueError:
+            # The complete text remains in the timeline, even with a very small SO_SNDBUF.
+            frame["result"] = dict(result, message="回执全文见本轮 timeline.jsonl")
+            packet = station_packets.encode(self.channel, frame)
+        self.replies.append(packet)
+
+    def _reject(self, request, reason):
+        """A local rejection is terminal only for requests never submitted to the controller."""
+        result = {"ticket": request["number"], "command": request["op"], "success": False,
+                  "message": reason, "final": True}
+        self.rec.event("rejected", reason, request=request)
+        self._reply(result)
+        if request["op"] not in ("inject", "motion", "hover"):
+            self.outcomes.append(dict(result, ticket=None, number=request["number"]))
+
+    def _receipts(self):
+        """Recover missing final results by controller ticket, then translate only UI copies."""
+        gap, results = reconcile_gap(
+            self.cursor, self.ctrl.results_after(self.cursor), tuple(self.tickets), self.ctrl.wait_for_result,
+        )
+        if gap:
+            self.rec.event("receipt_gap", "控制器回执增量缺失，按在途票补查", first=gap.start, last=gap.stop - 1)
+        for result in results:
+            self.cursor = result.sequence
+            request = self.tickets.get(result.ticket)
+            if request is None or result.command != request["op"]:
+                continue
+            # Local transport failures and motion send notices have no onboard identity.
+            remote = result.source_id or result.lease_generation or (result.success and result.final)
+            if remote and (result.source_id != self.ctrl.source_id
+                           or result.lease_generation != request["lease_generation"]):
+                self.rec.event("stale_receipt", "忽略来源或持权代次不匹配的回执", result=asdict(result))
+                continue
+            raw = asdict(result)
+            self.rec.event("receipt", result.message, result=raw, number=request["number"])
+            self._reply(dict(raw, ticket=request["number"]))
+            if result.final:
+                del self.tickets[result.ticket]
+                if result.command not in ("motion", "hover"):
+                    self.outcomes.append(dict(raw, number=request["number"]))
+                if result.success and result.command == "land":
+                    self.mission.sorties += 1
+
+    def _flush(self):
+        """Preserve FIFO ordering even when the display consumer stalls."""
+        while self.replies:
+            try:
+                self.channel.send(self.replies[0], socket.MSG_DONTWAIT)
+            except BlockingIOError:
+                return
+            self.replies.popleft()
+
+    def _display(self):
+        """Snapshots are replaceable. Results have their own reliable queue."""
+        snapshot, instance, generation, grant = self.ctrl.command_context()
+        tickets = {
+            (self.ctrl.source_id, request["lease_generation"], ticket): request["number"]
+            for ticket, request in self.tickets.items()
+        }
+        if samples := self.ctrl.preview_samples(self.last_pose):
+            self.last_pose, self.stamp_ns, _ = samples[-1]
+        feed = self.mission.node.feed
+        display = _display_snapshot(snapshot, tickets)
+        # A reconnect may invalidate a grant just as the snapshot is being sampled.
+        if not grant:
+            display["control_authority"] = False
+        frame = {
+            "session": self.session, "snapshot": display,
+            "client_instance": instance, "connection_generation": generation, "lease_generation": grant,
+            "stamp_ns": self.stamp_ns, "capture_status": feed.rig.latest_status if feed.rig else None,
+            "truth": feed.last, "time": self.rec.seconds(),
+        }
+        packet = station_packets.encode(self.channel, frame, display=True)
+        try:
+            self.channel.send(packet, socket.MSG_DONTWAIT)
+        except BlockingIOError:
+            pass
+
+    def poll(self):
+        """Pump cancellation, receipts and display snapshots inside Mission.wait as well."""
+        self._drain()
+        if self.started and time.monotonic() >= self.next_frame:
+            self.next_frame = time.monotonic() + 0.05  # Display only, independent of the control lease.
+            self._receipts()
+            self._flush()
+            self._display()
+            self._drain()
+        if self.active:
+            _authorized(self.ctrl, self.active)
+            if (self.active["op"] in ("takeoff", "waypoints")
+                    and any(r["op"] in ("hover", "land", "motion") for r in self.queue)):
+                raise ValueError("预检期间收到接管指令，旧命令未发送")
+
+    def run(self):
+        """Dispatch fixed operations on the production client, never a generic RPC."""
+        mission = self.mission
         mission.start()
-        rec.event("ready", "ground_station 就绪，等待人工操作", station_id=session, strategies=list(allowed))
+        self.started = True
+        self.rec.event("ready", "ground_station 就绪，等待人工操作", station_id=self.session,
+                       strategies=list(strategies(mission.options)))
         while True:
             mission.stack.check()
-            if error := node.feed.error or mission.telemetry.error or rec.timeline_error:
+            if error := mission.node.feed.error or mission.telemetry.error or self.rec.timeline_error:
                 raise RuntimeError(str(error))
-            if select.select([channel], [], [], 0.01)[0]:
-                packet = channel.recv(262144)
-                if not packet:
-                    raise ConnectionError("ground_station 已断开")
-                request = json.loads(packet)
-                if request["session"] != session or request["number"] <= last:
-                    raise ValueError("会话 ID 或命令序号无效")
-                last = request["number"]
-                if request["op"] == "stop":
-                    rec.event("stop", "ground_station 主动停止仿真")
-                    for result in outcomes:
-                        if not result["success"]:
-                            return "failed", result["message"]
-                    if ctrl.snapshot().armed or tickets:
-                        return "cancelled", "ground_station 在飞行或命令执行中结束会话"
-                    return "complete", None
-                try:
-                    ticket = _dispatch(mission, request, channel)
-                    if ticket is not None:
-                        tickets[ticket] = last
-                    rec.event("request", request["op"], ticket=ticket, number=last, profile=request.get("profile"))
-                except (ValueError, RuntimeError, TimeoutError) as exc:
-                    rec.event("rejected", str(exc), request=request)
-                    rejection = {
-                        "ticket": last,
-                        "command": request["op"],
-                        "success": False,
-                        "message": str(exc),
-                    }
-                    pending.append(rejection)
-                    if request["op"] != "inject":
-                        outcomes.append(rejection)
-                        rec.update(task_results=outcomes)
-            if time.monotonic() < next_frame:
+            self.poll()
+            if not self.queue:
+                select.select([self.channel], [], [], 0.01)
                 continue
-            next_frame = time.monotonic() + 0.05  # Display rate only, independent of the control lease.
-            for result in ctrl.results_after(sequence):
-                sequence = result.sequence
-                if result.ticket not in tickets:
-                    continue
-                if result.final and result.success and result.command == "land":
-                    mission.sorties += 1
-                pending.append(dict(asdict(result), ticket=tickets[result.ticket]))
-                rec.event("receipt", result.message, result=asdict(result))
-                if result.final:
-                    tickets.pop(result.ticket)
-                    outcomes.append(asdict(result))
-                    rec.update(task_results=outcomes)
-            frame = {
-                "session": session,
-                "snapshot": _display_snapshot(ctrl.snapshot(), tickets),
-                "results": pending,
-                "capture_status": node.feed.rig.latest_status if node.feed.rig else None,
-                "truth": node.feed.last,
-                "time": rec.seconds(),
-            }
+            self.active = request = self.queue.popleft()
             try:
-                channel.send(json.dumps(frame, default=list).encode(), socket.MSG_DONTWAIT)
-                pending = []
-            except BlockingIOError:
-                # Only the display frame may be discarded. Retain command results.
-                continue
-    finally:
-        channel.close()
+                if request["op"] == "inject":
+                    _authorized(self.ctrl, request)
+                ticket = _dispatch(mission, request, self.channel)
+            except (ValueError, RuntimeError, TimeoutError) as exc:
+                self._reject(request, str(exc))
+            else:
+                if ticket is not None:
+                    self.tickets[ticket] = request
+                elif request["op"] == "inject":
+                    self._reply({"ticket": request["number"], "command": "inject", "success": True,
+                                 "final": True, "message": "已排入仿真扰动"})
+                self.rec.event("request", request["op"], ticket=ticket, number=request["number"],
+                               profile=request.get("profile"))
+            self.active = None
+
+    def stop(self):
+        """Settle delivered results. Missing onboard evidence remains unknown on cancellation."""
+        self.rec.event("stop", "ground_station 主动停止仿真")
+        if self.active:
+            self.queue.appendleft(self.active)
+        for request in self.queue:
+            self._reject(request, "主动停止仿真，命令未发送")
+        if self.started:
+            self._receipts()
+        for ticket, request in self.tickets.items():
+            self.rec.event("unresolved", "停止时缺少可靠终态，结果未知", ticket=ticket, number=request["number"])
+        while self.replies:
+            self._flush()
+            # The parent keeps reading after SHUT_WR. A dead reader must not block cleanup forever.
+            if self.replies and not select.select([], [self.channel], [], 2.5)[1]:
+                self.rec.event("unresolved", "回执通道已阻塞，未送达终态见时间线", count=len(self.replies))
+                return "cancelled", "停止时回执未全部送达"
+        if not self.started or self.queue or self.tickets or self.ctrl.snapshot().armed:
+            return "cancelled", "ground_station 在初始化、飞行或命令执行中结束会话"
+        return "complete", None
+
+
+def serve(mission, fd, session):
+    """Distinguish an explicit half-close from an unexpected loss of the station owner."""
+    if not session:
+        raise ValueError("缺少 ground_station 会话标识")
+    strategies(mission.options)
+    mission.rec.update(station_id=session, driver=STATION_DRIVER, reproduce=None)
+    with socket.socket(fileno=fd) as channel:
+        link = _Link(mission, channel, session)
+        previous, mission.poll_control = mission.poll_control, link.poll
+        try:
+            link.run()
+        except _Stop:
+            return link.stop()
+        finally:
+            mission.poll_control = previous
+            if link.outcomes:
+                mission.rec.update(task_results=link.outcomes)

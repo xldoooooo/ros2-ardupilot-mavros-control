@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterable, TextIO
 
-from .config import PROJECT_ROOT, SIMULATION_DOMAIN_ID
+from .config import PROJECT_ROOT
 from .event_log import EventLog, LogLevel
 
 
@@ -111,8 +111,7 @@ def build_sourced_environment(
 class ProcessSupervisor:
     """跟踪本项目仿真/预览进程，不扫描或终止任意 ROS 工作负载。"""
 
-    # 只有本项目独有的节点名可以直接匹配；MAVROS/RViz/SITL 等通用进程
-    # 必须再带本项目参数，避免在共享开发机上误杀其他 ROS 工作负载。
+    # argv 只缩小检查范围；即使项目节点同名，也须独立核对进程归属。
     _PROJECT_EXECUTABLES = {
         "keyboard_vel_controller",
         "onboard_control_node",
@@ -260,25 +259,16 @@ class ProcessSupervisor:
             record = self._managed.get(name)
         if record is None:
             return
-        groups = {record.process_group_id}
-        pids = self._with_descendants({record.process.pid})
         errors: list[str] = []
-        for signum, grace in (
-            (signal.SIGINT, 2.0), (signal.SIGTERM, 2.0), (signal.SIGKILL, 1.0),
-        ):
-            if not self._targets_alive(groups, pids):
-                break
-            self._signal_targets(groups, pids, signum, errors)
-            self._wait_targets(groups, pids, grace)
-        if self._targets_alive(groups, pids):
-            errors.append(f"{name}: 进程组仍有活动后代")
+        self._terminate_managed((record,), errors)
         if errors:
             raise RuntimeError("；".join(errors))
         record.process.wait(timeout=0.1)
         if not self._close_record(record):
             raise RuntimeError(f"{name}: 日志线程尚未退出")
         with self._lock:
-            self._managed.pop(name, None)
+            if self._managed.get(name) is record:
+                self._managed.pop(name)
         self._events.info("process", f"已停止受管进程组 {name}，其余会话保持")
 
     def terminate_all(self) -> CleanupReport:
@@ -288,26 +278,14 @@ class ProcessSupervisor:
         with self._lock:
             records = tuple(self._managed.values())
 
-        # 必须在组长退出前抓取整个后代树。sim_vehicle 会启动新的 xterm/session，
-        # 仅凭组长 poll 或单一 PGID 无法覆盖这些后代。
-        tracked_groups = {record.process_group_id for record in records}
-        tracked_pids = {record.process.pid for record in records}
-        tracked_pids = self._with_descendants(tracked_pids)
-
-        # 即使组长已在上一阶段退出，也继续向保存的 PGID 和后代 PID 升级信号。
-        for signum, grace in (
-            (signal.SIGINT, 2.0),
-            (signal.SIGTERM, 2.0),
-            (signal.SIGKILL, 1.0),
-        ):
-            if not self._targets_alive(tracked_groups, tracked_pids):
-                break
-            self._signal_targets(tracked_groups, tracked_pids, signum, errors)
-            self._wait_targets(tracked_groups, tracked_pids, grace)
+        self._terminate_managed(records, errors)
 
         managed_stopped = 0
         with self._lock:
-            for name, record in tuple(self._managed.items()):
+            for record in records:
+                name = record.name
+                if self._managed.get(name) is not record:
+                    continue
                 try:
                     record.process.wait(timeout=0.1)
                 except subprocess.TimeoutExpired:
@@ -530,7 +508,7 @@ class ProcessSupervisor:
                 for token in raw.split(b"\0")
                 if token
             ]
-            if not cls._is_related_argv(argv) or not cls._owns_residual(entry, argv):
+            if not cls._is_related_argv(argv) or not cls._owns_residual(entry):
                 continue
             matches.append((pid, " ".join(argv)))
         return sorted(matches)
@@ -543,27 +521,22 @@ class ProcessSupervisor:
         return argv
 
     @classmethod
-    def _owns_residual(cls, entry: Path, argv: list[str]) -> bool:
-        """优先使用管理者标记；旧进程只接受当前目录和仿真域的共同证据。"""
+    def _owns_residual(cls, entry: Path) -> bool:
+        """只接受本实例的后代，或同一启动壳下已退出 GUI 的遗留进程。"""
         try:
             fields = (entry / "environ").read_bytes().split(b"\0")
             environment = dict(field.split(b"=", 1) for field in fields if b"=" in field)
-            marker = environment.get(b"ROS2_ARDUPILOT_STACK")
-            if marker is not None:
-                if marker != os.fsencode(f"ground:{PROJECT_ROOT}"):
-                    return False
-                owner = environment.get(b"ROS2_ARDUPILOT_SUPERVISOR", b"")
-                # 本实例已先清完受管组，仍可能存在组长早退后另建会话的子进程。
-                return owner.isdigit() and (int(owner) == os.getpid() or not cls._pid_alive(int(owner)))
-            if b"ONBOARD_WORKSPACE" in environment:
+            if environment.get(b"ROS2_ARDUPILOT_STACK") != os.fsencode(f"ground:{PROJECT_ROOT}"):
                 return False
-            if environment.get(b"ROS_DOMAIN_ID") != str(SIMULATION_DOMAIN_ID).encode():
+            # 另一工作流可以同时在同一工作区和域 231 的私有命名空间内运行。
+            launch = os.environb.get(b"ROS2_ARDUPILOT_LAUNCH_ID")
+            if environment.get(b"ROS2_ARDUPILOT_LAUNCH_ID") != launch:
                 return False
-            if (entry / "cwd").resolve(strict=True) != PROJECT_ROOT:
+            owner = environment.get(b"ROS2_ARDUPILOT_SUPERVISOR", b"")
+            if not owner.isdigit():
                 return False
-            program = Path(cls._invocation(argv)[0])
-            return (program.name not in cls._PROJECT_EXECUTABLES or program.parent == Path(".")
-                    or program.resolve().is_relative_to(PROJECT_ROOT))
+            pid = int(owner)
+            return pid == os.getpid() or (bool(launch) and not cls._pid_alive(pid))
         except (OSError, ValueError):
             return False
 
@@ -635,45 +608,58 @@ class ProcessSupervisor:
         return ancestors
 
     @classmethod
-    def _targets_alive(cls, groups: set[int], pids: set[int]) -> bool:
-        """判断保存的进程组或后代 PID 是否仍有实际运行成员。"""
-        return any(cls._group_alive(group) for group in groups) or any(
-            cls._pid_alive(pid) for pid in pids
-        )
-
-    @classmethod
-    def _wait_targets(
-        cls, groups: set[int], pids: set[int], timeout: float
+    def _terminate_managed(
+        cls, records: tuple[ManagedProcess, ...], errors: list[str]
     ) -> None:
-        """在统一宽限期内等待所有保存的进程组和后代退出。"""
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if not cls._targets_alive(groups, pids):
+        """保存仍属本次启动的后代，逐级停止时复核进程组和跨会话后代身份。"""
+        groups = {record.process_group_id for record in records}
+        # 已 wait 的旧 PID 随时可能被重用。只从活着的组长追踪另开 session 的后代。
+        roots = {record.process.pid for record in records if record.running}
+        pids = {pid: birth for pid in cls._with_descendants(roots) if (birth := cls._pid_birth(pid))}
+
+        def active() -> bool:
+            return any(cls._pid_birth(pid) == birth for pid, birth in pids.items()) or any(
+                cls._group_alive(group) for group in groups
+            )
+
+        for signum, grace in (
+            (signal.SIGINT, 2.0), (signal.SIGTERM, 2.0), (signal.SIGKILL, 1.0),
+        ):
+            if not active():
                 return
-            time.sleep(0.05)
+            cls._signal_targets(groups, pids, signum, errors)
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline and active():
+                time.sleep(0.05)
+        if active():
+            errors.append(f"进程组 {sorted(groups)} 仍有活动后代")
 
     @classmethod
     def _signal_targets(
         cls,
         groups: set[int],
-        pids: set[int],
+        pids: dict[int, str],
         signum: signal.Signals,
         errors: list[str],
     ) -> None:
         """向保存的 PGID 及逃逸到其他 session 的后代发送同一级信号。"""
+        signalled = set()
         for group in sorted(groups):
+            if not cls._group_alive(group):
+                continue
             try:
                 os.killpg(group, signum)
+                signalled.add(group)
             except ProcessLookupError:
                 pass
             except OSError as exc:
                 errors.append(f"PGID {group}: {exc}")
 
-        for pid in sorted(pids):
-            if not cls._pid_alive(pid):
+        for pid, birth in sorted(pids.items()):
+            if cls._pid_birth(pid) != birth:
                 continue
             try:
-                if os.getpgid(pid) in groups:
+                if os.getpgid(pid) in signalled:
                     continue
                 os.kill(pid, signum)
             except ProcessLookupError:
@@ -681,9 +667,9 @@ class ProcessSupervisor:
             except OSError as exc:
                 errors.append(f"PID {pid}: {exc}")
 
-    @staticmethod
-    def _group_alive(group: int) -> bool:
-        """扫描非僵尸组成员，不把尚未 wait 的已退出组长误判为运行中。"""
+    @classmethod
+    def _group_alive(cls, group: int) -> bool:
+        """只有仍存在带本次管理标记的活动成员，才能继续向原进程组发信号。"""
         for entry in Path("/proc").iterdir():
             if not entry.name.isdigit():
                 continue
@@ -694,19 +680,22 @@ class ProcessSupervisor:
                 fields = raw.rsplit(")", 1)[1].split()
                 state = fields[0]
                 process_group = int(fields[2])
-            except (FileNotFoundError, PermissionError, ProcessLookupError, ValueError):
+            except (OSError, IndexError, ValueError):
                 continue
-            if process_group == group and state != "Z":
+            if process_group == group and state not in ("Z", "X") and cls._owns_residual(entry):
                 return True
         return False
 
     @classmethod
     def _terminate_pids(cls, pids: Iterable[int], errors: list[str]) -> None:
         """先 TERM 后 KILL 清理未被当前实例跟踪的历史残留 PID。"""
-        pending = {pid: cls._pid_birth(pid) for pid in cls._with_descendants(set(pids))}
+        pending = {
+            pid: birth for pid in cls._with_descendants(set(pids))
+            if (birth := cls._pid_birth(pid)) and cls._owns_residual(Path(f"/proc/{pid}"))
+        }
         for signum, grace in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 0.5)):
             for pid, birth in tuple(pending.items()):
-                if birth is None or cls._pid_birth(pid) != birth:
+                if cls._pid_birth(pid) != birth:
                     del pending[pid]
                     continue
                 try:

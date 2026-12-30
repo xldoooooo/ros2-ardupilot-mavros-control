@@ -23,21 +23,29 @@ class WaypointSession:
     mode: str
     active: bool
     station: tuple[str, str] | None = None
-    # 老客户端没有连接代次；真实客户端首次启动前的代次 0 仍须保留。
     connection_generation: int | None = None
     lease_generation: int | None = None
     client_instance: int | None = None
+    session_id: str = ""
+
+    @property
+    def authorized(self) -> bool:
+        """缺少确认身份或持权失效时不得用客户端当前值补全。"""
+        return (
+            self.active and bool(self.client_instance) and self.connection_generation is not None
+            and bool(self.lease_generation)
+        )
 
     def confirmed_options(self, snapshot: VehicleSnapshot | None = None) -> dict:
         """持权客户端在仿真中也须沿用确认代次，旧仿真不接收关键字。"""
         options = {}
         if self.mode == "simulation" and self.lease_generation is None:
             return options
-        if self.connection_generation is not None:
-            options["confirmed_generation"] = self.connection_generation
-        if self.lease_generation is not None:
-            options["confirmed_lease_generation"] = self.lease_generation
-        if self.mode != "simulation" and snapshot is not None:
+        if not self.authorized:
+            raise ValueError("未持有有效控制权，请重新确认")
+        options["confirmed_generation"] = self.connection_generation
+        options["confirmed_lease_generation"] = self.lease_generation
+        if snapshot is not None:
             options["confirmed_navigation"] = (snapshot.navigation_frame, snapshot.navigation_map)
         return options
 
@@ -47,9 +55,11 @@ class WaypointSession:
         """起飞和航点共用会话、持权、坐标与当前任务复核，允许正常位姿更新。"""
         if not same_client or self != session:
             return "连接会话已改变"
-        if (not snapshot.control_authority or snapshot.lease_owner != previous.lease_owner
+        if (not self.authorized or not previous.control_authority or not snapshot.control_authority
+                or snapshot.lease_owner != previous.lease_owner
                 or snapshot.lease_active != previous.lease_active
-                or snapshot.lease_generation != previous.lease_generation):
+                or snapshot.lease_generation != previous.lease_generation
+                or self.lease_generation != snapshot.lease_generation):
             return "控制权已改变"
         if (snapshot.navigation_frame != previous.navigation_frame
                 or snapshot.navigation_map != previous.navigation_map):

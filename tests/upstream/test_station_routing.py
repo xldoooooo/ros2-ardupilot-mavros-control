@@ -350,7 +350,10 @@ def test_late_events_keep_the_executing_station(launched, switch_at):
     ros.current_snapshot = _operational_snapshot(armed=False)
     ros.results.append(CommandResult(3, 3, "land", True, "降落完成"))
     window._refresh()
-    media = dict(mission_sequence=2, metadata={"source_id": ros.source_id}, state="ready", variant="experiment")
+    media = {
+        "mission_sequence": 2, "lease_generation": ros.lease_generation,
+        "metadata": {"source_id": ros.source_id}, "state": "ready", "variant": "experiment",
+    }
     service._observe_ground_media((
         dict(media, kind="image", waypoint_index=1, photo_no="23", ftp_path="/round/23.jpg"),
         dict(media, kind="video", ftp_path="/round/mission.mp4"),

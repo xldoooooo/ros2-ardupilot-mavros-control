@@ -157,7 +157,7 @@ class FlightSequence:
     def submission_session(self, current: WaypointSession) -> WaypointSession | None:
         """每个自动阶段只准使用原飞行授权，已启动的巡检允许切换上位机显示站。"""
         session = self.plan.session
-        if session is None:
+        if session is None or not session.authorized:
             return None
         if self.phase != "takeoff":
             # 倒计时仍核对当时的站点。执行期间换站不改变已提交任务的反馈来源。

@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from ground_station_core.config import LINE_FOLLOW_PROTOCOL
-from ground_station_core.models import CommandResult, FlightMode, VehicleSnapshot
+from ground_station_core.models import FlightMode, VehicleSnapshot
 from tests.support.qt import _close_window, _operational_snapshot
 from tests.visual_simulation.test_ue_bridge import receive_packet
 from tests.visual_simulation.test_workbench import until
@@ -549,9 +549,11 @@ def test_ground_station_uses_local_waypoint_transport_and_renders_locked_progres
     with local, stub:
         try:
             stub.settimeout(1)
-            visual.id, visual.path, visual.ready, visual.channel = "qt-test", tmp_path, True, local
+            visual.id, visual.path, visual.channel = "qt-test", tmp_path, local
             visual.revision, visual.draft = 0, None
-            visual._snapshot = replace(_operational_snapshot(armed=False), line_follow_protocol=LINE_FOLLOW_PROTOCOL)
+            visual.client_instance, visual.connection_generation, visual._received_at = 5, 2, time.monotonic()
+            visual._snapshot = replace(_operational_snapshot(armed=False), line_follow_protocol=LINE_FOLLOW_PROTOCOL,
+                                       lease_owner=visual.source_id, lease_client_instance=visual.client_instance)
             station._connection_mode, station._environment_active = "simulation", True
             station._refresh()
             panel = station.waypoints
@@ -566,6 +568,7 @@ def test_ground_station_uses_local_waypoint_transport_and_renders_locked_progres
             assert panel.strategy_combo.isEnabled()
             visual._snapshot = replace(
                 _operational_snapshot(armed=True), line_follow_protocol=LINE_FOLLOW_PROTOCOL,
+                lease_owner=visual.source_id, lease_client_instance=visual.client_instance,
                 flight_strategy=station_link.Strategy.LINE_FOLLOW, waypoint_configuration_locked=True,
                 locked_reference_generator=station_link.Generator.TRAPEZOIDAL_PROFILE,
                 locked_tracking_controller=station_link.Tracker.TRAJECTORY_PD_DOB,
@@ -576,24 +579,29 @@ def test_ground_station_uses_local_waypoint_transport_and_renders_locked_progres
             panel.send_button.click()
             command = json.loads(stub.recv(131072))
             assert command["op"] == "waypoints" and command["profile"] == [3, 2, 1]
+            assert (command["client_instance"], command["connection_generation"], command["lease_generation"]) == (5, 2, 41)
             count = len(panel.waypoints)
             assert command["session"] == visual.id and len(command["points"]) == count
             ticket = command["number"]
             # The real worker runs set_rates before any ground_station requests. Its sequence is different.
             authority = replace(visual._snapshot, active_mode=FlightMode.WAYPOINT,
+                                active_command_source_id=visual.source_id, active_command_lease_generation=41,
                                 active_command_sequence=ticket+1, waypoint_index=4, waypoint_count=count)
             assert station_link._display_snapshot(authority, {})["active_command_sequence"] == 0
-            packet = station_link._display_snapshot(authority, {ticket+1: ticket})
+            packet = station_link._display_snapshot(authority, {authority.active_command_identity: ticket})
             visual._snapshot = decode_snapshot(json.loads(json.dumps(packet)))
             station._refresh()
             assert authority.active_command_sequence == ticket+1
             assert panel.matches_task(visual.snapshot()) and panel.table.row_status(3) == "前往中"
-            visual._results.append(CommandResult(1, ticket, "waypoints", True, "界面模拟回执", True, count, count))
+            visual._accept({"session": visual.id, "result": {
+                "ticket": ticket, "command": "waypoints", "success": True, "message": "界面模拟回执", "final": True,
+                "waypoint_index": count, "waypoint_count": count, "source_id": visual.source_id, "lease_generation": 41,
+            }})
             visual._snapshot = replace(visual._snapshot, active_mode=FlightMode.HOVER, waypoint_index=count)
             station._refresh()
             assert panel.completed_count == count and "界面模拟回执" in station.activity_banner.message_label.text()
         finally:
-            visual.ready = False
+            visual._received_at = None
             _close_window(station)
 
 
