@@ -188,7 +188,10 @@ def test_rebinding_during_decode_survives_publication(tmp_path, binding):
 
     def update_during_decode(command, record_id, timeout):
         if command[0] == 'ffmpeg':
-            media.session(dict(notice(mission=9, action='update'), **binding))
+            update = dict(notice(mission=9, action='update'), **binding)
+            if binding:  # Real aircraft carry the exact recording start through every update.
+                update['started_at'] = unbound['started_at']
+            media.session(update)
             assert media.store.get(record_id)['metadata']['mission_sequence'] == 9
         return run(command, record_id, timeout)
 

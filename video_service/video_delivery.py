@@ -106,6 +106,20 @@ def _same_mission(item, payload):
             and item.get('lease_generation', 0) == payload.get('lease_generation', 0))
 
 
+def matches_delivery(metadata, delivery):
+    """Keep legacy selection rules only when both sides predate mission grants."""
+    return (not (metadata.get('lease_generation') or delivery.get('lease_generation'))
+            or _same_mission(metadata, delivery))
+
+
+def can_bind_recording(current, notice):
+    """An unbound fragment needs the exact start carried by the aircraft throughout this recording."""
+    if current.get('mission_sequence') or not notice.get('lease_generation'):
+        return matches_delivery(current, notice)
+    start = current.get('started_at')
+    return type(start) in (int, float) and start > 0 and start == notice.get('started_at')
+
+
 class DeliveryLedger:
     """Own delivery transitions keyed by aircraft and session, including earlier failures."""
 
@@ -162,6 +176,8 @@ class DeliveryLedger:
             mission_sequence=payload.get('mission_sequence', 0), state='waiting', error='',
             ended_at=None, record_id=''))
         delivery.update(binding)
+        if payload.get('started_at'):
+            delivery.setdefault('started_at', payload['started_at'])
         if payload.get('landed_at') and not delivery.get('landed_at'):
             # Recording may stop before landing. Only landing starts the delivery deadline.
             delivery['landed_at'] = float(payload['landed_at'])
@@ -302,9 +318,11 @@ class UploadHistory:
             merged[key] = _copy_json(row)
         self._records[aircraft] = list(merged.values())
 
-    def original_choice(self, identity, originals):
+    def original_choice(self, identity, originals, delivery=None):
         aircraft, session_id = identity
-        return choose_original(originals, self._records.get(aircraft, []), session_id)
+        uploads = (row for row in self._records.get(aircraft, [])
+                   if delivery is None or matches_delivery(row.get('metadata') or {}, delivery))
+        return choose_original(originals, uploads, session_id)
 
     def include_in(self, records):
         """Join the last known aircraft cache state to a local inventory snapshot."""
