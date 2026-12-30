@@ -196,6 +196,23 @@ def test_g3_navigation_stays_bound_through_ros_submission(editor, operation, cha
         assert result.final and not result.success and "地图" in result.message
 
 
+def test_active_waypoint_identity_cannot_be_replaced_by_an_identical_ticket(editor):
+    """同一票号、相同点数的旧任务不能标成刚刚提交的新任务。"""
+    window, ros, client, points = editor
+    ros.lease_generation = 41
+    ros.current_snapshot = replace(ros.current_snapshot, lease_generation=41)
+    window._confirm_action = lambda *args, **kwargs: True
+    window._refresh()
+    ticket = window._send_waypoints(points)
+    assert ticket is not None and client._command_queue.get_nowait().lease_generation == 41
+    status = replace(ros.current_snapshot, active_mode=FlightMode.WAYPOINT, waypoint_count=len(points),
+                     active_command_sequence=ticket, active_command_source_id=ros.source_id,
+                     active_command_lease_generation=41)
+    assert window.waypoints.matches_task(status)
+    assert not window.waypoints.matches_task(replace(status, active_command_lease_generation=40))
+    assert not window.waypoints.matches_task(replace(status, active_command_source_id="other"))
+
+
 @pytest.mark.parametrize("operation", ["takeoff", "waypoints", "land"])
 def test_confirmed_generation_reaches_queue_even_if_ros_restarts_before_call(editor, operation):
     """确认复核已通过，真正调用客户端时发生重连，旧票仍应绑定原连接。"""

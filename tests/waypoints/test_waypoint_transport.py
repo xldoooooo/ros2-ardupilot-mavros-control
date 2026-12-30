@@ -592,6 +592,7 @@ def test_control_status_preserves_authoritative_calibration_fields() -> None:
 
 @pytest.mark.parametrize("failure", [
     "timeout", "rejected", "mismatch", "new_instance", "revision", "authority", "reacquire", "takeover", "conflict",
+    "same_ticket_other_source", "same_ticket_other_grant",
     "missing_fingerprint", "invalid_window", "unsupported_search", "land_during_encoding",
     "release_during_encoding", "cancel", "land", "disconnect",
 ])
@@ -633,6 +634,7 @@ def test_failed_tag_upload_does_not_submit_waypoints(failure, monkeypatch):
         onboard_available=True, interface_version=INTERFACE_VERSION, connected=True, armed=True,
         control_authority=True, lease_generation=41, lease_owner=controller.source_id, lease_active=True,
         thrust_mode_verified=True, local_position_valid=True, active_mode=FlightMode.HOVER,
+        active_command_source_id=controller.source_id, active_command_sequence=17, active_command_lease_generation=41,
         tag_search_protocol=TAG_SEARCH_PROTOCOL,
     )
     controller._state._last_status_time = time.monotonic()
@@ -694,6 +696,10 @@ def test_failed_tag_upload_does_not_submit_waypoints(failure, monkeypatch):
         controller._state._snapshot = replace(controller._state._snapshot, control_authority=False)
     elif failure == "reacquire":
         controller._state._snapshot = replace(controller._state._snapshot, lease_generation=42)
+    elif failure == "same_ticket_other_source":
+        controller._state._snapshot = replace(controller._state._snapshot, active_command_source_id="other")
+    elif failure == "same_ticket_other_grant":
+        controller._state._snapshot = replace(controller._state._snapshot, active_command_lease_generation=40)
     elif failure == "takeover":
         controller.request_hover()
     elif failure == "cancel":
@@ -712,6 +718,8 @@ def test_failed_tag_upload_does_not_submit_waypoints(failure, monkeypatch):
         ))
     transport.send_one()
     transport.send_one()
+    if failure in ("same_ticket_other_source", "same_ticket_other_grant"):
+        assert not flights, "Tag 回读期间同号活动任务已经换人，旧航点仍发送"
     assert not transport.uploading_tags and not callbacks and ticket not in transport.pending_deadlines()
     result = controller.results_after(0)[0]
     assert result.final and not result.success and "航点未发送" in result.message

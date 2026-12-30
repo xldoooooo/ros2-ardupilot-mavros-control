@@ -38,6 +38,7 @@ def intent():
         WaypointSession("client", 7, "hardware", True),
         VehicleSnapshot(
             control_authority=True, lease_active=True, lease_owner="client", active_mode=FlightMode.HOVER,
+            active_command_source_id="client", active_command_sequence=17, active_command_lease_generation=41,
         ),
         (Waypoint(1., 2., 3., 0.),),
         (Strategy.STRAIGHT, Generator.TRAPEZOIDAL_PROFILE, Controller.TRAJECTORY_PD_DOB),
@@ -70,6 +71,8 @@ def test_session_identity_precedes_authority_and_payload(intent, change):
     ({"navigation_map": "zone"}, "导航坐标系或地图已改变"),
     ({"active_mode": FlightMode.LAND}, "当前飞行任务已改变"),
     ({"active_command_sequence": 18}, "当前飞行任务已改变"),
+    ({"active_command_source_id": "other"}, "当前飞行任务已改变"),
+    ({"active_command_lease_generation": 40}, "当前飞行任务已改变"),
     ({"flight_strategy": Strategy.LINE_FOLLOW}, "航点配置已改变"),
     ({"locked_reference_generator": Generator.TRAPEZOIDAL_PROFILE}, "航点配置已改变"),
     ({"locked_tracking_controller": Controller.TRAJECTORY_PD_DOB}, "航点配置已改变"),
