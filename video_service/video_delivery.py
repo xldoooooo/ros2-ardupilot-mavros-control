@@ -181,7 +181,9 @@ class DeliveryLedger:
                 raise ValueError('交付失败匹配到多个录像，请指定飞机和会话')
             if matches:
                 return matches[0]
-        elif binding and identity in self._entries and not _same_mission(self._entries[identity], payload):
+        elif identity in self._entries and (
+                (binding and not _same_mission(self._entries[identity], payload))
+                or (payload.get('action') == 'fail' and self._entries[identity].get('lease_generation'))):
             # A local session-only failure is valid. A GUI failure naming a task must match it.
             raise ValueError('交付失败与当前录像的任务身份不一致')
         item = dict(aircraft_id=aircraft, session_id=session, source_id=source,

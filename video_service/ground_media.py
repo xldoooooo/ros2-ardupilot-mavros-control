@@ -979,7 +979,8 @@ class MediaHandler(BaseHTTPRequestHandler):
                 self.server.media.upload_batch(payload)
                 result = {'ok': True}
             elif self.path == '/api/delivery':
-                if payload.get('action') != 'fail':
+                action = 'fail_mission' if payload.get('lease_generation') else 'fail'
+                if payload.get('action') != action:
                     raise ValueError('Unsupported delivery action')
                 result = self.server.media.fail_delivery(payload)
             else:

@@ -284,7 +284,7 @@ class OnboardMedia:
                              timeout=2) as response:
                     decision = json.loads(response.read())
                 state = decision['state']
-                self.queue.set_delivery(session_id, state, decision.get('error', ''))
+                self.queue.set_delivery(session_id, state, decision.get('error', ''), decision=decision)
                 if state in {'ready', 'failed'}:
                     self._delivery_terminal.add(session_id)
             except Exception as exc:
