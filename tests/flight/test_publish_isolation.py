@@ -298,6 +298,56 @@ def test_map_display_keeps_the_last_single_origin_update(slow_notice, navigation
     _assert_attitude_spacing(trigger, delayed, duration)
 
 
+@pytest.mark.parametrize("avoidance_node", [{"video_prefix": "/avoidance_executor_double_video"}], indirect=True)
+@pytest.mark.parametrize("slow_notice", [("video/capture", 8000, "gate")], indirect=True)
+@pytest.mark.parametrize("land", [True, False], ids=["negative-land-ack", "capture-timeout"])
+def test_stuck_capture_does_not_strand_results(slow_notice, calibration_node, monkeypatch, land):
+    """A blocked final capture must not hide a LAND rejection behind the old waypoint result."""
+    from guided_interfaces.msg import CommandResult, ControlStatus, VideoCapture
+    from guided_interfaces.srv import FlightCommand
+    from mavros_msgs.srv import SetMode
+
+    h = calibration_node
+    trigger, _, _ = slow_notice
+    service = next(s for s in h.node.services if s.srv_type is SetMode)
+
+    def refuse(request, response):
+        h.land_calls.append(request.custom_mode)
+        response.mode_sent = False
+        return response
+
+    monkeypatch.setattr(service, "callback", refuse)
+    sub = h.node.create_subscription(VideoCapture, "/avoidance_executor_double_video/capture",
+                                     h.captures.append, 10)
+    try:
+        h.until(lambda: sub.get_publisher_count() == 1)
+        assert execute(h, [point(calibration=False, inspection=True)]).accepted
+        h.until(lambda: any(r.command == "waypoints" and r.waypoint_index == 1 for r in h.results))
+        before = len(h.results)
+        trigger.touch()
+        h.until(trigger.with_suffix(".entered").exists)
+        h.until(lambda: h.status[-1].reference_phase == ControlStatus.REFERENCE_PHASE_COMPLETE)
+        assert len(h.results) == before
+        expected = [("waypoints", CommandResult.STATUS_SUCCEEDED, True)]
+        if land:
+            assert h.command(FlightCommand.Request.COMMAND_LAND).accepted
+            h.until(lambda: h.land_calls, .5)
+            assert h.land_calls == ["LAND"]
+            expected += [("land", CommandResult.STATUS_RUNNING, False), ("land", CommandResult.STATUS_FAILED, True)]
+        # LAND breaks the existing head-of-line wait immediately, before the ordinary timeout.
+        h.until(lambda: len(h.results) >= before + len(expected), .5 if land else 2.)
+        assert [(r.command, r.status, r.final) for r in h.results[before:]] == expected
+        assert not trigger.with_suffix(".returned").exists() and not h.captures
+        assert not trigger.with_suffix(".late_attitude").exists()
+        trigger.with_suffix(".release").touch()
+        h.until(lambda: h.captures)
+        capture, = h.captures
+        assert (capture.mission_sequence, capture.waypoint_index) == (h.results[before].sequence, 1)
+    finally:
+        trigger.with_suffix(".release").touch()
+        h.node.destroy_subscription(sub)
+
+
 @pytest.mark.parametrize("slow_notice", [("onboard/command_result", 600)], indirect=True)
 def test_land_does_not_wait_for_cancel_result(slow_notice, calibration_node):
     """Hold the cancelled ticket's result while checking actual LAND submission and no later output."""
