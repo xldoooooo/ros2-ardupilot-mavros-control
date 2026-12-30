@@ -74,6 +74,7 @@
 #include "onboard_control/fcu_session.hpp"
 #include "onboard_control/flight_authority.hpp"
 #include "onboard_control/flight_mission.hpp"
+#include "onboard_control/flight_output_queue.hpp"
 #include "onboard_control/local_measurements.hpp"
 #include "onboard_control/message_intervals.hpp"
 #include "onboard_control/origin_confirmation.hpp"
@@ -96,6 +97,8 @@ class OnboardControlNode : public rclcpp::Node
 {
 public:
   explicit OnboardControlNode(const rclcpp::NodeOptions & options = rclcpp::NodeOptions());
+  /** Called after executor cancellation and before invalidating the DDS context. */
+  void drain_outputs();
 
 private:
   /** Register subscriber matching; no diagnostic timer or samples exist while idle. */
@@ -296,7 +299,7 @@ private:
   void begin_avoidance_wait(const SteadyTime & now, const std::string & reason);
   void reset_avoidance();
   bool avoidance_ready(const SteadyTime & now) const;
-  void publish_avoidance_path();
+  void publish_avoidance_path(bool refresh = false);
   /** Select gains before changing mode so continuous attitude control retains the observer. */
   void activate_tracking_controller(TrackingControllerType type);
   void reset_waypoint_reference_state();
@@ -682,6 +685,9 @@ private:
   std::optional<guided_interfaces::msg::ControlStatus> pending_status_;
   std::array<double, 6> pending_status_ms_{};  // Snapshot timings travel with the message.
   rclcpp::CallbackGroup::SharedPtr control_callback_group_;
+
+  // Destroy the sender first, while all publisher handles are still valid.
+  std::unique_ptr<FlightOutputQueue> outputs_;
 };
 
 }  // namespace onboard_control

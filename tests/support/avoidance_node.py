@@ -271,6 +271,7 @@ def avoidance_node(tmp_path, monkeypatch, request):
     with (tmp_path / "avoidance-onboard.log").open("w") as log:
         process = subprocess.Popen(args, env=env, stdout=log, stderr=log)
         try:
+            harness.process = process  # Allow shutdown probes to signal only this isolated child.
             harness.until(lambda: harness.status and harness.lease.service_is_ready()
                           and harness.waypoints.service_is_ready()
                           and harness.status[-1].fcu_connected == harness.state.connected

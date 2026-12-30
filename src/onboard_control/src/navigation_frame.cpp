@@ -92,7 +92,8 @@ void OnboardControlNode::initialize_navigation()
       {
         // Odin owns the real map TF. Give FCU-local previews their own unambiguous frame.
         geometry_msgs::msg::TransformStamped transform;
-        transform.header.stamp = get_clock()->now();
+        const auto stamp = get_clock()->now();
+        transform.header.stamp = stamp;
         transform.header.frame_id = "odom";
         transform.child_frame_id = "fcu_local";
         transform.transform.translation.x = -message->lever_arm_x_m;
@@ -101,7 +102,11 @@ void OnboardControlNode::initialize_navigation()
         transform.transform.rotation.w = 1.0;
         tf2_msgs::msg::TFMessage tf;
         tf.transforms.push_back(transform);
-        navigation_local_tf_publisher_->publish(tf);
+        const auto & t = transform.transform.translation;
+        outputs_->submit(FlightOutputQueue::Kind::Frame, stamp.nanoseconds(),
+          [publisher = navigation_local_tf_publisher_, tf = std::move(tf)] {
+            publisher->publish(tf);
+          }, {t.x, t.y, t.z});
       }
     });
   navigation_mode_service_ = create_service<SetNavigationMode>(

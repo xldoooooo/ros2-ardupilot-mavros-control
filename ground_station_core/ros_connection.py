@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from .command_results import CommandResults
+from .command_results import RESULT_WINDOW, CommandResults
 from .command_transport import CommandEndpoints, ServiceEndpoint
 from .config import INTERFACE_PREFIX, LINE_FOLLOW_PROTOCOL, TAG_SEARCH_PROTOCOL
 from .control_lease import LeaseEndpoints
@@ -167,7 +167,7 @@ class RosConnection:
                 RemoteCommandResult,
                 f"{INTERFACE_PREFIX}/command_result",
                 result_callback,
-                50,
+                RESULT_WINDOW,
             ),
             node.create_subscription(
                 VideoStatus,

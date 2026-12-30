@@ -111,7 +111,7 @@ if(BUILD_TESTING)
     target_link_libraries(test_navigation_frame dob_controller Eigen3::Eigen nlohmann_json::nlohmann_json)
   endif()
   ament_add_gtest(test_dob_controller test/test_dob_controller.cpp test/test_flight_mission.cpp
-    test/test_flight_authority.cpp test/test_fcu_session.cpp
+    test/test_flight_authority.cpp test/test_flight_output_queue.cpp test/test_fcu_session.cpp
     test/test_local_measurements.cpp test/test_fcu_observations.cpp test/test_fcu_maintenance.cpp)
   if(TARGET test_dob_controller)
     target_include_directories(test_dob_controller PRIVATE include ${EIGEN3_INCLUDE_DIRS})
