@@ -12,6 +12,7 @@ from PySide6.QtCore import QIODevice, QSaveFile, QSignalBlocker, Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QGridLayout,
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -29,6 +31,7 @@ from PySide6.QtWidgets import (
 from ..config import MAX_WAYPOINT_COUNT
 from ..free_flight import Mark, Options, Preview, copy_route, draft_bytes, load_draft
 from ..waypoint_io import Waypoint, normalize_waypoint
+from .free_flight_validation import ValidationPanel
 from .free_flight_view import FlightCanvas, SpeedPlot
 from .theme import apply_theme
 from .widgets import Card, NoWheelDoubleSpinBox
@@ -59,9 +62,9 @@ class FreeFlightPreview(QWidget):
     def __init__(self, points=(), parent=None):
         super().__init__(parent, Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setWindowTitle("自由飞行 · 离线轨迹预览")
+        self.setWindowTitle("自由飞行 · 离线轨迹与跟踪预测")
         available = self.screen().availableGeometry()
-        self.resize(min(1160, available.width() - 40), min(720, available.height() - 70))
+        self.resize(min(1280, available.width() - 40), min(820, available.height() - 70))
         self.preview = None
         self.time = 0.0
         self.timer = QTimer(self, interval=25)
@@ -84,14 +87,28 @@ class FreeFlightPreview(QWidget):
         body = QHBoxLayout()
         root.addLayout(body, 1)
         body.addLayout(self._build_view(), 3)
-        body.addLayout(self._build_editor(), 2)
+        tabs = QTabWidget()
+        editor = QWidget()
+        editor.setLayout(self._build_editor())
+        editor.layout().setContentsMargins(0, 6, 0, 0)
+        tabs.addTab(editor, "路径与参数")
+        self.validation = ValidationPanel()
+        self.validation.changed.connect(self.regenerate)
+        self.validation.seek.connect(self._seek)
+        tabs.addTab(self.validation, "跟踪验证   L1 / L2")
+        tabs.setCurrentWidget(self.validation)
+        body.addWidget(tabs, 2)
         self.load(copy_route(points) if points else DEMO, "活动航点副本" if points else "示例")
 
     def _build_view(self):
         layout = QVBoxLayout()
-        map_card = Card("规划轨迹")
+        map_card = Card("轨迹对比", "滚轮缩放。预测点为同步位置，未模拟姿态跟踪。")
         self.canvas = FlightCanvas()
         self.canvas.point_clicked.connect(self._select)
+        self.amplify = QCheckBox("放大偏差 ×10")
+        self.amplify.setToolTip("仅放大图上预测位置相对同期规划位置的偏差，指标和下方曲线保持原值")
+        self.amplify.toggled.connect(self._comparison)
+        map_card.title_row.addWidget(self.amplify)
         view = QComboBox()
         view.addItems(("俯视", "3D"))
         view.currentTextChanged.connect(self.canvas.set_view)
@@ -99,16 +116,17 @@ class FreeFlightPreview(QWidget):
         map_card.title_row.addWidget(view)
         map_card.title_row.addWidget(_button("全航线", self.canvas.fit_route))
         map_card.content_layout.addWidget(self.canvas, 1)
-        legend = QLabel(
-            "● 经停　○ 经过　 ┄ 原始折线　　 <b style='color:#1457bc'>低速</b> → "
-            "<b style='color:#008b74'>高速</b>　 ·　滚轮缩放，单击选点"
-        )
-        map_card.content_layout.addWidget(legend)
+        self.legend = QLabel()
+        map_card.content_layout.addWidget(self.legend)
         layout.addWidget(map_card, 1)
-        playback = Card("速度 / m·s⁻¹")
+        playback = Card("回放")
+        self.graph = QComboBox()
+        self.graph.addItems(("三维误差 / cm", "规划速度 / m/s"))
+        playback.title_row.addWidget(self.graph)
         self.stats = QLabel()
         playback.title_row.addWidget(self.stats)
         self.plot = SpeedPlot()
+        self.graph.currentIndexChanged.connect(self._graph_changed)
         self.plot.seek.connect(self._seek)
         playback.content_layout.addWidget(self.plot)
         actions = QHBoxLayout()
@@ -132,6 +150,26 @@ class FreeFlightPreview(QWidget):
         playback.content_layout.addWidget(self.telemetry)
         layout.addWidget(playback)
         return layout
+
+    def _graph_changed(self):
+        self.plot.show_error = self.graph.currentIndex() == 0
+        self.plot.update()
+
+    def _comparison(self):
+        amplified = self.amplify.isChecked() and self.canvas.prediction is not None
+        if self.canvas.amplify != amplified:
+            self.canvas.amplify = amplified
+            self.canvas.fit_route()
+        scale = "偏差 ×10" if amplified else "等比例"
+        self.legend.setText(
+            "● 经停　○ 经过　 ┄ 原始折线　　 "
+            + (
+                "<b style='color:#1457bc'>━ 规划</b>　<b style='color:#c25205'>┅ 预测</b>"
+                f"　<b style='color:#b33414'>◆ 误差峰值</b>　·　{scale}"
+                if self.canvas.prediction
+                else "<b style='color:#1457bc'>低速</b> → <b style='color:#008b74'>高速</b>　·　仅规划"
+            )
+        )
 
     def _build_editor(self):
         layout = QVBoxLayout()
@@ -282,14 +320,30 @@ class FreeFlightPreview(QWidget):
             self.summary.clear()
             self.clock.clear()
             self.telemetry.clear()
-        self.canvas.set_preview(self.preview)
+        if self.preview:
+            self.preview = self.validation.evaluate(self.preview, options)
+        else:
+            self.validation.clear()
+        prediction = self.validation.prediction
+        self.canvas.set_preview(self.preview, prediction)
         self.plot.preview = self.preview
+        self.plot.prediction = prediction
+        if prediction is None:
+            self.graph.setCurrentIndex(1)
+        elif not self.graph.isEnabled():
+            self.graph.setCurrentIndex(0)
+        self.graph.setEnabled(prediction is not None)
+        self.amplify.setEnabled(prediction is not None)
+        self._comparison()
         self.plot.update()
         self.play.setEnabled(self.preview is not None)
         if not self.preview:
             return
         p = self.preview
-        self.stats.setText(f"约 {p.length:.2f} m　 ·　{p.duration:.2f} s　 ·　峰速 {p.peak_speed:.2f} m/s")
+        duration = f"{p.duration:.2f} s"
+        if p.time_scale > 1:
+            duration += f" (运动 ×{p.time_scale:.2f})"
+        self.stats.setText(f"{p.length:.2f} m　·　{duration}　·　峰速 {p.peak_speed:.2f} m/s")
         reduced = sum(0 < r < options.radius - 1e-8 for r in p.radii)
         stopped = sum(not m.stop and p.sample(t).speed < 1e-8 for m, t in zip(p.marks, p.times))
         message = f"{len(p.intervals)} 段　·　峰值加速度 {p.peak_acceleration:.2f} m/s²"
@@ -344,6 +398,10 @@ class FreeFlightPreview(QWidget):
             return
         self.time = self.plot.time = max(0.0, min(self.preview.duration, time))
         frame = self.canvas.frame = self.preview.sample(self.time)
+        error = ""
+        if self.validation.prediction:
+            pos = self.canvas.predicted = self.validation.prediction.position(self.time)
+            error = f"　　误差 {100 * math.dist(pos, frame.pose[:3]):.2f} cm"
         self.canvas.update()
         self.plot.update()
         action = "经停" if frame.holding else "前往"
@@ -355,7 +413,7 @@ class FreeFlightPreview(QWidget):
         )
         self.telemetry.setText(
             f"速度 {frame.speed:.2f} m/s　　加速度 {frame.acceleration:.2f} m/s²"
-            f"　　高度 {frame.pose[2]:.2f} m　　航向 {math.degrees(frame.pose[3]):.1f}°"
+            f"　　高度 {frame.pose[2]:.2f} m　　航向 {math.degrees(frame.pose[3]):.1f}°{error}"
         )
 
     def _open(self):

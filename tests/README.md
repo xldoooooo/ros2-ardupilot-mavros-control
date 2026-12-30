@@ -17,7 +17,7 @@ bash tests/run.sh
 # 验证已提交改动：基线之后的差异也会计入
 bash tests/run.sh --changed HEAD~1
 
-# 自由飞行预览及 waypoint-gui 需构建独立轨迹库，已有地面站安装包含此步骤
+# 自由飞行预览及 waypoint-gui 需构建轨迹库和地面闭环回放，地面站安装包含此步骤
 bash scripts/ground/build_free_flight.sh
 
 # 单个文件或用例沿用统一环境，不附带业务组和 C++

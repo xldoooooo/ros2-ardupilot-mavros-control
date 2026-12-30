@@ -56,7 +56,7 @@ class Frame:
 class Preview:
     """仅按经停点拆分，首点即预览起点。悬停期间保持上一段末态。"""
 
-    def __init__(self, marks: tuple[Mark, ...], options: Options):
+    def __init__(self, marks: tuple[Mark, ...], options: Options, *, time_scale: float = 1.0):
         if not 2 <= len(marks) <= MAX_WAYPOINT_COUNT:
             raise ValueError(f"请输入 2 至 {MAX_WAYPOINT_COUNT} 个点")
         if not marks[0].stop or not marks[-1].stop:
@@ -64,6 +64,7 @@ class Preview:
         if not math.isfinite(options.hold) or options.hold < 0:
             raise ValueError("经停时间必须是非负数")
         self.marks = marks
+        self.time_scale = time_scale
         self.intervals: list[Interval] = []
         self.times = [0.0]
         self.radii = [0.0]
@@ -81,6 +82,8 @@ class Preview:
                 options.deceleration,
                 options.radius,
             )
+            if time_scale != 1.0:
+                path = path.stretched(time_scale)
             self.intervals.append(Interval(self.duration, first, i, path))
             self.times.extend(self.duration + t for t in path.times[1:])
             self.radii.extend(path.radii[1:])

@@ -38,6 +38,7 @@ def test_state_is_changed_through_the_owner(report):
 
 
 @pytest.mark.parametrize("folder, modules", [
+    ("trajectory_validation", ("limits", "profile", "tracking")),
     ("ground_station_core", (
         "command_codec", "command_results", "command_transport", "connection_workflow", "control_lease",
         "free_flight",

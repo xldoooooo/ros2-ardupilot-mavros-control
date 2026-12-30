@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace free_flight
@@ -65,7 +66,9 @@ Bend corner(const std::vector<Point> & path, size_t i, const Limits & limits, do
 /** Add a constant-velocity or smooth velocity transition starting at a known position. */
 void append(Trajectory & out, double dt, const Point & origin, const Point & from, const Point & to)
 {
-  if (dt <= 0) {return;}
+  // Rounding at a reachable peak can leave a fictitious ramp of a few ulps.
+  // Its vanishing duration would produce a spurious jerk spike.
+  if (dt <= 32 * std::numeric_limits<double>::epsilon() * std::max(1., out.duration)) {return;}
   out.phases.push_back({out.duration, dt, origin, from, to});
   out.duration += dt;
 }

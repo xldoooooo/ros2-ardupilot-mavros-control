@@ -21,6 +21,7 @@ HEADER_DIR = "src/onboard_control/include/onboard_control"
 NODE_HEADER = f"{HEADER_DIR}/onboard_control_node.hpp"
 SOURCE_DIRS = {
     "ground_station_core": ".py", "ground_station_core/qt_ui": ".py",
+    "trajectory_validation": (".py", ".cpp"), "free_flight": (".py", ".cpp", ".hpp"),
     "ground_station_core/upstream": ".py", "correction_service/correction_service": ".py",
     "video_service": ".py", "video_service/camera_app": ".py",
     HEADER_DIR: ".hpp", "src/onboard_control/src": (".cpp", ".hpp"),

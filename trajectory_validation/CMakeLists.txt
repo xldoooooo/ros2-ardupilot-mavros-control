@@ -1,0 +1,12 @@
+# Ground-only replay adapter. Use the production controller source without ROS.
+cmake_minimum_required(VERSION 3.18)
+project(trajectory_validation LANGUAGES CXX)
+find_package(Eigen3 REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter Development.Module)
+find_package(pybind11 CONFIG REQUIRED)
+set(CONTROL "${CMAKE_CURRENT_SOURCE_DIR}/../src/onboard_control")
+pybind11_add_module(_tracking NO_EXTRAS replay.cpp "${CONTROL}/src/dob_controller.cpp")
+target_include_directories(_tracking PRIVATE "${CONTROL}/include")
+target_link_libraries(_tracking PRIVATE Eigen3::Eigen)
+target_compile_features(_tracking PRIVATE cxx_std_17)
+set_target_properties(_tracking PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
