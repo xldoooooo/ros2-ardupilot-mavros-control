@@ -145,3 +145,5 @@ uint64 lease_generation
 # 当前任务按受理时的来源、持权代次和 active_command_sequence 标识，交接后仍属于原提交者。
 string active_command_source_id
 uint64 active_command_lease_generation
+# 产生 lease_generation 的实际申请或断期恢复心跳序号。续租和拒绝不改变，无持有者时为 0。
+uint64 lease_grant_sequence

@@ -60,7 +60,7 @@ class GroundStationRosController:
         # 校准服务按来源独立去重，即使飞控来源由环境固定也不跨进程复用序号。
         self._tag_source = f"gcs-route-{uuid.uuid4().hex}"
         self._lease = ControlLease(self._source_id, self._events)
-        self._state = _VehicleStateStore(self._source_id, self._lease.client_instance)
+        self._state = _VehicleStateStore(self._source_id, self._lease.client_instance, self._lease.observe_grant)
         self._command_queue: queue.Queue[CommandRequest] = queue.Queue()
         self._preview = WaypointPreview(self._events)
         self._ticket_lock = threading.Lock()

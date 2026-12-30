@@ -53,10 +53,14 @@ class VehicleTelemetry:
 
     _STATUS_STALE_SECONDS = 2.5
 
-    def __init__(self, source_id: str, client_instance: int = 0) -> None:
+    def __init__(
+        self, source_id: str, client_instance: int = 0,
+        observe_grant: Callable[[int, int], bool] | None = None,
+    ) -> None:
         """创建权威快照及用于链路诊断的有界接收统计。"""
         self._source_id = source_id
         self._client_instance = client_instance
+        self._observe_grant = observe_grant
         self._lock = threading.RLock()
         self._snapshot = VehicleSnapshot()
         self._calibration = _CalibrationReading()
@@ -71,6 +75,8 @@ class VehicleTelemetry:
     def _decode(self, message, mode, endpoint_conflict, line_interfaces_valid, tag_search_valid) -> VehicleSnapshot:
         """在锁外复制 ROS 值，不保留订阅对象或修改接收统计。"""
         generation = int(getattr(message, "lease_generation", 0))
+        grant_sequence = int(getattr(message, "lease_grant_sequence", 0))
+        client_instance = int(getattr(message, "lease_client_instance", 0))
         task_position = getattr(message, "task_position", message.position)
         task_velocity = getattr(message, "task_velocity", message.velocity)
         return VehicleSnapshot(
@@ -155,15 +161,18 @@ class VehicleTelemetry:
             avoidance_detail=str(getattr(message, "avoidance_detail", "")),
             lease_owner=message.lease_owner,
             lease_active=message.lease_active,
+            lease_client_instance=client_instance,
             lease_generation=generation,
+            lease_grant_sequence=grant_sequence,
             control_authority=(
                 not endpoint_conflict
                 and message.interface_version == INTERFACE_VERSION
                 and message.lease_active
                 and message.lease_owner == self._source_id
                 and generation != 0
+                and grant_sequence > 0
                 and self._client_instance != 0
-                and getattr(message, "lease_client_instance", 0) == self._client_instance
+                and client_instance == self._client_instance
             ),
             active_command_sequence=message.active_command_sequence,
             active_command_source_id=str(getattr(message, "active_command_source_id", "")),
@@ -204,6 +213,8 @@ class VehicleTelemetry:
         with self._lock:
             endpoint_conflict = self._endpoint_conflict
         snapshot = self._decode(message, mode, endpoint_conflict, line_interfaces_valid, tag_search_valid)
+        if snapshot.control_authority and not self._authorized(snapshot):
+            snapshot = replace(snapshot, control_authority=False)
         stamp = getattr(getattr(message, "header", None), "stamp", None)
         stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec if stamp else 0
         received_at = time.monotonic()
@@ -296,10 +307,18 @@ class VehicleTelemetry:
         with self._lock:
             return self._status_count, tuple(self._status_times)
 
+    def _authorized(self, snapshot: VehicleSnapshot) -> bool:
+        """释放和申请回执可先于下一帧遥测到达，使用缓存前需复核授权次序。"""
+        return snapshot.control_authority and (
+            self._observe_grant is None
+            or self._observe_grant(snapshot.lease_grant_sequence, snapshot.lease_generation)
+        )
+
     def captured_grant(self) -> int:
         """只绑定输入时最后确认的持权期。发送前仍须以新鲜快照复核。"""
         with self._lock:
-            return self._snapshot.lease_generation if self._snapshot.control_authority else 0
+            snapshot = self._snapshot
+        return snapshot.lease_generation if self._authorized(snapshot) else 0
 
     def snapshot(self) -> VehicleSnapshot:
         """返回快照；状态话题超时后不继续显示虚假的连接或控制权。"""
@@ -323,6 +342,7 @@ class VehicleTelemetry:
         config, error = calibration.at(now)
         snapshot = replace(
             snapshot,
+            control_authority=self._authorized(snapshot),
             status_rate_hz=status_rate,
             status_age_seconds=status_age,
             calibration_service_error=error,

@@ -331,3 +331,18 @@ def test_reboot_client_binds_lease_and_result_to_one_command(monkeypatch, versio
         assert [r.lease_generation for r in requests] == [0, grant, grant] and requests[-1].release
         assert requests[0].client_instance == requests[-1].client_instance != 0
         assert [r.lease_generation for r in beats] == [grant] * 3
+
+
+def test_reboot_cli_refuses_partial_lease_overlay_before_ros_init(monkeypatch):
+    """A partially rebuilt 3.10 status message cannot be used for the standalone CLI."""
+    import runpy
+
+    import rclpy
+    from guided_interfaces.msg import ControlStatus
+
+    fields = ControlStatus.get_fields_and_field_types().copy()
+    del fields["lease_grant_sequence"]
+    monkeypatch.setattr(ControlStatus, "get_fields_and_field_types", staticmethod(lambda: fields))
+    monkeypatch.setattr(rclpy, "init", lambda: pytest.fail("旧生成物不得建立连接"))
+    path = Path(__file__).resolve().parents[2] / "src/onboard_control/scripts/reboot_fcu_client.py"
+    assert runpy.run_path(str(path))["main"]() == 1

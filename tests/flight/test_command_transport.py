@@ -32,6 +32,7 @@ def _observe_grant(client, generation):
     client._state.update(ControlStatus(
         interface_version=INTERFACE_VERSION, lease_owner=client.source_id, lease_active=True,
         lease_client_instance=client._lease.client_instance, lease_generation=generation,
+        lease_grant_sequence=client._lease.next_sequence(),
     ))
 
 

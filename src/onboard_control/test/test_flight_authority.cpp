@@ -325,6 +325,29 @@ TEST(FlightAuthority, WithdrawalWithTwoCandidatesDoesNotAffectAnUnrelatedGrant)
   }
 }
 
+TEST(FlightAuthority, GrantSequenceNamesOnlyTheEventThatEstablishedTheCurrentTerm)
+{
+  Clock::time = Clock::time_point{} + 10s;
+  Authority authority(2., 40);
+  EXPECT_EQ(authority.grant_sequence(), 0U);
+  // Retry 2 of unanswered application 1 is the first to reach the server.
+  ASSERT_TRUE(authority.request({pilot, 2, 300}, {false, 7, 1}, stamp, no_jump).granted);
+  EXPECT_EQ(authority.grant_sequence(), 2U);
+  EXPECT_FALSE(authority.request({pilot, 3, 300}, {false, 7}, stamp, no_jump).granted);
+  ASSERT_TRUE(authority.request({pilot, 4, 300, 41}, {false, 7}, stamp, no_jump).granted);
+  ASSERT_TRUE(authority.heartbeat({pilot, 5, 300, 41}, stamp, no_jump));
+  EXPECT_EQ(authority.grant_sequence(), 2U);
+  Clock::time += 300ms;
+  ASSERT_TRUE(authority.heartbeat({pilot, 6, 300, 41}, stamp, no_jump));
+  ASSERT_TRUE(authority.request({pilot, 7, 300, 42}, {false, 7}, stamp, no_jump).granted);
+  EXPECT_EQ(authority.grant_sequence(), 6U);
+  Clock::time += 300ms;
+  ASSERT_TRUE(authority.request({pilot, 8, 300, 42}, {false, 7}, stamp, no_jump).granted);
+  EXPECT_EQ(authority.grant_sequence(), 8U);
+  ASSERT_TRUE(authority.request({pilot, 9, 300, 43}, {true, 7}, stamp, no_jump).granted);
+  EXPECT_EQ(authority.grant_sequence(), 0U);
+}
+
 TEST(FlightAuthority, FixedNameRestartsUseAnIndependentInstanceAndANewGrant)
 {
   Clock::time = Clock::time_point{} + 10s;

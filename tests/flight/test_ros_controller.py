@@ -111,7 +111,7 @@ def test_clear_abnormal_uses_dedicated_flight_command_code() -> None:
         onboard_available=True,
         interface_version=INTERFACE_VERSION,
         control_authority=True,
-        lease_owner="gcs-clear-abnormal", lease_generation=41,
+        lease_owner="gcs-clear-abnormal", lease_generation=41, lease_grant_sequence=controller._lease.next_sequence(),
     )
     controller._state._last_status_time = time.monotonic()
     controller.enable_control()
@@ -195,7 +195,7 @@ def test_status_store_maps_remote_mode_and_lease_owner(monkeypatch) -> None:
         avoidance_state=1,
         avoidance_wait_remaining_seconds=7.5,
         avoidance_detail="NO_PATH：等待地图更新",
-        lease_owner="gcs-test", lease_client_instance=7, lease_generation=41,
+        lease_owner="gcs-test", lease_client_instance=7, lease_generation=41, lease_grant_sequence=1,
         lease_active=True,
         active_command_sequence=44,
         waypoint_index=2,
@@ -284,7 +284,7 @@ def _active_status(message_type):
     """同一已知客户端正常持权的遥测，供冲突和异步竞争验证。"""
     return message_type(
         interface_version=INTERFACE_VERSION, lease_active=True, lease_owner="gcs",
-        lease_client_instance=7, lease_generation=41,
+        lease_client_instance=7, lease_generation=41, lease_grant_sequence=1,
     )
 
 
@@ -417,6 +417,7 @@ def test_preflight_is_rechecked_after_queueing_on_hardware(monkeypatch, legacy):
     status = ControlStatus(
         interface_version=INTERFACE_VERSION, lease_active=True, lease_owner="preflight-test",
         lease_generation=41, lease_client_instance=controller._lease.client_instance,
+        lease_grant_sequence=controller._lease.next_sequence(),
         fcu_connected=True, on_ground=True, local_position_valid=True, navigation_ready=True,
         origin_confirmed=True, home_altitude_received=True, message_rates_configured=True,
         thrust_mode_verified=True, height_ready=True, origin_height_tolerance_m=.05,
@@ -680,12 +681,16 @@ def test_same_named_station_must_observe_its_own_nonzero_grant():
     status = ControlStatus(
         interface_version=INTERFACE_VERSION, lease_owner="shared", lease_active=True,
         lease_generation=41, lease_client_instance=previous._lease.client_instance,
+        lease_grant_sequence=client._lease.next_sequence(),
     )
     client._state.update(status)
     assert not client.snapshot().control_authority
     status.lease_client_instance, status.lease_generation = client._lease.client_instance, 0
     client._state.update(status)
     assert not client.snapshot().control_authority
-    status.lease_generation = 42
+    status.lease_generation, status.lease_grant_sequence = 42, 0
+    client._state.update(status)
+    assert not client.snapshot().control_authority
+    status.lease_grant_sequence = client._lease.next_sequence()
     client._state.update(status)
     assert client.snapshot().control_authority and client.snapshot().lease_generation == 42
