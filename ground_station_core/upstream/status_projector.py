@@ -93,7 +93,7 @@ class UpstreamStatusProjector:
         self._low_power_reported = False
         self._mission: _MissionState | None = None
         self._landing_ticket: int | None = None
-        self._landing_source_id = ""
+        self._landing_progress: CommandResult | None = None
         self._landing_reported = False
         self._pending_landings: deque[tuple[str, CommandOrigin]] = deque()
         self._standby_blocked = False
@@ -177,7 +177,7 @@ class UpstreamStatusProjector:
             self._landing_ticket = int(ticket)
             self._landing_command_id = command_id
             self._landing_origin = origin or CommandOrigin("", self._client_no(), self._flight_type)
-            self._landing_source_id = ""
+            self._landing_progress = None
             self._landing_reported = False
 
     def observe_vehicle(
@@ -209,11 +209,13 @@ class UpstreamStatusProjector:
                 and self._landing_origin is not None
                 and self._flight_type == self._landing_origin.flight_type
                 # RUNNING 也可能只表示请求中，必须核对本来源当前活动票和 FCU。
-                and self._landing_source_id
-                and self._landing_source_id == snapshot.lease_owner
+                and self._landing_progress is not None
+                and self._landing_progress.source_id == snapshot.lease_owner
                 and snapshot.onboard_available and snapshot.connected and snapshot.armed
                 and snapshot.lease_active and snapshot.control_authority and not snapshot.endpoint_conflict
-                and snapshot.active_command_sequence == self._landing_ticket
+                and snapshot.active_command_identity == (
+                    self._landing_progress.source_id, self._landing_progress.lease_generation, self._landing_ticket,
+                )
                 and snapshot.active_mode is FlightMode.LAND
                 and snapshot.autopilot_mode == "LAND"
             ):
@@ -264,8 +266,9 @@ class UpstreamStatusProjector:
         """用同一可靠终态驱动 GUI 完成态与上位机 08，杜绝推测完成。"""
         with self._lock:
             if result.command == "land" and result.ticket == self._landing_ticket:
-                if result.success and not result.final and result.message == _LAND_CONFIRMED:
-                    self._landing_source_id = result.source_id
+                if (result.success and not result.final and result.source_id and result.lease_generation
+                        and result.message == _LAND_CONFIRMED):
+                    self._landing_progress = result
                 if result.success and result.final:
                     self._confirm_landing()
                     self._flush_landing()
@@ -407,7 +410,7 @@ class UpstreamStatusProjector:
             self._mission = None
             self._landing_ticket = None
             self._landing_reported = False
-            self._landing_source_id = ""
+            self._landing_progress = None
             self._last_telemetry_at = 0.0
             self._low_power_reported = False
             self._standby_blocked = False

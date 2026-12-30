@@ -183,6 +183,7 @@ class CommandResults:
                 int(getattr(message, "waypoint_index", 0)),
                 int(getattr(message, "waypoint_count", 0)),
                 source_id,
+                generation,
             )
 
     def record(
@@ -195,6 +196,7 @@ class CommandResults:
         waypoint_index: int = 0,
         waypoint_count: int = 0,
         source_id: str = "",
+        lease_generation: int = 0,
     ) -> None:
         """统一保存本地传输错误与远端可靠命令结果。"""
         with self._condition:
@@ -218,6 +220,7 @@ class CommandResults:
                 waypoint_index,
                 waypoint_count,
                 source_id,
+                lease_generation,
             )
             evicted = self._results[0] if len(self._results) == RESULT_WINDOW else None
             self._results.append(result)
