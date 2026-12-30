@@ -122,6 +122,18 @@ TEST(FlightMission, LandConfirmationAndDisarmPreserveTheOriginalCommand)
   EXPECT_EQ(flight.mode(), FlightMode::kIdle);
 }
 
+TEST(FlightMission, AirborneRestartWaitsForAnOnlineStateAndDoesNotInventTakeover)
+{
+  Flight flight;
+  EXPECT_FALSE(flight.observe_control_mode(false, true, "GUIDED"));
+  EXPECT_FALSE(flight.has_online_state());
+  EXPECT_FALSE(flight.observe_control_mode(true, true, "GUIDED"));
+  EXPECT_TRUE(flight.has_online_state());
+  EXPECT_FALSE(flight.external_control());
+  EXPECT_FALSE(flight.observe_control_mode(false, true, "GUIDED"));
+  EXPECT_TRUE(flight.has_online_state());  // Normal in-flight disconnect protection stays active.
+}
+
 TEST(FlightMission, AwaitingLandReadbackDoesNotConfuseGuidedWithASecondSwitch)
 {
   Flight flight;

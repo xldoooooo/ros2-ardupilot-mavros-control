@@ -632,6 +632,10 @@ bool OnboardControlNode::authorize_command(
     return false;
   }
   // Consume the sequence even when pilot ownership prevents execution.
+  if (!flight_.has_online_state()) {
+    reason = "尚未收到在线飞控状态，暂不能执行飞行命令";
+    return false;
+  }
   if (flight_.external_control()) {
     reason = kExternalControl;
     return false;
@@ -1643,7 +1647,7 @@ void OnboardControlNode::control_tick()
   // This threshold only selects diagnostic events; it does not gate the controller.
   if (diagnostic_period_ms_ >= kDiagnosticSlowMs) {record_control_diagnostic("control_gap", false, now);}
 
-  if (flight_.external_control()) {return;}
+  if (!flight_.has_online_state() || flight_.external_control()) {return;}
   // A cancelled LAND ticket can leave the FCU descending. Do not re-enter a map hold.
   if (!flight_.fcu_landing()) {navigation_tick(now, dt_seconds);}
   enforce_safety(now);
