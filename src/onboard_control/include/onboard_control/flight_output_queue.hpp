@@ -1,5 +1,5 @@
 /** @file flight_output_queue.hpp
- * @brief Ordered off-thread delivery of flight notifications, independent of the flight locks.
+ * @brief Off-thread flight notifications. Three FIFO streams keep blocked DDS endpoints apart.
  * Only immutable, fully addressed messages belong here. Never queue setpoints or FCU requests.
  */
 #pragma once
@@ -13,7 +13,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
-#include <exception>
 #include <functional>
 #include <iterator>
 #include <mutex>
@@ -21,92 +20,91 @@
 #include <thread>
 #include <utility>
 
+#include <poll.h>
+#include <unistd.h>
+
 namespace onboard_control
 {
 class FlightOutputQueue
 {
 public:
-  enum class Kind {Refresh, Path, Progress, Motion, Final, Capture, Video, Frame};
+  enum class Kind {Refresh, Path, Progress, Motion, Final, Capture, Video, Frame, LandFinal};
   using Origin = std::array<double, 3>;  // The only variable part of odom -> fcu_local.
+  // Include in-flight sends in the budgets shared with the corresponding DDS readers.
   static constexpr std::size_t kResultDepth = 512;  // Ground and media DDS/history window.
-  // One full 256-waypoint route fits even with two progress events per arrival.
-  static constexpr std::size_t kLimit = 1024;
-  static constexpr std::size_t kPathLimit = 8;  // Keep large RViz messages separate from events.
-  static constexpr std::size_t kFrameLimit = 8;  // Origin changes, independent of path bursts.
-  static constexpr std::size_t kEvents = kLimit - kPathLimit - kFrameLimit;
-  // Protect 256 captures and 32 terminal/video events from motion and progress traffic.
-  static constexpr std::size_t kReserve = 256 + 32;
+  static constexpr std::size_t kCaptureDepth = 256;  // One full inspection route.
+  static constexpr std::size_t kTerminalReserve = 32;  // Protected from progress and motion.
+  static constexpr std::size_t kLandReserve = 8;  // Protected even from other terminal results.
+  // Display changes and desired recording state cannot consume one-shot event capacity.
+  static constexpr std::size_t kVideoLimit = 8;
+  static constexpr std::size_t kPathLimit = 8;
+  static constexpr std::size_t kFrameLimit = 8;
 
   explicit FlightOutputQueue(std::chrono::nanoseconds handoff)
-  : handoff_(handoff), worker_([this] {run();}) {}
+  : handoff_(handoff)
+  {
+    try {
+      for (auto * lane : {&media_, &display_, &results_}) {
+        lane->thread = std::thread([this, lane] {run(*lane);});
+      }
+    } catch (...) {
+      stop();
+      throw;
+    }
+  }
 
   ~FlightOutputQueue() {stop();}
 
-  /** Preserve the ordinary send order when idle. Never wait behind a blocked write. */
+  /** Preserve ordinary send order at transitions. Never wait behind a known backlog. */
   bool submit(Kind kind, std::uint64_t ticket, std::function<void()> send, Origin origin = {})
   {
     std::unique_lock<std::mutex> lock(mutex_);
-    if (closing_) {
-      lock.unlock();
-      return failure(kind, ticket, "sender stopped");
-    }
-    const bool idle = !sending_ && pending_.empty();
-    if (kind == Kind::Refresh && !idle) {
-      // Periodic RViz refresh only. The transition that created or cleared a path is separate.
+    if (closing_) {return failure(kind, ticket, "sender stopped");}
+    auto & lane = stream(kind);
+    const bool idle = lane.idle();
+    if (kind == Kind::Refresh && (!idle || !media_.idle() || !results_.idle())) {
+      // Do not interpose a timer echo between an arrival's path clear and delayed result.
       ++superseded_;
       return true;
     }
-    std::optional<std::uint64_t> replaced;
-    if (kind == Kind::Frame) {
-      replaced = prepare_frame(origin);
-    } else if (path(kind)) {
-      if (paths_ == kPathLimit) {
-        // Retire the oldest display update. Insert the newest at its actual FIFO position.
-        pending_.erase(std::find_if(pending_.begin(), pending_.end(),
-          [](const Entry & e) {return path(e.kind);}));
-        --paths_;
-        ++superseded_;
-      }
-    } else {
-      const auto events = pending_.size() - paths_ - frames_;
-      // Hold the last event slot for the transient-local recording state, including STOP.
-      const bool frequent = kind == Kind::Motion || kind == Kind::Progress;
-      if (kind != Kind::Video && events >= (frequent ? kEvents - kReserve : kEvents - 1)) {
-        lock.unlock();
-        return failure(kind, ticket, "queue full");
-      }
-      if (events == kEvents) {
-        // Only a video command can occupy or replace that final slot.
-        const auto old = std::find_if(pending_.begin(), pending_.end(),
-          [](const Entry & e) {return e.kind == Kind::Video;});
-        replaced = old->ticket;
-        pending_.erase(old);
-      }
-    }
-    pending_.push_back({kind, ticket, std::move(send)});
-    if (path(kind)) {++paths_;}
+    if (!admit(kind, ticket, origin)) {return false;}
+    const auto id = ++lane.issued;
+    // Only one-way dependencies: a capture precedes its clear and result. Display never
+    // owns a result deadline, and neither display nor result can postpone a capture/stop.
+    const auto capture = (&lane == &results_ || kind == Kind::Path) ? last_capture_ : 0;
+    const auto path = &lane == &results_ ? last_path_ : 0;
+    lane.pending.push_back({kind, ticket, std::move(send), id, capture, path});
+    if (kind == Kind::Capture) {last_capture_ = id; ++captures_;}
+    if (kind == Kind::Video) {++videos_;}
+    if (kind == Kind::Path) {last_path_ = id;}
+    if (is_path(kind)) {++paths_;}
     if (kind == Kind::Frame) {++frames_;}
-    ready_.notify_one();
-    if (replaced) {
-      lock.unlock();
-      failure(kind, *replaced, "replaced by newer state at capacity");
-    } else if (idle && kind != Kind::Refresh && kind != Kind::Frame && handoff_.count() > 0) {
-      // Wake immediately on normal completion. A slow DDS endpoint cannot own the next tick.
-      sent_.wait_for(lock, handoff_, [this] {return !sending_ && pending_.empty();});
+    lane.ready.notify_one();
+    if (idle && kind != Kind::Refresh && kind != Kind::Frame &&
+      media_.completed >= capture && display_.completed >= path && handoff_.count() > 0)
+    {
+      // Yield only until a normally fast write returns or this tick's handoff budget expires.
+      completed_.wait_for(lock, handoff_, [&] {return lane.completed >= id;});
     }
     return true;
   }
 
-  /** Close admission and drain accepted work while publishers and their context are alive. */
+  /** Close admission at a flight transition boundary, then release all flight locks. */
+  void close()
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    closing_ = true;
+    for (auto * lane : {&media_, &display_, &results_}) {lane->ready.notify_one();}
+  }
+
+  /** Drain accepted work while publishers and the ROS context are still alive. */
   void stop()
   {
     std::call_once(stop_once_, [this] {
-        {
-          std::lock_guard<std::mutex> lock(mutex_);
-          closing_ = true;
+        close();
+        for (auto * lane : {&media_, &display_, &results_}) {
+          if (lane->thread.joinable()) {lane->thread.join();}
         }
-        ready_.notify_one();
-        worker_.join();
       });
   }
 
@@ -119,87 +117,174 @@ private:
     Kind kind;
     std::uint64_t ticket;
     std::function<void()> send;
+    std::uint64_t id, capture, path;
   };
 
-  static bool path(Kind kind) {return kind == Kind::Refresh || kind == Kind::Path;}
+  struct Lane
+  {
+    std::thread thread;
+    std::condition_variable ready;
+    std::deque<Entry> pending;
+    std::uint64_t issued{0}, completed{0};
+    bool sending{false};
+    bool idle() const {return !sending && pending.empty();}
+  };
+
+  struct Failure
+  {
+    Kind kind;
+    std::uint64_t ticket, count;
+    const char * reason;
+  };
+
+  static bool is_path(Kind kind) {return kind == Kind::Refresh || kind == Kind::Path;}
+
+  Lane & stream(Kind kind)
+  {
+    if (kind == Kind::Capture || kind == Kind::Video) {return media_;}
+    if (is_path(kind) || kind == Kind::Frame) {return display_;}
+    return results_;
+  }
+
+  /** Only replace display updates or desired state. Never evict an accepted one-shot event. */
+  bool admit(Kind kind, std::uint64_t ticket, const Origin & origin)
+  {
+    if (kind == Kind::Frame) {
+      prepare_frame(origin);
+    } else if (is_path(kind)) {
+      if (paths_ == kPathLimit) {
+        auto & pending = display_.pending;
+        pending.erase(std::find_if(pending.begin(), pending.end(),
+          [](const Entry & e) {return is_path(e.kind);}));
+        --paths_;
+        ++superseded_;
+      }
+    } else if (kind == Kind::Video) {
+      if (videos_ == kVideoLimit) {
+        auto & pending = media_.pending;
+        const auto old = std::find_if(pending.begin(), pending.end(),
+          [](const Entry & e) {return e.kind == Kind::Video;});
+        failure(kind, old->ticket, "replaced by newer recording state at capacity");
+        pending.erase(old);
+        --videos_;
+      }
+    } else if (kind == Kind::Capture) {
+      if (captures_ == kCaptureDepth) {return failure(kind, ticket, "capture queue full");}
+    } else {
+      const auto reserved = kind == Kind::LandFinal ? 0 :
+        (kind == Kind::Final ? kLandReserve : kTerminalReserve);
+      if (results_.pending.size() + results_.sending >= kResultDepth - reserved) {
+        return failure(kind, ticket, "result queue full");
+      }
+    }
+    return true;
+  }
 
   /** Keep the first and last pending transforms. Coalesce only consecutive equal origins. */
-  std::optional<std::uint64_t> prepare_frame(const Origin & origin)
+  void prepare_frame(const Origin & origin)
   {
+    auto & pending = display_.pending;
     const auto frame = [](const Entry & e) {return e.kind == Kind::Frame;};
-    std::optional<std::uint64_t> replaced;
     if (frames_ > 1 && latest_origin_ == origin) {
-      const auto last = std::find_if(pending_.rbegin(), pending_.rend(), frame);
-      pending_.erase(std::prev(last.base()));
+      const auto last = std::find_if(pending.rbegin(), pending.rend(), frame);
+      pending.erase(std::prev(last.base()));
       --frames_;
       ++superseded_;
     } else if (frames_ == kFrameLimit) {
-      // Only distinct updates can exhaust the slots. Report loss of an intermediate origin.
-      const auto first = std::find_if(pending_.begin(), pending_.end(), frame);
-      const auto old = std::find_if(std::next(first), pending_.end(), frame);
-      replaced = old->ticket;
-      pending_.erase(old);
+      const auto first = std::find_if(pending.begin(), pending.end(), frame);
+      const auto old = std::find_if(std::next(first), pending.end(), frame);
+      failure(Kind::Frame, old->ticket, "replaced by newer origin at capacity");
+      pending.erase(old);
       --frames_;
     }
     latest_origin_ = origin;
-    return replaced;
   }
 
-  /** Count every failure. Always report a new kind even during a burst of motion failures. */
+  /** Producers hold flight locks: count, retain a bounded diagnostic and never write there. */
   bool failure(Kind kind, std::uint64_t ticket, const char * reason)
   {
     const auto count = ++failures_;
     const unsigned mask = 1u << static_cast<unsigned>(kind);
-    if (!(reported_.fetch_or(mask) & mask) || (count & (count - 1)) == 0) {
-      constexpr const char * names[] = {
-        "refresh", "path", "progress", "motion", "final", "capture", "video", "frame"};
-      std::fprintf(stderr, "Flight output failed: %s ticket=%llu count=%llu (%s)\n",
-        names[static_cast<unsigned>(kind)], static_cast<unsigned long long>(ticket),
-        static_cast<unsigned long long>(count), reason);
+    if (!(reported_ & mask) || (count & (count - 1)) == 0) {
+      reported_ |= mask;
+      diagnostic_ = Failure{kind, ticket, count, reason};
+      results_.ready.notify_one();
     }
     return false;
   }
 
-  /** No flight-state access. A throwing publisher must not strand the next ticket. */
-  void run()
+  /** Best-effort stderr only from the worker. ControlStatus always carries the failure count. */
+  static void report(const Failure & error)
   {
+    pollfd output{STDERR_FILENO, POLLOUT, 0};
+    if (::poll(&output, 1, 0) != 1 || output.revents != POLLOUT) {return;}
+    constexpr const char * names[] = {
+      "refresh", "path", "progress", "motion", "final", "capture", "video", "frame", "land"};
+    char buffer[256];
+    const int size = std::snprintf(buffer, sizeof(buffer),
+      "Flight output failed: %s ticket=%llu count=%llu (%s)\n",
+      names[static_cast<unsigned>(error.kind)], static_cast<unsigned long long>(error.ticket),
+      static_cast<unsigned long long>(error.count), error.reason);
+    if (size > 0 && static_cast<std::size_t>(size) < sizeof(buffer)) {
+      const auto written = ::write(STDERR_FILENO, buffer, size);
+      (void)written;
+    }
+  }
+
+  /** Workers never touch flight state, and release the queue mutex throughout DDS and logging. */
+  void run(Lane & lane)
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
-      Entry item;
-      {
-        std::unique_lock<std::mutex> lock(mutex_);
-        ready_.wait(lock, [this] {return closing_ || !pending_.empty();});
-        if (pending_.empty()) {return;}
-        item = std::move(pending_.front());
-        pending_.pop_front();
-        if (path(item.kind)) {--paths_;}
-        if (item.kind == Kind::Frame) {--frames_;}
-        sending_ = true;
+      lane.ready.wait(lock, [&] {
+          return closing_ || !lane.pending.empty() || (&lane == &results_ && diagnostic_);
+        });
+      if (&lane == &results_ && diagnostic_) {
+        const auto error = *diagnostic_;
+        diagnostic_.reset();
+        lock.unlock();
+        report(error);
+        lock.lock();
+        continue;
       }
+      if (lane.pending.empty()) {return;}
+      auto item = std::move(lane.pending.front());
+      lane.pending.pop_front();
+      if (is_path(item.kind)) {--paths_;}
+      if (item.kind == Kind::Frame) {--frames_;}
+      lane.sending = true;
+      completed_.wait(lock, [&] {return media_.completed >= item.capture;});
+      if (display_.completed < item.path) {
+        completed_.wait_for(lock, handoff_, [&] {return display_.completed >= item.path;});
+      }
+      lock.unlock();
+      bool failed = false;
       try {
         item.send();
-      } catch (const std::exception & error) {
-        failure(item.kind, item.ticket, error.what());
       } catch (...) {
-        failure(item.kind, item.ticket, "unknown publisher exception");
+        failed = true;
       }
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        sending_ = false;
-      }
-      sent_.notify_one();
+      lock.lock();
+      if (failed) {failure(item.kind, item.ticket, "publisher exception");}
+      if (item.kind == Kind::Capture) {--captures_;}
+      if (item.kind == Kind::Video) {--videos_;}
+      lane.completed = item.id;
+      lane.sending = false;
+      completed_.notify_all();
     }
   }
 
   const std::chrono::nanoseconds handoff_;
   std::mutex mutex_;
   std::once_flag stop_once_;
-  std::condition_variable ready_, sent_;
-  std::deque<Entry> pending_;
-  bool closing_{false}, sending_{false};
-  std::size_t paths_{0}, frames_{0};
+  std::condition_variable completed_;
+  Lane media_, display_, results_;
+  bool closing_{false};
+  std::size_t paths_{0}, frames_{0}, videos_{0}, captures_{0};
+  std::uint64_t last_capture_{0}, last_path_{0};
   Origin latest_origin_{};
   std::atomic<std::uint64_t> failures_{0}, superseded_{0};
-  std::atomic<unsigned> reported_{0};
-  std::thread worker_;
+  unsigned reported_{0};
+  std::optional<Failure> diagnostic_;
 };
 }  // namespace onboard_control

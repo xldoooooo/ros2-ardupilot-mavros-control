@@ -293,7 +293,7 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
     video_prefix_ + "/control",
     rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local());
   video_capture_publisher_ = create_publisher<guided_interfaces::msg::VideoCapture>(
-    video_prefix_ + "/capture", rclcpp::QoS(256).reliable());
+    video_prefix_ + "/capture", rclcpp::QoS(FlightOutputQueue::kCaptureDepth).reliable());
 
   // Input callbacks must run even when a command waits for an in-flight output.
   telemetry_callback_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
@@ -446,7 +446,12 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
 /** Finish an in-progress flight transition before closing the notification FIFO. */
 void OnboardControlNode::drain_outputs()
 {
-  std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
+  {
+    std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
+    outputs_->close();
+  }
+  // Never join under a flight lock. A permanently stuck DDS call needs the process
+  // supervisor: detaching it would race the publisher and ROS context destructors.
   outputs_->stop();
 }
 
@@ -2195,7 +2200,11 @@ void OnboardControlNode::publish_result(
   result.waypoint_index = waypoint_index;
   result.waypoint_count = waypoint_count;
   using Kind = FlightOutputQueue::Kind;
-  const auto kind = command.name == "motion" ? Kind::Motion : (final ? Kind::Final : Kind::Progress);
+  auto kind = final ? Kind::Final : Kind::Progress;
+  if (command.name == "motion") {kind = Kind::Motion;}
+  if (final && (command.name == "land" || command.name == "failsafe_land")) {
+    kind = Kind::LandFinal;
+  }
   outputs_->submit(kind, command.sequence,
     [publisher = result_publisher_, logger = get_logger(), result = std::move(result)] {
       publisher->publish(result);
