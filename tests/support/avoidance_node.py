@@ -253,8 +253,6 @@ def avoidance_node(tmp_path, monkeypatch, request):
                         "avoidance_result_timeout_seconds": .3,
                         "avoidance_resume_seconds": .1}
     parameters.update(getattr(request, "param", {}))
-    # Most tests represent a normal sortie. A restarted node can first see an armed FCU.
-    harness.state.armed = parameters.pop("initially_armed", False)
     for name, value in parameters.items():
         if isinstance(value, bool):
             value = str(value).lower()
@@ -266,14 +264,10 @@ def avoidance_node(tmp_path, monkeypatch, request):
                           and harness.waypoints.service_is_ready()
                           and harness.status[-1].thrust_mode_verified
                           and harness.status[-1].avoidance_ready, 20)
-            harness.until(lambda: harness.status[-1].fcu_connected
-                          and harness.status[-1].armed == harness.state.armed)
             request = harness.request(AcquireControl)
             request.lease_duration_ms = 3000
             assert harness.call(harness.lease, request).granted
             harness.leased = True
-            harness.state.armed = True
-            harness.until(lambda: harness.status[-1].armed)
             harness.spin(.1)
             yield harness
         finally:

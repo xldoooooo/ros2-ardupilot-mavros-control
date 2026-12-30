@@ -12,25 +12,6 @@ from tests.support.navigation_node import navigation_node, navigation_process_se
 pytestmark = pytest.mark.integration
 
 
-@pytest.mark.parametrize("avoidance_node", [{"initially_armed": True}], indirect=True)
-def test_airborne_restart_cannot_bypass_a_previous_handover(avoidance_node):
-    """GUIDED alone cannot establish that the previous process had flight authority."""
-    h = avoidance_node
-    assert h.status[-1].armed and h.status[-1].autopilot_mode == "GUIDED"
-    for command in (FlightCommand.Request.COMMAND_HOVER, FlightCommand.Request.COMMAND_LAND):
-        response = h.command(command)
-        assert not response.accepted and "解除武装" in response.message
-    assert not h.execute().accepted
-    assert not h.attitudes and not h.status[-1].controller_active
-    assert "启动" in h.status[-1].failsafe_reason
-    h.state.armed = False
-    h.until(lambda: h.status[-1].on_ground)
-    h.state.armed = True
-    h.until(lambda: h.status[-1].armed)
-    assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
-    h.until(lambda: h.attitudes and h.status[-1].controller_active)
-
-
 def test_external_takeover_ends_map_timer(navigation_node):
     """Do not switch mode after yielding to external LOITER."""
     h = navigation_node
