@@ -9,7 +9,6 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
-#include <set>
 #include <string>
 #include <utility>
 
@@ -77,27 +76,35 @@ public:
     const Client client{event.source, lease.client_instance};
     auto & history = sequences_[client];
     if (event.sequence <= history.lease) {return {false, "租约请求序号重复或乱序"};}
+    const auto first = lease.cancel_acquire_sequence;
+    if (first && (first >= event.sequence || (!lease.release && event.generation))) {
+      return {false, "未确认申请的首笔序号或持权代次无效"};
+    }
     if (lease.release) {
-      const auto target = lease.cancel_acquire_sequence;
-      if (!event.generation && target > history.lease && target < event.sequence) {
-        // An early cancellation names one application, not the active or expired owner.
-        // Advancing the shared lease cursor here would also reject unrelated heartbeats.
-        history.cancelled.insert(target);
-        return {false, "已撤销尚未到达的申请，未释放现有控制权"};
+      // If a status went stale, either the last confirmed term or its unconfirmed
+      // replacement may still own the lease. Neither identifies any other client or term.
+      const bool known = owner_ == client && event.generation && event.generation == generation_;
+      const bool pending = owner_ == client && first && first == acquire_sequence_;
+      if (first && !known && !pending) {
+        // A refused first request can still have retries in transit. Only fence this round,
+        // leaving the shared sequence cursor available for unrelated heartbeats.
+        auto & through = history.cancelled[first];
+        through = std::max(through, event.sequence - 1);
+        return {false, "已撤销该轮申请，未释放现有控制权"};
       }
       if (owner_ != client) {return {false, "当前客户端不是控制权持有者"};}
-      const bool cancel = !event.generation && target && target == acquire_sequence_;
-      if (!cancel && (target || event.generation != generation_)) {
+      if (!known && !pending) {
         return {false, "释放请求与当前持权代次不符"};
       }
       history.record_lease(event.sequence);
       owner_ = {};
       deadline_ = Time{};
       anchor_ = {};
-      return {true, "控制权已主动释放"};
+      return {true, known ? "控制权已主动释放" : "已撤销该轮申请并释放对应控制权"};
     }
 
-    if (history.cancelled.count(event.sequence)) {return {false, "该租约申请已撤销"};}
+    const auto application = first ? first : event.sequence;
+    if (history.cancelled.count(application)) {return {false, "该租约申请已撤销"};}
     const auto received = Clock::now();
     if (event.generation && (client != owner_ || event.generation != generation_)) {
       return {false, "续租请求与当前持权代次不符"};
@@ -105,7 +112,7 @@ public:
     // As before, an application refused during arbitration cannot be replayed later.
     history.record_lease(event.sequence);
     if (owner().empty() || received >= deadline_) {
-      new_grant(event.sequence);
+      new_grant(event.generation ? 0 : application);
     } else if (owner_ != client) {
       return {false, "控制权正由另一客户端持有"};
     } else if (!event.generation) {
@@ -264,13 +271,20 @@ private:
   struct Sequences
   {
     std::uint64_t lease{}, flight{};
-    std::set<std::uint64_t> cancelled;
+    // First application -> last possible retry, one entry regardless of retry count.
+    std::map<std::uint64_t, std::uint64_t> cancelled;
 
-    /** A normal ordered lease event permanently fences all older applications. */
+    /** Once the shared cursor covers every possible retry, it alone fences the round. */
     void record_lease(std::uint64_t next)
     {
       lease = next;
-      cancelled.erase(cancelled.begin(), cancelled.upper_bound(next));
+      for (auto it = cancelled.begin(); it != cancelled.end(); ) {
+        if (it->second <= next) {
+          it = cancelled.erase(it);
+        } else {
+          ++it;
+        }
+      }
     }
   };
 

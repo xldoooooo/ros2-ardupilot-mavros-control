@@ -3,6 +3,8 @@
  */
 #include <gtest/gtest.h>
 
+#include <algorithm>
+
 #include "onboard_control/flight_authority.hpp"
 
 namespace onboard_control
@@ -227,6 +229,100 @@ TEST(FlightAuthority, CancellationNeverReservesAnotherInstancesSequence)
   Clock::time += 300ms;
   EXPECT_FALSE(authority.request({pilot, 10, 300}, {false, 7}, stamp, no_jump).granted);
   EXPECT_TRUE(authority.request({pilot, 12, 300}, {false, 7}, stamp, no_jump).granted);
+}
+
+TEST(FlightAuthority, WithdrawalFencesUnansweredRetriesInEveryDeliveryOrder)
+{
+  Clock::time = Clock::time_point{} + 10s;
+  int order[] = {1, 2, 3};
+  do {
+    Authority authority(2., 100);
+    SCOPED_TRACE(::testing::Message() << order[0] << order[1] << order[2]);
+    for (const std::uint64_t sequence : order) {
+      // 1 applies, 2 retries the same unresolved application, 3 withdraws both.
+      authority.request(
+        {pilot, sequence, 1500}, {sequence == 3, 7, sequence == 1 ? 0U : 1U}, stamp, no_jump);
+    }
+    EXPECT_FALSE(authority.active());
+    ASSERT_TRUE(authority.request({pilot, 4, 1500}, {false, 7}, stamp, no_jump).granted);
+    const auto current = authority.generation();
+    EXPECT_FALSE(authority.request({pilot, 6, 1500}, {true, 7, 1}, stamp, no_jump).granted);
+    EXPECT_TRUE(authority.heartbeat({pilot, 5, 1500, current}, stamp, no_jump));
+    EXPECT_TRUE(authority.controls(pilot, current));
+  } while (std::next_permutation(order, order + 3));
+}
+
+TEST(FlightAuthority, RetryCanArriveFirstAndItsLateWithdrawalCannotRevokeHeartbeatRecovery)
+{
+  Clock::time = Clock::time_point{} + 10s;
+  Authority authority;
+  EXPECT_FALSE(authority.request({pilot, 2, 300}, {false, 7, 2}, stamp, no_jump).granted);
+  ASSERT_TRUE(authority.request({pilot, 2, 300}, {false, 7, 1}, stamp, no_jump).granted);
+  const auto first = authority.generation();
+  EXPECT_FALSE(authority.request({pilot, 1, 300}, {false, 7}, stamp, no_jump).granted);
+  EXPECT_FALSE(authority.request({pilot, 3, 300, first}, {false, 7, 1}, stamp, no_jump).granted);
+  Clock::time += 300ms;
+  ASSERT_TRUE(authority.heartbeat({pilot, 3, 300, first}, stamp, no_jump));
+  const auto current = authority.generation();
+  EXPECT_NE(current, first);
+  EXPECT_FALSE(authority.request({pilot, 5, 300}, {true, 7, 1}, stamp, no_jump).granted);
+  EXPECT_TRUE(authority.heartbeat({pilot, 4, 300, current}, stamp, no_jump));
+}
+
+TEST(FlightAuthority, WithdrawalSurvivesAnInterveningHeartbeatAndARefusedFirstAttempt)
+{
+  for (const bool delivered : {false, true}) {
+    Clock::time = Clock::time_point{} + 10s;
+    Authority authority;
+    ASSERT_TRUE(authority.request({pilot, 1, 300}, {false, 7}, stamp, no_jump).granted);
+    const auto current = authority.generation();
+    if (delivered) {
+      EXPECT_FALSE(authority.request({pilot, 10, 300}, {false, 7}, stamp, no_jump).granted);
+    }
+    EXPECT_FALSE(authority.request({pilot, 14, 300}, {true, 7, 10}, stamp, no_jump).granted);
+    EXPECT_TRUE(authority.heartbeat({pilot, 11, 300, current}, stamp, no_jump));
+    Clock::time += 300ms;
+    EXPECT_FALSE(authority.request({pilot, 13, 300}, {false, 7, 10}, stamp, no_jump).granted);
+    EXPECT_FALSE(authority.active());
+    EXPECT_TRUE(authority.request({pilot, 15, 300}, {false, 7}, stamp, no_jump).granted);
+  }
+}
+
+TEST(FlightAuthority, WithdrawalMatchesTheKnownGrantOrAnUnansweredReplacement)
+{
+  for (const bool replace : {false, true}) {
+    Clock::time = Clock::time_point{} + 10s;
+    Authority authority(2., 40);
+    ASSERT_TRUE(authority.request({pilot, 1, 1500}, {false, 7}, stamp, no_jump).granted);
+    ASSERT_TRUE(authority.heartbeat({pilot, 2, 1500, 41}, stamp, no_jump));
+    Clock::time += 1200ms;
+    ASSERT_FALSE(authority.request({pilot, 3, 1500}, {false, 7}, stamp, no_jump).granted);
+    if (replace) {
+      Clock::time += 300ms;
+      ASSERT_TRUE(authority.request({pilot, 4, 1500}, {false, 7, 3}, stamp, no_jump).granted);
+    }
+    EXPECT_EQ(authority.generation(), replace ? 42U : 41U);
+    ASSERT_TRUE(authority.request({pilot, 5, 1500, 41}, {true, 7, 3}, stamp, no_jump).granted);
+    EXPECT_TRUE(authority.owner().empty());
+    EXPECT_FALSE(authority.request({pilot, 4, 1500}, {false, 7, 3}, stamp, no_jump).granted);
+  }
+}
+
+TEST(FlightAuthority, WithdrawalWithTwoCandidatesDoesNotAffectAnUnrelatedGrant)
+{
+  for (const bool restarted : {false, true}) {
+    Clock::time = Clock::time_point{} + 10s;
+    Authority authority(2., 40);
+    ASSERT_TRUE(authority.request({pilot, 1, 300}, {false, 7}, stamp, no_jump).granted);
+    Clock::time += 300ms;
+    ASSERT_TRUE(authority.request({pilot, 3, 300}, {false, restarted ? 8U : 7U}, stamp, no_jump).granted);
+    const auto first = restarted ? 3U : 5U;
+    EXPECT_FALSE(authority.request({pilot, 7, 300, 41}, {true, 7, first}, stamp, no_jump).granted);
+    ASSERT_TRUE(authority.heartbeat({pilot, 4, 300, 42}, stamp, no_jump));
+    Clock::time += 300ms;
+    EXPECT_FALSE(authority.request({pilot, 6, 300}, {false, 7, first}, stamp, no_jump).granted);
+    EXPECT_TRUE(authority.request({pilot, 8, 300}, {false, 7}, stamp, no_jump).granted);
+  }
 }
 
 TEST(FlightAuthority, FixedNameRestartsUseAnIndependentInstanceAndANewGrant)
