@@ -126,6 +126,18 @@ def can_bind_recording(current, notice):
             and type(previous) is int and type(incoming) is int and incoming > previous)
 
 
+def accepts_notice(current, notice):
+    """Unbound start and end events cannot rely on a potentially reused session name alone."""
+    if not current.get('session_id'):
+        return True
+    if notice.get('mission_sequence'):
+        return can_bind_recording(current, notice)
+    start = current.get('started_at')
+    if current.get('lease_generation') or (start and notice.get('started_at')):
+        return type(start) in (int, float) and start > 0 and start == notice.get('started_at')
+    return True
+
+
 class DeliveryLedger:
     """Own delivery transitions keyed by aircraft and session, including earlier failures."""
 
