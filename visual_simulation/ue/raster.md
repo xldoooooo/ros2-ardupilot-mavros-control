@@ -280,7 +280,7 @@ foreach ($id in 'raster','rasterN','hardware','hardwareN') {
 
 ### 生成独立包
 
-在 HZ 仓库根目录运行下列命令。批次目录需要先按[场地说明](full-site.md)备好场地、样板、装配和录像。每次使用未占用的运行名。去掉 `-WinShipping` 可生成带开发日志的 Development 包。
+在 HZ 仓库根目录运行下列命令。批次目录需要先按[场地说明](full-site.md)备好场地、样板、装配和录像。每次使用未占用的运行名。Windows 展示包默认使用 Shipping。需要开发日志时将 `-WinShipping` 换成 `-WinDevelopment`，此时 UE Trace 会监听 TCP 端口，可能触发防火墙提示。
 
 ```powershell
 $runs = 'F:\UE\Benchmarks\Task10\MyBatch'

@@ -10,6 +10,12 @@
 
 将整套 Windows 包放到可写目录，双击 `Explore.cmd`。在“场景”中选择富阳全厂、建德全厂、六米样板或无人机实验室。随包的全场版提供场景编辑、装配预览和本地回放。运行时无需 UE 编辑器、Python 或仿真服务。选择“外部观察”才会等待本机只读状态源。
 
+Windows 展示端启动时随机播放一段《莓境》封面。双击 `ExploreSlideshow.cmd` 可将五段打乱顺序各播一次，再进入菜单。引擎就绪后可按键或点击跳过。也可以给 `Explore.cmd` 传入 `-CoverMode=Random`（默认）、`-CoverMode=Slideshow`、`-CoverMode=Auto`（仅加载期间轮播）或 `-CoverMode=Off`。无人值守、离屏、图形模式恢复及科研采集不播封面。
+
+打包前把交接媒体包解到 `StrawberrySim` 项目目录，确保 `Content/Movies/Covers` 内有 Noir、Harvest、Fuyang、Detail、Flight03 五个静音 H.264 MP4。打包时 UE 自动暂存影片，缺少的片段会跳过。打开同目录的 `index.html` 可独立预览，左右键切换，空格暂停，F 全屏。
+
+`run.ps1` 的 Win64 展示包（`-Options` 含 `-Explore`）默认用 Shipping，避免本地预览开启 UE Trace 的远程控制监听。需要开发日志时显式传 `-WinDevelopment`，与 `-WinShipping` 互斥。UE 5.9 Development 即使带 `-NoTrace` 也可能监听 TCP 1985 或备用端口，产生 Windows 防火墙提示。日常本地展示无需为它放行。
+
 使用带渲染选项的独立包时，`ExploreRaster.cmd` 选择实时光栅，`ExploreHardware.cmd` 选择常规硬件光追。带 Nanite 植株的包可用 `ExploreFastRT.cmd` 启动高帧率光追。富阳内置整厂使用灯路缓存、动态投影和硬件光追反射，其他场景沿用常规光追。也可在图形设置中切换渲染模式并按提示重启。
 
 灯路编辑、首次计算和缓存恢复见[照明说明](raster.md)。桌面帧率按[实显路线](raster-metrics.md)单独测量。科研相机仍由实验配置指定装配、曝光与成像程序。多廊科研回放可离线[检查架底反射](bake.md#多廊原生回放的反射诊断)。
