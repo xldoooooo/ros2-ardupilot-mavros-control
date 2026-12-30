@@ -110,6 +110,18 @@ def test_stale_generated_video_interfaces_fail_before_initializing_ros(monkeypat
         video.OnboardVideoNode()
 
 
+def test_partial_control_status_build_fails_before_opening_video(monkeypatch):
+    """仅有原任务字段的过渡构建与最终飞行状态的 ROS 消息定义不一致。"""
+    from video_service import onboard_video_node as video
+
+    fields = dict(video.ControlStatus.get_fields_and_field_types())
+    fields.pop("lease_grant_sequence", None)
+    monkeypatch.setattr(video, "ControlStatus", SimpleNamespace(get_fields_and_field_types=lambda: fields))
+    monkeypatch.setattr(video.Node, "__init__", lambda *a, **kw: pytest.fail("已开始创建 ROS 节点"))
+    with pytest.raises(RuntimeError, match="guided_interfaces"):
+        video.OnboardVideoNode()
+
+
 def test_each_enable_refreshes_paths_before_media_admission(monkeypatch, tmp_path):
     """首次、重复及拒绝启动均先更新两条路径，只有获准的一次启动相机。"""
     from video_service import onboard_video_node as video
