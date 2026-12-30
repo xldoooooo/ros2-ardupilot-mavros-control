@@ -11,7 +11,7 @@ import socket
 import subprocess
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote
 
 from . import capture_commands
@@ -62,6 +62,7 @@ class CameraController:
         persist_config: bool = True,
         strict_mode_probe: bool = True,
         local_only: bool = False,
+        clock_ns: Callable[[], int] = time.time_ns,
     ) -> None:
         """加载持久配置并启动只在收到信号时工作的截图线程。"""
         self.paths = paths or RuntimePaths.discover()
@@ -75,6 +76,7 @@ class CameraController:
         self._persist_config = bool(persist_config)
         self._strict_mode_probe = bool(strict_mode_probe)
         self._local_only = local_only
+        self._clock_ns = clock_ns
 
         self._state_lock = threading.RLock()
         self._operation_lock = threading.Lock()
@@ -182,7 +184,7 @@ class CameraController:
                 config = self._config
             self._drain_failed_pipeline()
             with self._state_lock:
-                self._capture = self._capture.next_run()
+                self._capture = self._capture.next_run(started_ns=self._clock_ns())
                 self._last_error = ""
                 self._normalize_mjpeg_for_rtsp = False
 
@@ -255,6 +257,11 @@ class CameraController:
                 self._last_error = ""
                 self._normalize_mjpeg_for_rtsp = False
             return self.status()
+
+    def snapshot_owner(self) -> tuple[int, int]:
+        """未配置媒体上传时，按本地录像轮和同一时钟的启动时间识别抓拍。"""
+        with self._state_lock:
+            return self._capture.recording_id, self._capture.started_ns
 
     def request_snapshot(
         self, *, kind: str = "manual", photo_no: str = "", recording_id: int | None = None

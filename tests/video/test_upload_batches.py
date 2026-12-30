@@ -169,6 +169,31 @@ def sender(tmp_path, url, aircraft='uav002'):
 
 
 @pytest.mark.integration
+def test_same_recording_advances_ticket_only_within_the_original_grant(tmp_path):
+    """A replacement waypoint task keeps the same recording. Old notices cannot roll it back."""
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
+        assert service.begin('onboard-flight')
+        session = service.session['session_id']
+        assert service.update_mission('station', 1, 41, stamp_ns=time.time_ns())
+        service._notify('update')
+        earlier = dict(service.session, aircraft_id='uav002')
+        assert service.update_mission('station', 2, 41, stamp_ns=time.time_ns())
+        service._notify('update')
+        assert media.delivery_status('uav002', session)['mission_sequence'] == 2
+        post(url, earlier)
+        assert not service.update_mission('station', 1, 41, stamp_ns=time.time_ns())
+        source = tmp_path / 'new.mp4'
+        source.write_bytes(b'new recording')
+        service.controller.status.return_value = dict(state='stopped', last_recording_file=str(source))
+        service.finish()
+        media._finalize_uploaded_videos()
+        assert media.delivery_status('uav002', session)['state'] == 'fallback'
+        service._poll_delivery()
+        video, = [row for row in service.queue.records() if row['kind'] == 'video']
+        assert video['metadata']['mission_sequence'] == 2 and video['state'] == 'queued'
+
+
+@pytest.mark.integration
 def test_generation_aware_http_failure_cannot_fall_back_to_legacy_action(tmp_path):
     """An old receiver ignores extra JSON fields. Use an action it cannot mistake for fail."""
     from ground_station_core.ground_media_reader import GroundMediaReader

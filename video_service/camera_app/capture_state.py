@@ -73,8 +73,9 @@ class CaptureProgress:
 class CaptureRun:
     """独占一轮采集和原片封装的状态。采集退出后，文件可能还在校验。"""
 
-    def __init__(self, recording_id: int = 0, last_recording: Path | None = None) -> None:
+    def __init__(self, recording_id: int = 0, last_recording: Path | None = None, *, started_ns: int = 0) -> None:
         self._id = recording_id
+        self.started_ns = started_ns
         self._state = "starting" if recording_id else "stopped"
         self._stop_requested = False
         self._recording_state = "pending" if recording_id else "idle"
@@ -84,9 +85,9 @@ class CaptureRun:
         self._last_recording = last_recording
         self.progress = CaptureProgress()
 
-    def next_run(self) -> "CaptureRun":
+    def next_run(self, *, started_ns: int = 0) -> "CaptureRun":
         """新一轮只继承最近发布的路径，不能把旧文件当作本次封装结果。"""
-        return CaptureRun(self._id + 1, self._last_recording)
+        return CaptureRun(self._id + 1, self._last_recording, started_ns=started_ns)
 
     @property
     def state(self) -> str:

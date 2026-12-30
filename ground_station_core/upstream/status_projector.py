@@ -461,6 +461,7 @@ class UpstreamStatusProjector:
         if not mission.source_id:
             return []
         records = []
+        conflicts = set()
         for record in self._media_records:
             metadata = record.get("metadata") or {}
             if not isinstance(metadata, Mapping):
@@ -468,14 +469,22 @@ class UpstreamStatusProjector:
             sequence = record.get("mission_sequence", metadata.get("mission_sequence"))
             # 旧目录无代次，只能匹配旧任务。双处标注不一致时也不得借用。
             generation = record.get("lease_generation", metadata.get("lease_generation", 0))
+            owned = (str(metadata.get("source_id", "")) == mission.source_id
+                     and str(generation) == str(mission.lease_generation)
+                     and str(metadata.get("lease_generation", generation)) == str(generation))
+            # 旧服务可能保留照片字段，却在同会话的交付决定中丢失持权代次。
+            if (not owned and self._has_delivery_policy and mission.lease_generation
+                    and record.get("kind") == "delivery" and record.get("session_id")):
+                conflicts.add((str(record.get("aircraft_id")), str(record["session_id"])))
             if (
-                str(metadata.get("source_id", "")) == mission.source_id
+                owned
                 and str(sequence) == str(mission.ticket)
-                and str(generation) == str(mission.lease_generation)
-                and str(metadata.get("lease_generation", generation)) == str(generation)
                 and (not mission.aircraft_id or record.get("aircraft_id") == mission.aircraft_id)
             ):
                 records.append(record)
+        if conflicts:
+            return [r for r in records if r.get("kind") != "image"
+                    or (str(r.get("aircraft_id")), str(r.get("session_id"))) not in conflicts]
         return records
 
     def _select_media(

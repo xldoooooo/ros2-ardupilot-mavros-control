@@ -100,11 +100,11 @@ def _videos(media):
     return [r for r in media.queue.records() if r['kind'] == 'video']
 
 
-def _queue_snapshot(media, *, generation=41, stamp_ns=None):
+def _queue_snapshot(media, *, generation=41, stamp_ns=None, local=False):
     """Exercise the actual callback and worker queue while keeping ROS offline."""
     from video_service.onboard_video_node import OnboardVideoNode, VideoCapture
 
-    node = Mock(_controller=media.controller, _media=media, _capture_queue=queue.Queue(maxsize=256),
+    node = Mock(_controller=media.controller, _media=None if local else media, _capture_queue=queue.Queue(maxsize=256),
                 _seen_capture_keys=set(), _seen_capture_order=deque(maxlen=1024))
     command = VideoCapture(
         kind=VideoCapture.KIND_GCS_WAYPOINT, source_id='first', sequence=52,
@@ -116,6 +116,36 @@ def _queue_snapshot(media, *, generation=41, stamp_ns=None):
     node._shutdown.is_set.side_effect = [False, True]
     OnboardVideoNode._on_capture(node, command)
     return node
+
+
+@pytest.mark.parametrize('restart', ['before_callback', 'after_callback', 'none'])
+def test_camera_only_snapshot_uses_the_original_recording(media, encoder, restart):
+    """No upload service is necessary to check ownership of the local camera frame."""
+    from video_service.onboard_video_node import OnboardVideoNode
+
+    camera = media.controller
+    stamp = time.time_ns()
+    if restart == 'before_callback':
+        camera.stop()
+        camera.start()
+    node = _queue_snapshot(media, local=True, stamp_ns=stamp)
+    if restart == 'after_callback':
+        camera.stop()
+        camera.start()
+
+    def read_frame(command, **kwargs):
+        Path(command[-1]).write_bytes(b'current-frame')
+        return subprocess.CompletedProcess(command, 0)
+
+    with (patch.object(encoder.child, 'poll', return_value=None),
+          patch.object(subprocess, 'run', side_effect=read_frame) as reader):
+        OnboardVideoNode._capture_loop(node)
+    _, success, path, detail = node._publish_capture_result.call_args.args
+    if restart == 'none':
+        assert success and Path(path).read_bytes() == b'current-frame'
+    else:
+        reader.assert_not_called()
+        assert not success and not path and detail
 
 
 @pytest.mark.parametrize('already_bound', [True, False])

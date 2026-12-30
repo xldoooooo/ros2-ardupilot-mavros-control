@@ -172,6 +172,8 @@ class OnboardMedia:
                 return False
             if not accepts_grant(self.session, source_id, lease_generation):
                 return False
+            if lease_generation and sequence < self.session['mission_sequence']:
+                return False
             if stamp_ns is not None:
                 if not lease_generation or not stamp_ns or stamp_ns < self._recording_started_ns:
                     return False

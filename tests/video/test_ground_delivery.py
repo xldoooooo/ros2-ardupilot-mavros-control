@@ -486,6 +486,23 @@ def test_catalog_without_closed_session_cannot_lend_older_video_to_new_grant(tmp
         close(media)
 
 
+def test_unbound_old_end_cannot_close_a_new_recording_of_the_same_name(tmp_path):
+    """A stale end can predate mission binding and reach the server after a restart."""
+    media = ground(tmp_path)
+    try:
+        current = dict(aircraft_id='uav002', session_id='now', started_at=time.time(),
+                       source_id='station', mission_sequence=8, lease_generation=42, action='start')
+        media.session(current)
+        media.session(dict(aircraft_id='uav002', session_id='now', started_at=current['started_at'] - 80,
+                           source_id='onboard-flight', mission_sequence=0, action='end'))
+        assert 'uav002' in media.sessions
+        assert media.delivery_status('uav002', 'now')['ended_at'] is None
+        media.session(dict(current, action='end'))
+        assert 'uav002' not in media.sessions
+    finally:
+        close(media)
+
+
 def test_late_failure_cannot_stop_or_claim_a_different_grant(tmp_path):
     """Restart with two earlier failures and then receive a third owner's same ticket."""
     media = ground(tmp_path)
