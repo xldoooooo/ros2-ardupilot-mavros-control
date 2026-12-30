@@ -7,6 +7,9 @@
 #include <stdexcept>
 #include <vector>
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include "onboard_control/flight_output_queue.hpp"
 
 namespace onboard_control
@@ -16,6 +19,47 @@ namespace
 using namespace std::chrono_literals;
 using Queue = FlightOutputQueue;
 using Kind = Queue::Kind;
+
+TEST(FlightOutputQueue, FullDiagnosticPipeCannotSuspendAdmission)
+{
+  std::promise<void> started, resume;
+  auto gate = resume.get_future();
+  Queue queue(0ns);
+  ASSERT_TRUE(queue.submit(Kind::Final, 0, [&] {
+      started.set_value();
+      if (gate.wait_for(5s) != std::future_status::ready) {throw std::runtime_error("test gate");}
+    }));
+  ASSERT_EQ(started.get_future().wait_for(5s), std::future_status::ready);
+  int pipe[2];
+  ASSERT_EQ(::pipe2(pipe, O_CLOEXEC | O_NONBLOCK), 0);
+  char block[4096]{};
+  while (::write(pipe[1], block, sizeof(block)) > 0) {}
+  ASSERT_EQ(errno, EAGAIN);
+  ASSERT_EQ(::fcntl(pipe[1], F_SETFL, 0), 0);
+  const auto saved = ::dup(STDERR_FILENO);
+  ASSERT_GE(saved, 0);
+  ASSERT_EQ(::dup2(pipe[1], STDERR_FILENO), STDERR_FILENO);
+  auto submit = std::async(std::launch::async, [&] {
+      for (std::size_t i = 1; i <= Queue::kResultDepth * 2; ++i) {
+        if (!queue.submit(Kind::Final, i, [] {})) {return true;}
+      }
+      return false;
+    });
+  const auto state = submit.wait_for(200ms);
+  // Release even a regressing writer before checking anything through gtest's stderr.
+  while (::read(pipe[0], block, sizeof(block)) > 0) {}
+  const bool refused = submit.get();
+  const auto restored = ::dup2(saved, STDERR_FILENO);
+  ::close(saved);
+  ::close(pipe[0]);
+  ::close(pipe[1]);
+  resume.set_value();
+  queue.stop();
+  EXPECT_EQ(restored, STDERR_FILENO);
+  EXPECT_EQ(state, std::future_status::ready);
+  EXPECT_TRUE(refused);
+  EXPECT_EQ(queue.failures(), 1u);
+}
 
 TEST(FlightOutputQueue, SaturationProtectsCapturesFinalResultsAndLatestStopInOrder)
 {

@@ -150,6 +150,56 @@ def test_backlog_delivers_every_ticket_to_the_real_ground_connection(slow_notice
         connection.close()
 
 
+@pytest.mark.parametrize("avoidance_node", [{
+    "video_prefix": "/avoidance_executor_double_video", "waypoint_hold_seconds": 0.,
+}], indirect=True)
+@pytest.mark.parametrize("slow_notice", [
+    ("onboard/avoidance_path", 8000, "gate"), ("onboard/command_result", 8000, "gate"),
+], indirect=True)
+def test_slow_display_or_result_cannot_move_a_capture_to_the_next_flight(slow_notice, avoidance_node):
+    """Two flights each capture two distinct points before the other publisher is released."""
+    from guided_interfaces.msg import VideoCapture, VideoControl, Waypoint
+    from guided_interfaces.srv import ExecuteWaypoints
+    from rclpy.qos import DurabilityPolicy, QoSProfile
+
+    h = avoidance_node
+    trigger, delayed, _ = slow_notice
+    captures, states, expected = [], [], []
+    prefix = "/avoidance_executor_double_video"
+    capture = h.node.create_subscription(VideoCapture, prefix + "/capture", captures.append, 10)
+    h.node.create_subscription(VideoControl, prefix + "/control", states.append,
+                               QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+    h.until(lambda: capture.get_publisher_count() == 1 and states and states[-1].enabled)
+    trigger.touch()
+    try:
+        if delayed == "onboard/avoidance_path":
+            h.until(trigger.with_suffix(".entered").exists)
+        for flight in range(2):
+            if flight:
+                h.state.armed = False
+                h.until(lambda: not h.status[-1].armed and not states[-1].enabled)
+                h.state.armed = True
+                h.until(lambda: h.status[-1].armed and states[-1].enabled)
+            request = h.request(ExecuteWaypoints)
+            request.ttl_ms = 3000
+            for number in (1, 2):
+                photo = f"{flight + 1}{number}"
+                wp = Waypoint(is_inspection=True, has_photo_no=True, photo_no=photo)
+                wp.position.z = h.height
+                request.waypoints.append(wp)
+                expected.append((request.sequence, number, photo))
+            assert h.call(h.waypoints, request).accepted
+            h.until(lambda: len(captures) == len(expected), 2.)
+            assert [(c.mission_sequence, c.waypoint_index, c.photo_no) for c in captures] == expected
+        assert trigger.with_suffix(".entered").exists() and not trigger.with_suffix(".returned").exists()
+        assert [s.enabled for s in states] == [True, False, True]
+        assert captures[1].sequence < states[1].sequence < states[2].sequence < captures[2].sequence
+        assert [topic for _, topic in _sends(trigger) if topic.startswith("video/")] == [
+            "video/capture", "video/capture", "video/control", "video/control", "video/capture", "video/capture"]
+    finally:
+        trigger.with_suffix(".release").touch()
+
+
 @pytest.mark.parametrize("avoidance_node", [{"video_prefix": "/avoidance_executor_double_video"}], indirect=True)
 @pytest.mark.parametrize("slow_notice", [
     ("video/capture", 200), ("onboard/command_result", 200),
