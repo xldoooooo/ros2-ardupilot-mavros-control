@@ -1,5 +1,5 @@
 /** @file publish_delay.cpp
- * @brief One-shot DDS boundary delays for localhost native-node regression tests only.
+ * @brief One-shot DDS faults for localhost native-node regression tests only.
  */
 #include <rcl/rcl.h>
 #include <atomic>
@@ -65,10 +65,13 @@ extern "C" rcl_ret_t rcl_publish(
     std::strcmp(isolation, "LOCALHOST") == 0 && std::atoi(domain) >= 150;
   const bool delay_here = enabled && std::strcmp(topic, selected) == 0 && access(trigger, F_OK) == 0 &&
     !injected.exchange(true, std::memory_order_relaxed);
+  bool fail_capture = false;
   if (delay_here) {
     mark(trigger, ".entered");
     const auto delay = std::chrono::milliseconds(std::atoi(std::getenv("ONBOARD_TEST_DELAY_MS")));
     const char * mode = std::getenv("ONBOARD_TEST_DELAY_MODE");
+    fail_capture = mode && std::strcmp(mode, "capture_error") == 0 &&
+      std::strcmp(topic, "/avoidance_executor_double_video/capture") == 0;
     if (mode && std::strcmp(mode, "busy") == 0) {
       const auto end = std::chrono::steady_clock::now() + delay;
       while (std::chrono::steady_clock::now() < end) {}
@@ -82,7 +85,7 @@ extern "C" rcl_ret_t rcl_publish(
   {
     mark(trigger, ".late_attitude");
   }
-  const auto result = original(publisher, message, allocation);
+  const auto result = fail_capture ? RCL_RET_ERROR : original(publisher, message, allocation);
   if (enabled && std::getenv("ONBOARD_TEST_TRACE_SENDS") && access(trigger, F_OK) == 0) {
     trace_send(trigger, topic, result);
   }

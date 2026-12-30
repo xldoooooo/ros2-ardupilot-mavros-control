@@ -40,13 +40,15 @@ def stage_times(text, field):
 @pytest.fixture
 def slow_notice(publish_delay_library, tmp_path, monkeypatch, request):
     """Trace the fictitious child's outgoing calls, including those on other threads."""
-    topic, duration = request.param
+    topic, duration, *mode = request.param
     trigger = tmp_path / "trigger"
     monkeypatch.setenv("LD_PRELOAD", str(publish_delay_library))
     monkeypatch.setenv("ONBOARD_TEST_TRIGGER", str(trigger))
     target = topic if topic == "/tf_static" else "/avoidance_executor_double_" + topic
     monkeypatch.setenv("ONBOARD_TEST_TOPIC", target)
     monkeypatch.setenv("ONBOARD_TEST_DELAY_MS", str(duration))
+    if mode:
+        monkeypatch.setenv("ONBOARD_TEST_DELAY_MODE", mode[0])
     monkeypatch.setenv("ONBOARD_TEST_TRACE_SENDS", "1")
     return trigger, topic, duration
 
@@ -112,6 +114,34 @@ def test_reliable_stall_keeps_attitudes_and_arrival_order(slow_notice, calibrati
         assert notices.count("video/capture") == notices.count("onboard/command_result") == 1
         if delayed == "video/control":
             assert notices.count("video/control") == 2
+    finally:
+        h.node.destroy_subscription(sub)
+
+
+@pytest.mark.parametrize("avoidance_node", [{"video_prefix": "/avoidance_executor_double_video"}], indirect=True)
+@pytest.mark.parametrize("slow_notice", [("video/capture", 0, "capture_error")], indirect=True)
+def test_failed_capture_is_visible_and_does_not_strand_the_next_ticket(slow_notice, calibration_node):
+    """Return an actual RCL error for capture 1, then verify capture 2 and the mission result."""
+    from guided_interfaces.msg import CommandResult, VideoCapture
+
+    trigger, _, _ = slow_notice
+    h = calibration_node
+    sub = h.node.create_subscription(VideoCapture, "/avoidance_executor_double_video/capture",
+                                     h.captures.append, 10)
+    try:
+        h.until(lambda: sub.get_publisher_count() == 1)
+        trigger.touch()
+        assert execute(h, [point(calibration=False, inspection=True) for _ in range(2)]).accepted
+        h.until(lambda: h.captures and any(r.command == "waypoints" and r.final for r in h.results)
+                and "机载通知发布失败累计 1 次" in h.status[-1].status_message)
+        final, = (r for r in h.results if r.command == "waypoints" and r.final)
+        capture, = h.captures
+        assert final.status == CommandResult.STATUS_SUCCEEDED and not h.land_calls
+        assert capture.waypoint_index == 2 and capture.mission_sequence == final.sequence
+        assert "Flight output failed: capture ticket=" in (trigger.parent / "avoidance-onboard.log").read_text()
+        codes = [int(line.split()[-1]) for line in trigger.with_suffix(".sends").read_text().splitlines()
+                 if "/avoidance_executor_double_video/capture" in line]
+        assert len(codes) == 2 and codes[0] != 0 and codes[1] == 0
     finally:
         h.node.destroy_subscription(sub)
 
