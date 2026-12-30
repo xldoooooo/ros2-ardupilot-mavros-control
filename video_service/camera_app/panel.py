@@ -70,7 +70,7 @@ DESKTOP_APPLICATION_NAME = "ROS 2 ArduPilot Camera Panel"
 # 播放中超过该时长没有有效帧就遮住原生视频 surface，避免显示陈旧或透底内容。
 PREVIEW_FRAME_TIMEOUT_SECONDS = 1.5
 # 与机载 VideoStatus 现有接口一致，仅用于面板识别不兼容状态。
-ONBOARD_INTERFACE_VERSION = "3.2"
+ONBOARD_INTERFACE_VERSION = "3.3"
 
 
 class SourceMode(str, Enum):

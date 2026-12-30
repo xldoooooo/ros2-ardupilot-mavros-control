@@ -67,11 +67,13 @@ class OnboardMedia:
     def error(self, message):
         self._worker_error = message
 
-    def __init__(self, controller, settings, aircraft_id):
+    def __init__(self, controller, settings, aircraft_id, *, clock_ns=time.time_ns):
         """Read aircraft destinations and resume transfers independently of the camera."""
         self.controller = controller
         self.settings = settings
         self.aircraft_id = aircraft_id
+        self._clock_ns = clock_ns
+        self._recording_started_ns = self._mission_observed_ns = 0
         self.cache = Path(settings['cache_directory']).expanduser()
         self.cache.mkdir(parents=True, exist_ok=True)
         self.queue = UploadQueue(self.cache, aircraft_id, settings['upload_target'],
@@ -138,6 +140,8 @@ class OnboardMedia:
                 return False
             stamp = datetime.now().replace(microsecond=0)
             started_at = time.time()
+            # ROS events and the recorder must share a clock, including simulated time.
+            self._recording_started_ns = self._mission_observed_ns = self._clock_ns()
             # The in-memory set is only a shortcut. Another process may have claimed this second.
             while True:
                 session_id = stamp.strftime('mission-%Y%m%d-%H%M%S')
@@ -160,11 +164,22 @@ class OnboardMedia:
         self._notify('start')
         return True
 
-    def update_mission(self, source_id, sequence):
-        """Associate passive flight status with media without blocking a ROS callback."""
+    def update_mission(self, source_id, sequence, lease_generation=0, *, stamp_ns=None):
+        """Only a command generated in this recording can bind its original mission."""
         with self._lock:
-            if self.session and sequence:
-                self.session.update(source_id=str(source_id), mission_sequence=int(sequence))
+            if not self.session or not source_id or not sequence:
+                return False
+            if stamp_ns is not None:
+                if not lease_generation or not stamp_ns or stamp_ns < self._recording_started_ns:
+                    return False
+                # A slower topic may confirm the same mission but cannot restore an older one.
+                if stamp_ns <= self._mission_observed_ns and self.session.get('mission_sequence'):
+                    return (source_id == self.session['source_id'] and sequence == self.session['mission_sequence']
+                            and lease_generation == self.session.get('lease_generation'))
+                self._mission_observed_ns = stamp_ns
+            self.session.update(source_id=str(source_id), mission_sequence=int(sequence),
+                                lease_generation=int(lease_generation))
+            return True
 
     def _discard_recovery(self):
         """An obsolete event cannot grant upload authority or restart a ground recording."""
@@ -172,11 +187,15 @@ class OnboardMedia:
         self._last_session = None
         self._recovered_event = None
 
-    def mark_landed(self):
+    def mark_landed(self, *, source_id=None, lease_generation=None, stamp_ns=None):
         """Persist reliable landing evidence separately from the camera stop time."""
         with self._lock:
             metadata = self.session or self._last_session
             if not metadata or not metadata.get('mission_sequence') or metadata.get('landed_at'):
+                return
+            if stamp_ns is not None and (
+                    not stamp_ns or stamp_ns < self._mission_observed_ns or not lease_generation
+                    or source_id != metadata.get('source_id') or lease_generation != metadata.get('lease_generation')):
                 return
             landed = dict(metadata, landed_at=time.time())
             if not self.queue.enqueue_event('session_landed', metadata['session_id'], landed,
@@ -191,13 +210,15 @@ class OnboardMedia:
         session = self.session
         return session['session_id'] if session else None
 
-    def capture_session(self, owner):
+    def capture_session(self, owner, *, mission=None, stamp_ns=None):
         """Recheck the queued ID and bind the worker to the same camera instance."""
         with self._lock:
             if not self.session:
                 raise ValueError('没有当前录像会话，无法关联抓拍')
             if self.session['session_id'] != owner:
                 raise ValueError('录像会话已切换，无法执行原抓拍')
+            if mission and not self.update_mission(*mission, stamp_ns=stamp_ns):
+                raise ValueError('抓拍命令不属于当前录像或航点任务')
             return dict(self.session), self._recording_id
 
     def capture(self, path, metadata, *, session=None):
@@ -207,10 +228,10 @@ class OnboardMedia:
             if not owner:
                 raise ValueError('没有当前录像会话，无法关联抓拍')
             session_id = owner['session_id']
-            if (self.session and self.session['session_id'] == session_id
-                    and metadata.get('mission_sequence') and metadata.get('source_id')):
-                self.session.update(source_id=metadata['source_id'], mission_sequence=metadata['mission_sequence'])
+            # Ownership was checked before reading the frame. Completion cannot rebind a newer mission.
             identity = {**owner, **metadata}
+            if not metadata.get('mission_sequence'):
+                identity['lease_generation'] = 0
             media_id = self.queue.enqueue(Path(path), 'image', session_id, identity)
             logging.info('Photo queued: id=%s session=%s source=%s mission=%s waypoint=%s file=%s',
                          media_id, session_id, identity.get('source_id'),

@@ -42,7 +42,7 @@ LINE_FOLLOW_PROTOCOL = 1
 # 只有本次航线明确允许额外移动时，才随航点请求发送该协议号。
 TAG_SEARCH_PROTOCOL = 1
 # 视频服务使用独立接口，不能随飞行协议升级而失配。
-VIDEO_INTERFACE_VERSION = "3.2"
+VIDEO_INTERFACE_VERSION = "3.3"
 
 # 可选后端主动启动/板卡检测的异步等待上限，不增加默认 CPU 启动耗时。
 AVOIDANCE_BACKEND_SWITCH_TIMEOUT_SECONDS = 30.0

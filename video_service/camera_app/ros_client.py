@@ -151,6 +151,9 @@ class OnboardVideoClient:
             from rclpy.executors import SingleThreadedExecutor
             from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
+            if VideoCapture.get_fields_and_field_types().get("lease_generation") != "uint64":
+                raise RuntimeError("请重建 guided_interfaces，旧版抓拍接口不兼容")
+
             # Detached 面板可能继承 SITL 的 LOCALHOST/domain 环境；只在创建本
             # context 时覆盖，确保真机模式默认发现域 0 子网节点。
             environment_keys = (
@@ -233,6 +236,7 @@ class OnboardVideoClient:
                         message.sequence = self._next_sequence()
                         message.kind = VideoCapture.KIND_MANUAL
                         message.mission_sequence = 0
+                        message.lease_generation = 0
                         message.waypoint_index = 0
                         message.photo_no = ""
                         capture_publisher.publish(message)
