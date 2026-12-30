@@ -37,14 +37,13 @@ class WaypointSession:
         )
 
     def confirmed_options(self, snapshot: VehicleSnapshot | None = None) -> dict:
-        """持权客户端在仿真中也须沿用确认代次，旧仿真不接收关键字。"""
-        options = {}
-        if self.mode == "simulation" and self.lease_generation is None:
-            return options
+        """所有控制入口都须使用输入时确认的代次。"""
         if not self.authorized:
             raise ValueError("未持有有效控制权，请重新确认")
-        options["confirmed_generation"] = self.connection_generation
-        options["confirmed_lease_generation"] = self.lease_generation
+        options = {
+            "confirmed_generation": self.connection_generation,
+            "confirmed_lease_generation": self.lease_generation,
+        }
         if snapshot is not None:
             options["confirmed_navigation"] = (snapshot.navigation_frame, snapshot.navigation_map)
         return options

@@ -45,6 +45,13 @@ def intent():
     )
 
 
+@pytest.mark.parametrize("field", ["client_instance", "connection_generation", "lease_generation"])
+def test_simulation_confirmation_requires_complete_authority(intent, field):
+    session = replace(intent.session, mode="simulation", **{field: None})
+    with pytest.raises(ValueError, match="有效控制权"):
+        session.confirmed_options(intent.snapshot)
+
+
 def _reject(intent, snapshot=None, **changes):
     current = dict(
         session=intent.session, same_client=True, points=intent.points, selected=intent.configuration,
