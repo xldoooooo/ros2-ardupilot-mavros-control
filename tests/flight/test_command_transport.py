@@ -494,7 +494,7 @@ def test_progress_and_final_results_share_cursor_and_ticket_lookup() -> None:
     remote = RemoteResult(sequence=8, source_id="local", command="waypoints", message="执行中", final=False,
                           waypoint_index=2, waypoint_count=3, lease_generation=41)
     client._command_results.ingest(remote, True)
-    progress = CommandResult(1, 8, "waypoints", True, "执行中", False, 2, 3, "local")
+    progress = CommandResult(1, 8, "waypoints", True, "执行中", False, 2, 3, "local", lease_generation=41)
     assert client.wait_for_result(8, timeout=0) is None
     assert client.wait_for_result(8, timeout=0, require_final=False) == progress
     assert client.results_after(0) == [progress]
@@ -502,7 +502,7 @@ def test_progress_and_final_results_share_cursor_and_ticket_lookup() -> None:
     client._command_results.record(9, "motion", True, "已发送", final=False)
     remote.message, remote.final = "中止", True
     client._command_results.ingest(remote, False)
-    final = CommandResult(3, 8, "waypoints", False, "中止", True, 2, 3, "local")
+    final = CommandResult(3, 8, "waypoints", False, "中止", True, 2, 3, "local", lease_generation=41)
     assert client.results_after(progress.sequence) == [
         CommandResult(2, 9, "motion", True, "已发送", False),
         final,
@@ -682,6 +682,8 @@ def test_queued_command_and_results_cannot_borrow_a_reacquired_grant():
     topic.lease_generation = 42
     client._command_results.ingest(topic, True)
     assert client.wait_for_result(fresh, 0).success
+    assert client.wait_for_result(fresh, 0).lease_generation == 42
     topic.sequence, topic.command, topic.lease_generation = earlier, "land", 41
     client._command_results.ingest(topic, True)
     assert client.wait_for_result(earlier, 0).success
+    assert client.wait_for_result(earlier, 0).lease_generation == 41

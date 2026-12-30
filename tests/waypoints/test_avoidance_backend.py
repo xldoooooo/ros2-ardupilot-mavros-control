@@ -121,7 +121,7 @@ def test_backend_transport_rechecks_ground_only_gate(changes) -> None:
     """请求在队列里等待后必须重新核对 ControlStatus，禁止空中切源。"""
     controller = GroundStationRosController(source_id="qt-test")
     controller._state._snapshot = replace(
-        _operational_snapshot(armed=False), **{"on_ground": True, **changes},
+        _operational_snapshot(armed=False), lease_generation=41, **{"on_ground": True, **changes},
     )
     controller._state._last_status_time = time.monotonic()
     controller.enable_control()
@@ -134,7 +134,7 @@ def test_backend_transport_rechecks_ground_only_gate(changes) -> None:
 def test_backend_setbool_response_is_final_and_does_not_require_flight_result() -> None:
     """标准 SetBool 的 success 响应真实终结后台请求，无额外飞行协议字段。"""
     controller = GroundStationRosController(source_id="qt-test")
-    controller._state._snapshot = replace(_operational_snapshot(armed=False), on_ground=True)
+    controller._state._snapshot = replace(_operational_snapshot(armed=False), on_ground=True, lease_generation=41)
     controller._state._last_status_time = time.monotonic()
     controller.enable_control()
     controller._backend.update(SimpleNamespace(data=json.dumps({
