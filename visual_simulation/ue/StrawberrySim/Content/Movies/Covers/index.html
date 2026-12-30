@@ -47,11 +47,11 @@ for (let i = order.length - 1; i > 0; --i) {
   const j = Math.floor(Math.random() * (i + 1))
   ;[order[i], order[j]] = [order[j], order[i]]
 }
-let current, hideTimer, failed = 0
+let current, hideTimer, switchTimer, failed = 0
 const tabs = items.map((item, i) => {
   const button = document.createElement('button')
   button.innerHTML = '<b>0' + (i + 1) + '</b>' + item[1]
-  button.onclick = () => select(i)
+  button.onclick = () => select(i, true)
   byId('clips').append(button)
   return button
 })
@@ -65,23 +65,40 @@ function play() {
     if (e.name === 'NotAllowedError') notice.textContent = '按空格开始播放'
   })
 }
-function select(i) {
+function select(i, manual = false) {
+  clearTimeout(switchTimer)
   current = i
   tabs.forEach((tab, n) => tab.setAttribute('aria-pressed', n === i))
+  // The clips already fade at both ends. Only a manual cut needs an
+  // extra fade, since the user can leave halfway through a shot.
+  if (manual && video.readyState >= 2 && !video.ended) {
+    video.style.transition = 'opacity 400ms ease-in-out'
+    video.style.opacity = '0'
+    switchTimer = setTimeout(() => select(i), 400)
+    return
+  }
+  switchTimer = null
   bar.style.width = '0%'
   tabs[i].append(bar)
   video.src = items[i][0] + '.mp4'
   play()
 }
-function step(n) {
-  select(order[(order.indexOf(current) + n + order.length) % order.length])
+function step(n, manual = false) {
+  select(order[(order.indexOf(current) + n + order.length) % order.length], manual)
 }
-video.onended = () => step(1)
+video.onloadeddata = () => {
+  if (switchTimer) return
+  video.style.transition = 'none'
+  video.style.opacity = '1'
+}
+video.onended = () => { if (!switchTimer) step(1) }
 video.onerror = () => {
   if (++failed < items.length) step(1)
   else notice.textContent = '未找到可播放的封面，请检查同目录的 MP4 文件。'
 }
-video.ontimeupdate = () => bar.style.width = (100 * video.currentTime / video.duration || 0) + '%'
+video.ontimeupdate = () => {
+  if (!switchTimer) bar.style.width = (100 * video.currentTime / video.duration || 0) + '%'
+}
 video.onplaying = () => {
   failed = 0
   notice.textContent = ''
@@ -100,8 +117,8 @@ document.onpointermove = document.onpointerdown = document.onfocusin = show
 document.onkeydown = e => {
   show()
   if (e.code === 'Space') { e.preventDefault(); byId('toggle').click() }
-  if (e.code === 'ArrowRight') step(1)
-  if (e.code === 'ArrowLeft') step(-1)
+  if (e.code === 'ArrowRight') step(1, true)
+  if (e.code === 'ArrowLeft') step(-1, true)
   if (e.code === 'KeyF') byId('full').click()
 }
 select(order[0])
