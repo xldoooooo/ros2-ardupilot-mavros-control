@@ -2076,6 +2076,8 @@ void OnboardControlNode::fill_control_status(
   message.lease_active = authority_.active();
   message.lease_remaining_ms = authority_.remaining_ms();
   message.active_command_sequence = flight_.command().sequence;
+  message.active_command_source_id = flight_.command().source;
+  message.active_command_lease_generation = flight_.command().lease_generation;
   message.waypoint_index = waypoint_task_.displayed_number();
   message.waypoint_count = waypoint_task_.count();
   message.waypoint_arrival_failure_count =
@@ -2223,14 +2225,15 @@ void OnboardControlNode::publish_waypoint_capture(
     guided_interfaces::msg::VideoCapture::KIND_UPSTREAM_WAYPOINT :
     guided_interfaces::msg::VideoCapture::KIND_GCS_WAYPOINT;
   message.mission_sequence = flight_.command().sequence;
+  message.lease_generation = flight_.command().lease_generation;
   message.waypoint_index = waypoint_task_.number();
   message.photo_no = waypoint.has_photo_no ? waypoint.photo_no : "";
   video_capture_publisher_->publish(message);
   RCLCPP_INFO(
-    get_logger(), "航点抓拍已发布：source=%s mission=%llu sequence=%llu waypoint=%u photo=%s",
+    get_logger(), "航点抓拍已发布：source=%s mission=%llu sequence=%llu waypoint=%u photo=%s grant=%llu",
     message.source_id.c_str(), static_cast<unsigned long long>(message.mission_sequence),
     static_cast<unsigned long long>(message.sequence), message.waypoint_index,
-    message.photo_no.c_str());
+    message.photo_no.c_str(), static_cast<unsigned long long>(message.lease_generation));
 }
 
 /** Copy only the two height samples needed by the optional ground and reboot checks. */

@@ -124,3 +124,6 @@ string tag_search_detail
 # 与 lease_owner 一起标识客户端实例和本次连续持权，未持权时只认 lease_active。
 uint64 lease_client_instance
 uint64 lease_generation
+# 当前任务按受理时的来源、持权代次和 active_command_sequence 标识，交接后仍属于原提交者。
+string active_command_source_id
+uint64 active_command_lease_generation

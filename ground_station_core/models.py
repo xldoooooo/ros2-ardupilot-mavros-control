@@ -207,6 +207,8 @@ class VehicleSnapshot:
     lease_generation: int = 0
     control_authority: bool = False
     active_command_sequence: int = 0
+    active_command_source_id: str = ""
+    active_command_lease_generation: int = 0
     waypoint_index: int = 0
     waypoint_count: int = 0
     waypoint_arrival_failure_count: int = 0
@@ -326,3 +328,4 @@ class VideoCaptureEvent:
     photo_no: str
     path: str
     message: str
+    lease_generation: int = 0

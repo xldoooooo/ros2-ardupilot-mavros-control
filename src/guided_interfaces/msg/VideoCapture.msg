@@ -10,3 +10,5 @@ uint8 kind
 uint64 mission_sequence
 uint32 waypoint_index
 string photo_no
+# 航点任务受理时的持权代次。手动抓拍为 0。
+uint64 lease_generation

@@ -86,6 +86,7 @@ class VideoTelemetry:
                     success=bool(getattr(message, "success", False)),
                     kind=int(getattr(message, "kind", 0)),
                     mission_sequence=int(getattr(message, "mission_sequence", 0)),
+                    lease_generation=int(getattr(message, "lease_generation", 0)),
                     waypoint_index=int(getattr(message, "waypoint_index", 0)),
                     photo_no=str(getattr(message, "photo_no", "")),
                     path=str(getattr(message, "path", "")),
