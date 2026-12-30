@@ -1,5 +1,6 @@
 """冻结 V5 任务交接的可见顺序，只使用内存替身和离屏控件。"""
 
+from copy import copy
 from dataclasses import replace
 from uuid import UUID
 
@@ -7,6 +8,7 @@ import pytest
 
 from ground_station_core.models import CommandResult
 from ground_station_core.process_manager import CleanupReport
+from ground_station_core.ros_controller import GroundStationRosController
 from ground_station_core.upstream.mapping import parse_command
 from ground_station_core.waypoint_io import RouteTag, Waypoint
 from tests.support.qt import _close_window, _operational_snapshot
@@ -41,6 +43,130 @@ def _state(window):
         tuple(sorted(window._pending_commands)), window._waypoint_running,
         window._active_waypoint_ticket, window.waypoints.import_button.isEnabled(),
     )
+
+
+@pytest.fixture
+def granted(station):
+    """用真实后端的内存队列观测入队代次，不启动 ROS，后端默认代次均为 0。"""
+    window, ros, service = station
+    ros.connection_generation = 3
+    ros.lease_generation = 41
+    ros.current_snapshot = replace(ros.current_snapshot, lease_generation=41)
+    backend = GroundStationRosController(source_id=ros.source_id)
+    backend.snapshot = ros.snapshot
+    for name in ("request_takeoff", "request_waypoints", "request_land", "request_clear_abnormal"):
+        setattr(ros, name, getattr(backend, name))
+    return window, ros, service, backend._command_queue
+
+
+@pytest.mark.parametrize("mode", ["hardware", "simulation"])
+@pytest.mark.parametrize("change", ["none", "after_takeoff", "after_waypoints", "reconnect", "client"])
+def test_inspection_never_renews_the_grant_between_steps(granted, mode, change):
+    """03 的可靠终态仍须展示，但它没有授权新客户端、重连或同名重获后的下一步。"""
+    window, ros, service, queue = granted
+    window._connection_mode = mode
+    for number in ("02", "03"):
+        window._handle_upstream_command(replace(_command(number), flight_type=int(mode == "simulation")))
+    submitted = [queue.get_nowait()]
+    assert submitted[0].name == "takeoff"
+    for ticket, operation in enumerate(("takeoff", "waypoints"), 1):
+        if change == f"after_{operation}":
+            ros.lease_generation = 42
+        if change == "reconnect":
+            ros.connection_generation += 1
+        if change == "client":
+            window._ros = copy(ros)
+        window._ros.current_snapshot = replace(_operational_snapshot(armed=True), lease_generation=ros.lease_generation)
+        result = CommandResult(ticket, ticket, operation, True, "原票完成", source_id=ros.source_id, lease_generation=41)
+        ros.results.append(result)
+        window._refresh()
+        assert ("result", result) in service.calls
+        if change in (f"after_{operation}", "reconnect", "client"):
+            window._refresh()
+            assert queue.empty()
+            assert window._upstream_sequence is None and not window._pending_commands
+            assert [name for name, _ in service.calls].count("failure") == 1
+            assert window._land() == ticket + 1
+            manual = queue.get_nowait()
+            assert manual.name == "land"
+            if mode == "hardware":
+                assert manual.lease_generation == ros.lease_generation
+            return
+        submitted.append(queue.get_nowait())
+    assert [(item.name, item.connection_generation, item.lease_generation) for item in submitted] == [
+        ("takeoff", 3, 41), ("waypoints", 3, 41), ("land", 3, 41),
+    ]
+
+
+@pytest.mark.parametrize("change", ["none", "before_land", "before_clear"])
+def test_simulated_abnormal_return_keeps_one_grant_through_clear(granted, change):
+    """仿真返航、降落与入库清除属于同一轮，原降落成功也不能用新授权清异常。"""
+    window, ros, service, queue = granted
+    service.connected = True
+    window._connection_mode = "simulation"
+    ros.current_snapshot = replace(_operational_snapshot(armed=True), lease_generation=41, vehicle_abnormal=True)
+    window._refresh()
+    submitted = [queue.get_nowait()]
+    for ticket, operation, next_step in ((1, "waypoints", "land"), (2, "land", "clear")):
+        if change == f"before_{next_step}":
+            ros.lease_generation = 42
+        ros.current_snapshot = replace(
+            _operational_snapshot(armed=operation != "land"), lease_generation=ros.lease_generation, vehicle_abnormal=True,
+        )
+        ros.results.append(CommandResult(
+            ticket, ticket, operation, True, "完成", source_id=ros.source_id, lease_generation=41,
+        ))
+        window._refresh()
+        if change == f"before_{next_step}":
+            window._refresh()
+            assert queue.empty() and window._upstream_sequence is None
+            return
+        submitted.append(queue.get_nowait())
+    assert [(item.name, item.connection_generation, item.lease_generation) for item in submitted] == [
+        ("waypoints", 3, 41), ("land", 3, 41), ("clear_abnormal", 3, 41),
+    ]
+
+
+def test_inspection_cannot_change_grant_before_takeoff_prompt(granted):
+    """03 已经接手任务，界面锁定和待机通知也不能让它借到新的起飞授权。"""
+    window, ros, service, queue = granted
+    window._handle_upstream_command(_command("02"))
+
+    def handover():
+        ros.lease_generation = 42
+        ros.current_snapshot = replace(ros.current_snapshot, lease_generation=42)
+
+    service.block_standby = handover
+    window._handle_upstream_command(_command("03"))
+    assert queue.empty() and window._upstream_sequence is None
+    assert [name for name, _ in service.calls].count("failure") == 1
+
+
+@pytest.mark.parametrize("entry", ["emergency", "already_landed"])
+def test_simulated_hangar_check_cannot_refresh_the_grant(granted, entry):
+    """紧急 LAND 和库内直接清除也须在机库判定之后继续使用原授权。"""
+    window, ros, service, queue = granted
+    window._connection_mode = "simulation"
+    service.connected = True
+    if entry == "emergency":
+        ros.current_snapshot = replace(_operational_snapshot(armed=True), lease_generation=41)
+        window._handle_upstream_command(replace(_command("07"), flight_type=1))
+        assert queue.get_nowait().name == "land"
+        ros.current_snapshot = replace(ros.current_snapshot, vehicle_abnormal=True)
+        window._refresh()
+        ros.results.append(CommandResult(1, 1, "land", True, "完成", source_id=ros.source_id, lease_generation=41))
+
+    def handover(snapshot):
+        ros.lease_generation = 42
+        ros.current_snapshot = replace(snapshot, lease_generation=42)
+        return True
+
+    service.is_in_hangar = handover
+    ros.current_snapshot = replace(_operational_snapshot(armed=False), lease_generation=41, vehicle_abnormal=True)
+    for _ in range(3):
+        window._refresh()
+    assert ros.lease_generation == 42
+    assert queue.empty() and window._upstream_sequence is None
 
 
 @pytest.mark.parametrize("inspection", [False, True], ids=["manual", "inspection"])

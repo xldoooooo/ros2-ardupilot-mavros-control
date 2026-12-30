@@ -103,10 +103,18 @@ def test_interrupted_cycle_reports_once(ground, failure, summary):
 def test_reused_ticket_only_accepts_original_waypoint_grant(ground, late):
     """同名客户端重启后票号重用，过期目录、抓拍和失败都不属于新任务。"""
     window, ros, service, _ = ground
-    window._handle_upstream_command(_command("03"))
-    ros.current_snapshot = _operational_snapshot(armed=True)
-    ros.results.append(CommandResult(1, 1, "takeoff", True, "完成"))
     ros.lease_generation = 42
+    ros.current_snapshot = replace(ros.current_snapshot, lease_generation=42)
+    takeoff = ros.request_takeoff
+
+    def launch(*args, confirmed_lease_generation, **options):
+        assert confirmed_lease_generation == 42
+        return takeoff(*args, **options)
+
+    ros.request_takeoff = launch
+    window._handle_upstream_command(_command("03"))
+    ros.current_snapshot = replace(_operational_snapshot(armed=True), lease_generation=42)
+    ros.results.append(CommandResult(1, 1, "takeoff", True, "完成", source_id=ros.source_id, lease_generation=42))
     submit = ros.request_waypoints
 
     def handover(*args, confirmed_lease_generation, **options):
