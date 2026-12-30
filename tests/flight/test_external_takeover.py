@@ -227,7 +227,8 @@ def test_leaving_observed_land_after_a_ticket_change(navigation_node, monkeypatc
     assert h.mode_calls == ["LAND"] * (1 if replacement == "cancel" else 2)
 
 
-def test_takeover_retires_pending_land_and_inhibits_latched_retries(navigation_node, monkeypatch):
+@pytest.mark.parametrize("takeover", [True, False])
+def test_takeover_retires_pending_land_and_inhibits_latched_retries(navigation_node, monkeypatch, takeover):
     """The fixture ACKs LAND without changing mode. No retry may cross handover."""
     h = navigation_node
     h.state.armed = True
@@ -236,21 +237,27 @@ def test_takeover_retires_pending_land_and_inhibits_latched_retries(navigation_n
     assert h.execute().accepted
     h.until(lambda: h.mode_calls == ["LAND"] and h.status[-1].control_mode == ControlStatus.MODE_LAND)
     ticket = h.status[-1].active_command_sequence
-    h.state.mode = "LOITER"
-    h.until(lambda: h.status[-1].autopilot_mode == "LOITER")
-    h.state.mode = "GUIDED"
-    h.spin(1.5)
-    assert h.mode_calls == ["LAND"] and not h.arm_calls
-    assert h.status[-1].control_mode == ControlStatus.MODE_IDLE
-    assert [r.status for r in h.results if r.sequence == ticket and r.command == "failsafe_land"
-            and r.final] == [CommandResult.STATUS_CANCELLED]
+    if takeover:
+        h.state.mode = "LOITER"
+        h.until(lambda: h.status[-1].autopilot_mode == "LOITER")
+        h.state.mode = "GUIDED"
+        h.spin(1.5)
+        assert h.mode_calls == ["LAND"] and not h.arm_calls
+        assert h.status[-1].control_mode == ControlStatus.MODE_IDLE
+        assert [r.status for r in h.results if r.sequence == ticket and r.command == "failsafe_land"
+                and r.final] == [CommandResult.STATUS_CANCELLED]
 
     # Disarm releases the pilot latch. Missing touchdown evidence must still block a new mission,
     # but an old LAND retry cannot follow a manual re-arm into another sortie.
     monkeypatch.setattr(h.pubs["extended_state"], "publish", lambda _: None)
     h.state.armed = False
     h.until(lambda: not h.status[-1].armed)
-    assert not h.status[-1].on_ground and not h.status[-1].failsafe_reason
+    assert not h.status[-1].on_ground
+    if takeover:
+        assert not h.status[-1].failsafe_reason
+    else:
+        h.until(lambda: any(r.sequence == ticket and r.final and r.status == CommandResult.STATUS_FAILED
+                            for r in h.results))
     assert h.status[-1].avoidance_state == ControlStatus.AVOIDANCE_LAND
     h.state.armed = True
     h.until(lambda: h.status[-1].armed)
