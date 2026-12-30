@@ -35,8 +35,6 @@ def test_external_takeover_ends_map_timer(navigation_node):
     snapshot = telemetry.snapshot()
     assert interruption_reason(snapshot, "waypoints") == ("外部接管", snapshot.failsafe_reason)
     assert "请核对人工接管" in operator_feedback(snapshot, "")
-    assert [failure_summary(r.message, "waypoints") for r in h.results
-            if r.command == "waypoints" and r.final] == ["外部接管"]
 
 
 @pytest.mark.parametrize("event", ["recovered", "lease-expired", "mode-again", "hover", "land", "guided"])
@@ -110,6 +108,28 @@ def test_external_mode_precedes_a_later_map_loss(navigation_node, mode):
     assert h.status[-1].armed and not h.arm_calls and not h.mode_calls
     assert h.status[-1].control_mode == ControlStatus.MODE_IDLE
     assert len(h.attitudes) == checkpoint
+    assert [failure_summary(r.message, "waypoints") for r in h.results
+            if r.command == "waypoints" and r.final] == ["外部接管"]
+
+
+@pytest.mark.parametrize("avoidance_node", [{"link_loss_land_timeout_seconds": .8}], indirect=True)
+def test_external_mode_ends_running_link_hold(navigation_node):
+    """Even returning to GUIDED cannot revive a pending link-loss LAND."""
+    h = navigation_node
+    h.state.armed = True
+    h.until(lambda: h.status[-1].armed)
+    assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    h.leased = False
+    h.until(lambda: not h.status[-1].lease_active
+            and h.status[-1].control_mode == ControlStatus.MODE_FAILSAFE_HOLD)
+    h.state.mode = "ALT_HOLD"
+    h.until(lambda: h.status[-1].autopilot_mode == "ALT_HOLD" and not h.status[-1].controller_active)
+    checkpoint = len(h.attitudes)
+    h.state.mode = "GUIDED"
+    h.until(lambda: h.status[-1].autopilot_mode == "GUIDED")
+    h.spin(1.)
+    assert not h.mode_calls and not h.arm_calls and len(h.attitudes) == checkpoint
+    assert "接管" in h.status[-1].failsafe_reason
 
 
 def test_external_control_requires_connected_disarm(navigation_node):
@@ -157,6 +177,35 @@ def test_external_control_requires_connected_disarm(navigation_node):
     h.until(lambda: h.status[-1].armed)
     assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
     h.until(lambda: len(h.attitudes) > checkpoint)
+
+
+@pytest.mark.parametrize("replacement", ["cancel", "repeat"])
+def test_leaving_observed_land_after_a_ticket_change(navigation_node, monkeypatch, replacement):
+    """A pilot can exit an observed LAND between two States even after its ticket was replaced."""
+    h = navigation_node
+    h.state.armed = True
+    h.until(lambda: h.status[-1].armed)
+    assert h.command(FlightCommand.Request.COMMAND_LAND).accepted
+    h.until(lambda: h.mode_calls == ["LAND"])
+    h.state.mode = "LAND"
+    h.until(lambda: h.status[-1].autopilot_mode == "LAND")
+    # A mission cannot silently ask the FCU to leave an observed landing.
+    assert not h.execute_navigation().accepted
+    assert not h.command(FlightCommand.Request.COMMAND_TAKEOFF).accepted
+    assert h.mode_calls == ["LAND"]
+    with monkeypatch.context() as pause:
+        pause.setattr(h.pubs["state"], "publish", lambda _: None)
+        h.spin(.1)
+        command = FlightCommand.Request
+        assert h.command(command.COMMAND_CANCEL if replacement == "cancel" else command.COMMAND_LAND).accepted
+        if replacement == "repeat":
+            h.until(lambda: h.mode_calls == ["LAND", "LAND"])
+        h.state.mode = "GUIDED"
+    h.until(lambda: h.status[-1].autopilot_mode == "GUIDED")
+    assert not h.command(command.COMMAND_HOVER).accepted
+    assert not h.command(command.COMMAND_LAND).accepted
+    assert "接管" in h.status[-1].failsafe_reason and not h.attitudes
+    assert h.mode_calls == ["LAND"] * (1 if replacement == "cancel" else 2)
 
 
 def test_takeover_retires_pending_land_and_inhibits_latched_retries(navigation_node, monkeypatch):

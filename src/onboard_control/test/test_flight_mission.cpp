@@ -130,6 +130,10 @@ TEST(FlightMission, AwaitingLandReadbackDoesNotConfuseGuidedWithASecondSwitch)
   EXPECT_FALSE(flight.observe_control_mode(true, true, "LAND"));
   flight.observe_land_mode();
   EXPECT_FALSE(flight.observe_control_mode(true, true, "LAND"));
+  flight.retire();
+  EXPECT_FALSE(flight.observe_control_mode(true, true, "LAND"));
+  flight.start_land({"pilot", 23, "land"});
+  EXPECT_FALSE(flight.land_observed());  // A second ticket must establish its own readback.
   EXPECT_FALSE(flight.observe_control_mode(false, true, "LOITER"));
   EXPECT_TRUE(flight.observe_control_mode(true, true, "GUIDED"));
   EXPECT_TRUE(flight.external_control());
