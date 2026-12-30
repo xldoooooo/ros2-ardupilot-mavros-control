@@ -104,14 +104,15 @@ def test_backlog_delivers_every_ticket_to_the_real_ground_connection(slow_notice
         request = h.request(FlightCommand)
         request.ttl_ms = 3000
         request.command = request.COMMAND_LAND if name == "land" else request.COMMAND_CONFIGURE_RATES
-        results.submitted(CommandRequest(request.sequence, name), source)
+        results.submitted(
+            CommandRequest(request.sequence, name, lease_generation=request.lease_generation), source)
         assert h.call(h.flight, request).accepted
         return request.sequence
 
     try:
         connection.open(
             h.node.context.get_domain_id(), hardware=False, source_id=source,
-            telemetry=ros_connection.VehicleTelemetry(source), video=ros_connection.VideoTelemetry(),
+            telemetry=ros_connection.VehicleTelemetry(source, h.client_instance), video=ros_connection.VideoTelemetry(),
             backend=ros_connection.BackendTelemetry(), results=results, after_status=lambda *_: None,
         )
         h.until(lambda: h.status[-1].message_rates_configured
