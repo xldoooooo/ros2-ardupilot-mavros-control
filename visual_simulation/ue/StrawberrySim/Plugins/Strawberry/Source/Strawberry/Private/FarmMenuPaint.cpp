@@ -227,6 +227,7 @@ int32 SFarmMenu::OnPaint(const FPaintArgs&, const FGeometry& G, const FSlateRect
     if (!App) return Z;
     const int32 Top = FFarmPainter(*this, G, Out, Z).Draw();
     LastPaint = App->SincePage;
+    App->MenuPaintQPC = FPlatformTime::Cycles64();
     bNeedFocus = false;
     return Top;
 }
@@ -732,8 +733,12 @@ int32 FFarmPainter::Draw()
 {
     if (S.Page == P::World) { Hud(); return Layer; }
     if (S.Page == P::Loading) { Loading(); return Layer; }
-    if (!S.bPlaying) Photo(Full,TEXT("row"),.55f);
-    if (S.Page != P::Lights) Blur(S.bPlaying ? 2.f : 5.f);
+    if (S.Page != P::Lights && !Menu.RestoreBackdrop(Out, Layer))
+    {
+        if (!S.bPlaying) Photo(Full,TEXT("row"),.55f);
+        Blur(S.bPlaying ? 2.f : 5.f);
+        Menu.SaveBackdrop(Out, Layer);
+    }
     if (S.Page == P::Lights)
     {
         Box({Full.X,Full.Y,1000-Full.X,Full.H},Ink(0x0B1117,.72f));

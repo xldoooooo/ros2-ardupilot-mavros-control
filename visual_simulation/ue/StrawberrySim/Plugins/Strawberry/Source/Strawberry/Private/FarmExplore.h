@@ -108,6 +108,8 @@ public:
     FString LightingStatus;
     float LightingProgress = -1.f;
     bool bCanCancelLighting = false;
+    // QPC at the end of Slate element generation for the opt-in menu test.
+    uint64 MenuPaintQPC = 0;
 
 private:
     friend class FFarmTour;
@@ -115,6 +117,9 @@ private:
     bool PrepareBenchmark();
     void ApplyBenchmarkVigor(FFarmSite& Next) const;
     void UpdateBenchmark();
+    TSharedPtr<struct FFarmMenuBenchmark> MenuBenchmark;
+    void RunMenuBenchmark(bool Home);
+    void UpdateMenuBackdrop();
     FFarmSpotlight Spotlight;
     TSharedPtr<class FFarmDimmerCheck> Dimmer;
     void CheckDimmer();

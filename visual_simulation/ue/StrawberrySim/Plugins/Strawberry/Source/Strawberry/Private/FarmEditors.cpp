@@ -22,6 +22,7 @@ FString FFarmExplore::DataRoot() const
 
 void FFarmExplore::FocusEditor(TSharedRef<SWidget> Widget)
 {
+    UpdateMenuBackdrop();
     Menu->SetVisibility(EVisibility::Collapsed);
     Farm.GetWorld()->GetGameViewport()->AddViewportWidgetContent(Widget, 30);
     Controller->bShowMouseCursor = true;

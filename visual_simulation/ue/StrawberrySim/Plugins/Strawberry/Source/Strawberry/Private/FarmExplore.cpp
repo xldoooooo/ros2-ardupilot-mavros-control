@@ -220,6 +220,18 @@ void FFarmExplore::Close()
     }
 }
 
+void FFarmExplore::UpdateMenuBackdrop()
+{
+    auto* Viewport = Farm.GetWorld()->GetGameViewport();
+    const bool Room = bPlaying && bLoaded;
+    const bool Static = Room && !RigEditor && !MapEditor && (!Site || !Site->bExternal) &&
+        Page != EFarmPage::World && Page != EFarmPage::Lights && Page != EFarmPage::Loading &&
+        !(MenuBenchmark && FParse::Param(FCommandLine::Get(), TEXT("BenchMenuLive")));
+    const auto Size = Viewport->Viewport ? Viewport->Viewport->GetSizeXY() : FIntPoint::ZeroValue;
+    const bool Frozen = Menu->UpdateBackdrop(Static, Size);
+    Viewport->bDisableWorldRendering = !Room || Frozen;
+}
+
 void FFarmExplore::Show(EFarmPage To)
 {
     // An observer must explicitly choose whether to reconnect.
@@ -237,11 +249,15 @@ void FFarmExplore::Show(EFarmPage To)
     Velocity = FVector::ZeroVector;
     Menu->Refresh();
     const bool World = Page == EFarmPage::World;
-    auto* Viewport = Farm.GetWorld()->GetGameViewport();
-    Viewport->bDisableWorldRendering = !bPlaying || !bLoaded;
+    UpdateMenuBackdrop();
     if (World || Page == EFarmPage::Loading) Applied.ApplyRendering();
     else if (auto* Rate = IConsoleManager::Get().FindConsoleVariable(TEXT("t.MaxFPS")))
-        Rate->Set(bPlaying ? 30 : 60, ECVF_SetByCode);
+    {
+        // Home is shown before the first sample creates MenuBenchmark.
+        const bool Legacy = Benchmark && FParse::Param(FCommandLine::Get(), TEXT("BenchMenus")) &&
+            FParse::Param(FCommandLine::Get(), TEXT("BenchMenu30"));
+        Rate->Set(Legacy ? (bPlaying ? 30 : 60) : 90, ECVF_SetByCode);
+    }
     Menu->SetVisibility(World ? EVisibility::HitTestInvisible : EVisibility::Visible);
     Controller->bShowMouseCursor = !World;
     if (World)
@@ -315,7 +331,16 @@ void FFarmExplore::Act(EFarmAction Action, int32 Index, int32 Direction)
     {
         FString Folder = FPaths::ProjectDir() / TEXT("../data");
         FParse::Value(FarmArguments(), TEXT("FarmData="), Folder);
-        if (!Model.Open(*Farm.GetWorld(), FPaths::ConvertRelativePathToFull(Folder) / TEXT("fuyang"), Aircraft().Id))
+        // Each full site already uses this same fuyang/aircraft atlas and
+        // relief map for all three airframes. The studio never mutates them.
+        UMaterialInterface* LoadedSkin = nullptr;
+        if (Site && bLoaded && FPaths::IsSamePath(Folder, Site->DataRoot) &&
+            !(MenuBenchmark && FParse::Param(FCommandLine::Get(), TEXT("BenchMenuColdModel"))))
+        {
+            if (auto* Body = Farm.Body.FindRef(TEXT("airframe")).Get())
+                LoadedSkin = Body->GetMaterial(0);
+        }
+        if (!Model.Open(*Farm.GetWorld(), FPaths::ConvertRelativePathToFull(Folder) / TEXT("fuyang"), Aircraft().Id, LoadedSkin))
             return Notice(TEXT("三维预览不可用，请检查样板文件"));
         return Show(P::Inspect);
     }
@@ -469,6 +494,7 @@ void FFarmExplore::CommitSettings()
     if (Draft.Value[FFarmSettings::Renderer] != Applied.Value[FFarmSettings::Renderer])
         return Show(EFarmPage::KeepRenderer);
     Applied = Draft;
+    Menu->ReleaseBackdrop();
     if (bLoaded) Configure();
     Show(bPlaying ? EFarmPage::Pause : EFarmPage::Home);
     bSettingsUnsaved = !Applied.Write(SettingsPath);
@@ -1196,6 +1222,8 @@ void FFarmExplore::Update(float Delta)
 {
     const float Dt = FMath::Clamp(Delta, 0.f, .1f);
     SincePage += Dt;
+    if (bPlaying && bLoaded && Page != EFarmPage::World && Page != EFarmPage::Loading)
+        UpdateMenuBackdrop();
     if (Events && !bMenuReady && Page == EFarmPage::Home && Menu &&
         Menu->GetCachedGeometry().GetLocalSize().X > 0)
     {
@@ -1230,7 +1258,11 @@ void FFarmExplore::Update(float Delta)
     if (Tour) Tour->Tick(*this);
     if (Farm.bFinished) return;
     if (Page == EFarmPage::KeepDisplay && !ConfirmSeconds()) return RevertDisplay();
-    if (Page == EFarmPage::Inspect) return Model.Update(Dt);
+    if (Page == EFarmPage::Inspect)
+    {
+        Model.Update(Dt);
+        if (!MenuBenchmark) return;
+    }
     if (CheckMode == TEXT("site") && FParse::Param(FCommandLine::Get(), TEXT("LightingJourney")))
         return CheckLightingJourney();
     if (Page == EFarmPage::Loading) return Load();

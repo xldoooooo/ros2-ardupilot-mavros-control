@@ -15,12 +15,12 @@ namespace
 const FVector StandCenter(0, 5000, 200); // Outside the sample; no light reaches the bay.
 }
 
-bool FFarmTurntable::Open(UWorld& World, const FString& Folder, const FString& Model)
+bool FFarmTurntable::Open(UWorld& World, const FString& Folder, const FString& Model, UMaterialInterface* LoadedSkin)
 {
     auto* Actor = World.SpawnActor<AActor>();
     if (!Actor) return false;
     Stand = Actor;
-    if (!LoadModel(*Actor, Folder, Model, StandCenter))
+    if (!LoadModel(*Actor, Folder, Model, StandCenter, LoadedSkin))
     {
         Close();
         return false;

@@ -29,6 +29,7 @@ public:
     FIntPoint Size = FIntPoint(1920, 1080);
     bool bFull = false, bOffscreen = false, bPulse = false;
     bool bTimedPulse = false, bDark = false;
+    bool bMenus = false;
     bool bStarted = false, bReady = false, bHot = false;
     enum class EStage { Warmup, Run, Drain, Finish };
     EStage Stage = EStage::Warmup;
@@ -128,6 +129,9 @@ bool FFarmExplore::PrepareBenchmark()
         B.From + B.Duration > End) return false;
     if (B.CaptureFPS) B.Images = FMath::Max(1, FMath::CeilToInt(B.Duration * B.CaptureFPS - 1.e-9));
     B.bPulse = FParse::Param(Cmd, TEXT("BenchLightPulse"));
+    B.bMenus = FParse::Param(Cmd, TEXT("BenchMenus"));
+    if (B.bMenus && (B.CaptureFPS || B.bFull || B.bPulse || FParse::Param(Cmd, TEXT("BenchTimedPulse")) ||
+        (!B.bOffscreen && FParse::Param(Cmd, TEXT("BenchMenuShots"))))) return false;
     if (B.bPulse && (B.Images < 18 || B.bFull)) return false;
     B.bTimedPulse = FParse::Param(Cmd, TEXT("BenchTimedPulse"));
     if (B.bTimedPulse && (B.CaptureFPS || B.bFull || B.Duration < 4.)) return false;
@@ -190,8 +194,10 @@ void FFarmExplore::UpdateBenchmark()
             Applied.ApplyDisplay();
         }
         B.bStarted = true;
-        return Start();
+        if (!B.bMenus) return Start();
     }
+    if (B.bMenus && !B.bReady && Page == EFarmPage::Home) return RunMenuBenchmark(true);
+    if (B.bMenus && B.bReady && B.Stage == EStage::Run) return RunMenuBenchmark(false);
     auto* Viewport = Farm.GetWorld()->GetGameViewport()->Viewport;
     if (Page != EFarmPage::World || !Viewport || Viewport->GetSizeXY() != B.Size ||
         !Site || !bLoaded || bFallback || Farm.AirframeId != TEXT("04"))
@@ -212,7 +218,7 @@ void FFarmExplore::UpdateBenchmark()
         MessageTime = 0;
         bHUD = false;
         if (B.CaptureFPS) Farm.ViewportWriter = MakeShared<FOptics>(&Farm, Farm.Output);
-        else Farm.Timing.Begin(Farm.Output);
+        else if (!B.bMenus) Farm.Timing.Begin(Farm.Output);
         // The real window is paced by DXGI. The offscreen viewport has no
         // present, so honour the same two-frame limit as offline sample runs.
         Farm.bQueuePair = B.bOffscreen && !B.CaptureFPS && FParse::Param(FarmArguments(), TEXT("QueuePair"));

@@ -25,10 +25,15 @@ public:
     virtual FReply OnKeyDown(const FGeometry&, const FKeyEvent&) override;
     void Refresh();
     bool Activate(EFarmAction Action, int32 Index, int32 Direction = 1);
-    void Detach() { App = nullptr; }
+    void Detach() { ReleaseBackdrop(); App = nullptr; }
+    bool UpdateBackdrop(bool Eligible, FIntPoint Size);
+    void ReleaseBackdrop();
 
 private:
     friend class FFarmPainter;
+    TSharedPtr<struct FFarmMenuBackdrop> Backdrop;
+    bool RestoreBackdrop(FSlateWindowElementList& Out, int32& Layer) const;
+    void SaveBackdrop(FSlateWindowElementList& Out, int32& Layer) const;
     struct FZone
     {
         FSlateRect Rect;
