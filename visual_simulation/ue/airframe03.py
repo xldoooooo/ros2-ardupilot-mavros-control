@@ -9,12 +9,17 @@ import numpy as np
 
 from ..factory.propeller import RAIL_Z, RIM_FRACTION, TIP
 from .airframe import BLADE, GLASS, TILES, X, Y, Z, _lens, _Parts, _rotor, _tile
-from .hard_surface import _unit
+from .hard_surface import _grid, _unit
 
 # Photo-based mount estimates. The roll spindle is above the computer shelf.
 PIVOT = np.array([8.0, -31.0, 102.0])
 CROWN = 150.0  # Upper guard junction, above both stabilised lens barrels.
 RADIUS = 32.0  # Bend radius of the four continuous upper strips.
+SLOPE = radians(11.5)
+SOCKET = 14.0  # Horizontal distance to the inboard end of each carbon strip.
+STRIP_WIDTH, STRIP_DEPTH = 2.9, 8.7
+BLUE_LED, GREEN_LED = 14, 15  # Rigid surface IDs in Light.ush.
+VENTS = -0.64 + 5.12 * np.arange(8)  # Centres of the vertical cooling slots.
 
 
 def _plate(m, center, a, b, outline, thickness, tile, *, kind=None):
@@ -117,37 +122,69 @@ def _odin(m):
         _panel(m, front + 22.24 * X, Y, Z, width, 59.4, 2.25, 0, "camera", kind=GLASS)
 
 
+def _indicators(m):
+    """Right side of the photographed stack. Only the four lens faces emit."""
+    # Two small housings between decks. The third light sits behind a vent
+    # in the computer's existing liner, not on the outside of its cover.
+    m.shell([-58, -23, 19.5], (29, 18, 8), "ink", .8)
+    m.shell([6, -22, 15.5], (18, 24, 6.4), "rubber", .65)
+    m.shell([VENTS[4], -43.5, 46], (3.5, 3, 3.5), "ink")
+    for x, y, z, kind in (
+        (-62, -32, 19.5, BLUE_LED),
+        (-57, -32, 19.5, GREEN_LED),
+        (6, -34, 16, BLUE_LED),
+        (VENTS[4], -45, 46, BLUE_LED),
+    ):
+        seat = np.array([x, y, z])
+        m.turn(seat, -Y, [(0, 1.55), (.45, 1.55), (.6, 1.3), (.6, 1)], "ink", 16)
+        m.turn(seat, -Y, [(.55, 1.04), (.82, 1), (1, .75)], "camera", 16, kind=kind, cap=True)
+        # The cap pole is the point-light anchor (UV3.x). UE reads its position
+        # and outward normal directly, so moving a lens also moves its light.
+        m.vertices[-1][0, 12] = 1
+
+
+def _computer_sides(m):
+    """Cut the long fin opening and eight vents out of each continuous side sheet."""
+    slots = VENTS[:, None] + [-1.13, 1.13]
+    x = np.r_[-91.5, -80, -22.5, -16, slots.ravel(), 39.5]
+    z = np.array([23.5, 27.5, 35, 38.5, 59, 68.5, 87])
+    sheet = np.ones((len(x) - 1, len(z) - 1), dtype=bool)
+    sheet[2:, -1] = False  # Step down to the gimbal shelf.
+    sheet[1:3, 1:3] = False
+    sheet[4::2, 2:4] = False
+    faces = _grid(len(x), len(z)).reshape(*sheet.shape, 6)[sheet].reshape(-1, 3)
+    used, indices = np.unique(faces.ravel(), return_inverse=True)
+    faces = indices.reshape(-1, 3)
+    # Only exposed edges get a return into the case, including the slot reveals.
+    edges = np.stack((faces, np.roll(faces, -1, axis=1)), axis=-1).reshape(-1, 2)
+    _, first, count = np.unique(np.sort(edges, axis=1), axis=0, return_index=True, return_counts=True)
+    a, b = edges[first[count == 1]].T
+    p = (x[:, None, None] * X + z[:, None] * Z).reshape(-1, 3)[used]
+    uv = .5 + (p[:, [0, 2]] - [-26, 55]) / 140
+    for sign in (-1, 1):
+        inner, outer = p + sign * 45 * Y, p + sign * 48 * Y
+        m.add(outer, sign * Y, uv, "ink", faces[:, ::-sign])
+        m.add(inner, -sign * Y, uv, "ink", faces[:, ::sign])
+        walls = np.stack((inner[a], inner[b], outer[b], outer[a]), axis=1)
+        m.quad(walls[:, ::-sign], "ink")
+
+
 def _computer(m):
     """Stepped, unlabelled cover with a ventilated front shelf and rear heat sink."""
-    for x in (-81, 28, 70):
+    for x in (-75, -35, -7, 28, 70):
         for s in (-1, 1):
             p = x * X + s * 40 * Y
-            m.tube([p + 12 * Z, p + 25 * Z], 2.75, "ink", 12)
-            m.turn(
-                p,
-                Z,
-                [(12, 4), (15, 4), (15, 3.2), (21, 3.2), (21, 4), (24, 4)],
-                "rubber",
-                16,
-            )
-    m.shell([-26, 0, 25.5], (131, 96, 4), "ink")
-    m.shell([-57, 0, 68], (69, 96, 38), "ink", 1.5)
+            m.turn(p, Z, [(12.3, 2.6), (12.8, 2.35), (23, 2.35), (23.5, 2.6)], "carbon", 16)
+    _computer_sides(m)
+    m.shell([-26, 0, 25.5], (131, 90, 4), "ink")
+    m.shell([-57, 0, 68], (69, 90, 38), "ink", 1.5)
     m.shell([-57, 0, 87.3], (69.2, 96, 1.7), "battery", 0.65)
-    m.shell([8.5, 0, 67], (62, 96, 3), "ink")
-    m.shell([-89.6, 0, 45], (4.3, 96, 40), "ink")
+    m.shell([8.5, 0, 67], (62, 90, 3), "ink")
+    m.shell([-89.6, 0, 45], (4.3, 90, 40), "ink")
     m.shell([-22.2, 0, 53], (128, 84, 27), "rubber")
     for s in (-1, 1):
-        y = 46.5 * s
-        # Open lower cooling slot, with fins recessed behind the reveal.
-        for x, w in ((-85, 10), (-9.5, 13)):
-            m.shell([x, y, 38], (w, 3, 25), "ink")
-        m.shell([-45, y, 44.5], (76, 3, 12), "ink")
         for i in range(29):
             m.shell([-79 + i * 2.26, 39 * s, 32.5], (1.05, 7, 11.5), "metal", 0.24)
-        for z, h in ((30.5, 9), (62.6, 8)):
-            m.shell([17, y, z], (44, 3, h), "ink")
-        for j in range(9):
-            m.shell([-3.2 + j * 5.12, y, 46.8], (2.86, 3, 25), "ink", 0.36)
         for x in (-6, 35):
             for z in (31, 62):
                 m.turn(
@@ -170,6 +207,7 @@ def _computer(m):
     # The large flat rear face has a shallow rebate instead of the old USB loom.
     m.shell([-91.9, 0, 57], (1, 94, 58), "rubber", 0.5)
     m.shell([-92.8, 0, 52], (2, 92, 43), "ink", 0.77)
+    _indicators(m)
 
 
 def _gimbal(m, sign):
@@ -426,23 +464,62 @@ def _motor(m, hub):
         m.bolt(hub + d * 10 - 20 * Z, -Z, 2.55)
 
 
-def _crown(m):
-    """One four-way gusset between the straight carbon strips."""
-    outline = []
-    for a in (X, Y, -X, -Y):
-        b = np.cross(Z, a)
-        # Inset circular fillet between two arms of the X-shaped joining plate.
-        for dx, dy in (
-            (31, -25),
-            (13, -7),
-            (11, -4),
-            (10, 0),
-            (11, 4),
-            (13, 7),
-            (31, 25),
-        ):
-            outline.append((dx * a + dy * b)[:2])
-    _plate(m, CROWN * Z, X, Y, outline, 2.2, "ink")
+def _crown(m, axis, side):
+    """One quadrant of the arched, slotted fitting. Neighbouring arcs meet at 45°."""
+    half = 4.5
+    gap = STRIP_WIDTH / 2
+    angle = np.linspace(0, pi / 4, 13)
+    arc = SOCKET - (SOCKET - half) * np.column_stack((np.sin(angle), np.cos(angle)))
+    rim = np.vstack((arc[::-1] * [1, -1], [SOCKET, -gap], [SOCKET, gap], arc))
+    # The central web flattens at the apex. Both skins run straight down the
+    # sloping forks, leaving the laminate visible all the way to the slot stop.
+    rings = np.linspace(0, 1, 9)[1:, None, None] * rim
+    u, v = (np.vstack(([0, 0], rings.reshape(-1, 2))) / SOCKET).T
+    fall = .5 * SOCKET * np.tan(SLOPE) * (1 + u**2 + v**2 - (u * v)**2)
+    mid = SOCKET * (u[:, None] * axis + v[:, None] * side) + (CROWN - 3 - fall[:, None]) * Z
+    gradient = (u * (1 - v**2))[:, None] * axis + (v * (1 - u**2))[:, None] * side
+    up = _unit(Z + np.tan(SLOPE) * gradient)
+    up[u == 1] = sin(SLOPE) * axis + cos(SLOPE) * Z
+    n = len(rim)
+    fan = [(0, i, i + 1) for i in range(1, n)]
+    faces = np.vstack((fan, 1 + _grid(len(rings), n).reshape(-1, 3)))
+    root = len(arc) - 1
+    slope = cos(SLOPE) * axis - sin(SLOPE) * Z
+    layers = []
+    for sign in (-1, 1):
+        p = mid + sign * 4.3 * up
+        m.add(p, sign * up, .5 + p[:, :2] / 96, "ink", faces if sign > 0 else faces[:, ::-1])
+        edge = p[-n:]
+        # Extend only the two cheeks. The strip itself fills the middle opening.
+        tips = edge[root:root + 4] + 23 * slope
+        for i in (0, 2):
+            cheek = [edge[root + i], tips[i], tips[i + 1], edge[root + i + 1]]
+            m.quad(cheek[::sign], "ink", uv=.5 + np.asarray(cheek[::sign])[:, :2] / 96)
+        layers.append(np.vstack((edge[:root + 1], tips[:2], edge[root + 1:root + 3],
+                                 tips[2:], edge[root + 3:])))
+    # Keep a continuous UV scale and smooth normals around each concave fillet.
+    # The ends of the forks and the slot walls retain their sharp corners.
+    wall = np.stack(layers, axis=1)
+    for curve in (wall[:len(arc)], wall[-len(arc):]):
+        run = curve.mean(axis=1)
+        distance = np.r_[0, np.cumsum(np.linalg.norm(np.diff(run, axis=0), axis=1))]
+        normal = _unit(np.cross(np.gradient(run, axis=0), curve[:, 1] - curve[:, 0]))
+        m.surface(curve, normal[:, None], distance, np.array([0, 8.6]), "ink")
+    bottom, top = wall[root:-root].transpose(1, 0, 2)
+    m.quad(np.stack((bottom[:-1], bottom[1:], top[1:], top[:-1]), axis=1), "ink")
+
+    # Each through fastener has a recessed screw head and a collared hex nut.
+    for d in (5.5, 17.5):
+        center = (CROWN - 3) * Z + (SOCKET / cos(SLOPE) + d) * slope
+        out = side if side[0] < 0 else -side
+        head = [(0, 2.6), (.75, 2.6), (1.1, 2.3), (1.1, 1.35), (.3, 1.35)]
+        m.turn(center - half * out, -out, head, "ink", 18, hex_from=3, kind=1, cap=True)
+        seat = center + half * out
+        nut = [(0, 2.55), (.25, 2.95), (2.2, 2.95), (2.55, 2.55), (2.55, 1.9)]
+        m.turn(seat, out, nut, "ink", 18, hex_from=0, kind=1)
+        collar = [(2.5, 2.18), (3.05, 2.18), (3.3, 1.96), (3.3, 1.55), (2.9, 1.45)]
+        m.turn(seat, out, collar, "wire", 20, cap=True)
+        m.turn(seat, out, [(2.9, 1.28), (3.2, 1.18)], "ink", 16, kind=1, cap=True)
 
 
 def _upper_strip(m, hub, rim):
@@ -450,26 +527,19 @@ def _upper_strip(m, hub, rim):
     axis = _unit(hub)
     side = np.cross(Z, axis)
     radius = np.linalg.norm(hub) + rim
-    pitch = radians(11.5)
-    start = 13.0
+    _crown(m, axis, side)
+    pitch = SLOPE
     tangent = radius - RADIUS * (1 - sin(pitch))
     height = CROWN - 3 - tangent * np.tan(pitch)
-    along = np.linspace(start, tangent, 9)[:, None]
+    along = np.linspace(SOCKET, tangent, 9)[:, None]
     straight = along * axis + (CROWN - 3 - along * np.tan(pitch)) * Z
     phi = np.linspace(pitch, pi / 2, 21)[1:, None]
     turn = (radius - RADIUS + RADIUS * np.sin(phi)) * axis + (
         height + RADIUS * (np.cos(phi) - cos(pitch))
     ) * Z
     foot = radius * axis + 34 * Z
-    m.ribbon(np.vstack((straight, turn, foot)), side, 2.9, 8.7)
-    # Side fasteners at both ends sit flush against triangular gussets.
-    slope = cos(pitch) * axis - sin(pitch) * Z
-    up = np.cross(slope, side)
+    m.ribbon(np.vstack((straight, turn, foot)), side, STRIP_WIDTH, STRIP_DEPTH, cut_edge=True)
     for s in (-1, 1):
-        lug = CROWN * Z - 2.9 * Z + 25 * slope + 2.9 * s * side
-        m.shell(lug, (24, 3, 8.6), "ink", 1.25, (slope, side, up))
-        for d in (-6, 6):
-            m.bolt(lug + d * slope + 1.5 * s * side, s * side, 1.93)
         m.shell(foot + 8 * Z + s * 3 * side, (10, 3, 19), "ink", 0.87, (axis, side, Z))
         for h in (4, 13):
             m.bolt(foot + h * Z + s * 4.5 * side, s * side, 1.68)
@@ -541,7 +611,6 @@ def components(rig, model):
     _chassis(m, antennas=model == "03")
     _computer(m)
     _odin(m)
-    _crown(m)
     parts = {"gimbal": _gimbal(m, -1)}
     if model == "04":
         parts["gimbal2"] = _gimbal(m, 1)

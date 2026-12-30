@@ -438,7 +438,7 @@ bool FFarmExplore::RestoreView()
     if (State->HasField(TEXT("remainder_s")))
     {
         FString Next;
-        if (!bRealtimeReplay || !Site || Site->bExternal || !Site->bRecorded || View == int32(EFarmCamera::Stroll) ||
+        if ((!Lab && (!bRealtimeReplay || !Site || Site->bExternal || !Site->bRecorded || View == int32(EFarmCamera::Stroll))) ||
             !Farm.Replay.IsValidIndex(At + 1) || !State->TryGetNumberField(TEXT("remainder_s"),Remainder) ||
             !(Remainder > 0. && Remainder < .1 && Remainder < Farm.Replay[At + 1].Time - Farm.Replay[At].Time) ||
             !State->TryGetStringField(TEXT("next_binding"),Next) || Next.IsEmpty() ||

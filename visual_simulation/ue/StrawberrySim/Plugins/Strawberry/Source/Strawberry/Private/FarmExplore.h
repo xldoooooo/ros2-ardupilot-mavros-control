@@ -23,14 +23,14 @@ class FReceiver;
 enum class EFarmPage
 {
     Home, Scenes, Aircraft, Modes, Settings, Quit, Pause, Lights, Loading, World,
-    Inspect, KeepDisplay, Details, KeepRenderer
+    Inspect, KeepDisplay, Details, KeepRenderer, LabEditor
 };
 enum class EFarmCamera { Free, Follow, Stroll, Orbit, Count };
 enum class EFarmAction
 {
     Tab, Card, Start, Continue, Camera, Pause, Replay, Lights, Home, Back, Quit,
     Category, Setting, Apply, Defaults, Circuit, ResetLights, LightAll,
-    Inspect, AutoSpin, ResetSpin, Keep, Info, Spin, Map, Rig, Bank, BankPage
+    Inspect, AutoSpin, ResetSpin, Keep, Info, Spin, Map, Rig, Bank, BankPage, LabPart
 };
 
 struct FFarmCard
@@ -88,7 +88,12 @@ public:
     FString SceneName() const;
     bool CanContinue() const;
     FString SourceStatus() const;
-    bool CanObserve() const { return Selected[0] != 0 || !MapPath.IsEmpty(); }
+    static constexpr int32 LabIndex = 3;
+    bool LabSelected() const { return Selected[0] == LabIndex && MapPath.IsEmpty(); }
+    bool LabVisible(int32 Index) const { return !(LabHidden & (1 << Index)); }
+    static const TCHAR* LabLabel(int32 Index);
+    bool CanObserve() const { return !LabSelected() && (Selected[0] != 0 || !MapPath.IsEmpty()); }
+    TSharedPtr<class FLabRoom> Lab;
     FString StreamStatus() const;
     double Duration() const;
     int32 LightAisle = INDEX_NONE, LightPage = 0;
@@ -157,6 +162,15 @@ private:
     void CloseRig();
     void UpdateRig(float Dt);
     void OpenMap();
+    int32 LabHidden = 0, LabView = 0;
+    void NextLabView();
+    void ReadLab();
+    void ToggleLab(int32 Index);
+    void CheckLab();
+    void MeasureLab();
+    TArray<double> LabFrameTimes;
+    double LabFrameStart = 0;
+    int32 LabFrame = 0;
     void CloseMap();
     void UpdateMap();
     void FocusEditor(TSharedRef<SWidget> Widget);

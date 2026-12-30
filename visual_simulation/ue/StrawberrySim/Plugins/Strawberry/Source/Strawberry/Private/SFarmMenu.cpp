@@ -27,8 +27,7 @@ void SFarmMenu::Construct(const FArguments&, FFarmExplore* Session)
                                           EFontHinting::Default, EFontLoadingPolicy::LazyLoad);
     Fonts->DefaultTypeface.AppendFont(TEXT("Bold"), Root / TEXT("Bold.otf"),
                                       EFontHinting::Default, EFontLoadingPolicy::LazyLoad);
-    for (const TCHAR* Name : {TEXT("inspect"), TEXT("aisle"), TEXT("truss"), TEXT("craft"), TEXT("row"), TEXT("fuyang"), TEXT("jiande"), TEXT("reverse"),
-                              TEXT("quad01"), TEXT("quad03"), TEXT("quad04"), TEXT("flight03"), TEXT("flight04")})
+    auto LoadPhoto = [&](const TCHAR* Name)
     {
         if (UTexture2D* Photo = FImageUtils::ImportFileAsTexture2D(Root / (FString(Name) + TEXT(".jpg"))))
         {
@@ -39,7 +38,12 @@ void SFarmMenu::Construct(const FArguments&, FFarmExplore* Session)
             Brush.SetImageSize(FVector2f(Photo->GetSizeX(), Photo->GetSizeY()));
         }
         else UE_LOG(LogTemp, Warning, TEXT("Preview unavailable: %s"), Name);
-    }
+    };
+    for (const TCHAR* Name : {TEXT("inspect"), TEXT("aisle"), TEXT("truss"), TEXT("craft"), TEXT("row"), TEXT("fuyang"), TEXT("jiande"), TEXT("reverse"),
+                              TEXT("lab"), TEXT("quad01"), TEXT("quad03"), TEXT("quad04"), TEXT("flight03"), TEXT("flight04")})
+        LoadPhoto(Name);
+    for (const TCHAR* Name : {TEXT("lab-follow"), TEXT("lab-stroll"), TEXT("lab-orbit")})
+        if (FPaths::FileExists(Root / (FString(Name) + TEXT(".jpg")))) LoadPhoto(Name);
 }
 
 void SFarmMenu::Refresh()

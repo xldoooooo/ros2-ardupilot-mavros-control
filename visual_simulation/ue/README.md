@@ -8,7 +8,13 @@
 
 ## 两厂全场与独立运行
 
-将整套 Windows 包放到可写目录，双击 `Explore.cmd`。在“场景”中选择富阳全厂、建德全厂或六米样板。随包的全场版提供场景编辑、装配预览和本地回放。运行时无需 UE 编辑器、Python 或仿真服务。选择“外部观察”才会等待本机只读状态源。
+将整套 Windows 包放到可写目录，双击 `Explore.cmd`。在“场景”中选择富阳全厂、建德全厂、六米样板或无人机实验室。随包的全场版提供场景编辑、装配预览和本地回放。运行时无需 UE 编辑器、Python 或仿真服务。选择“外部观察”才会等待本机只读状态源。
+
+Windows 展示端启动时随机播放一段《莓境》封面。双击 `ExploreSlideshow.cmd` 可将五段打乱顺序各播一次，再进入菜单。引擎就绪后可按键或点击跳过。也可以给 `Explore.cmd` 传入 `-CoverMode=Random`（默认）、`-CoverMode=Slideshow`、`-CoverMode=Auto`（仅加载期间轮播）或 `-CoverMode=Off`。无人值守、离屏、图形模式恢复及科研采集不播封面。
+
+打包前把交接媒体包解到 `StrawberrySim` 项目目录，确保 `Content/Movies/Covers` 内有 Noir、Harvest、Fuyang、Detail、Flight03 五个静音 H.264 MP4。各片为 3840×2160、60 fps，片头和片尾各用 33 帧从黑场淡入、淡出至黑场，任意顺序均可衔接。打包时 UE 自动暂存影片，缺少的片段会跳过。打开同目录的 `index.html` 可独立预览，左右键切换，空格暂停，F 全屏。
+
+`run.ps1` 的 Win64 展示包（`-Options` 含 `-Explore`）默认用 Shipping，避免本地预览开启 UE Trace 的远程控制监听。需要开发日志时显式传 `-WinDevelopment`，与 `-WinShipping` 互斥。UE 5.9 Development 即使带 `-NoTrace` 也可能监听 TCP 1985 或备用端口，产生 Windows 防火墙提示。日常本地展示无需为它放行。
 
 使用带渲染选项的独立包时，`ExploreRaster.cmd` 选择实时光栅，`ExploreHardware.cmd` 选择常规硬件光追。带 Nanite 植株的包可用 `ExploreFastRT.cmd` 启动高帧率光追。富阳内置整厂使用灯路缓存、动态投影和硬件光追反射，其他场景沿用常规光追。也可在图形设置中切换渲染模式并按提示重启。
 
@@ -19,6 +25,18 @@
 - 在“飞行器 → 传感器与载荷”里调整镜头和支架。详见[装配与预览](rig-editor.md)。
 - 富阳和建德全厂默认补光灯 100%、顶灯 40%。需要把顶灯也调至 100% 时，在“灯光控制”中选择全厂、全开。画质和输出分辨率单独设置。默认富阳每米 5 株，长势 0.5，画质预设不会改株距或长势。
 - 参见[全场数据、分卷回放与复验](full-site.md)、[展示模型库](site_art.md)、[作物](crops.md)及[字体子集](menu_fonts.md)。
+
+## 无人机实验室
+
+![实验室飞行区](StrawberrySim/Content/Explore/lab.jpg)
+
+从“场景 → 无人机实验室”进入自由探索或自动巡检。Windows 包也可以双击 `Lab.cmd` 以实时光栅直接进入。默认 03 机沿软垫区起飞、前进、转向、返程和降落，约 30 秒。空格暂停或在结束后重播，F2 切镜头，F3 依次看水冷主机、电脑工作区、池区、全景、维修台、斜墙三联控制台、窗外和飞行区。自由视角操作同下表。
+
+Esc → 场景设置可以移除或恢复 12 组设备。水池、黑色航空箱、四组货架分别独立，移除后保留原位软垫。移除工作区会带走主机，单独恢复主机时也会放回工作区。布局自动保存在游戏 Saved 下的 `LabLayout.txt`，可随时恢复默认。
+
+场景按约 18 × 8 × 2.9 m 建模，控制台沿约 45° 的斜墙放置。16 台动捕、八楼窗外街区、斜墙尺寸和设备位置是视觉近似。水冷屏按 VK 仪表盘布局绘制模拟值。航线为本地展示，不连接飞控、动捕或实机，不作净空或传感器验证。
+
+开发入口见[实验室说明](lab.md)。
 
 ## 富阳六米样板独立运行
 
@@ -42,6 +60,8 @@
 | 04 | 以 03 为基础，增加对称朝外的第二云台，移除两根外露天线 |
 
 03、04 是按实拍估计安装尺寸的外观模型。机型选择不改变碰撞体、动力学和科研相机的标定。配套 04 方案将 gimbal2 和 gimbal 分别绑定到 gimbal_left 和 gimbal_right，另有独立下视 down。新版回放优先采用源关节姿态。传统样板缺少独立关节记录时仍使用原补偿。
+
+在三维预览中将 03 或 04 转到右侧，可以看到尾部、飞控和机载计算机的蓝色常亮灯。尾部绿灯按展示时间每秒亮 0.2 秒。灯光仅用于外观展示，与设备状态无关。俯视可见顶部 X 形接头的四个插槽和嵌入的碳条。
 
 “巡检原画”沿用六米 Service 的照明、探针限制和原生比例。全厂使用单独的展示照明参数。“最高画质”使用全分辨率反射和精细植被。“均衡”和“流畅”降低内部分辨率及直接光采样密度。Lumen 硬件光追开关只影响 Lumen，植物灯继续使用 MegaLights。图形质量、显示与性能、镜头效果可分别调整。“显示帧率与帧时间”可在关闭 HUD 时保留右上角读数。P95 表示最近至多 90 个场景帧中 95% 的耗时不超过该值，统计排除加载和菜单。
 
@@ -68,6 +88,8 @@ bash visual_simulation/ue/prepare.sh "$data" sample
 ```
 
 已有样板只需更新机体时运行 `$p -m visual_simulation.ue.export --airframes --output "$data"`，只写 `fuyang/aircraft/{03,04}/`。01 仍由原样板的 `sample/scene.json` 和 `sample/geometry.bin` 提供。
+
+03、04 的指示灯位置由 [airframe03.py](airframe03.py) 生成。UV3.y 的 14、15 分别标识蓝、绿灯罩，UV3.x 为 1 的端面中心是点光源安装点。[FarmIndicator.cpp](StrawberrySim/Plugins/Strawberry/Source/Strawberry/Private/FarmIndicator.cpp) 控制光强和照射范围。[Light.ush](StrawberrySim/Plugins/Strawberry/Shaders/Light.ush) 控制灯罩亮度。修改闪烁周期时同步调整两处，修改着色器后用 `run.ps1 -Runs $runs -Name "led-$id" -Materials -Options @('-FixtureMaterials')` 重建 M_Farm。旧版程序需重新打包才能照亮周围的机身。
 
 样板完成后运行 `bash visual_simulation/ue/prepare.sh "$data" full`，生成两地的 `detail/`、科研原生网格、静态遮蔽和两档隔离实验计划。只需原生数据可单独运行 `$p -m visual_simulation.ue.export --farm fuyang --output "$data"`。旧版数据缺少灯具表和距离分级，需要重新生成。引擎、私人实拍和回放资料包均不入库。`demo` 和 `flight` 各包含一对 JSONL、BIN，均为富阳。没有资料包时用[实时状态流](bridge.md)从求解器产生两地演示。
 

@@ -6,6 +6,53 @@
 #include "Misc/ConfigUtilities.h"
 #include "Misc/Paths.h"
 #include "ShaderCore.h"
+#if PLATFORM_WINDOWS && !WITH_EDITOR && UE_GAME
+#include "Interfaces/IPluginManager.h"
+#include "MoviePlayer.h"
+#include "Math/RandomStream.h"
+
+namespace
+{
+// WindowsMoviePlayer registers its decoder in PreLoadingScreen. The farm
+// module itself starts earlier, before the engine creates its movie player.
+void PrepareFarmCovers(ELoadingPhase::Type Phase, bool bSuccess)
+{
+    if (Phase != ELoadingPhase::PreLoadingScreen || !bSuccess || !IsMoviePlayerEnabled()) return;
+    const TCHAR* Cmd = FCommandLine::Get();
+    for (const TCHAR* Flag : {TEXT("NoLoadingScreen"), TEXT("RenderOffscreen"), TEXT("unattended"),
+                              TEXT("ExploreCheck"), TEXT("FarmBenchmark"), TEXT("Observe")})
+        if (FParse::Param(Cmd, Flag)) return;
+
+    FString Mode, Resume;
+    FParse::Value(Cmd, TEXT("CoverMode="), Mode);
+    if (Mode == TEXT("Off") || FParse::Param(Cmd, TEXT("server")) ||
+        FParse::Value(Cmd, TEXT("FarmResume="), Resume)) return;
+    FLoadingScreenAttributes Screen;
+    const FString Root = FPaths::ProjectContentDir() / TEXT("Movies");
+    for (const TCHAR* Name : {TEXT("Noir"), TEXT("Harvest"), TEXT("Fuyang"), TEXT("Detail"), TEXT("Flight03")})
+    {
+        const FString Clip = FString(TEXT("Covers/")) + Name;
+        if (IFileManager::Get().FileSize(*(Root / (Clip + TEXT(".mp4")))) > 0)
+            Screen.MoviePaths.Add(Clip);
+    }
+    if (Screen.MoviePaths.IsEmpty()) return;
+
+    // Keep this draw independent of the simulation and replay random streams.
+    FRandomStream Draw(FGuid::NewGuid().A);
+    for (int32 I = Screen.MoviePaths.Num() - 1; I > 0; --I)
+        Screen.MoviePaths.Swap(I, Draw.RandRange(0, I));
+    // A warm start can finish before the first frame is visible. Normally
+    // show one complete, skippable clip. Auto only fills actual load time.
+    const bool bAuto = Mode == TEXT("Auto");
+    if (!bAuto && Mode != TEXT("Slideshow")) Screen.MoviePaths.SetNum(1);
+    Screen.PlaybackType = bAuto ? MT_Looped : MT_Normal;
+    Screen.bAutoCompleteWhenLoadingCompletes = bAuto;
+    Screen.bMoviesAreSkippable = true;
+    UE_LOG(LogTemp, Display, TEXT("Explore startup covers: %s"), *FString::Join(Screen.MoviePaths, TEXT(", ")));
+    GetMoviePlayer()->SetupLoadingScreen(Screen);
+}
+}
+#endif
 #if PLATFORM_LINUX
 #include "FarmNvenc.h"
 #endif
@@ -38,6 +85,9 @@ public:
             if (Viewer) FCommandLine::Append(TEXT(" -Explore"));
         }
         if (Viewer) FarmWaitForRestart();
+#if UE_GAME
+        if (Viewer) IPluginManager::Get().OnLoadingPhaseComplete().AddStatic(&PrepareFarmCovers);
+#endif
 #endif
         // A moving view produces intermittent uploads above 64 KiB. On HZ,
         // releasing/recreating the default 32 MiB upload pool stalled the RHI

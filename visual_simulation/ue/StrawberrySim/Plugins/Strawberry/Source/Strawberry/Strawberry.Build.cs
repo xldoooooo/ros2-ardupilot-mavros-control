@@ -11,7 +11,11 @@ public class Strawberry : ModuleRules
         PrivateIncludePaths.Add(System.IO.Path.Combine(GetModuleDirectory("Renderer"), "Internal"));
         PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine" });
         if (Target.Platform == UnrealTargetPlatform.Win64)
+        {
             PublicSystemLibraries.Add("dxgi.lib");
+            if (Target.Type == TargetType.Game)
+                PrivateDependencyModuleNames.AddRange(new[] { "MoviePlayer", "Projects" });
+        }
         if (Target.Platform == UnrealTargetPlatform.Linux)
         {
             PrivateDependencyModuleNames.Add("VulkanRHI");

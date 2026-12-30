@@ -78,6 +78,13 @@ class FFarmPainter
         FSlateDrawElement::MakeGradient(Out, ++Layer, Rect(R), MoveTemp(Stops), Orient_Horizontal);
     }
 
+    const TCHAR* LabPhoto(EFarmCamera View) const
+    {
+        const TCHAR* Shots[] = {TEXT("lab"),TEXT("lab-follow"),TEXT("lab-stroll"),TEXT("lab-orbit")};
+        const TCHAR* Name = Shots[int32(View)];
+        return Menu.Brushes.Contains(FName(Name)) ? Name : TEXT("lab");
+    }
+
     // Use a clip instead of stretching or baking a crop for each aspect ratio.
     void Photo(FArea R, const TCHAR* Name, float Brightness = 1, float Zoom = 1)
     {
@@ -201,6 +208,7 @@ class FFarmPainter
     void Pause();
     void Settings();
     void Lights();
+    void LabEditor();
     void Hud();
     void Loading();
     void Confirm();
@@ -240,7 +248,7 @@ void FFarmPainter::Header()
     Line(108,59,{{15,12},{27,4}},White,2.5f);
     Label(168,75,TEXT("莓境"),34,White,true,0,100);
     Box({269,60,2,30},Hair);
-    Label(295,75,TEXT("植物工厂仿真"),22,Silver,false,0,88);
+    Label(295,75,S.LabSelected() ? TEXT("无人机实验室") : TEXT("植物工厂仿真"),22,Silver,false,0,88);
     Label(1820,75,G::HardwareUnavailable() ? TEXT("设备或驱动不支持硬件光追    /    已启用实时光栅") :
               FarmRaster() ? TEXT("当前模式    /    实时光栅") :
               FarmRendererIndex() == 2 ? TEXT("当前模式    /    高帧率光追") : TEXT("当前模式    /    硬件光追"),20,White,true,1);
@@ -249,17 +257,18 @@ void FFarmPainter::Header()
     if (Local)
     {
         Names[0] = TEXT("场景菜单");
-        Names[1] = TEXT("灯光控制");
+        Names[1] = S.LabSelected() ? TEXT("场景设置") : TEXT("灯光控制");
         Names[2] = TEXT("图形设置");
     }
     Box({Full.X,135,Full.W,72}, Ink(0x161C23,.87f));
     const int32 Count = Local ? 3 : 6;
     for (int32 I = 0; I < Count; ++I)
     {
-        const P Page = Local ? (I == 0 ? P::Pause : I == 1 ? P::Lights : P::Settings) : P(I);
+        const P Editor = S.LabSelected() ? P::LabEditor : P::Lights;
+        const P Page = Local ? (I == 0 ? P::Pause : I == 1 ? Editor : P::Settings) : P(I);
         const float W = Local ? 300.f : 1720.f/6;
         FArea R{100+I*W,135,W,72};
-        const bool Hot = Hit(R, A::Tab, int32(Page));
+        const bool Hot = Page == P::LabEditor ? Hit(R, A::Map) : Hit(R, A::Tab, int32(Page));
         const bool On = Page == S.Page || (Page == P::Aircraft && S.Page == P::Inspect);
         if (On || Hot || Emphasis > 0) Box(R, On ? Berry : Ink(0x3A444D,Emphasis));
         const float Left = R.X + (R.W - 42 - FCString::Strlen(Names[I])*25) * .5f;
@@ -318,7 +327,7 @@ void FFarmPainter::Home()
         Arrow(1783,Y+256);
     };
     Tile(323,S.Aircraft().Image,2,TEXT("飞行器"),S.Aircraft().Label);
-    Tile(637,TEXT("truss"),3,TEXT("仿真模式"),S.Cards(P::Modes)[S.Selected[2]].Label);
+    Tile(637,S.LabSelected() ? LabPhoto(EFarmCamera::Stroll) : TEXT("truss"),3,TEXT("仿真模式"),S.Cards(P::Modes)[S.Selected[2]].Label);
 }
 
 
@@ -379,7 +388,20 @@ void FFarmPainter::Catalog()
         }
         const FArea R{X,323,W,480};
         const bool Hot = Hit(R,Can ? A::Card : A::Info,I,On);
-        Photo({X,323,W,393},Card.Image,Can ? 1.f : .24f+.2f*Emphasis,1 + .02f * (1-Ease)+.024f*Emphasis);
+        if (Scene && Can)
+        {
+            // Keep both sides of the room in frame in the four-column catalog.
+            Photo({X,323,W,328},Card.Image,.90f+.10f*Emphasis,1+.025f*Emphasis);
+            Box({X,651,W,152},On || Hot ? Berry : Panel);
+            Label(X+24,699,Card.Label,28,White,true);
+            Label(X+24,756,Card.Subtitle,21,On || Hot ? White : Silver);
+            if (On || Hot) Icon(X+W-52,688,On ? 8 : 6);
+            if (On) Box({X,822,W*Ease,3},Berry);
+            X += W+16;
+            continue;
+        }
+        const bool LabMode = S.Page == P::Modes && S.LabSelected() && Can;
+        Photo({X,323,W,393},LabMode ? LabPhoto(Card.Camera) : Card.Image,Can ? 1.f : .24f+.2f*Emphasis,1 + .02f * (1-Ease)+.024f*Emphasis);
         if (On) Box({X,822,W*Ease,3},Berry);
         if (!Can)
         {
@@ -391,7 +413,7 @@ void FFarmPainter::Catalog()
         else
         {
             Fade({X,592,W,124},Ink(0x10141A,0),Ink(0x10141A,.82f));
-            Label(X+27,676,Card.Subtitle,22,White);
+            Label(X+27,676,LabMode && I == 1 ? TEXT("跟随室内演示航线") : Card.Subtitle,22,White);
         }
         Box({X,716,W,87},On || (Hot && Can) ? Berry : Hot ? Hover : (Can ? Panel : Ink(0x272F35,.9f)));
         if (Can) Icon(X+26,748,Slot+1);
@@ -401,14 +423,16 @@ void FFarmPainter::Catalog()
         X += W+16;
     }
     Label(100,870,Scene ? S.SceneName() : FString(Cards[Selected].Label),31,White,true);
-    const TCHAR* Info = Scene ? Selected == 0 ? TEXT("浙江 · 富阳      /      6 m 样板通道      /      双侧六层      /      13 路照明") :
+    const TCHAR* Info = Scene ? S.LabSelected() ? TEXT("18 × 8 × 2.9 m      /      16 台动捕相机      /      可编辑布局") :
+                        Selected == 0 ? TEXT("浙江 · 富阳      /      6 m 样板通道      /      双侧六层      /      13 路照明") :
                         Selected == 1 ? TEXT("每排 15 跨      /      六层      /      净宽 1.00 m      /      估计布局") :
                                         TEXT("每排 20 跨      /      六层      /      净宽 0.90 m      /      估计布局") :
                         Air ? TEXT("选择机型可旋转查看。继续体验时将保留当前回放进度。") :
+                        S.LabSelected() ? TEXT("沿室内航线播放飞行演示。可在场景设置中移除或恢复设备。") :
                         Selected == 0 ? TEXT("用键鼠穿行于两侧种植架间。暂停回放后仍可自由移动。") :
                                         TEXT("跟随配套回放巡检。未配对回放时，仅观察相机沿通道巡游。");
     Label(100,920,Info,22,Silver);
-    if (Scene) Button({1160,856,292,75},TEXT("场景设置"),A::Map);
+    if (Scene || (!Air && S.LabSelected())) Button({1160,856,292,75},TEXT("场景设置"),A::Map);
     if (Air) Button({1160,856,292,75},TEXT("三维预览"),A::Inspect);
     Button({1470,856,350,75},Scene || Air ? TEXT("选择仿真模式") : TEXT("开始体验"),
            Scene || Air ? A::Tab : A::Start,int32(P::Modes),true);
@@ -439,14 +463,20 @@ void FFarmPainter::Pause()
         Row(1,S.bEnded ? TEXT("从头播放") : S.bPaused ? TEXT("继续播放") : TEXT("暂停播放"),A::Pause,0,TEXT("空格"));
         Row(2,TEXT("重新播放"),A::Replay,0,TEXT(""));
     }
-    Row(3,TEXT("灯光控制"),A::Lights,0,TEXT(""));
+    if (S.LabSelected()) Row(3,TEXT("场景设置"),A::Map,0,TEXT(""));
+    else Row(3,TEXT("灯光控制"),A::Lights,0,TEXT(""));
     Row(4,TEXT("图形设置"),A::Tab,int32(P::Settings),TEXT(""));
     Row(5,TEXT("返回主菜单"),A::Home,0,TEXT(""));
     Row(6,TEXT("退出程序"),A::Tab,int32(P::Quit),TEXT(""));
-    Button({100,863,240,47},TEXT("场景设置"),A::Map);
-    Button({354,863,240,47},TEXT("传感器与载荷"),A::Rig);
+    if (S.LabSelected()) Button({100,863,494,47},TEXT("传感器与载荷"),A::Rig);
+    else
+    {
+        Button({100,863,240,47},TEXT("场景设置"),A::Map);
+        Button({354,863,240,47},TEXT("传感器与载荷"),A::Rig);
+    }
     Label(656,272,TEXT("观察视角"),28,White,true);
-    Label(1820,274,S.CanFrameAisle() ? TEXT("F3    富阳参考机位        F2    切换镜头") :
+    Label(1820,274,S.LabSelected() ? TEXT("F3    实验室取景        F2    切换镜头") :
+          S.CanFrameAisle() ? TEXT("F3    富阳参考机位        F2    切换镜头") :
           S.LocalPlayback() ? TEXT("R    切换回放速度        F2    切换镜头") :
           TEXT("F2    切换镜头"),20,Silver,false,1);
     const TCHAR* Views[] = {TEXT("aisle"),TEXT("reverse"),TEXT("inspect"),TEXT("craft")};
@@ -455,7 +485,7 @@ void FFarmPainter::Pause()
         const float X = 656.f + 590 * (I % 2), Y = 324.f + 275 * (I/2);
         const bool Current = I == int32(S.Camera);
         const bool Hot = Hit({X,Y,574,257},A::Camera,I);
-        Photo({X,Y,574,196},Views[I],Hot || Current ? .95f : .55f);
+        Photo({X,Y,574,196},S.LabSelected() ? LabPhoto(EFarmCamera(I)) : Views[I],Hot || Current ? .95f : .55f);
         Box({X,Y+196,574,61},Hot || Current ? Berry : Panel);
         Label(X+25,Y+225,S.CameraName(EFarmCamera(I)),23,White,true);
         if (Current) Icon(X+522,Y+214,8);
@@ -490,10 +520,11 @@ void FFarmPainter::Settings()
         {
             const float X = 462.f + 458.f*I;
             const bool Hot = Hit({X,324,442,448},Tools[I].Available ? A::Map : A::Info,I,I==0);
-            Photo({X,324,442,366},Tools[I].Image,Tools[I].Available ? .92f : .2f+.24f*Emphasis,1+.024f*Emphasis);
+            const bool Lab = I == 0 && S.LabSelected();
+            Photo({X,324,442,366},Lab ? TEXT("lab") : Tools[I].Image,Tools[I].Available ? .92f : .2f+.24f*Emphasis,1+.024f*Emphasis);
             Box({X+22,346,158,43},Panel);
-            Icon(X+35,355,7,Silver);
-            Label(X+72,366,Tools[I].Subtitle,19,Silver,true);
+            Icon(X+35,355,Lab ? 1 : 7,Silver);
+            Label(X+72,366,Lab ? TEXT("实验室设备") : Tools[I].Subtitle,19,Silver,true);
             Box({X,690,442,82},Hot ? Hover : Panel);
             Label(X+25,731,Tools[I].Label,25,White,true);
             Arrow(X+399,731);
@@ -585,6 +616,43 @@ void FFarmPainter::Settings()
     Button({948,866,292,68},TEXT("恢复默认值"),A::Defaults);
     Button({1252,866,260,68},TEXT("取消"),A::Back);
     Button({1524,866,296,68},Switching ? TEXT("应用并重启…") : TEXT("应用并保存"),A::Apply,0,true);
+}
+
+void FFarmPainter::LabEditor()
+{
+    Label(100,272,TEXT("实验室    /    场景设置"),34,White,true);
+    int32 Present = 0, Focus = INDEX_NONE;
+    for (int32 I = 0; I < 12; ++I)
+    {
+        const float X = 100.f + 436*(I/6), Y = 324.f + 76*(I%6);
+        const bool On = S.LabVisible(I);
+        Present += On;
+        const FArea R{X,Y,420,68};
+        const bool Hot = Hit(R,A::LabPart,I,I == 0);
+        if (Hot) Focus = I;
+        Box(R,Hot ? Hover : Panel);
+        if (Hot) Box({X,Y,5,68},Berry);
+        Label(X+22,Y+33,S.LabLabel(I),23,On || Hot ? White : Dim,true);
+        Label(X+320,Y+33,Hot ? (On ? TEXT("移除") : TEXT("恢复")) :
+              (On ? TEXT("显示中") : TEXT("已移除")),19,Hot ? White : Silver,false,1);
+        Box({X+342,Y+21,54,26},On ? Berry : Ink(0x59636C));
+        Box({X+(On ? 372.f : 346.f),Y+25,20,18},White);
+    }
+    Label(956,274,FString::Printf(TEXT("显示    %02d / 12"),Present),20,Silver,false,1);
+    const TCHAR* Hint = Focus == 6 && S.LabVisible(7) ? TEXT("移除电脑工作区时，水冷主机也会一起移除。") :
+                        Focus == 7 && !S.LabVisible(6) ? TEXT("恢复水冷主机时，电脑工作区也会一起恢复。") :
+                        TEXT("点击移除或恢复。水池与黑箱下方保留软垫。");
+    Label(100,812,Hint,21,Silver);
+    Label(956,812,TEXT("自动保存"),20,Silver,false,1);
+    Button({100,866,420,68},TEXT("恢复默认布局"),A::LabPart,12);
+    Button({536,866,420,68},S.bPlaying ? TEXT("返回场景") : TEXT("返回"),
+           S.bPlaying ? A::Continue : A::Back,0,true);
+    if (!S.bPlaying)
+    {
+        Label(1032,272,TEXT("默认布局"),26,White,true);
+        Photo({1032,324,788,443},TEXT("lab"));
+        Label(1032,812,TEXT("进入场景后可实时查看改动。"),21,Silver);
+    }
 }
 
 void FFarmPainter::Lights()
@@ -697,9 +765,10 @@ void FFarmPainter::Hud()
 
 void FFarmPainter::Loading()
 {
-    Photo(Full,TEXT("inspect"),.77f);
+    Photo(Full,S.LabSelected() ? TEXT("lab") : TEXT("inspect"),.77f);
     Fade(Full,Ink(0x080F15,.24f),Ink(0x0A1017,.97f));
-    Label(116,755,S.Selected[0] == 2 ? TEXT("浙江    /    建德") : TEXT("浙江    /    富阳"),23,Silver,true);
+    Label(116,755,S.LabSelected() ? TEXT("室内    /    飞行演示") :
+          S.Selected[0] == 2 ? TEXT("浙江    /    建德") : TEXT("浙江    /    富阳"),23,Silver,true);
     Label(113,830,S.SceneName(),52,White,true);
     if (S.bCanCancelLighting)
         Button({1514,797,290,68},TEXT("Esc    取消计算"),A::Back);
@@ -733,13 +802,14 @@ int32 FFarmPainter::Draw()
 {
     if (S.Page == P::World) { Hud(); return Layer; }
     if (S.Page == P::Loading) { Loading(); return Layer; }
-    if (S.Page != P::Lights && !Menu.RestoreBackdrop(Out, Layer))
+    const bool LivePreview = S.Page == P::Lights || (S.Page == P::LabEditor && S.bPlaying);
+    if (!LivePreview && !Menu.RestoreBackdrop(Out, Layer))
     {
-        if (!S.bPlaying) Photo(Full,TEXT("row"),.55f);
+        if (!S.bPlaying) Photo(Full,S.LabSelected() ? TEXT("lab") : TEXT("row"),.55f);
         Blur(S.bPlaying ? 2.f : 5.f);
         Menu.SaveBackdrop(Out, Layer);
     }
-    if (S.Page == P::Lights)
+    if (LivePreview)
     {
         Box({Full.X,Full.Y,1000-Full.X,Full.H},Ink(0x0B1117,.72f));
         Box({1000,Full.Y,Full.W+Full.X-1000,218-Full.Y},Ink(0x0B1117,.72f));
@@ -758,6 +828,7 @@ int32 FFarmPainter::Draw()
     case P::Pause: Pause(); break;
     case P::Inspect: Inspect(); break;
     case P::Lights: Lights(); break;
+    case P::LabEditor: LabEditor(); break;
     default: break;
     }
     Footer();

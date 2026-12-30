@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Name,
     [switch]$Build, [switch]$Materials, [switch]$Capture, [switch]$Preflight,
     [switch]$Measure, [switch]$Window, [switch]$LinuxShipping, [switch]$WinShipping,
-    [switch]$PlantCache,
+    [switch]$PlantCache, [switch]$WinDevelopment,
     [ValidateSet("Linux","Win64")][string]$Package,
     [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Game,
     [string[]]$Options = @(),
@@ -11,6 +11,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+if ($WinDevelopment -and ($Package -ne 'Win64' -or $WinShipping)) {
+    throw 'Use -WinDevelopment with -Package Win64 and without -WinShipping'
+}
 $Project = (Resolve-Path "$PSScriptRoot\..").Path
 $Engine = 'F:\Epic Games\UE_5.9\Engine'
 $Runs = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Runs)
@@ -33,6 +36,7 @@ if ($Capture -or $Game) {
     $Width = if ($Params.ResX) { [long]$Params.ResX } else { 1920 }
     $Height = if ($Params.ResY) { [long]$Params.ResY } else { 1080 }
     $Images = [math]::Max(1L, [long]$Params.SiteViews)
+    if ($Options -contains '-LabCheck') { $Images += 26 }
     if ($Params.RefBatch) { $Images += @(Get-Content -LiteralPath $Params.RefBatch).Count }
     if ($Params.Shots) { $Images += $Params.Shots.Split('+').Count }
     if ($Params.SaveEvery) {
@@ -207,6 +211,7 @@ function Invoke-Viewer([string]$Stage, [string[]]$Flags) {
 }
 if ($Materials) {
     $Flags = @('-run=pythonscript', '-AllowCommandletRendering', "-script=$Project\Content\Python\farm_material.py")
+    if ($Options -contains '-LabMaterials') { $Flags += '-LabMaterials' }
     if ($Options -contains '-SiteMaterials') { $Flags += '-SiteMaterials' }
     if ($Options -contains '-CropMaterials') { $Flags += '-CropMaterials' }
     if ($Options -contains '-StillMaterials') { $Flags += '-StillMaterials' }
@@ -262,7 +267,10 @@ if ($Package) {
     if (Test-Path $Destination) {throw 'Archive already exists'}
     if ($LinuxShipping -and $Package -ne 'Linux') { throw 'LinuxShipping requires -Package Linux' }
     if ($WinShipping -and $Package -ne 'Win64') { throw 'WinShipping requires -Package Win64' }
-    $Config = if ($LinuxShipping -or $WinShipping) { 'Shipping' } else { 'Development' }
+    # UE 5.9 Development listens for remote trace commands even with -NoTrace.
+    # Keep the desktop viewer local by default. Leave capture-only builds alone.
+    $LocalViewer = $Package -eq 'Win64' -and $Options -contains '-Explore' -and !$WinDevelopment
+    $Config = if ($LinuxShipping -or $WinShipping -or $LocalViewer) { 'Shipping' } else { 'Development' }
     $Cook = @('BuildCookRun', "-project=$File", '-nop4', "-platform=$Package", "-clientconfig=$Config",
         '-map=/Engine/Maps/Entry', '-build', '-cook', '-pak', '-stage', '-archive', "-archivedirectory=$Destination",
         '-nodebuginfo', '-unattended', '-utf8output')
@@ -309,7 +317,9 @@ if ($Package) {
                     Copy-Item "$Project\Source\ExploreFast.cmd" $Root
                 }
                 Copy-Item "$Project\Source\Explore.cmd" $Root
+                Copy-Item "$Project\Source\ExploreSlideshow.cmd" $Root
                 Copy-Item "$Project\Source\ExploreRaster.cmd" $Root
+                Copy-Item "$Project\Source\Lab.cmd" $Root
                 if ($PlantCache) {
                     Copy-Item "$Project\Source\ExploreNanite.cmd" $Root
                     Copy-Item "$Project\Source\ExploreHardwareNanite.cmd" $Root

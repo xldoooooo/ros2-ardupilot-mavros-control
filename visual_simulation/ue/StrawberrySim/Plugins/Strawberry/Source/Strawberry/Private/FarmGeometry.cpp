@@ -1,5 +1,6 @@
 // Decode the shared metre-scale Rig prototypes. Preserve UV1 for every instance.
 #include "FarmMode.h"
+#include "LabRoom.h"
 #include "FarmRaster.h"
 #include "FarmExplore.h"
 #include "FarmLibrary.h"
@@ -8,6 +9,7 @@
 #include "FarmNanite.h"
 #include "FarmMesh.h"
 #include "FarmTurntable.h"
+#include "FarmIndicator.h"
 #include "ImageCore.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
@@ -273,6 +275,19 @@ struct FAircraftNode
     FString Id;
     FVector Pivot;
     UStaticMesh* Mesh;
+    TArray<TPair<FVector, bool>> Indicators;
+
+    UFarmIndicator* MountIndicators(UStaticMeshComponent& Part, bool Studio) const
+    {
+        UFarmIndicator* Beacon = nullptr;
+        for (const auto& Lens : Indicators)
+        {
+            auto* Light = NewObject<UFarmIndicator>(Part.GetOwner());
+            Light->Mount(Part, Lens.Key, Lens.Value, Studio);
+            if (Lens.Value) Beacon = Light;
+        }
+        return Beacon;
+    }
 };
 
 // Read only body sections. 01 stays in the original sample. 03 and 04 carry
@@ -371,7 +386,14 @@ bool ReadAircraft(AActor& Owner, const FString& Folder, const FString& Model,
         if (XYZ.Num() != 3) return false;
         const FVector Pivot = 100 * FVector(XYZ[0]->AsNumber(), -XYZ[1]->AsNumber(), XYZ[2]->AsNumber());
         if (Pivot.ContainsNaN()) return false;
-        Result.Add({Id, Pivot, Mesh});
+        auto& Node = Result.Add_GetRef({Id, Pivot, Mesh, {}});
+        if (!Original && Id == TEXT("airframe"))
+        {
+            // One cap centre per lens in airframe03.py. Move 1 mm clear of the glass.
+            for (const auto& Vertex : Section.ProcVertexBuffer)
+                if (Vertex.UV3.X == 1 && (Vertex.UV3.Y == 14 || Vertex.UV3.Y == 15))
+                    Node.Indicators.Emplace(Vertex.Position + .1 * Vertex.Normal, Vertex.UV3.Y == 15);
+        }
         Read += Size;
     }
     UE_LOG(LogFarm, Display, TEXT("Aircraft %s read %lld bytes for %d components"), *Model, Read, Result.Num());
@@ -406,6 +428,7 @@ bool FFarmTurntable::LoadModel(AActor& Owner, const FString& Folder, const FStri
         Item->SetMaterial(0, Skin);
         Item->SetWorldLocation(Center + Node.Pivot);
         Item->RegisterComponent();
+        if (!Node.Indicators.IsEmpty()) Beacon = Node.MountIndicators(*Item, true);
         PartMap.Add(Node.Id, Item);
     }
     // A matte sweep behind the model gives clear parts an opaque background
@@ -432,22 +455,27 @@ bool FFarmTurntable::LoadModel(AActor& Owner, const FString& Folder, const FStri
 
 bool FFarmSite::Airframe(AFarmMode& Owner, UMaterialInterface* Skin)
 {
+    return Owner.InstallAirframe(DataRoot / TEXT("fuyang"), Skin);
+}
+
+bool AFarmMode::InstallAirframe(const FString& Folder, UMaterialInterface* Skin)
+{
     TArray<FAircraftNode> Nodes;
-    if (!ReadAircraft(Owner, DataRoot / TEXT("fuyang"), TEXT("01"), Skin, Nodes,
-                      FVector::ZeroVector, nullptr, &Owner.Discs)) return false;
+    if (!ReadAircraft(*this, Folder, TEXT("01"), Skin, Nodes,
+                      FVector::ZeroVector, nullptr, &Discs)) return false;
     for (const auto& Node : Nodes)
     {
-        auto* Part = NewObject<UStaticMeshComponent>(&Owner);
+        auto* Part = NewObject<UStaticMeshComponent>(this);
         Part->SetCollisionEnabled(ECollisionEnabled::NoCollision);
         Part->SetStaticMesh(Node.Mesh);
-        if (Node.Id.StartsWith(TEXT("rotor"))) Owner.Blades.Add(Node.Id, Node.Mesh);
+        if (Node.Id.StartsWith(TEXT("rotor"))) Blades.Add(Node.Id, Node.Mesh);
         else Part->SetMaterial(0, Skin);
         Part->RegisterComponent();
-        Owner.Body.Add(Node.Id, Part);
-        Owner.Pivots.Add(Node.Id, Node.Pivot);
+        Body.Add(Node.Id, Part);
+        Pivots.Add(Node.Id, Node.Pivot);
     }
-    Owner.AirframeId = TEXT("01");
-    return Owner.Discs.Num() == 4 && Owner.Body.Num() == 6;
+    AirframeId = TEXT("01");
+    return Discs.Num() == 4 && Body.Num() == 6;
 }
 
 // Commit stationary and moving geometry, including model-specific hardware, together.
@@ -465,7 +493,15 @@ bool AFarmMode::SelectAirframe(const FString& Model)
     for (const auto& Node : Nodes)
         if (Node.Id.StartsWith(TEXT("rotor")) && !Pivots[Node.Id].Equals(Node.Pivot,.001)) return false;
     Discs = MoveTemp(NewDiscs);
-    for (auto& Pair : Body) Pair.Value->DestroyComponent();
+    for (auto& Pair : Body)
+    {
+        // DestroyComponent otherwise detaches the lights at the old pose.
+        TArray<USceneComponent*> Attachments;
+        Pair.Value->GetChildrenComponents(false, Attachments);
+        for (auto* Child : Attachments)
+            if (Child->IsA<UFarmIndicator>()) Child->DestroyComponent();
+        Pair.Value->DestroyComponent();
+    }
     Body.Reset();
     Pivots.Reset();
     for (const auto& Node : Nodes)
@@ -476,6 +512,7 @@ bool AFarmMode::SelectAirframe(const FString& Model)
         if (Node.Id.StartsWith(TEXT("rotor"))) Blades.Add(Node.Id, Node.Mesh);
         else Item->SetMaterial(0, Skin);
         Item->RegisterComponent();
+        Node.MountIndicators(*Item, false);
         Body.Add(Node.Id, Item);
         Pivots.Add(Node.Id, Node.Pivot);
     }
@@ -489,6 +526,20 @@ bool AFarmMode::SelectAirframe(const FString& Model)
 bool AFarmMode::Import(const FString& Folder)
 {
     if (Explore && Explore->Site) return Explore->Site->Import(*this);
+    if (Explore && Explore->Lab)
+    {
+        auto* Solid = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Farm/M_Farm.M_Farm"));
+        auto* Atlas = LoadTexture(Folder / TEXT("aircraft-fine.png"), true, true);
+        auto* Relief = LoadTexture(Folder / TEXT("aircraft-relief.png"), false, true);
+        if (!Solid || !Atlas || !Relief) return false;
+        auto* Skin = UMaterialInstanceDynamic::Create(Solid, this);
+        Skin->SetTextureParameterValue(TEXT("Atlas"), Atlas);
+        Skin->SetTextureParameterValue(TEXT("Relief"), Relief);
+        LayoutHash = TEXT("lab-v1");
+        int32 Hidden = 0;
+        for (int32 I = 0; I < 12; ++I) if (!Explore->LabVisible(I)) Hidden |= 1 << I;
+        return InstallAirframe(Folder, Skin) && Explore->Lab->Build(*this, Replay, Hidden);
+    }
     FString Json;
     TArray64<uint8> Data;
     TSharedPtr<FJsonObject> Scene;

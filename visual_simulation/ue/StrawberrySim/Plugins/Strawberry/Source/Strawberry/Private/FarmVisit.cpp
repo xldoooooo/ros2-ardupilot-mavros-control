@@ -153,6 +153,7 @@ void FFarmExplore::Unload()
     Farm.Lighting.Close();
     if (Site) Site->Close();
     Site.Reset();
+    Lab.Reset();
     Farm.GetWorld()->GetGameViewport()->bDisableWorldRendering = true;
     Controller->SetViewTarget(&Farm);
     if (Farm.Observer) Farm.Observer->Destroy();

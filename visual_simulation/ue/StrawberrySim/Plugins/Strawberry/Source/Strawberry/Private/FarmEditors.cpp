@@ -35,6 +35,7 @@ void FFarmExplore::FocusEditor(TSharedRef<SWidget> Widget)
 void FFarmExplore::OpenMap()
 {
     if (MapEditor || RigEditor) return;
+    if (LabSelected()) return Show(EFarmPage::LabEditor);
     const FString Templates = DataRoot() / TEXT("layouts");
     const FString File = MapPath.IsEmpty() ? Templates / (Selected[0] == 2 ? TEXT("jiande.json") : TEXT("fuyang.json")) : MapPath;
     if (!FPaths::FileExists(File)) return Notice(TEXT("找不到场景模板，请检查布局目录"));
@@ -115,6 +116,11 @@ void FFarmExplore::OpenRig(bool bInScene, bool bPreview)
     Args.Close = [this] { bCloseRig = true; };
     Args.EnterScene = [this] { bEnterRig = true; };
     if (bInScene && Site) Args.Anchors = Site->Anchors();
+    else if (bInScene && Lab)
+    {
+        Args.Anchors.Add(TEXT("lab_entrance"), FTransform(FVector(12,400,170)));
+        Args.Anchors.Add(TEXT("lab_windows"), FTransform(FRotator(0,180,0), FVector(1788,400,170)));
+    }
     else if (bInScene)
     {
         Args.Anchors.Add(TEXT("west_wall"), FTransform(FVector(380,0,170)));
