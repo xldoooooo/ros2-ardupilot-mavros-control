@@ -47,6 +47,18 @@ TEST(FlightMission, PreparationAndFinalHoldKeepDistinctTaskAndOutputLifetimes)
   EXPECT_TRUE(flight.matches(second));
 }
 
+TEST(FlightMission, AReusedTicketCannotAdmitThePreviousClientsLateClimbReply)
+{
+  Flight flight;
+  const CommandIdentity old{"pilot", 1, "takeoff", 42};
+  const CommandIdentity current{"pilot", 1, "takeoff", 43};
+  flight.start_takeoff(old, 1.);
+  flight.retire();
+  flight.start_takeoff(current, 1.);
+  EXPECT_FALSE(flight.matches(old));
+  EXPECT_TRUE(flight.matches(current));
+}
+
 TEST(FlightMission, TakeoffWaitsForBothPostArmSamplesAndRenewsClockOnAcceptance)
 {
   Flight flight;

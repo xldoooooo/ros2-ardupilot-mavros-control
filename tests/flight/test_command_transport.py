@@ -207,9 +207,10 @@ def test_service_acknowledgement_precedes_timeout_at_deadline(monkeypatch) -> No
 def test_navigation_ack_timeout_does_not_fabricate_a_rejection_or_accept_a_topic():
     """只有服务回执的切换请求超时后，仍由状态回读独立判定是否切换。"""
     results = CommandResults(EventLog())
-    request = CommandRequest(1, "navigation_mode", "map")
+    request = CommandRequest(1, "navigation_mode", "map", lease_generation=41)
     results.submitted(request, "local")
-    topic = SimpleNamespace(sequence=1, source_id="local", command=request.name, message="错误话题", final=True)
+    topic = SimpleNamespace(sequence=1, source_id="local", command=request.name, lease_generation=41,
+                            message="错误话题", final=True)
     results.ingest(topic, True)
     future = Future()
     pending = {1: (future, request, 0.)}
@@ -372,7 +373,8 @@ def test_service_and_reliable_topic_have_one_conclusion(monkeypatch, first):
     client, link, sent = _flight_link()
     ticket = client.request_land()
     link.send_one()
-    topic = RemoteResult(sequence=ticket, lease_generation=41, source_id="local", command="land", message="申请中", final=False)
+    topic = RemoteResult(sequence=ticket, lease_generation=41, source_id="local", command="land",
+                         message="申请中", final=False)
     results = client._command_results
     if first in {"progress", "success"}:
         results.ingest(topic, True)
@@ -419,7 +421,8 @@ def test_service_timeout_keeps_current_future_until_resolution_or_disconnect(mon
         link.send_one()
     unknown, = client.results_after(0)
     assert not unknown.final and "结果未知" in unknown.message
-    topic = SimpleNamespace(sequence=ticket, lease_generation=41, source_id="local", command="takeoff", message="到达", final=True)
+    topic = SimpleNamespace(sequence=ticket, lease_generation=41, source_id="local", command="takeoff",
+                            message="到达", final=True)
     if later == "progress":
         topic.message, topic.final = "上升中", False
         client._command_results.ingest(topic, True)
@@ -487,9 +490,9 @@ def test_progress_and_final_results_share_cursor_and_ticket_lookup() -> None:
     from guided_interfaces.msg import CommandResult as RemoteResult
 
     client = GroundStationRosController(source_id="local")
-    client._command_results.submitted(CommandRequest(8, "waypoints"), client.source_id)
+    client._command_results.submitted(CommandRequest(8, "waypoints", lease_generation=41), client.source_id)
     remote = RemoteResult(sequence=8, source_id="local", command="waypoints", message="执行中", final=False,
-                          waypoint_index=2, waypoint_count=3)
+                          waypoint_index=2, waypoint_count=3, lease_generation=41)
     client._command_results.ingest(remote, True)
     progress = CommandResult(1, 8, "waypoints", True, "执行中", False, 2, 3, "local")
     assert client.wait_for_result(8, timeout=0) is None

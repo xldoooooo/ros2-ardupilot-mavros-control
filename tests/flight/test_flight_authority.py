@@ -224,3 +224,43 @@ def test_restarted_client_with_same_name_cannot_borrow_previous_grant(avoidance_
     command = h.request(FlightCommand)
     command.sequence, command.command, command.ttl_ms = 1, first.COMMAND_HOVER, 3000
     assert h.call(h.flight, command).accepted
+
+
+def test_ground_client_renews_reports_and_restarts_in_one_private_domain(avoidance_node, monkeypatch):
+    """Exercise the real worker, status identity, heartbeat and reliable result over ROS."""
+    from guided_interfaces.srv import AcquireControl
+
+    from ground_station_core import ros_connection
+    from ground_station_core.config import LEASE_DURATION_MS
+    from ground_station_core.ros_controller import GroundStationRosController
+
+    h = avoidance_node
+    h.leased = False
+    release = h.request(AcquireControl)
+    release.release, release.lease_duration_ms = True, 3000
+    assert h.call(h.lease, release).granted
+    prefix = h.flight.srv_name.rsplit("/", 1)[0]
+    monkeypatch.setattr(ros_connection, "INTERFACE_PREFIX", prefix)
+    monkeypatch.setattr(ros_connection, "STATUS_TOPIC", prefix + "/status")
+
+    previous = 0
+    for _ in range(2):
+        client = GroundStationRosController(source_id="fixed-name")
+        try:
+            client.start(domain_id=h.node.context.get_domain_id(), discovery_range="LOCALHOST")
+            assert client.ready, client.error
+            client.enable_control()
+            h.until(lambda: client.snapshot().control_authority)
+            generation = client.snapshot().lease_generation
+            assert generation and generation != previous
+            h.spin(LEASE_DURATION_MS / 1000 + .3)
+            assert client.snapshot().control_authority and client.snapshot().lease_generation == generation
+            ticket = client.request_hover()
+            assert ticket == 1
+            h.until(lambda: client.wait_for_result(ticket, 0) is not None)
+            assert client.wait_for_result(ticket, 0).success
+            assert client.release_control()
+            h.until(lambda: not h.status[-1].lease_active and not client.snapshot().control_authority)
+            previous = generation
+        finally:
+            client.stop()

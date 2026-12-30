@@ -280,12 +280,20 @@ def test_status_store_maps_remote_mode_and_lease_owner(monkeypatch) -> None:
     assert store.observation() == (0, ())
 
 
+def _active_status(message_type):
+    """同一已知客户端正常持权的遥测，供冲突和异步竞争验证。"""
+    return message_type(
+        interface_version=INTERFACE_VERSION, lease_active=True, lease_owner="gcs",
+        lease_client_instance=7, lease_generation=41,
+    )
+
+
 def test_endpoint_monitor_counts_consecutive_samples_in_one_connection():
     """前一域的连续发现不能累加到新连接，单发布者还会重新开始计数。"""
     from guided_interfaces.msg import ControlStatus
 
     store = _VehicleStateStore("gcs", 7)
-    store.update(ControlStatus(lease_active=True, lease_owner="gcs", lease_client_instance=7, lease_generation=41))
+    store.update(_active_status(ControlStatus))
     events = EventLog()
     for _ in range(2):
         monitor = StatusMonitor(store, events)
@@ -311,7 +319,7 @@ def test_endpoint_conflict_needs_new_status_to_restore_authority() -> None:
     from guided_interfaces.msg import ControlStatus
 
     store = _VehicleStateStore("gcs", 7)
-    status = ControlStatus(lease_active=True, lease_owner="gcs", lease_client_instance=7, lease_generation=41)
+    status = _active_status(ControlStatus)
     store.update(status)
     assert store.snapshot().control_authority
     store.set_endpoint_conflict(True)
@@ -344,7 +352,7 @@ def test_stable_endpoint_poll_reuses_snapshot(conflict) -> None:
 
     store = _VehicleStateStore("gcs", 7)
     store.set_endpoint_conflict(conflict)
-    store.update(ControlStatus(lease_active=True, lease_owner="gcs", lease_client_instance=7, lease_generation=41))
+    store.update(_active_status(ControlStatus))
     saved = store._snapshot
     store.set_endpoint_conflict(conflict)
     assert store._snapshot is saved
@@ -379,7 +387,7 @@ def test_endpoint_poll_reconciles_in_flight_status(monkeypatch, conflict) -> Non
 
     monkeypatch.setattr(store, "_task_transform", pause)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        pending = pool.submit(store.update, ControlStatus(lease_active=True, lease_owner="gcs", lease_client_instance=7, lease_generation=41))
+        pending = pool.submit(store.update, _active_status(ControlStatus))
         try:
             assert entered.wait(5)
             store.set_endpoint_conflict(conflict)
@@ -624,7 +632,7 @@ def test_stale_grant_hint_reacquires_after_onboard_restart() -> None:
     )
     controller._state._last_status_time = time.monotonic()
     controller.enable_control()
-    state = LeaseProgress(sequence=4, granted_hint=True, grant_hint_deadline=time.monotonic() - 0.1)
+    state = LeaseProgress(sequence=4, grant_generation=41, grant_hint_deadline=time.monotonic() - 0.1)
     endpoints = LeaseEndpoints(
         node=SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: FakeNow())),
         client=client, acquire_type=SimpleNamespace(Request=SimpleNamespace),

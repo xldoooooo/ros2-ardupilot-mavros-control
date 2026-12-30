@@ -146,6 +146,7 @@ TEST(FlightAuthority, RebootAndFieldGatesPrecedeTimestampConversion)
   EXPECT_FALSE(authority.authorize({pilot, 2, 50, authority.generation()}, stamp, false, reason));
   EXPECT_EQ(reason, "命令序号重复或乱序");
 }
+
 TEST(FlightAuthority, ANewGrantRejectsOldTrafficBeforeSpendingItsSequences)
 {
   Clock::time = Clock::time_point{} + 10s;

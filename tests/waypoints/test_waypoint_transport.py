@@ -39,11 +39,11 @@ def test_waypoint_result_keeps_authoritative_terminal_progress() -> None:
     """本地结果队列必须保留机载终态的航点计数。"""
     controller = GroundStationRosController(source_id="pytest-waypoint-result")
 
-    controller._command_results.submitted(CommandRequest(7, "waypoints"), controller.source_id)
+    controller._command_results.submitted(CommandRequest(7, "waypoints", lease_generation=41), controller.source_id)
     controller._command_results.ingest(
         SimpleNamespace(
             source_id=controller.source_id,
-            sequence=7,
+            sequence=7, lease_generation=41,
             command="waypoints",
             message="航点任务完成",
             final=True,

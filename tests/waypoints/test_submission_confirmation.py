@@ -95,13 +95,14 @@ def test_g3_takeoff_binds_the_confirmed_intent(editor, change):
     assert [name for name, _ in ros.calls] == (["takeoff"] if change == "01" else [])
 
 
-def test_manual_landing_confirmation_expires_on_reconnect_but_can_be_reissued(editor):
+@pytest.mark.parametrize("field", ["connection_generation", "lease_generation"])
+def test_manual_landing_confirmation_expires_on_reconnect_but_can_be_reissued(editor, field):
     """同域重连时丢弃旧确认，新一轮人工 LAND 仍能立即执行。"""
     window, ros, _, _ = editor
 
     def reconnect(*args, **kwargs):
-        """在确认中只更换 ROS context。"""
-        ros.connection_generation = 2
+        """确认期间仅更换一项身份。"""
+        setattr(ros, field, 2)
         return True
 
     window._confirm_action = reconnect
@@ -161,6 +162,7 @@ def test_g3_navigation_stays_bound_through_ros_submission(editor, operation, cha
 
     window, ros, client, points = editor
     ros.current_snapshot = _operational_snapshot(armed=operation == "waypoints")
+    ros.lease_generation = 41
     ros.request_takeoff = client.request_takeoff
     window._confirm_action = lambda *args, **kwargs: True
     window._refresh()
@@ -200,11 +202,13 @@ def test_confirmed_generation_reaches_queue_even_if_ros_restarts_before_call(edi
     window, ros, client, points = editor
     ros.current_snapshot = _operational_snapshot(armed=operation != "takeoff")
     ros.connection_generation = client.connection_generation
+    ros.lease_generation = 41
     request = getattr(client, f"request_{operation}")
 
     def restart_before_call(*args, **kwargs):
         """模拟 GUI 复核与 ROS 方法入口之间发生换代。"""
         client._session._generation += 1
+        ros.lease_generation = 42
         ros.connection_generation = client.connection_generation
         return request(*args, **kwargs)
 
@@ -218,6 +222,7 @@ def test_confirmed_generation_reaches_queue_even_if_ros_restarts_before_call(edi
     assert ticket is not None and client.connection_generation == 1
     queued = client._command_queue.get_nowait()
     assert queued.ticket == ticket and queued.connection_generation == 0
+    assert queued.lease_generation == 41
     assert client._command_queue.empty()
 
 
