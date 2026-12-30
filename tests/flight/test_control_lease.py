@@ -94,6 +94,38 @@ def test_release_requires_ack(outcome):
         assert lease.error
 
 
+@pytest.mark.parametrize("acknowledged", [False, True])
+def test_release_retry_after_service_outage_is_not_an_observer_exit(monkeypatch, acknowledged):
+    """A second cleanup on the same connection must retry the first release, even without status."""
+    now = 20.
+    monkeypatch.setattr("ground_station_core.control_lease.time", SimpleNamespace(monotonic=lambda: now))
+    lease, state, requests = ControlLease("test", EventLog()), LeaseProgress(), []
+    idle = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION)
+    endpoints = _endpoints(requests)
+    assert lease.release(True, lambda: idle, timeout=0)  # Observation only.
+    lease.enable()
+    lease.update(endpoints, state, lambda: idle)
+    if acknowledged:
+        requests[0][1].set_result(SimpleNamespace(granted=True, lease_generation=41))
+    assert not lease.release(True, lambda: idle, timeout=0)
+    now += .7
+    lease.update(_endpoints(requests, ready=False), state, lambda: idle)
+    assert len(requests) == 1 and not lease._release_requested.is_set() and lease.error
+    assert not lease.release(False, lambda: idle, timeout=0)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        retry = worker.submit(lease.release, True, lambda: idle, 1.)
+        assert lease._release_requested.wait(.5)
+        lease.update(endpoints, state, lambda: idle)
+        request, reply = requests[-1]
+        assert request.release and request.sequence == 2 and not retry.done()
+        assert request.lease_generation == (41 if acknowledged else 0)
+        assert request.cancel_acquire_sequence == (0 if acknowledged else 1)
+        reply.set_result(SimpleNamespace(granted=True))
+        lease.update(endpoints, state, lambda: idle)
+        assert retry.result(timeout=.5)
+    assert lease.release(True, lambda: idle, timeout=0) and len(requests) == 2
+
+
 @pytest.mark.parametrize("outcome", ["missing", "error"])
 def test_unanswered_acquire_cannot_hold_release_open(monkeypatch, outcome):
     """Fence an unconfirmed grant with an ordered release even if its reply never arrives."""
