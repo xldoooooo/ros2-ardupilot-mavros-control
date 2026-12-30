@@ -13,6 +13,7 @@ from ..models import (
     WaypointReferenceGenerator,
     WaypointTrackingController,
 )
+from ..waypoint_confirmation import WaypointSession
 from ..waypoint_io import RouteTag, Waypoint
 from .admission import FlightGates
 from .inspection import Failure, Inspection, InspectionState, failure_summary, interruption_reason
@@ -38,6 +39,8 @@ FlightPoints = tuple[Waypoint | tuple[float, float, float, float], ...]
 class ExecutionPlan:
     """确认时的内容与来源。该快照不替代提交时对当前坐标、策略和标记表的复核。"""
 
+    # 组合进入时的飞行授权。上位机反馈仍按命令原始来源路由。
+    session: WaypointSession | None = None
     waypoints: FlightPoints = ()
     point_indexes: tuple[int, ...] = ()
     photo_nos: tuple[str, ...] = ()
@@ -68,12 +71,13 @@ class ExecutionPlan:
         cls, state: InspectionState, command: UpstreamCommand, *, waypoints: tuple[Waypoint, ...],
         coordinate_frame: str, strategy: WaypointFlightStrategy, reference_generator: WaypointReferenceGenerator,
         tracking_controller: WaypointTrackingController, tag_search: bool, navigation_map: str = "",
+        session: WaypointSession | None = None,
     ) -> ExecutionPlan:
         """03 的点号和照片来自本轮映射，执行身份来自 03，另保留 02 业务号供确认。"""
         staged = state.command
         indexes, photos = state.mapping(len(waypoints))
         return cls(
-            coordinate_frame=coordinate_frame, client_no=command.client_no, flight_type=command.flight_type,
+            session=session, coordinate_frame=coordinate_frame, client_no=command.client_no, flight_type=command.flight_type,
             station_url=command.station_url, navigation_map=navigation_map,
             staged_command_id=staged.command_id if staged and staged.command_no == "02" else None,
             command_id=command.command_id, waypoints=waypoints, point_indexes=indexes, photo_nos=photos,
@@ -149,6 +153,16 @@ class FlightSequence:
     @property
     def standby_not_before(self) -> float:
         return self._progress.standby_not_before
+
+    def submission_session(self, current: WaypointSession) -> WaypointSession | None:
+        """每个自动阶段只准使用原飞行授权，已启动的巡检允许切换上位机显示站。"""
+        session = self.plan.session
+        if session is None:
+            return None
+        if self.phase != "takeoff":
+            # 倒计时仍核对当时的站点。执行期间换站不改变已提交任务的反馈来源。
+            session = replace(session, station=current.station)
+        return session if session == current else None
 
     def mark_abnormal(self) -> None:
         """返航和紧急降落保留正在执行的票据，只改变入库后的处理。"""
@@ -457,7 +471,9 @@ class StationTask:
             sequence.rebind_landing(ticket)
             yield LinkLanding(ticket, sequence.plan.command_id, rebind=True, origin=sequence.plan.origin)
 
-    def landing_requested(self, command: UpstreamCommand, ticket: int) -> Iterator[Notice]:
+    def landing_requested(
+        self, command: UpstreamCommand, ticket: int, *, session: WaypointSession | None = None,
+    ) -> Iterator[Notice]:
         """紧急降落继续跟踪至待机；普通降落在关联后即解除组合。"""
         yield from self.interrupt("降落指令接管", f"上位机命令 {command.command_no}")
         yield LinkLanding(ticket, command.command_id, origin=command.origin)
@@ -465,7 +481,7 @@ class StationTask:
             yield TaskSignal.BLOCK_STANDBY
             plan = ExecutionPlan(
                 command_id=command.command_id, client_no=command.client_no, flight_type=command.flight_type,
-                station_url=command.station_url,
+                station_url=command.station_url, session=session,
             )
             self._sequence = FlightSequence("emergency", "land", plan, ticket=ticket)
         else:
@@ -483,10 +499,10 @@ class StationTask:
             self._abnormal_return_latched = True
         return self._abnormal_return_latched
 
-    def abnormal_in_hangar(self, detail: str) -> Iterator[Notice]:
+    def abnormal_in_hangar(self, detail: str, *, session: WaypointSession | None = None) -> Iterator[Notice]:
         yield TaskSignal.BLOCK_STANDBY
         yield from self.interrupt("飞行器异常", detail)
-        self._sequence = FlightSequence("abnormal", "standby", ExecutionPlan())
+        self._sequence = FlightSequence("abnormal", "standby", ExecutionPlan(session=session))
         self._abnormal_return_latched = True
 
     def return_submitted(self, kind: str, sequence: FlightSequence) -> bool:

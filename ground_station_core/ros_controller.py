@@ -79,6 +79,11 @@ class GroundStationRosController:
         return self._source_id
 
     @property
+    def client_instance(self) -> int:
+        """同名地面站也须区分申请控制权的客户端实例。"""
+        return self._lease.client_instance
+
+    @property
     def event_log(self) -> EventLog:
         """返回 ROS 客户端与 GUI 共用的结构化日志总线。"""
         return self._events
@@ -276,9 +281,13 @@ class GroundStationRosController:
         """请求机载 MAVROS 配置必要高频消息。"""
         return self._enqueue("set_rates")
 
-    def request_clear_abnormal(self) -> int:
+    def request_clear_abnormal(
+        self, *, confirmed_generation: int | None = None, confirmed_lease_generation: int | None = None,
+    ) -> int:
         """在已降落且地面站确认入库后清除机载异常标志。"""
-        return self._enqueue("clear_abnormal")
+        return self._enqueue(
+            "clear_abnormal", connection_generation=confirmed_generation, lease_generation=confirmed_lease_generation,
+        )
 
     def request_waypoints(
         self,
