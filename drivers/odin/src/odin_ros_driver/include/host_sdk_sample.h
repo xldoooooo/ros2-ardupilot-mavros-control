@@ -199,6 +199,10 @@ inline uint64_t ros_time_to_ns(const ros::Time &t) {
     #endif
 }
 
+// The SDK transports uint64 nanoseconds; narrowing seconds into a ROS header must not wrap.
+constexpr uint64_t kMaxRosStampNs =
+    (uint64_t(std::numeric_limits<decltype(ros::Time{}.sec)>::max()) + 1) * 1000000000ULL - 1;
+
 // Compute an "aligned" nanosecond timestamp for offline recording (recorddata files).
 // Mirrors the policy used by make_aligned_stamp() so that recorded timestamps stay
 // consistent with the timestamps that are published over ROS topics.
@@ -216,11 +220,13 @@ inline uint64_t aligned_stamp_ns(uint64_t sensor_timestamp_ns) {
             std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
     }
     if (g_use_host_ros_time == 2) {
-        const double offset_s = get_ptp_smoothed_offset();
-        const int64_t offset_ns = static_cast<int64_t>(offset_s * 1e9);
-        const int64_t base_ns = static_cast<int64_t>(sensor_timestamp_ns);
-        const int64_t aligned_ns = base_ns - offset_ns;
-        return (aligned_ns < 0) ? 0ULL : static_cast<uint64_t>(aligned_ns);
+        // Bound both operands before converting a floating offset and subtracting in int64.
+        const double offset_ns = get_ptp_smoothed_offset() * 1e9;
+        if (sensor_timestamp_ns > kMaxRosStampNs || !std::isfinite(offset_ns) ||
+            std::abs(offset_ns) > static_cast<double>(kMaxRosStampNs)) return 0;
+        const auto aligned_ns = static_cast<int64_t>(sensor_timestamp_ns) - static_cast<int64_t>(offset_ns);
+        if (aligned_ns <= 0 || static_cast<uint64_t>(aligned_ns) > kMaxRosStampNs) return 0;
+        return static_cast<uint64_t>(aligned_ns);
     }
     return sensor_timestamp_ns;
 }
@@ -238,16 +244,7 @@ inline ros::Time make_aligned_stamp(uint64_t sensor_timestamp_ns
         #endif
     }
 
-    uint64_t ts_ns = sensor_timestamp_ns;
-    if (g_use_host_ros_time == 2) {
-        const double offset_s = get_ptp_smoothed_offset();
-        const int64_t offset_ns = static_cast<int64_t>(offset_s * 1e9);
-        const int64_t base_ns = static_cast<int64_t>(sensor_timestamp_ns);
-        const int64_t aligned_ns = base_ns - offset_ns;
-        ts_ns = (aligned_ns < 0) ? 0ULL : static_cast<uint64_t>(aligned_ns);
-    }
-
-    return ns_to_ros_time(ts_ns);
+    return ns_to_ros_time(aligned_stamp_ns(sensor_timestamp_ns));
 }
 
 class RosNodeControlInterface {
@@ -1493,21 +1490,44 @@ void publishRgb(capture_Image_List_t *stream) {
             msg.header.frame_id = "odom";
             msg.child_frame_id = "imu";
 
-            //RCLCPP_INFO(rclcpp::get_logger("device_cb"), "odom %ld",odom_data->timestamp_ns);
+            const auto& slot = stream->imageList[0];
+            const auto* full = slot.length == sizeof(ros_odom_convert_complete_t)
+                ? static_cast<const ros_odom_convert_complete_t*>(slot.pAddr) : nullptr;
+            const auto* compact = slot.length == sizeof(ros2_odom_convert_t)
+                ? static_cast<const ros2_odom_convert_t*>(slot.pAddr) : nullptr;
+            if (!full && !compact) return false;
+            const auto source_ns = full ? full->timestamp_ns : compact->timestamp_ns;
 
-            uint32_t data_len = stream->imageList[0].length;
-            // Map TF checks the device stamp even when the ROS header uses host time or PTP.
-            std::uint64_t source_ns;
-            if (data_len == sizeof(ros_odom_convert_complete_t)) {
+            // A callback can be overtaken between checking the stamp and publishing. Serialize
+            // only its own stream, including diagnostic, TF and cloud-centre side effects.
+            OdometryOrder* order = nullptr;
+            std::unique_lock<std::mutex> output;
+            if (odom_type != OdometryType::TRANSFORM) {
+                order = odom_type == OdometryType::HIGHFREQ ? &highfreq_order_ : &standard_order_;
+                output = std::unique_lock<std::mutex>(order->mutex);
+                if (!source_ns || source_ns > kMaxRosStampNs) {
+                    order->warn("zero or out-of-range device stamp", source_ns);
+                    return false;
+                }
+                if (connection < order->connection ||
+                    (connection == order->connection && source_ns <= order->source_ns)) {
+                    order->warn("old connection or non-increasing device stamp", source_ns);
+                    return false;
+                }
+            }
 
-                ros_odom_convert_complete_t* odom_data = (ros_odom_convert_complete_t*)stream->imageList[0].pAddr;
-                source_ns = odom_data->timestamp_ns;
-                #ifdef ROS2
-                    msg.header.stamp = make_aligned_stamp(odom_data->timestamp_ns, node_);
-                #else
-                    msg.header.stamp = make_aligned_stamp(odom_data->timestamp_ns);
-                #endif
-
+#ifdef ROS2
+            msg.header.stamp = make_aligned_stamp(source_ns, node_);
+#else
+            msg.header.stamp = make_aligned_stamp(source_ns);
+#endif
+            const auto stamp_ns = ros_time_to_ns(msg.header.stamp);
+            if (order && (!stamp_ns || stamp_ns > kMaxRosStampNs)) {
+                order->warn("invalid ROS stamp after clock conversion", source_ns);
+                return false;
+            }
+            if (full) {
+                const auto* odom_data = full;
                 msg.pose.pose.position.x = static_cast<double>(odom_data->pos[0]) / 1e6;
                 msg.pose.pose.position.y = static_cast<double>(odom_data->pos[1]) / 1e6;
                 msg.pose.pose.position.z = static_cast<double>(odom_data->pos[2]) / 1e6;
@@ -1559,16 +1579,8 @@ void publishRgb(capture_Image_List_t *stream) {
                     msg.twist.covariance[i] = odom_data->twist_cov[i];
                 }
             
-            } else if (data_len == sizeof(ros2_odom_convert_t)) {
-
-                ros2_odom_convert_t* odom_data = (ros2_odom_convert_t*)stream->imageList[0].pAddr;
-                source_ns = odom_data->timestamp_ns;
-                #ifdef ROS2
-                    msg.header.stamp = make_aligned_stamp(odom_data->timestamp_ns, node_);
-                #else
-                    msg.header.stamp = make_aligned_stamp(odom_data->timestamp_ns);
-                #endif
-
+            } else {
+                const auto* odom_data = compact;
                 msg.pose.pose.position.x = static_cast<double>(odom_data->pos[0]) / 1e6;
                 msg.pose.pose.position.y = static_cast<double>(odom_data->pos[1]) / 1e6;
                 msg.pose.pose.position.z = static_cast<double>(odom_data->pos[2]) / 1e6;
@@ -1577,9 +1589,6 @@ void publishRgb(capture_Image_List_t *stream) {
                 msg.pose.pose.orientation.y = static_cast<double>(odom_data->orient[1]) / 1e6;
                 msg.pose.pose.orientation.z = static_cast<double>(odom_data->orient[2]) / 1e6;
                 msg.pose.pose.orientation.w = static_cast<double>(odom_data->orient[3]) / 1e6;
-            } else {
-                // Unknown SDK layouts must not publish a default pose.
-                return false;
             }
 
             // Keep the physical IMU pose for device camera/LiDAR visualization only.
@@ -1937,6 +1946,11 @@ void publishRgb(capture_Image_List_t *stream) {
                     return publishMapTransform(msg, source_ns, connection);
             }
 #endif
+            // Failed decoding, rotation, time conversion or publication cannot consume this stamp.
+            if (order) {
+                order->connection = connection;
+                order->source_ns = source_ns;
+            }
             return true;
     }
 
@@ -2055,6 +2069,27 @@ void publishRgb(capture_Image_List_t *stream) {
     }
 
 private:
+    // Standard and high-rate SDK packets can share a timestamp, irrespective of wire layout.
+    struct OdometryOrder {
+        explicit OdometryOrder(const char* name) : topic(name) {}
+        const char* topic;
+        std::mutex mutex;
+        std::uintptr_t connection = 0;
+        std::uint64_t source_ns = 0;
+        std::chrono::steady_clock::time_point next_warning{};
+
+        // Expose a stopped stream without writing a warning for every packet at 400 Hz.
+        void warn(const char* reason, uint64_t incoming) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now < next_warning) return;
+            next_warning = now + std::chrono::seconds(5);
+            std::cerr << "Odin " << topic << " dropped: " << reason << " (source_ns=" << incoming
+                      << ", last_ns=" << source_ns << ", mode=" << g_use_host_ros_time << ")\n";
+        }
+    };
+    OdometryOrder standard_order_{"odometry"};
+    OdometryOrder highfreq_order_{"odometry_highfreq"};
+
     // Serialize map emissions without blocking other odometry channels or status reads.
     std::mutex map_tf_mutex_;
     // A genuine reconnect can restart device time even if the vendor reuses a device handle.
