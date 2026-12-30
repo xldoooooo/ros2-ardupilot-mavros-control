@@ -107,7 +107,8 @@ def check_odometry_chain(observations, send):
     h.calibration.service_odin_session_id = initial.odin_session_id
     timer = node.create_timer(.025, lambda: publish())
     try:
-        assert execute(h, [point(), point(1.5, calibration=False)]).accepted
+        response = execute(h, [point(), point(1.5, calibration=False)])
+        assert response.accepted, response.message
         h.until(lambda: len(h.starts) == 1)
         timer.cancel()
         h.until(lambda: receiver.snapshot().header == source_ns == _stamp_ns(corrected[-1]))

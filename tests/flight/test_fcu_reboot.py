@@ -38,6 +38,7 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
     state = State(connected=True, armed=False, mode="STABILIZE")
     ground = ExtendedState(landed_state=1)
     boot = 100_000_000_000
+    publish_state = False
     publish_ground = True
     publish_params = True
     publish_velocity = True
@@ -88,7 +89,8 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
     def tick():
         nonlocal boot, sequence
         boot += 50_000_000
-        pubs["state"].publish(state)
+        if publish_state:
+            pubs["state"].publish(state)
         if publish_ground:
             pubs["extended_state"].publish(ground)
         pubs["timesync_status"].publish(TimesyncStatus(remote_timestamp_ns=boot))
@@ -170,6 +172,8 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
             assert future.result().accepted
             spin(0.7)
             assert not origin_writes
+            assert not latest[-1].fcu_connected and latest[-1].origin_pending
+            publish_state = True
             local_z = -0.16
             publish_odin = True
             spin(0.8)
