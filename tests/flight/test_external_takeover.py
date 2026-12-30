@@ -86,6 +86,22 @@ def test_airborne_boot_observes_map_without_initiating_flight(navigation_node, m
     assert h.mode_calls == ["LAND"] and not h.arm_calls
 
 
+@pytest.mark.parametrize("avoidance_node", [{"initially_connected": False}], indirect=True)
+def test_late_first_map_cannot_replace_an_engaged_local_hover(navigation_node):
+    """The airborne startup exception ends when the first command starts in local coordinates."""
+    h = navigation_node
+    h.state.armed = h.state.connected = True
+    h.until(lambda: h.status[-1].armed and h.status[-1].thrust_mode_verified)
+    assert h.status[-1].navigation_frame == "odom"
+    assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    h.until(lambda: h.attitudes and h.status[-1].controller_active)
+    h.nav_enabled = True
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_FAILSAFE_HOLD)
+    assert not h.status[-1].navigation_ready
+    assert "飞行中禁止改变" in h.status[-1].navigation_detail
+    h.until(lambda: "LAND" in h.mode_calls)
+
+
 def test_external_takeover_ends_map_timer(navigation_node):
     """Do not switch mode after yielding to external LOITER."""
     h = navigation_node
