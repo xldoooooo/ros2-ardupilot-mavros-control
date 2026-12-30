@@ -15,7 +15,7 @@ constexpr float FarmBoundsScale = 1.20f; // Include the swept leaf tips in culli
 void DescribeFarmMesh(const FProcMeshSection& Section, FMeshDescription& Mesh, int32 SecondKind = INDEX_NONE);
 UStaticMesh* BuildFarmMesh(const TArray<const FProcMeshSection*>& Levels, UMaterialInterface* Surface,
                            int32 SecondKind = INDEX_NONE, UMaterialInterface* Layer = nullptr);
-int32 BuildFarmCards(UStaticMesh* Mesh);
+int32 BuildFarmCards(UStaticMesh* Mesh, bool FillEmpty = false);
 
 // Optional view diagnostics. Query the engine's screen-size selector before culling.
 class FFarmLodTrace : public FSceneViewExtensionBase

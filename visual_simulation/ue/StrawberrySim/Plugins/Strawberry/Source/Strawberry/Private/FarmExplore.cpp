@@ -146,7 +146,7 @@ void FFarmExplore::Open()
         if (Requested.IsEmpty()) Selected[1] = 2; // 04, as in the local dual-gimbal recording.
     }
     const bool ReadOK = FParse::Param(Cmd, TEXT("ExploreDefaults")) || Applied.Read(SettingsPath);
-    Applied.Value[FFarmSettings::Renderer] = FarmRaster();
+    Applied.Value[FFarmSettings::Renderer] = FarmRendererIndex();
     if (!IsCheck) ReadResume();
     if (FParse::Param(Cmd, TEXT("SiteMaximum"))) Applied.SelectPreset(4);
     if (!PrepareBenchmark()) return Farm.Stop(false);
@@ -220,6 +220,18 @@ void FFarmExplore::Close()
     }
 }
 
+void FFarmExplore::UpdateMenuBackdrop()
+{
+    auto* Viewport = Farm.GetWorld()->GetGameViewport();
+    const bool Room = bPlaying && bLoaded;
+    const bool Static = Room && !RigEditor && !MapEditor && (!Site || !Site->bExternal) &&
+        Page != EFarmPage::World && Page != EFarmPage::Lights && Page != EFarmPage::Loading &&
+        !(MenuBenchmark && FParse::Param(FCommandLine::Get(), TEXT("BenchMenuLive")));
+    const auto Size = Viewport->Viewport ? Viewport->Viewport->GetSizeXY() : FIntPoint::ZeroValue;
+    const bool Frozen = Menu->UpdateBackdrop(Static, Size);
+    Viewport->bDisableWorldRendering = !Room || Frozen;
+}
+
 void FFarmExplore::Show(EFarmPage To)
 {
     // An observer must explicitly choose whether to reconnect.
@@ -237,11 +249,15 @@ void FFarmExplore::Show(EFarmPage To)
     Velocity = FVector::ZeroVector;
     Menu->Refresh();
     const bool World = Page == EFarmPage::World;
-    auto* Viewport = Farm.GetWorld()->GetGameViewport();
-    Viewport->bDisableWorldRendering = !bPlaying || !bLoaded;
+    UpdateMenuBackdrop();
     if (World || Page == EFarmPage::Loading) Applied.ApplyRendering();
     else if (auto* Rate = IConsoleManager::Get().FindConsoleVariable(TEXT("t.MaxFPS")))
-        Rate->Set(bPlaying ? 30 : 60, ECVF_SetByCode);
+    {
+        // Home is shown before the first sample creates MenuBenchmark.
+        const bool Legacy = Benchmark && FParse::Param(FCommandLine::Get(), TEXT("BenchMenus")) &&
+            FParse::Param(FCommandLine::Get(), TEXT("BenchMenu30"));
+        Rate->Set(Legacy ? (bPlaying ? 30 : 60) : 90, ECVF_SetByCode);
+    }
     Menu->SetVisibility(World ? EVisibility::HitTestInvisible : EVisibility::Visible);
     Controller->bShowMouseCursor = !World;
     if (World)
@@ -315,7 +331,16 @@ void FFarmExplore::Act(EFarmAction Action, int32 Index, int32 Direction)
     {
         FString Folder = FPaths::ProjectDir() / TEXT("../data");
         FParse::Value(FarmArguments(), TEXT("FarmData="), Folder);
-        if (!Model.Open(*Farm.GetWorld(), FPaths::ConvertRelativePathToFull(Folder) / TEXT("fuyang"), Aircraft().Id))
+        // Each full site already uses this same fuyang/aircraft atlas and
+        // relief map for all three airframes. The studio never mutates them.
+        UMaterialInterface* LoadedSkin = nullptr;
+        if (Site && bLoaded && FPaths::IsSamePath(Folder, Site->DataRoot) &&
+            !(MenuBenchmark && FParse::Param(FCommandLine::Get(), TEXT("BenchMenuColdModel"))))
+        {
+            if (auto* Body = Farm.Body.FindRef(TEXT("airframe")).Get())
+                LoadedSkin = Body->GetMaterial(0);
+        }
+        if (!Model.Open(*Farm.GetWorld(), FPaths::ConvertRelativePathToFull(Folder) / TEXT("fuyang"), Aircraft().Id, LoadedSkin))
             return Notice(TEXT("三维预览不可用，请检查样板文件"));
         return Show(P::Inspect);
     }
@@ -469,6 +494,7 @@ void FFarmExplore::CommitSettings()
     if (Draft.Value[FFarmSettings::Renderer] != Applied.Value[FFarmSettings::Renderer])
         return Show(EFarmPage::KeepRenderer);
     Applied = Draft;
+    Menu->ReleaseBackdrop();
     if (bLoaded) Configure();
     Show(bPlaying ? EFarmPage::Pause : EFarmPage::Home);
     bSettingsUnsaved = !Applied.Write(SettingsPath);
@@ -526,6 +552,9 @@ void FFarmExplore::Start()
                 Show(EFarmPage::Scenes);
                 return Notice(Error);
             }
+            // Keep matching the distributed recording against its original layout.
+            // Apply presentation changes before either lighting or crop construction.
+            if (Benchmark) ApplyBenchmarkVigor(*Next);
             if (CheckMode == TEXT("site") && !FFarmFilm::Bind(FCommandLine::Get(), *Next))
                 return Farm.Stop(false);
             if (External)
@@ -558,12 +587,19 @@ void FFarmExplore::Start()
     PlaySelection();
 }
 
+static bool UseFastLighting(const TSharedPtr<FFarmSite>& Room)
+{
+    return Room && !Room->bExternal && Room->Map.Lights && Room->Map.Farm == TEXT("fuyang") && FarmRendererIndex() == 2;
+}
+
 void FFarmExplore::PrepareLighting(TSharedPtr<FFarmSite> Next)
 {
-    if (!FarmRaster() || (Next && !Next->Map.Lights)) return EnterSite(MoveTemp(Next));
+    const bool Cached = FarmRaster() || UseFastLighting(Next) || (Next && !Next->bExternal && FarmTransferTrial());
+    if (!Cached || (Next && !Next->Map.Lights)) return EnterSite(MoveTemp(Next));
     FModuleManager::LoadModuleChecked<IImageWrapperModule>(TEXT("ImageWrapper"));
     PendingSite = MoveTemp(Next);
     LightingJob = MakeShared<FFarmLightingJob>();
+    LightingJob->bFast = UseFastLighting(PendingSite);
     LightingJob->ThrowMetres = FarmExploreThrow(PendingSite ? PendingSite->Map.Farm : FString());
     LightingStatus = TEXT("正在核对布局、灯具和灯路");
     LightingProgress = 0;
@@ -671,7 +707,7 @@ void FFarmExplore::EnterSite(TSharedPtr<FFarmSite> Next)
     Site = MoveTemp(Next);
     if (Site && Site->bExternal) bHUD = true;
     bApplyMap = false;
-    SelectFarmSite(Site ? Site->Map.Farm : FString());
+    SelectFarmSite(Site ? Site->Map.Farm : FString(), UseFastLighting(Site));
     PlaySelection();
 }
 
@@ -785,6 +821,7 @@ void FFarmExplore::Load()
     }
     if (bSettingsUnsaved) return Notice(TEXT("设置仅本次生效，请检查磁盘空间后重新保存"));
     if (FFarmSettings::HardwareUnavailable()) return Notice(TEXT("设备或驱动不支持硬件光追，已切换到实时光栅"));
+    if (FarmRendererIndex() == 2 && !FarmFastSite()) return Notice(TEXT("当前场景使用常规硬件光追，高帧率模式适用于富阳内置整厂"));
     Notice(bFallback ? TEXT("机体文件不可用，已恢复 01。可返回机库重新选择。") :
                        TEXT("Esc  打开菜单        F1  状态信息        F2  切换镜头"));
 }
@@ -1185,6 +1222,8 @@ void FFarmExplore::Update(float Delta)
 {
     const float Dt = FMath::Clamp(Delta, 0.f, .1f);
     SincePage += Dt;
+    if (bPlaying && bLoaded && Page != EFarmPage::World && Page != EFarmPage::Loading)
+        UpdateMenuBackdrop();
     if (Events && !bMenuReady && Page == EFarmPage::Home && Menu &&
         Menu->GetCachedGeometry().GetLocalSize().X > 0)
     {
@@ -1219,7 +1258,11 @@ void FFarmExplore::Update(float Delta)
     if (Tour) Tour->Tick(*this);
     if (Farm.bFinished) return;
     if (Page == EFarmPage::KeepDisplay && !ConfirmSeconds()) return RevertDisplay();
-    if (Page == EFarmPage::Inspect) return Model.Update(Dt);
+    if (Page == EFarmPage::Inspect)
+    {
+        Model.Update(Dt);
+        if (!MenuBenchmark) return;
+    }
     if (CheckMode == TEXT("site") && FParse::Param(FCommandLine::Get(), TEXT("LightingJourney")))
         return CheckLightingJourney();
     if (Page == EFarmPage::Loading) return Load();
@@ -1229,6 +1272,9 @@ void FFarmExplore::Update(float Delta)
     if (CheckMode == TEXT("site")) return CheckSite();
     if (Page != EFarmPage::World)
     {
+        // The live view behind the dimmers still renders while movement is paused.
+        if (Site && bLoaded && Farm.Observer && Site->Lights.GuardsTurns())
+            Site->Lights.UpdateSampling(*Farm.Observer->GetCameraComponent());
         if (bLoaded && bHoldVelocity)
         {
             Farm.SettleMotion();

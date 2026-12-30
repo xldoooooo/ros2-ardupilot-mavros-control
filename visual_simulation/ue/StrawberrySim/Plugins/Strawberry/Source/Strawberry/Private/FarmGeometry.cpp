@@ -381,15 +381,20 @@ bool ReadAircraft(AActor& Owner, const FString& Folder, const FString& Model,
 
 using namespace FarmLibrary;
 
-bool FFarmTurntable::LoadModel(AActor& Owner, const FString& Folder, const FString& Model, const FVector& Center)
+bool FFarmTurntable::LoadModel(AActor& Owner, const FString& Folder, const FString& Model, const FVector& Center,
+                              UMaterialInterface* Skin)
 {
-    auto* Solid = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Farm/M_Farm.M_Farm"));
-    UTexture2D* Atlas = LoadTexture(Folder / TEXT("aircraft-fine.png"), true, true);
-    UTexture2D* Relief = LoadTexture(Folder / TEXT("aircraft-relief.png"), false, true);
-    if (!Solid || !Atlas || !Relief) return false;
-    auto* Skin = UMaterialInstanceDynamic::Create(Solid, &Owner);
-    Skin->SetTextureParameterValue(TEXT("Atlas"), Atlas);
-    Skin->SetTextureParameterValue(TEXT("Relief"), Relief);
+    if (!Skin)
+    {
+        auto* Solid = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Farm/M_Farm.M_Farm"));
+        UTexture2D* Atlas = LoadTexture(Folder / TEXT("aircraft-fine.png"), true, true);
+        UTexture2D* Relief = LoadTexture(Folder / TEXT("aircraft-relief.png"), false, true);
+        if (!Solid || !Atlas || !Relief) return false;
+        auto* StudioSkin = UMaterialInstanceDynamic::Create(Solid, &Owner);
+        StudioSkin->SetTextureParameterValue(TEXT("Atlas"), Atlas);
+        StudioSkin->SetTextureParameterValue(TEXT("Relief"), Relief);
+        Skin = StudioSkin;
+    }
     TArray<FAircraftNode> Nodes;
     if (!ReadAircraft(Owner, Folder, Model, Skin, Nodes, Center, this)) return false;
     for (const auto& Node : Nodes)
@@ -737,7 +742,7 @@ bool AFarmMode::Import(const FString& Folder)
         if (Nanite && !Aircraft && Image == TEXT("hall.jpg"))
         {
             UStaticMesh*& Rack = Racks.FindOrAdd(Mesh);
-            if (!Rack || !Baked.IsEmpty()) Rack = BuildRackMesh(*Section, Solid);
+            if (!Rack || !Baked.IsEmpty()) Rack = BuildFarmNanite(*Section, Solid);
             if (!Rack) return false;
             auto* Static = NewObject<UStaticMeshComponent>(this);
             Static->SetCollisionEnabled(ECollisionEnabled::NoCollision);

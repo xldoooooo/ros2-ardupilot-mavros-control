@@ -10,6 +10,7 @@
 #include "Components/StaticMeshComponent.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/World.h"
+#include "HAL/IConsoleManager.h"
 #include "HAL/PlatformApplicationMisc.h"
 #include "Misc/FileHelper.h"
 #include "RenderUtils.h"
@@ -23,9 +24,12 @@ public:
     static constexpr double Length = 64.;
     FString Scene, Route;
     double SourceStart = 0., From = 0., Duration = Length;
+    double Vigor = .5;
     int32 Scale = 100, Limit = 0, CaptureFPS = 0, Images = 0;
     FIntPoint Size = FIntPoint(1920, 1080);
-    bool bFull = false, bOffscreen = false;
+    bool bFull = false, bOffscreen = false, bPulse = false;
+    bool bTimedPulse = false, bDark = false;
+    bool bMenus = false;
     bool bStarted = false, bReady = false, bHot = false;
     enum class EStage { Warmup, Run, Drain, Finish };
     EStage Stage = EStage::Warmup;
@@ -39,7 +43,7 @@ public:
         const TCHAR* Session = Jiande ? TEXT("34367d76-a448-4cdb-858c-6ad21e527242")
                                       : TEXT("145967bb-3e3e-4610-9069-90e0dd45ba32");
         return Site.bRecorded && Site.Recording && !Site.bExternal && Site.Map.Farm == Scene &&
-            Site.Map.Seed == (Jiande ? 219 : 802) && Site.Map.PlantsPerM == 5. && Site.Map.Display.Vigor == .5 &&
+            Site.Map.Seed == (Jiande ? 219 : 802) && Site.Map.PlantsPerM == 5. && Site.Map.Display.Vigor == Vigor &&
             Site.Lights.Valid() && (Site.Lights.Level(INDEX_NONE, INDEX_NONE) == 1.f) == bFull &&
             !Frames.IsEmpty() && Frames[0].SessionId == Session && Frames[0].Time <= SourceStart &&
             Frames.Last().Time >= SourceStart + FMath::Max(Length, From + Duration);
@@ -104,6 +108,7 @@ bool FFarmExplore::PrepareBenchmark()
         Value = FCString::Atod(*Text);
         return FMath::IsFinite(Value);
     };
+    if (!Number(TEXT("BenchVigor="), B.Vigor) || B.Vigor < 0. || B.Vigor > 1.) return false;
     if (!Number(TEXT("BenchFrom="), B.From)) return false;
     B.Duration = B.Length - B.From;
     if (!Number(TEXT("BenchDuration="), B.Duration)) return false;
@@ -123,6 +128,13 @@ bool FFarmExplore::PrepareBenchmark()
     if (B.From < 0. || B.Duration < 0. || (!B.CaptureFPS && B.Duration == 0.) ||
         B.From + B.Duration > End) return false;
     if (B.CaptureFPS) B.Images = FMath::Max(1, FMath::CeilToInt(B.Duration * B.CaptureFPS - 1.e-9));
+    B.bPulse = FParse::Param(Cmd, TEXT("BenchLightPulse"));
+    B.bMenus = FParse::Param(Cmd, TEXT("BenchMenus"));
+    if (B.bMenus && (B.CaptureFPS || B.bFull || B.bPulse || FParse::Param(Cmd, TEXT("BenchTimedPulse")) ||
+        (!B.bOffscreen && FParse::Param(Cmd, TEXT("BenchMenuShots"))))) return false;
+    if (B.bPulse && (B.Images < 18 || B.bFull)) return false;
+    B.bTimedPulse = FParse::Param(Cmd, TEXT("BenchTimedPulse"));
+    if (B.bTimedPulse && (B.CaptureFPS || B.bFull || B.Duration < 4.)) return false;
     CheckMode = TEXT("benchmark");
     Selected[0] = Scene == TEXT("jiande") ? 2 : 1;
     Selected[1] = 2;
@@ -147,6 +159,13 @@ bool FFarmExplore::PrepareBenchmark()
     if (Index == INDEX_NONE) return false;
     Applied.Value[FFarmSettings::Scale] = Index;
     return true;
+}
+
+void FFarmExplore::ApplyBenchmarkVigor(FFarmSite& Next) const
+{
+    FString Value;
+    if (FParse::Value(FCommandLine::Get(), TEXT("BenchVigor="), Value))
+        Next.Map.Display.Vigor = Benchmark->Vigor;
 }
 
 void FFarmExplore::UpdateBenchmark()
@@ -175,8 +194,10 @@ void FFarmExplore::UpdateBenchmark()
             Applied.ApplyDisplay();
         }
         B.bStarted = true;
-        return Start();
+        if (!B.bMenus) return Start();
     }
+    if (B.bMenus && !B.bReady && Page == EFarmPage::Home) return RunMenuBenchmark(true);
+    if (B.bMenus && B.bReady && B.Stage == EStage::Run) return RunMenuBenchmark(false);
     auto* Viewport = Farm.GetWorld()->GetGameViewport()->Viewport;
     if (Page != EFarmPage::World || !Viewport || Viewport->GetSizeXY() != B.Size ||
         !Site || !bLoaded || bFallback || Farm.AirframeId != TEXT("04"))
@@ -197,7 +218,7 @@ void FFarmExplore::UpdateBenchmark()
         MessageTime = 0;
         bHUD = false;
         if (B.CaptureFPS) Farm.ViewportWriter = MakeShared<FOptics>(&Farm, Farm.Output);
-        else Farm.Timing.Begin(Farm.Output);
+        else if (!B.bMenus) Farm.Timing.Begin(Farm.Output);
         // The real window is paced by DXGI. The offscreen viewport has no
         // present, so honour the same two-frame limit as offline sample runs.
         Farm.bQueuePair = B.bOffscreen && !B.CaptureFPS && FParse::Param(FarmArguments(), TEXT("QueuePair"));
@@ -207,7 +228,10 @@ void FFarmExplore::UpdateBenchmark()
                 TEXT("pitch_deg,yaw_deg,roll_deg,aisle,body_aisle,plant_s,active,stage,mode,rhi_rt,qpc_hz,")
                 TEXT("session,seed,airframe,width,height,quality,scale,cap,ordinal,route_s,offscreen,capture_fps,")
                 TEXT("body_x_cm,body_y_cm,body_z_cm,rpm1,phase1,hfov_deg,focus_cm,exposure_ev,shutter_s,spot,")
-                TEXT("shown_x_cm,shown_y_cm,shown_z_cm,body_fraction\n");
+                TEXT("shown_x_cm,shown_y_cm,shown_z_cm,body_fraction");
+        if (B.bTimedPulse || B.bPulse || Site->Lights.GuardsTurns())
+            B.Csv += TEXT(",circuit_mean,direct_grid,probe_updates,ao_scale,direct_spp");
+        B.Csv += TEXT("\n");
         B.Csv.Reserve(8 * 1024 * 1024);
         B.bReady = true;
     }
@@ -238,9 +262,26 @@ void FFarmExplore::UpdateBenchmark()
     const double Elapsed = Warm ? 0. : FPlatformTime::ToSeconds64(QPC - B.StartQPC);
     const double Cursor = Writer ? double(B.Ordinal) / B.CaptureFPS : Elapsed;
     const double Time = B.From + FMath::Min(Cursor, B.Duration);
+    // Wall-clock tests use a separate switch. Repeat the same half-second
+    // outage in both passes, independent of the number of rendered frames.
+    const bool Dark = (B.bPulse && B.Ordinal >= 5 && B.Ordinal < 13) ||
+                      (B.bTimedPulse && Elapsed >= 2. && Elapsed < 2.5);
+    if (Run && Dark != B.bDark)
+    {
+        B.bDark = Dark;
+        if (Dark) Site->Lights.Set(INDEX_NONE, INDEX_NONE, 0.f);
+        else Site->Lights.Reset();
+        Farm.ResetViewHistory();
+        UE_LOG(LogFarm, Display, TEXT("BenchLightPulse frame=%d power=%.6f"), B.Ordinal,
+               Site->Lights.Level(INDEX_NONE, INDEX_NONE));
+    }
     const double Target = B.SourceStart + Time;
     const int32 Next = Algo::UpperBoundBy(Farm.Replay, Target, &FFarmFrame::Time) - 1;
-    if (Warm && !B.Tick) Farm.LastIndex = INDEX_NONE; // Rewind invalidates the previous take's motion.
+    if (Warm && !B.Tick)
+    {
+        Farm.LastIndex = INDEX_NONE; // Rewind invalidates the previous take's motion.
+        Site->Lights.ResetTurnHistory();
+    }
     const bool Changed = Next != Farm.Step || Farm.LastIndex == INDEX_NONE;
     if (Changed)
     {
@@ -286,7 +327,7 @@ void FFarmExplore::UpdateBenchmark()
     const TCHAR* Stage = Warm ? TEXT("warmup") : !Run ? TEXT("drain") : Writer ? TEXT("capture") : TEXT("run");
     B.Csv.Appendf(TEXT("%llu,%s,%s,%s,%s,%.9f,%.9f,%d,%s,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%s,%s,%.9f,%d,")
                   TEXT("%s,%s,%d,%.0f,%s,%d,%s,%d,%d,%d,%d,%d,%d,%.9f,%d,%d,")
-                  TEXT("%.5f,%.5f,%.5f,%.6f,%.9f,%.5f,%.5f,%.6f,%.8f,%d,%.5f,%.5f,%.5f,%.9f\n"),
+                  TEXT("%.5f,%.5f,%.5f,%.6f,%.9f,%.5f,%.5f,%.6f,%.8f,%d,%.5f,%.5f,%.5f,%.9f"),
         QPC, *B.Scene, *B.Route, B.bFull ? TEXT("full") : TEXT("default"), B.bHot ? TEXT("hot") : TEXT("cold"),
         Elapsed, State.Time, State.Index, Phase, P.X, P.Y, P.Z, R.Pitch, R.Yaw, R.Roll, *Site->Aisle, *Lane,
         State.Source, State.Count, Stage, FarmRaster() ? TEXT("raster") : TEXT("hardware"), int32(IsRayTracingEnabled()),
@@ -295,6 +336,17 @@ void FFarmExplore::UpdateBenchmark()
         Time, int32(B.bOffscreen), B.CaptureFPS, State.Position.X, State.Position.Y, State.Position.Z,
         State.RPM.X, State.Phase.X, Lens->FieldOfView, Post.DepthOfFieldFocalDistance, Post.AutoExposureBias,
         Farm.ShutterSeconds, int32(Spot), Shown.X, Shown.Y, Shown.Z, BodyFraction);
+    if (B.bTimedPulse || B.bPulse || Site->Lights.GuardsTurns())
+    {
+        static auto* Grid = IConsoleManager::Get().FindConsoleVariable(TEXT("r.MegaLights.DownsampleMode"));
+        static auto* TraceBudget = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget"));
+        static auto* AO = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Lumen.ScreenProbeGather.ShortRangeAO.DownsampleFactor"));
+        static auto* Samples = IConsoleManager::Get().FindConsoleVariable(TEXT("r.MegaLights.NumSamplesPerPixel"));
+        B.Csv.Appendf(TEXT(",%.6f,%d,%d,%d,%d"), Site->Lights.Level(INDEX_NONE, INDEX_NONE), Grid ? Grid->GetInt() : -1,
+                      TraceBudget ? TraceBudget->GetInt() : -1, AO ? AO->GetInt() : -1,
+                      Samples ? Samples->GetInt() : -1);
+    }
+    B.Csv += TEXT("\n");
 
     ++B.Tick;
     if (Run)

@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Name,
     [switch]$Build, [switch]$Materials, [switch]$Capture, [switch]$Preflight,
     [switch]$Measure, [switch]$Window, [switch]$LinuxShipping, [switch]$WinShipping,
+    [switch]$PlantCache,
     [ValidateSet("Linux","Win64")][string]$Package,
     [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Game,
     [string[]]$Options = @(),
@@ -46,13 +47,44 @@ if ($Capture -or $Game) {
 if ($Package) {
     # Development binaries can be much larger than Shipping. Include full site data twice.
     $GameBytes = 8GB
+    $PackageData = "$Runs\data"
+    # Reuse a verified data tree as input across benchmark builds. Size and
+    # stage the same source, even when its parent is a previous Win64 package.
+    if ($Package -eq 'Win64' -and $Params.ContainsKey('FarmData')) {
+        $PackageData = (Get-Item -LiteralPath $Params.FarmData -ErrorAction Stop).FullName
+        if (!(Test-Path -LiteralPath $PackageData -PathType Container)) { throw 'FarmData must be a directory.' }
+    }
     if ($Options -contains '-Sites') {
-        $GameBytes += (Get-ChildItem -LiteralPath "$Runs\data" -File -Recurse |
+        $GameBytes += (Get-ChildItem -LiteralPath $PackageData -File -Recurse |
             Measure-Object -Property Length -Sum).Sum
     }
     $Bytes += 2 * $GameBytes
 }
 $Budget = @('--write', $Output, [string]$Bytes)
+if ($Options -match '^-FarmBakePlants\b') { throw 'Use -PlantCache for a reserved plant bake.' }
+if ($PlantCache) {
+    $Link = $null
+    $Assets = @()
+    $Cache = Join-Path $Runs 'PlantCache-v3'
+    $Mount = Join-Path $Project 'Content\Farm\PlantCache'
+    if ($Game -or !($Capture -xor ($Package -eq 'Win64')) -or
+        ($Capture -and $Options -notcontains '-FarmNanitePlants')) {
+        throw 'PlantCache requires -Capture with -FarmNanitePlants, or -Package Win64.'
+    }
+    if ($Output -eq $Cache -or (Test-Path -LiteralPath $Mount)) { throw 'PlantCache path in use' }
+    if (Test-Path -LiteralPath $Cache) {
+        $Item = Get-Item -LiteralPath $Cache -Force
+        if (!$Item.PSIsContainer -or $Item.LinkType) { throw 'Invalid plant cache directory' }
+        $Assets = @(Get-ChildItem -LiteralPath $Cache -Force)
+        foreach ($Asset in $Assets) {
+            if ($Asset.PSIsContainer -or $Asset.LinkType -or $Asset.Name -notmatch '^Plant_v3_[a-f0-9]{64}\.uasset$') {
+                throw "Unexpected plant cache entry $($Asset.Name)"
+            }
+        }
+    }
+    if ($Package -and !$Assets) { throw 'Bake the requested sites before packaging.' }
+    if ($Capture) { $Budget += @('--write', $Cache, [string](4GB)) }
+}
 if ($Build -or $Materials -or $Capture -or $Package) {
     $Budget += @('--write', $Project, [string](8GB))
 }
@@ -63,6 +95,15 @@ if ($Preflight) { return }
 
 try {
 New-Item -ItemType Directory $Output | Out-Null
+if ($PlantCache) {
+    if (!(Test-Path -LiteralPath $Cache)) { New-Item -ItemType Directory $Cache | Out-Null }
+    # The /Game/Farm cook rule needs a content path, but generated assets belong to this run.
+    $Link = New-Item -ItemType Junction -Path $Mount -Target $Cache
+    if ($Capture) {
+        $Options += '-FarmBakePlants'
+        if ($Options -notcontains '-FarmGrowthAudit') { $Options += '-FarmGrowthAudit' }
+    }
+}
 if ($Window -and (Get-Process -Id $PID).SessionId -eq 0) {
     $Message = 'DXGI presentation requires an interactive desktop. Start TestWindow.cmd in the HZ desktop session.'
     $Message | Out-File -Encoding utf8 "$Output\desktop-required.txt"
@@ -86,7 +127,12 @@ function Invoke-Render([string]$Executable, [string[]]$Flags) {
         if ($Flags -notcontains '-SharedGpu') { $Flags += '-SharedGpu' }
     }
     $Flags | Out-File -Encoding utf8 "$Output\options.txt"
-    $Process = Start-Process -FilePath $Executable -ArgumentList $Flags -PassThru -WorkingDirectory (Split-Path $Executable) `
+    # UnrealEditor-Cmd is a console executable. Without a hidden launch the
+    # default terminal takes focus on every offscreen capture, even with redirection.
+    $Presentation = @{}
+    if (!$Window) { $Presentation.WindowStyle = 'Hidden' }
+    elseif ($Executable -eq $App) { $Presentation.NoNewWindow = $true } # Keep the interactive UE viewport.
+    $Process = Start-Process @Presentation -FilePath $Executable -ArgumentList $Flags -PassThru -WorkingDirectory (Split-Path $Executable) `
         -RedirectStandardOutput "$Output\render-stdout.log" -RedirectStandardError "$Output\render-stderr.log"
     $null = $Process.Handle
     # An offscreen render shares the desktop's adapter. Change only this process's
@@ -163,6 +209,7 @@ if ($Materials) {
     $Flags = @('-run=pythonscript', '-AllowCommandletRendering', "-script=$Project\Content\Python\farm_material.py")
     if ($Options -contains '-SiteMaterials') { $Flags += '-SiteMaterials' }
     if ($Options -contains '-CropMaterials') { $Flags += '-CropMaterials' }
+    if ($Options -contains '-StillMaterials') { $Flags += '-StillMaterials' }
     if ($Options -contains '-BerryMaterials') { $Flags += '-BerryMaterials' }
     if ($Options -contains '-AircraftMaterials') { $Flags += '-AircraftMaterials' }
     if ($Options -contains '-FixtureMaterials') { $Flags += '-FixtureMaterials' }
@@ -198,6 +245,12 @@ if ($Capture -or $Game) {
         Invoke-Render $Exe $Render
     } else {
         Invoke-Viewer 'render' (@('-game') + $Render)
+        if ($PlantCache) {
+            $Meshes = Import-Csv -LiteralPath "$Output\plant-meshes.csv"
+            if ([int]$Meshes.nanite -lt 1 -or $Meshes.nanite -ne $Meshes.eligible) {
+                throw 'Incomplete Nanite plant bake'
+            }
+        }
     }
 }
 if ($Package) {
@@ -229,7 +282,7 @@ if ($Package) {
         $WindowScript = $WindowScript.Replace('@RUNNER@', $PSCommandPath).Replace('@RUNS@', $Runs)
         if ($Options -contains '-Sample') {
             # The short bay is a self-contained archive. Never include another hall or a full flight.
-            $Source = "$Runs\data\fuyang"
+            $Source = Join-Path $PackageData 'fuyang'
             $Farm = "$Root\data\fuyang"
             New-Item -ItemType Directory -Path "$Farm\sample","$Root\samples" -Force | Out-Null
             Get-ChildItem -Path $Source -File | Where-Object {
@@ -250,13 +303,18 @@ if ($Package) {
                     }
                 }
                 if ($Options -contains '-Sites') {
-                    & 'F:\UE\Workspace\Env9\Scripts\python.exe' -B "$PSScriptRoot\site_data.py" "$Runs\data" $Root
+                    & 'F:\UE\Workspace\Env9\Scripts\python.exe' -B "$PSScriptRoot\site_data.py" $PackageData $Root
                     if ($LASTEXITCODE) { throw 'Failed to verify and stage site data' }
                     Copy-Item "$Project\Source\Fuyang.cmd" $Root
                     Copy-Item "$Project\Source\ExploreFast.cmd" $Root
                 }
                 Copy-Item "$Project\Source\Explore.cmd" $Root
                 Copy-Item "$Project\Source\ExploreRaster.cmd" $Root
+                if ($PlantCache) {
+                    Copy-Item "$Project\Source\ExploreNanite.cmd" $Root
+                    Copy-Item "$Project\Source\ExploreHardwareNanite.cmd" $Root
+                    Copy-Item "$Project\Source\ExploreFastRT.cmd" $Root
+                }
                 Copy-Item "$Project\Source\ExploreHardware.cmd" $Root
                 Copy-Item "$Project\Content\Explore\OFL.txt" "$Root\Explore-Fonts.txt"
             }
@@ -278,6 +336,12 @@ if ($Package) {
 }
 exit 0
 } finally {
+    if ($PlantCache -and $Link) {
+        $Current = Get-Item -LiteralPath $Mount -Force -ErrorAction SilentlyContinue
+        if ($Current.LinkType -eq 'Junction' -and [string]$Current.Target -eq $Cache) {
+            [IO.Directory]::Delete($Mount, $false)
+        } else { Write-Warning "PlantCache mount changed. Check $Mount" }
+    }
     & $Python -B -X utf8 $Guard --release $Token
     if ($LASTEXITCODE) { Write-Warning "Cannot release storage reservation $Token" }
 }

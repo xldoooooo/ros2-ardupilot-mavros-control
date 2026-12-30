@@ -25,6 +25,9 @@ class FFarmTransferCS : public FGlobalShader
 {
     DECLARE_GLOBAL_SHADER(FFarmTransferCS);
     SHADER_USE_PARAMETER_STRUCT(FFarmTransferCS, FGlobalShader);
+public:
+    class FAngular : SHADER_PERMUTATION_BOOL("FARM_ANGULAR");
+    using FPermutationDomain = TShaderPermutationDomain<FAngular>;
     BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
         SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FarmCoefficients)
         SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, FarmPower)
@@ -32,6 +35,7 @@ class FFarmTransferCS : public FGlobalShader
         SHADER_PARAMETER(int32, FarmLanes)
         SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<float4>, FarmBounceOut)
         SHADER_PARAMETER(FIntVector, FarmSize)
+        SHADER_PARAMETER(uint32, FarmSparse)
         SHADER_PARAMETER(FVector2f, FarmAbscissa)
     END_SHADER_PARAMETER_STRUCT()
 
@@ -43,10 +47,37 @@ class FFarmTransferCS : public FGlobalShader
     }
 };
 
+class FFarmBoundaryCS : public FGlobalShader
+{
+    DECLARE_GLOBAL_SHADER(FFarmBoundaryCS);
+    SHADER_USE_PARAMETER_STRUCT(FFarmBoundaryCS, FGlobalShader);
+public:
+    BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+        SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FarmCoefficients)
+        SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, FarmPower)
+        SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, FarmBoundaryOut)
+        SHADER_PARAMETER(FIntPoint, FarmBoundarySize)
+        SHADER_PARAMETER(uint32, FarmBoundaryOffset)
+        SHADER_PARAMETER(uint32, FarmSparse)
+    END_SHADER_PARAMETER_STRUCT()
+
+    static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Params,
+                                             FShaderCompilerEnvironment& Env)
+    {
+        FGlobalShader::ModifyCompilationEnvironment(Params, Env);
+        Env.SetDefine(TEXT("FARM_INPUTS"), FFarmTransfer::Inputs);
+        Env.SetDefine(TEXT("FARM_BOUNDARY"), 1);
+    }
+};
+IMPLEMENT_GLOBAL_SHADER(FFarmBoundaryCS, "/Plugin/Strawberry/Private/FarmTransfer.usf", "FarmBoundaryCS", SF_Compute);
+
 class FFarmLightingPS : public FGlobalShader
 {
     DECLARE_GLOBAL_SHADER(FFarmLightingPS);
     SHADER_USE_PARAMETER_STRUCT(FFarmLightingPS, FGlobalShader);
+public:
+    class FLightPath : SHADER_PERMUTATION_INT("FARM_LIGHT_PATH", 8);
+    using FPermutationDomain = TShaderPermutationDomain<FLightPath>;
     BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
         SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
         SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FSceneTextureUniformParameters, SceneTextures)
@@ -54,12 +85,24 @@ class FFarmLightingPS : public FGlobalShader
         SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, FarmPower)
         SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, FarmLayout)
         SHADER_PARAMETER_RDG_TEXTURE(Texture3D, FarmIndirect)
+        SHADER_PARAMETER_RDG_TEXTURE(Texture2D, FarmBoundary)
+        SHADER_PARAMETER(FVector4f, FarmRoom)
+        SHADER_PARAMETER(FVector4f, FarmSurfaceSize)
+        SHADER_PARAMETER(FVector4f, FarmMovingXY)
+        SHADER_PARAMETER(float, FarmMaxPath)
         SHADER_PARAMETER_SAMPLER(SamplerState, FarmFilter)
         SHADER_PARAMETER(FVector3f, FarmOrigin)
         SHADER_PARAMETER(FVector3f, FarmInverse)
         SHADER_PARAMETER(FVector3f, FarmCeilingTint)
         SHADER_PARAMETER(FVector4f, FarmOptics)
         SHADER_PARAMETER(FVector4f, FarmFactors)
+        SHADER_PARAMETER(int32, FarmFloorReturn)
+        SHADER_PARAMETER(int32, FarmLineEnergy)
+        SHADER_PARAMETER(int32, FarmAreaShadow)
+        SHADER_PARAMETER(int32, FarmSoftFloor)
+        SHADER_PARAMETER(int32, FarmLeafBeam)
+        SHADER_PARAMETER(int32, FarmExitCanopy)
+        SHADER_PARAMETER(float, FarmUpChroma)
         SHADER_PARAMETER(int32, FarmProbes)
         SHADER_PARAMETER(int32, FarmWholeSite)
         SHADER_PARAMETER(FVector2f, FarmHood)
@@ -81,67 +124,25 @@ struct FFarmRaster::FRenderState
     FVector4f Optics, Factors;
     int32 Lanes = 0;
     bool bWholeSite = false;
+    bool bAngular = false;
+    bool bSparse = false;
+    bool bCanopyReturn = false;
+    bool bAircraftOnly = false;
+    bool bKeepStaticAO = false;
+    bool bFloorReturn = false;
+    bool bLineEnergy = false;
+    bool bAreaShadow = false;
+    bool bSoftFloor = false;
+    bool bLeafBeam = false;
+    bool bExitCanopy = false;
+    float UpChroma = 1.f;
     FVector2f Hood = FVector2f::ZeroVector;
     TRefCountPtr<FRDGPooledBuffer> Coefficients, Geometry, Gain;
-    TRefCountPtr<IPooledRenderTarget> Bounce;
-};
-
-// A plant component spans several aisles. UE can reject its hidden instances
-// individually, but uses the PREVIOUS view's depth pyramid. A fast turn past
-// a rack can expose a whole aisle in a single frame. Bypass that history on
-// changes of camera, projection or viewpoint, without resetting TSR or motion.
-struct FFarmRaster::FInstanceOcclusion
-{
-    IConsoleVariable* Mode = IConsoleManager::Get().FindConsoleVariable(TEXT("r.InstanceCulling.OcclusionCull"));
-    const FName Tag{TEXT("StrawberrySiteOcclusion")};
-    int32 Applied = INDEX_NONE;
-    int32 Stable = 0;
-    const FSceneViewStateInterface* History = nullptr;
-    FVector Eye = FVector::ZeroVector, Forward = FVector::ZeroVector, Up = FVector::ZeroVector;
-    FMatrix Projection = FMatrix::Identity;
-
-    void Update(const FSceneViewFamily& Family)
-    {
-        if (!Mode) return;
-        const FSceneView* View = Family.Views.Num() == 1 ? Family.Views[0] : nullptr;
-        if (!View || View->bIsSceneCapture || !View->State || !View->IsPerspectiveProjection())
-        {
-            History = nullptr;
-            Stable = 0;
-        }
-        else
-        {
-            const FVector P = View->ViewMatrices.GetViewOrigin();
-            const FVector D = View->GetViewDirection(), U = View->GetViewUp();
-            const FMatrix& Lens = View->ViewMatrices.GetViewToClipNoAA();
-            const FVector Step = P - Eye;
-            const double Advance = Step.Dot(D);
-            const FVector Lateral = Step - D * Advance;
-            // Retreat opens both image borders, even with no change in angle.
-            // Ignore only sub-2 mm retreat. A quarter degree or 1 cm sideways
-            // also exposes new surfaces at the edges of the previous HZB.
-            constexpr double CosLimit = 0.9999904807; // cos(0.25 degrees)
-            const bool Similar = History == View->State && !View->bCameraCut &&
-                Forward.Dot(D) >= CosLimit && Up.Dot(U) >= CosLimit &&
-                Advance >= -.2 && Lateral.SizeSquared() <= 1. && Step.SizeSquared() <= 225. &&
-                Projection.Equals(Lens, 1.e-5);
-            Stable = Similar ? FMath::Min(Stable + 1, 2) : 0;
-            History = View->State;
-            Eye = P;
-            Forward = D;
-            Up = U;
-            Projection = Lens;
-        }
-        const int32 Enable = Stable >= 2;
-        if (Applied == Enable) return;
-        Applied = Enable;
-        Mode->Set(Enable, EConsoleVariableFlags(ECVF_SetByTemp | ECVF_Set_ReplaceExistingTag), Tag);
-    }
-
-    ~FInstanceOcclusion()
-    {
-        if (Mode && Applied != INDEX_NONE) Mode->Unset(ECVF_SetByTemp, Tag);
-    }
+    FIntVector Surfaces = FIntVector::ZeroValue;
+    FVector4f Room = FVector4f(0,0,0,0);
+    float Height = 0, MaxPath = 0;
+    uint32 VolumeWords = 0;
+    TRefCountPtr<IPooledRenderTarget> Bounce, Boundary;
 };
 
 FFarmRaster::FFarmRaster(const FAutoRegister& Auto, UWorld* World, UTexture2D* Table, UTexture2D* Indices)
@@ -149,8 +150,6 @@ FFarmRaster::FFarmRaster(const FAutoRegister& Auto, UWorld* World, UTexture2D* T
 {
     Shadow.Open(Table, Indices);
     State->bWholeSite = Indices != nullptr;
-    if (Indices && !FParse::Param(FarmArguments(), TEXT("NoFarmOcclusion")))
-        InstanceOcclusion = MakeShared<FInstanceOcclusion>();
 }
 
 void FFarmRaster::Install(TSharedRef<FFarmTransfer> Data, FLinearColor Rack, FLinearColor Top,
@@ -159,14 +158,47 @@ void FFarmRaster::Install(TSharedRef<FFarmTransfer> Data, FLinearColor Rack, FLi
     Layout = Data;
     State->Upload = MoveTemp(Data->Weights);
     State->Size = Data->Size;
+    State->bAngular = Data->bFlux;
+    State->bSparse = Data->bAllCircuits;
+    State->Surfaces = Data->Surfaces;
+    State->Room = Data->Room;
+    State->Height = Data->Height;
+    State->VolumeWords = Data->VolumeWords();
+    if (Data->bDirectField)
+        for (const auto& S : Data->Strips)
+            for (const auto& Bay : S.Bays)
+            {
+                const float Radius = S.Side ? FMath::Max(Data->ThrowCm.X, Data->ThrowCm.Y) : 600.f;
+                // Radius is relative to the centre, not the endpoints of a tube.
+                State->MaxPath = FMath::Max(State->MaxPath, Radius + .5f * (Bay.Width + S.Height) + 12.f);
+            }
     State->Origin = Data->Origin;
     State->Step = Data->Step;
     State->Optics = FVector4f(Shoulder, Haze, 100 * Throw, 100 * InnerThrow);
     const TCHAR* Cmd = FarmArguments();
-    State->Factors = FVector4f(!FParse::Param(Cmd, TEXT("NoFarmDirect")),
+    const bool Fast = FarmFastSite();
+    const bool BounceOnly = !Fast && FarmTraceTrial(TEXT("FarmBounceCache")) && !FarmTraceTrial(TEXT("FarmCircuitCache"));
+    State->Factors = FVector4f(!BounceOnly && !FParse::Param(Cmd, TEXT("NoFarmDirect")),
                               !FParse::Param(Cmd, TEXT("NoFarmBounce")),
                               !FParse::Param(Cmd, TEXT("NoFarmContact")),
                               !FParse::Param(Cmd, TEXT("NoFarmGlints")));
+    State->bCanopyReturn = BounceOnly && State->Factors.Y > 0 && FarmTraceTrial(TEXT("FarmCanopyReturn"));
+    // Path 6 samples the directional field directly. The legacy canopy
+    // aperture is unused, but the moving airframe still occludes the return.
+    State->bAircraftOnly = State->bAngular && State->bCanopyReturn && FarmTraceTrial(TEXT("FarmFlightShadow"));
+    State->bKeepStaticAO = Fast || (FarmTransferTrial() && FarmTraceTrial(TEXT("FarmStaticAO")));
+    State->bFloorReturn = Fast || (FarmTransferTrial() && FarmTraceTrial(TEXT("FarmFloorReturn")));
+    State->bLineEnergy = Fast || (FarmTraceTrial(TEXT("FarmCircuitCache")) && FarmTraceTrial(TEXT("FarmLineEnergy")));
+    State->bAreaShadow = Fast && !FarmTraceTrial(TEXT("FarmFastHard"));
+    State->bSoftFloor = Fast && !FarmTraceTrial(TEXT("FarmFastRawFloor"));
+    State->bLeafBeam = Fast || (State->bLineEnergy && FarmTraceTrial(TEXT("FarmLeafBeam")));
+    State->bExitCanopy = FarmTraceTrial(TEXT("FarmCircuitCache")) && FarmTraceTrial(TEXT("FarmExitCanopy"));
+    if (Fast || (FarmTransferTrial() && FarmTraceTrial(TEXT("FarmUpChroma"))))
+    {
+        State->UpChroma = .12f;
+        FParse::Value(Cmd, TEXT("LeafReturnChroma="), State->UpChroma);
+        State->UpChroma = FMath::Clamp(State->UpChroma, 0.f, 1.f);
+    }
     State->Lanes = Data->Lanes.Num();
     Rated[0] = FVector3f(Rack.R, Rack.G, Rack.B);
     Rated[1] = FVector3f(Top.R, Top.G, Top.B);
@@ -394,12 +426,11 @@ void FFarmRaster::SetupView(FSceneViewFamily& Family, FSceneView& View)
     // The base pass already contains projected shadows and contact lighting.
     // UE's static AO multiplies that whole result, even the direct light.
     // Only retain a small residual for unresolved creases.
-    View.FinalPostProcessSettings.AmbientOcclusionStaticFraction *= .12f;
+    if (!State->bKeepStaticAO) View.FinalPostProcessSettings.AmbientOcclusionStaticFraction *= .12f;
 }
 
 void FFarmRaster::BeginRenderViewFamily(FSceneViewFamily& Family)
 {
-    if (Layout && InstanceOcclusion) InstanceOcclusion->Update(Family);
     if (!Layout || !bDirty) return;
     bDirty = false;
     ENQUEUE_RENDER_COMMAND(FarmUpdateDrivers)([Render = State, Values = Drivers](FRHICommandListImmediate&) mutable
@@ -407,12 +438,12 @@ void FFarmRaster::BeginRenderViewFamily(FSceneViewFamily& Family)
         Render->Power = MoveTemp(Values);
         Render->Gain.SafeRelease();
         Render->Bounce.SafeRelease();
+        Render->Boundary.SafeRelease();
     });
 }
 
 void FFarmRaster::Close()
 {
-    InstanceOcclusion.Reset();
     Shadow.Close();
     Layout.Reset();
     ENQUEUE_RENDER_COMMAND(FarmReleaseLights)([Render = State](FRHICommandListImmediate&)
@@ -420,6 +451,7 @@ void FFarmRaster::Close()
         Render->Power.Reset();
         Render->Gain.SafeRelease();
         Render->Bounce.SafeRelease();
+        Render->Boundary.SafeRelease();
         Render->Coefficients.SafeRelease();
         Render->Geometry.SafeRelease();
     });
@@ -449,23 +481,54 @@ void FFarmRaster::PostRenderBasePassDeferred_RenderThread(FRDGBuilder& Graph, FS
     if (!R.Bounce)
     {
         RDG_EVENT_SCOPE_STAT(Graph, FarmBounce, "FarmBounce");
-        auto* Out = Graph.CreateTexture(FRDGTextureDesc::Create3D(R.Size, PF_FloatRGBA, FClearValueBinding::None,
+        FIntVector Size = R.Size;
+        if (R.bAngular) Size.Z *= 6;
+        auto* Out = Graph.CreateTexture(FRDGTextureDesc::Create3D(Size, PF_FloatRGBA, FClearValueBinding::None,
             TexCreate_ShaderResource | TexCreate_UAV), TEXT("Farm.Bounce"));
         auto* CS = Graph.AllocParameters<FFarmTransferCS::FParameters>();
         CS->FarmSize = R.Size;
+        CS->FarmSparse = R.bSparse;
         CS->FarmAbscissa = FVector2f(R.Origin.X, R.Step.X);
         CS->FarmPower = Power;
         CS->FarmLayout = Geometry;
         CS->FarmLanes = R.Lanes;
         CS->FarmCoefficients = Graph.CreateSRV(Graph.RegisterExternalBuffer(R.Coefficients));
         CS->FarmBounceOut = Graph.CreateUAV(Out);
-        TShaderMapRef<FFarmTransferCS> Shader(ShaderMap);
+        FFarmTransferCS::FPermutationDomain Mode;
+        Mode.Set<FFarmTransferCS::FAngular>(R.bAngular);
+        TShaderMapRef<FFarmTransferCS> Shader(ShaderMap, Mode);
         FComputeShaderUtils::AddPass(Graph, RDG_EVENT_NAME("Mix farm circuits"), Shader, CS,
             FComputeShaderUtils::GetGroupCount(R.Size, FIntVector(4,4,4)));
         R.Bounce = Graph.ConvertToExternalTexture(Out);
     }
+    if (R.Surfaces.X && !R.Boundary)
+    {
+        RDG_EVENT_SCOPE_STAT(Graph, FarmBounce, "FarmBoundary");
+        const FIntPoint Size(R.Surfaces.X, R.Surfaces.Y + 4 * R.Surfaces.Z);
+        auto* Out = Graph.CreateTexture(FRDGTextureDesc::Create2D(Size, PF_FloatRGBA, FClearValueBinding::None,
+            TexCreate_ShaderResource | TexCreate_UAV), TEXT("Farm.Boundary"));
+        auto* CS = Graph.AllocParameters<FFarmBoundaryCS::FParameters>();
+        CS->FarmBoundarySize = Size;
+        CS->FarmBoundaryOffset = R.VolumeWords;
+        CS->FarmSparse = R.bSparse;
+        CS->FarmPower = Power;
+        CS->FarmCoefficients = Graph.CreateSRV(Graph.RegisterExternalBuffer(R.Coefficients));
+        CS->FarmBoundaryOut = Graph.CreateUAV(Out);
+        TShaderMapRef<FFarmBoundaryCS> Shader(ShaderMap);
+        FComputeShaderUtils::AddPass(Graph, RDG_EVENT_NAME("Mix farm boundary irradiance"), Shader, CS,
+            FComputeShaderUtils::GetGroupCount(Size, FIntPoint(8,8)));
+        R.Boundary = Graph.ConvertToExternalTexture(Out);
+    }
     auto* PS = Graph.AllocParameters<FFarmLightingPS::FParameters>();
-    Shadow.Render(Graph, View, PS->Shadows, R.Power, R.Factors.X > 0);
+    if (R.Boundary)
+    {
+        PS->FarmBoundary = Graph.RegisterExternalTexture(R.Boundary);
+        PS->FarmRoom = R.Room;
+        PS->FarmSurfaceSize = FVector4f(R.Surfaces.X, R.Surfaces.Y, R.Surfaces.Z, R.Height);
+        PS->FarmMovingXY = Shadow.MovingBounds_RenderThread();
+        PS->FarmMaxPath = R.MaxPath;
+    }
+    Shadow.Render(Graph, View, PS->Shadows, R.Power, R.Factors.X > 0 || R.bCanopyReturn, R.bAircraftOnly);
     RDG_EVENT_SCOPE_STAT(Graph, FarmLighting, "FarmLighting");
     PS->View = View.ViewUniformBuffer;
     PS->SceneTextures = CreateSceneTextureUniformBuffer(Graph, View,
@@ -482,12 +545,27 @@ void FFarmRaster::PostRenderBasePassDeferred_RenderThread(FRDGBuilder& Graph, FS
     static const auto* Fog = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VolumetricFog"));
     if (!View.Family->EngineShowFlags.Fog || (Fog && !Fog->GetInt())) PS->FarmOptics.Y = 0;
     PS->FarmFactors = R.Factors;
+    PS->FarmFloorReturn = R.bFloorReturn;
+    PS->FarmLineEnergy = R.bLineEnergy;
+    PS->FarmAreaShadow = R.bAreaShadow;
+    PS->FarmSoftFloor = R.bSoftFloor;
+    PS->FarmLeafBeam = R.bLeafBeam;
+    PS->FarmExitCanopy = R.bExitCanopy;
+    PS->FarmUpChroma = R.UpChroma;
     PS->FarmProbes = R.Factors.W > 0 ? CVarFarmProbes.GetValueOnRenderThread() : 0;
     PS->FarmLanes = R.Lanes;
     PS->FarmWholeSite = R.bWholeSite;
     PS->FarmHood = R.Hood;
     PS->RenderTargets[0] = FRenderTargetBinding(Targets[0].GetTexture(), ERenderTargetLoadAction::ELoad);
-    TShaderMapRef<FFarmLightingPS> Shader(ShaderMap);
+    // Keep the ordinary raster path free of experimental register pressure.
+    // Compile a smaller leaf-aperture shader for the GI-only experiment.
+    int32 Path = 0;
+    if (R.bCanopyReturn || R.bFloorReturn || R.bLineEnergy || R.bExitCanopy || R.UpChroma < 1.f)
+        Path = (R.bCanopyReturn ? 2 : 1) + (R.UpChroma < 1.f ? 2 : 0);
+    if (R.bAngular) Path = R.Factors.X > 0 ? (R.Boundary ? 7 : 5) : 6;
+    FFarmLightingPS::FPermutationDomain Permutation;
+    Permutation.Set<FFarmLightingPS::FLightPath>(Path);
+    TShaderMapRef<FFarmLightingPS> Shader(ShaderMap, Permutation);
     FPixelShaderUtils::AddFullscreenPass(Graph, ShaderMap, RDG_EVENT_NAME("Farm aisle lighting"), Shader, PS,
         UE::FXRenderingUtils::GetRawViewRectUnsafe(View),
         TStaticBlendState<CW_RGB, BO_Add, BF_One, BF_One>::GetRHI());

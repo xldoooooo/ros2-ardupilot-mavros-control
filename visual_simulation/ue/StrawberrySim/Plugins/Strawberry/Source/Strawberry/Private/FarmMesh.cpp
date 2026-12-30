@@ -122,16 +122,23 @@ UStaticMesh* BuildFarmMesh(const TArray<const FProcMeshSection*>& Levels, UMater
 
 // A fast runtime mesh lacks the offline Lumen cards. Our room and tray modules
 // expose six axis-aligned surfaces, which UE can capture and relight at runtime.
-int32 BuildFarmCards(UStaticMesh* Mesh)
+int32 BuildFarmCards(UStaticMesh* Mesh, bool FillEmpty)
 {
+#if WITH_EDITOR
+    // A loaded plant may still have a pending editor build with a zero
+    // card budget. Complete it before populating its empty representation.
+    if (FillEmpty && GCardRepresentationAsyncQueue)
+        GCardRepresentationAsyncQueue->BlockUntilBuildComplete(Mesh, false);
+#endif
     auto& LOD = Mesh->GetRenderData()->LODResources[0];
-    if (LOD.CardRepresentationData) return 0;
+    auto* Data = LOD.CardRepresentationData;
+    if (Data && (!FillEmpty || !Data->MeshCardsBuildData.CardBuildData.IsEmpty())) return 0;
     const FBox Bounds = Mesh->GetBoundingBox();
     const FVector Size = Bounds.GetSize();
     // A narrow pipe or thin line cannot fill even a small lighting tile.
     if ((Size.X >= 12) + (Size.Y >= 12) + (Size.Z >= 12) < 2) return 0;
     const FVector Pad = Bounds.GetExtent().ComponentMax(FVector(1)) - Bounds.GetExtent();
-    auto* Data = new FCardRepresentationData();
+    if (!Data) Data = new FCardRepresentationData();
     Data->MeshCardsBuildData.Bounds = Bounds.ExpandBy(Pad);
     MeshCardRepresentation::SetCardsFromBounds(Data->MeshCardsBuildData);
     // Ownership transfers to LOD0 before the first scene proxy is created.

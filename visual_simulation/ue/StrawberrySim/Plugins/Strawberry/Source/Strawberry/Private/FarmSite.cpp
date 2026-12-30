@@ -7,6 +7,9 @@
 #include "FarmLibrary.h"
 #include "FarmMarkings.h"
 #include "FarmMesh.h"
+#include "FarmNanite.h"
+#include "FarmOcclusion.h"
+#include "FarmPlateGrid.h"
 #include "FarmMode.h"
 #include "FarmExplore.h"
 #include "FarmProfile.h"
@@ -22,8 +25,10 @@
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "MeshCardBuild.h"
 #include "ProceduralMeshComponent.h"
 #include "RenderUtils.h"
+#include "RHIGlobals.h"
 #include "StaticMeshResources.h"
 #include "Serialization/Archive.h"
 #include "Serialization/JsonSerializer.h"
@@ -277,6 +282,48 @@ struct FSeasonalCrop
     }
 };
 
+bool PlaceDisplay(const FFarmMap& Map, const FJsonObject& Library,
+                  const TMap<FString, TSharedPtr<FJsonObject>>& Parts, bool Exhibit, int32 Alternates,
+                  TArray<FFarmSiteInstance>& Plan, TFunctionRef<bool()> Cancelled, FString& Error)
+{
+    const bool FuyangKit = Parts.Contains(TEXT("fy-rail")) && Parts.Contains(TEXT("fy-rail-1")) &&
+                            Parts.Contains(TEXT("fy-rail-2")) && Parts.Contains(TEXT("fy-anchor"));
+    const bool MixCrops = Exhibit && Library.HasField(TEXT("strawberry_truss_seeds"));
+    TArray<FFarmHarvestProfile> Profiles;
+    if (MixCrops && !HarvestProfiles(Parts, Profiles))
+    {
+        Error = TEXT("草莓冠层与花果数据不完整");
+        return false;
+    }
+    if (!MakeFarmSitePlan(Map, Plan, Error, Parts.Contains(TEXT("lamp-45")), FuyangKit, false,
+                          Cancelled, MixCrops, Profiles)) return false;
+    if (Alternates)
+        for (auto& Item : Plan)
+            if (Item.bAlternateLeaves) Item.Name += TEXT("-leaf");
+    if (Exhibit && Parts.Contains(TEXT("bed-soil-1")))
+    {
+        // Only the soil changes. Keep the planned shell, label and matching feed.
+        // Draw once per bay at assembly and exclude the last mix along the shelf.
+        FRandomStream Soil(Map.Seed);
+        int32 Mix = Soil.RandRange(0, 3);
+        for (auto& Item : Plan)
+            if (Item.Name == TEXT("bed") || Item.Name.StartsWith(TEXT("bed-")))
+            {
+                Mix = (Mix + Soil.RandRange(1, 3)) % 4;
+                if (Mix) Item.Name += FString::Printf(TEXT("-soil-%d"), Mix);
+            }
+    }
+    return true;
+}
+
+bool HiddenVertices(FJsonObject& Part, const FFarmMap& Map, TArray<FIntPoint>& Hidden)
+{
+    FSeasonalCrop Selection;
+    if (!Selection.Select(Part, Map.Display)) return false;
+    Hidden = MoveTemp(Selection.Levels[0].Hidden);
+    return true;
+}
+
 struct FSurface
 {
     UTexture2D* Atlas = nullptr;
@@ -309,7 +356,7 @@ struct FGroup
 UStaticMesh* Prototype(const FJsonObject& Part, const FJsonObject& Library,
                        FArchive& Geometry, UMaterialInterface* Parent, UMaterialInterface* Fruit,
                        int32 SingleLevel = INDEX_NONE, TArray<FVector2f>* Limits = nullptr,
-                       const FSeasonalCrop* Season = nullptr)
+                       const FSeasonalCrop* Season = nullptr, bool Nanite = false, bool* ClosedPlate = nullptr)
 {
     const auto& Meshes = Library.GetArrayField(TEXT("meshes"));
     TArray<int32> Ids{Part.GetIntegerField(TEXT("mesh"))};
@@ -338,6 +385,7 @@ UStaticMesh* Prototype(const FJsonObject& Part, const FJsonObject& Library,
         Geometry.Seek(Offset);
         Geometry.Serialize(Bytes.GetData(), Length);
         if (Geometry.IsError() || !FarmLibrary::DecodeMesh(*Mesh, Bytes, Sections[I], Offset)) return nullptr;
+        if (ClosedPlate) *ClosedPlate = Ids.Num() == 1 && FFarmPlateGrid::Matches(Sections[I]);
         if (Fruit || Season)
         {
             // Each berry begins with one contiguous skin, separated from
@@ -387,6 +435,25 @@ UStaticMesh* Prototype(const FJsonObject& Part, const FJsonObject& Library,
         }
         Levels.Add(&Sections[I]);
     }
+    if (Nanite)
+    {
+        if (auto* Mesh = FarmNanitePlant(Sections[0], Parent, Fruit))
+        {
+            if (FarmRaster()) return Mesh;
+            // Only the primary view may simplify clusters. Require the complete
+            // fallback for both hardware rays and the deformed ISM batches.
+            const auto* Data = Mesh->GetRenderData();
+            const auto* Proxy = Data ? Data->RayTracingProxy : nullptr;
+            const int32 Triangles = Data && Data->LODResources.Num() ? Data->LODResources[0].GetNumTriangles() : 0;
+            if (Proxy && Proxy->bUsingRenderingLODs && Proxy->LODs.Num() == 1 &&
+                Triangles == Sections[0].ProcIndexBuffer.Num() / 3) return Mesh;
+            UE_LOG(LogFarm, Warning, TEXT("Using conventional plant for RT: shared=%d triangles=%d/%d"),
+                   Proxy && Proxy->bUsingRenderingLODs, Triangles, Sections[0].ProcIndexBuffer.Num() / 3);
+        }
+#if WITH_EDITOR
+        if (FParse::Param(FarmArguments(), TEXT("FarmBakePlants"))) return nullptr;
+#endif
+    }
     return Fruit ? BuildFarmMesh(Levels, Parent, 4, Fruit) : BuildFarmMesh(Levels, Parent);
 }
 
@@ -408,8 +475,8 @@ UTexture2D* JointTable(TArray<float>& Entries)
 }
 }
 
-void FFarmSite::FCrop::AddLevel(int32 Level, AActor& Owner, UStaticMesh* Mesh, UMaterialInterface* Skin,
-                                UMaterialInterface* Fruit, bool Rest, bool Recorded)
+static UInstancedStaticMeshComponent* MakeCropBatch(AActor& Owner, UStaticMesh* Mesh, UMaterialInterface* Skin,
+                                                   UMaterialInterface* Fruit, bool Rest, bool Recorded)
 {
     auto* Batch = NewObject<UInstancedStaticMeshComponent>(&Owner);
     Batch->SetMobility(Rest ? EComponentMobility::Static : EComponentMobility::Movable);
@@ -424,9 +491,43 @@ void FFarmSite::FCrop::AddLevel(int32 Level, AActor& Owner, UStaticMesh* Mesh, U
     Batch->bEvaluateWorldPositionOffset = Recorded && !Rest;
     Batch->bEvaluateWorldPositionOffsetInRayTracing = false;
     Batch->SetBoundsScale(FarmBoundsScale);
+    return Batch;
+}
+
+void FFarmSite::FCrop::AddLevel(int32 Level, AActor& Owner, UStaticMesh* Mesh, UMaterialInterface* Skin,
+                                UMaterialInterface* Fruit, bool Rest, bool Recorded,
+                                UStaticMesh* RayMesh, bool TraceShadows)
+{
+    // Control for GI rays that read the Lumen surface cache. Populate the
+    // loaded template before registering the first batch. Never resave it.
+    if (!RayMesh && FarmTraceTrial(TEXT("FarmCropCards")))
+    {
+        const auto* Before = Mesh->GetRenderData()->LODResources[0].CardRepresentationData;
+        const int32 Existing = Before ? Before->MeshCardsBuildData.CardBuildData.Num() : INDEX_NONE;
+        const int32 Added = BuildFarmCards(Mesh, true);
+        UE_LOG(LogFarm, Display, TEXT("FarmCropCards level=%d previous=%d added=%d"), Level, Existing, Added);
+    }
+    auto* Batch = MakeCropBatch(Owner, Mesh, Skin, Fruit, Rest, Recorded);
+    if (RayMesh)
+    {
+        // UE's shadow, indirect and reflection masks are independent. Keep
+        // the primary Nanite shell and exclude duplicate hits from the TLAS.
+        if (TraceShadows) Batch->SetVisibleInRayTracing(false);
+        else Batch->SetAffectDynamicIndirectLighting(false);
+        auto* Proxy = MakeCropBatch(Owner, RayMesh, Skin, Fruit, true, false);
+        Proxy->SetHiddenInGame(true);
+        Proxy->SetAffectIndirectLightingWhileHidden(true);
+        Proxy->SetCastHiddenShadow(TraceShadows);
+        Proxy->RegisterComponent();
+        Levels[Level].RayProxy = Proxy;
+    }
     Levels[Level].Component = Batch;
     Levels[Level].Model = Level;
     Batch->RegisterComponent();
+#if WITH_EDITOR
+    if (Mesh->HasValidNaniteData())
+        UE_LOG(LogFarm, Display, TEXT("Built crop Nanite LOD%d"), Level);
+#endif
 }
 
 // Fine HWRT can only select the two double-sided shells. Keep the remaining
@@ -452,11 +553,14 @@ struct FFarmSite::FDeferredCrops
             if (!Base || !Base->GetStaticMesh()) return false;
             UStaticMesh* Original = Base->GetStaticMesh();
             const bool Fruit = Original->GetStaticMaterials().Num() > 1;
+            // Cooked Nanite slots have static materials without the joint table.
+            // The conventional lower levels must still supply moving batches.
+            auto* Leaves = Family.MovingLeaves ? Family.MovingLeaves.Get() : Original->GetMaterial(0);
+            auto* Berry = Family.MovingFruit ? Family.MovingFruit.Get() : (Fruit ? Original->GetMaterial(1) : nullptr);
             const auto* Season = Seasons.Find(Parts[I]->GetStringField(TEXT("name")));
             for (int32 Level = 2; Level < 4; ++Level)
             {
-                auto* Mesh = FarmSiteData::Prototype(*Parts[I], *Library, *Geometry, Original->GetMaterial(0),
-                    Fruit ? Original->GetMaterial(1) : nullptr, Level,
+                auto* Mesh = FarmSiteData::Prototype(*Parts[I], *Library, *Geometry, Leaves, Berry, Level,
                     Site.TraceMotion ? &Family.JointLimits : nullptr, Season);
                 if (!Mesh) return false;
                 Family.AddLevel(Level, *Root, Mesh, Base->GetMaterial(0), Fruit ? Base->GetMaterial(1) : nullptr,
@@ -474,6 +578,7 @@ struct FFarmSite::FMotionPass
 {
     IConsoleVariable* WPO = nullptr;
     IConsoleVariable* Count = nullptr;
+    IConsoleVariable* AsyncBuild = nullptr;
     const FName Tag{TEXT("StrawberrySiteMotion")};
     float RadiusCm = 800.f, Threshold = .0002f;
     int32 Capacity = 256;
@@ -499,6 +604,13 @@ struct FFarmSite::FMotionPass
         if (!WPO || !Count || !Mode || Mode->GetInt() == 0) return false;
         Count->Set(-1, ECVF_SetByTemp, Tag);
         WPO->Set(1, ECVF_SetByTemp, Tag);
+        // Only move the existing updates to the compute queue. Do not
+        // reduce the number of independently simulated leaf instances.
+        if (FParse::Param(Cmd, TEXT("FarmAsyncBuild")) && GRHISupportsRayTracingAsyncBuildAccelerationStructure)
+        {
+            AsyncBuild = IConsoleManager::Get().FindConsoleVariable(TEXT("r.RayTracing.AsyncBuild"));
+            if (AsyncBuild) AsyncBuild->Set(1, ECVF_SetByTemp, Tag);
+        }
         UE_LOG(LogFarm,Display,TEXT("Site RT WPO=%d instances=%d capacity=%d radius_cm=%.0f threshold_mm=%.3f all=%d"),
                WPO->GetInt(),Count->GetInt(),Capacity,RadiusCm,1000.f*Threshold,All);
         return WPO->GetInt() == 1 && Count->GetInt() == -1;
@@ -509,6 +621,7 @@ struct FFarmSite::FMotionPass
         // Remove only this viewer's entries, including their priority.
         if (WPO) WPO->Unset(ECVF_SetByTemp,Tag);
         if (Count) Count->Unset(ECVF_SetByTemp,Tag);
+        if (AsyncBuild) AsyncBuild->Unset(ECVF_SetByTemp,Tag);
     }
 
     bool Active(const FCrop& Family, const FCrop::FPatch& Patch, TConstArrayView<FVector> Eyes,
@@ -615,35 +728,9 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     }
     if (!CheckLeafPoses(*Library, Parts, Alternates, Geometry->TotalSize(), Error)) return false;
     TArray<FFarmSiteInstance> Plan;
-    const bool FuyangKit = Parts.Contains(TEXT("fy-rail")) && Parts.Contains(TEXT("fy-rail-1")) &&
-                            Parts.Contains(TEXT("fy-rail-2")) && Parts.Contains(TEXT("fy-anchor"));
     const bool Exhibit = !bExternal && FParse::Param(FarmArguments(), TEXT("Explore")) &&
                          !FParse::Param(FarmArguments(), TEXT("Research"));
-    const bool MixCrops = Exhibit && Library->HasField(TEXT("strawberry_truss_seeds"));
-    TArray<FFarmHarvestProfile> Profiles;
-    if (MixCrops && !HarvestProfiles(Parts, Profiles))
-    {
-        Error = TEXT("草莓冠层与花果数据不完整");
-        return false;
-    }
-    if (!MakeFarmSitePlan(Map, Plan, Error, Parts.Contains(TEXT("lamp-45")), FuyangKit, false,
-                          []{ return false; }, MixCrops, Profiles)) return false;
-    if (Alternates)
-        for (auto& Item : Plan)
-            if (Item.bAlternateLeaves) Item.Name += TEXT("-leaf");
-    if (Exhibit && Parts.Contains(TEXT("bed-soil-1")))
-    {
-        // Only the soil changes. Keep the planned shell, label and matching feed.
-        // Draw once per bay at assembly and exclude the last mix along the shelf.
-        FRandomStream Soil(Map.Seed);
-        int32 Mix = Soil.RandRange(0, 3);
-        for (auto& Item : Plan)
-            if (Item.Name == TEXT("bed") || Item.Name.StartsWith(TEXT("bed-")))
-            {
-                Mix = (Mix + Soil.RandRange(1, 3)) % 4;
-                if (Mix) Item.Name += FString::Printf(TEXT("-soil-%d"), Mix);
-            }
-    }
+    if (!PlaceDisplay(Map, *Library, Parts, Exhibit, Alternates, Plan, []{ return false; }, Error)) return false;
     TMap<FString, FSeasonalCrop> Seasons;
     if (Exhibit)
         for (const auto& Entry : Parts)
@@ -746,7 +833,7 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     const int32 Addresses = Binding.Indices.Num();
     auto* Indices = JointTable(Binding.Indices);
     if (!Indices) { Error = TEXT("场景关节总数超出贴图容量"); return false; }
-    if (FarmRaster() && Map.Lights)
+    if ((FarmRaster() || (!bExternal && (FarmFastSite() || FarmTransferTrial()))) && Map.Lights)
     {
         Error = TEXT("照明布局与当前场地不一致，请重新应用布局");
         if (!LightingData) return false;
@@ -756,6 +843,8 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     auto* Metal = HallSurface();
     auto* Floor = Slab.Make(Solid, *Root);
     if (Exhibit) BindFarmFloor(*Floor, Map);
+    if (Exhibit && Map.Farm == TEXT("fuyang") && FParse::Param(FarmArguments(), TEXT("FarmFloorCoat")))
+        Floor->SetScalarParameterValue(TEXT("FloorCoat"), 1.f);
     auto* Leaves = Hall.Make(Plant, *Root);
     auto* Fruit = Hall.Make(Berry, *Root);
     // Keep the hall UVs for stage, variant and ripening. The close-up atlas
@@ -842,7 +931,18 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     if (bHardwareCrops && !FParse::Param(FarmArguments(), TEXT("FarmEagerPlants")))
         DeferredCrops = MakeShared<FDeferredCrops>();
     const int32 WarmLevels = DeferredCrops ? 2 : 4;
+    const auto* RayMode = IConsoleManager::Get().FindConsoleVariable(TEXT("r.RayTracing.Nanite.Mode"));
+    const bool FullFallback = bHardwareCrops && RayMode && RayMode->GetInt() == 0;
+    const bool NanitePlants = Exhibit && ((Raster && !bHardwareCrops) || FullFallback) && bRestBatches &&
+        FParse::Param(FarmArguments(), TEXT("FarmNanitePlants")) && UseNanite(GMaxRHIShaderPlatform);
+    int32 Candidates = 0, Loaded = 0;
+    const bool FarRays = FarmTraceTrial(TEXT("FarmFarRays"));
+    const bool FarProxy = FarRays || FarmTraceTrial(TEXT("FarmFarIndirect"));
+    if (FarProxy && (!NanitePlants || !bHardwareCrops || bExternal)) return false;
     TMap<FString, UStaticMesh*> Meshes;
+    const bool TestPlates = bHardwareCrops && !bExternal && Map.Lights &&
+        FarmTraceTrial(TEXT("FarmPlateGrid")) && !FarmTransferTrial();
+    bool ClosedPlate = false;
     int64 FullTriangles = 0;
     for (auto& Entry : Groups)
     {
@@ -861,7 +961,7 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
             Family->Levels.SetNum(4);
             Family->bStrawberry = Strawberry;
             Family->JointCount = Group.Part->GetIntegerField(TEXT("count"));
-            if (TraceMotion) Family->JointLimits.SetNumZeroed(Family->JointCount);
+            if (TraceMotion || (NanitePlants && Strawberry)) Family->JointLimits.SetNumZeroed(Family->JointCount);
             if (DeferredCrops) DeferredCrops->Parts.Add(Group.Part);
         }
         for (int32 Level = 0; Level < (Crop ? WarmLevels : 1); ++Level)
@@ -870,16 +970,22 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
             auto*& Mesh = Meshes.FindOrAdd(Key);
             if (!Mesh)
             {
-                // Keep the animated MIDs on the mesh, including while all its instances sleep.
+                const bool Candidate = NanitePlants && Strawberry && Level < 2;
                 Mesh = Prototype(*Group.Part, *Library, *Geometry, Crop ? Leaves : Solid,
                                  HasFruit ? Fruit : nullptr, Crop ? Level : INDEX_NONE,
-                                 (Family && TraceMotion) ? &Family->JointLimits : nullptr, Seasons.Find(Name));
+                                 (Family && !Family->JointLimits.IsEmpty()) ? &Family->JointLimits : nullptr, Seasons.Find(Name),
+                                 Candidate, TestPlates && Name == TEXT("deck") ? &ClosedPlate : nullptr);
                 if (!Mesh) { Error = TEXT("无效网格  ") + Name; return false; }
+                if (Candidate)
+                {
+                    ++Candidates;
+                    if (Mesh->HasValidNaniteData()) ++Loaded;
+                }
                 // The low-detail trough seals the service channel with a
                 // single face. Keep the open recess and its occlusion until
                 // the whole two-metre unit subtends a much smaller angle.
                 float Override = 0.f;
-                if (Raster && (Name == TEXT("bed") || Name.StartsWith(TEXT("bed-"))) &&
+                if (Raster && !bHardwareCrops && (Name == TEXT("bed") || Name.StartsWith(TEXT("bed-"))) &&
                     !FParse::Value(FarmArguments(), TEXT("CloseLOD="), Override))
                 {
                     auto* LOD = Mesh->GetRenderData();
@@ -893,7 +999,21 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
             }
             if (Crop)
             {
-                Family->AddLevel(Level, *Root, Mesh, Skin, HasFruit ? RestFruit : nullptr, bRestBatches, bRecorded);
+                UStaticMesh* RayMesh = nullptr;
+                if (FarProxy && Strawberry && Level == 1)
+                {
+                    RayMesh = Prototype(*Group.Part, *Library, *Geometry, Leaves, HasFruit ? Fruit : nullptr,
+                                        2, nullptr, Seasons.Find(Name));
+                    if (!RayMesh || !RayMesh->GetRenderData() || !RayMesh->GetRenderData()->RayTracingProxy ||
+                        !Mesh->HasValidNaniteData()) return false;
+                }
+                Family->AddLevel(Level, *Root, Mesh, Skin, HasFruit ? RestFruit : nullptr, bRestBatches, bRecorded,
+                                 RayMesh, FarRays);
+                if (Mesh->HasValidNaniteData())
+                {
+                    Family->MovingLeaves.Reset(Leaves);
+                    if (HasFruit) Family->MovingFruit.Reset(Fruit);
+                }
                 if (Level == 0)
                 {
                     const auto Bounds = Mesh->GetBounds();
@@ -919,6 +1039,17 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
                 Batch->RegisterComponent();
             }
         }
+        if (Family && Strawberry && FarmFastSite() && !FarmTraceTrial(TEXT("FarmFastFullShadow")))
+        {
+            // Only the projection atlas uses the simplified mesh. Keep all
+            // shadow views on a single level so moving a joint or turning
+            // the camera cannot switch the silhouette between frames.
+            UStaticMesh* Projected = WarmLevels > 2 ? Family->Levels[2].Component->GetStaticMesh().Get() :
+                Prototype(*Group.Part, *Library, *Geometry, Leaves, HasFruit ? Fruit : nullptr,
+                          2, Family->JointLimits.IsEmpty() ? nullptr : &Family->JointLimits, Seasons.Find(Name));
+            if (!Projected) { Error = TEXT("植株投影网格加载失败  ") + Name; return false; }
+            Family->ShadowMesh.Reset(Projected);
+        }
         const int32 MeshId = Group.Part->GetIntegerField(TEXT("mesh"));
         const auto& Description = Library->GetArrayField(TEXT("meshes"))[MeshId]->AsObject();
         FullTriangles += int64(Group.Transforms.Num()) * (Description->GetIntegerField(TEXT("indices"))/3);
@@ -932,11 +1063,22 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     }
     if (Audit)
     {
+        if (!FFileHelper::SaveStringToFile(FString::Printf(TEXT("eligible,nanite,fallback\n%d,%d,%d\n"),
+            Candidates, Loaded, Candidates - Loaded), *(Owner.Output / TEXT("plant-meshes.csv")),
+            FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)) return false;
         CropAuditPath = Owner.Output / TEXT("crop-batches.csv");
-        CropAudit = TEXT("step,x_cm,y_cm,z_cm,lod0,lod1,lod2,lod3,rest,view_motion,trace_motion,models,instance_triangles,changed\n");
+        CropAudit = TEXT("step,x_cm,y_cm,z_cm,lod0,lod1,lod2,lod3,rest,view_motion,trace_motion,models,instance_triangles,changed,instance_cards,ray_rest,ray_source_triangles,ray_proxy_triangles\n");
     }
     if (!FFarmMarkings::Build(*Root, Map, DataRoot, Error) ||
         !Ambient.Open(*Root, Binding.Flowers, Map.Seed, Map.Display.Bees, Map.Display.Petals)) return false;
+    if (bHardwareCrops && NanitePlants && Candidates > 0 && Loaded == Candidates && Map.Farm == TEXT("fuyang"))
+        Lights.EnableAdaptiveSampling();
+    // This only filters primary draws. Off-camera instances stay in the ray tracing scene.
+    if (((Raster && !bHardwareCrops) || (bHardwareCrops && FParse::Param(FarmArguments(), TEXT("FarmHardwareOcclusion")))) &&
+        !FParse::Param(FarmArguments(), TEXT("NoFarmOcclusion")))
+        Occlusion = FSceneViewExtensions::NewExtension<FFarmOcclusion>(Owner.GetWorld());
+    if (ClosedPlate)
+        PlateGrid = FSceneViewExtensions::NewExtension<FFarmPlateGrid>(Owner.GetWorld(), TConstArrayView<FFarmSiteInstance>(Plan), Lights);
     UE_LOG(LogFarm, Display, TEXT("Built site %s parts=%d instances=%d batches=%d LOD0=%lld organs=%d joints=%d flowers=%d recorded=%d seconds=%.3f"),
            *Map.LayoutId, Meshes.Num(), Plan.Num(), Groups.Num()+(WarmLevels-1)*Crops.Num(), FullTriangles, Owner.Organs, Addresses,
            Binding.Flowers.Num(), bRecorded, FPlatformTime::Seconds()-Start);
@@ -987,6 +1129,12 @@ int32 FFarmSite::FCrop::MotionBatch(int32 Level, int32 Capacity, bool RayTracing
     Batch->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     Batch->SetCanEverAffectNavigation(false);
     Batch->SetStaticMesh(Base->GetStaticMesh());
+    if (Base->GetStaticMesh()->HasValidNaniteData())
+    {
+        Batch->SetForceDisableNanite(true);
+        Batch->SetMaterial(0, MovingLeaves.Get());
+        if (MovingFruit) Batch->SetMaterial(1, MovingFruit.Get());
+    }
     Batch->SetRemoveSwap();
     Batch->SetNumCustomDataFloats(3);
     Batch->bEvaluateWorldPositionOffset = true;
@@ -1047,14 +1195,16 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
     // Preserve curled leaves and their own shadows within the local
     // three-tube footprint. A simpler shell can unfold under an oblique
     // tube and expose a whole leaf at once. Move BOTH passes together.
-    double Near = Raster ? 362. : 0.;
-    if (Raster && FParse::Value(FarmArguments(), TEXT("FarmDetail="), Near))
+    double Near = Raster && !bHardwareCrops ? 362. : 0.;
+    if (Raster && !bHardwareCrops && FParse::Value(FarmArguments(), TEXT("FarmDetail="), Near))
         Near = FMath::Clamp(Near, 0., 480.);
     int32 Totals[4] = {};
     int32 Moves = 0;
     int32 Active = 0, Pages = 0, Pool = 0, Largest = 0;
     int32 RestCount = 0, ViewMotion = 0, TraceCount = 0;
-    int64 InstanceTriangles = 0;
+    int64 InstanceTriangles = 0, InstanceCards = 0;
+    int32 RayRest = 0;
+    int64 RaySource = 0, RayProxy = 0;
     TArray<FTransform> Places;
     TArray<float> InstanceData;
     TArray<int32,TInlineAllocator<32>> PendingMotion;
@@ -1132,6 +1282,11 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
                 auto* Component = Old.Component.Get();
                 if (!Component || !Old.Members.IsValidIndex(Patch.Slot) || Old.Members[Patch.Slot] != I ||
                     !Component->RemoveInstance(Patch.Slot)) return false;
+                if (auto* Proxy = Old.RayProxy.Get())
+                {
+                    if (!Proxy->RemoveInstance(Patch.Slot)) return false;
+                    if (Proxy->GetInstanceCount() == 0) Proxy->MarkRenderStateDirty();
+                }
                 Old.Members.RemoveAtSwap(Patch.Slot,1,EAllowShrinking::No);
                 if (Old.Members.IsValidIndex(Patch.Slot))
                     Family.Patches[Old.Members[Patch.Slot]].Slot = Patch.Slot;
@@ -1164,6 +1319,8 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
                 continue;
             }
             auto* Batch = Level.Component.Get();
+            auto* Proxy = Level.RayProxy.Get();
+            if (Level.RayProxy.IsStale() || (Proxy && Proxy->GetInstanceCount() != Level.Members.Num())) return false;
             if (!Batch || Batch->GetInstanceCount() != Level.Members.Num()) return false;
             if (!Level.Arriving.IsEmpty())
             {
@@ -1181,10 +1338,15 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
                     InstanceData.Add(Patch.Tone.X);
                     InstanceData.Add(Patch.Tone.Y);
                 }
-                Batch->AddInstances(Places,false,false,false);
-                if (Batch->GetInstanceCount() != Level.Members.Num() ||
-                    !Batch->SetCustomData(First,Level.Members.Num()-1,InstanceData,false)) return false;
-                if (!First) Batch->MarkRenderStateDirty(); // Previously empty, possibly no scene proxy.
+                auto Upload = [&](UInstancedStaticMeshComponent* Target)
+                {
+                    Target->AddInstances(Places,false,false,false);
+                    if (Target->GetInstanceCount() != Level.Members.Num() ||
+                        !Target->SetCustomData(First,Level.Members.Num()-1,InstanceData,false)) return false;
+                    if (!First) Target->MarkRenderStateDirty(); // Previously empty, possibly no scene proxy.
+                    return true;
+                };
+                if (!Upload(Batch) || (Proxy && !Upload(Proxy))) return false;
                 Level.Arriving.Reset();
             }
             if (!CropAuditPath.IsEmpty() && !Level.Members.IsEmpty())
@@ -1195,6 +1357,16 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
                 else RestCount += Count;
                 const auto& Model = Batch->GetStaticMesh()->GetRenderData()->LODResources[0];
                 InstanceTriangles += int64(Count) * Model.GetNumTriangles();
+                if (Proxy)
+                {
+                    RayRest += Count;
+                    RaySource += int64(Count) * Model.GetNumTriangles();
+                    RayProxy += int64(Count) * Proxy->GetStaticMesh()->GetRenderData()->LODResources[0].GetNumTriangles();
+                    if (Proxy->PerInstanceSMCustomData != Batch->PerInstanceSMCustomData) return false;
+                }
+                // Read after registration as editor card generation can be asynchronous.
+                if (const auto* Cards = Model.CardRepresentationData)
+                    InstanceCards += int64(Count) * Cards->MeshCardsBuildData.CardBuildData.Num();
             }
             if (Test)
             {
@@ -1225,9 +1397,10 @@ bool FFarmSite::UpdateCrops(const FVector& Eye, TConstArrayView<FVector> Cameras
         }
     }
     if (!CropAuditPath.IsEmpty() && (Moves > 0 || Cut))
-        CropAudit.Appendf(TEXT("%d,%.3f,%.3f,%.3f,%d,%d,%d,%d,%d,%d,%d,%d,%lld,%d\n"),
+        CropAudit.Appendf(TEXT("%d,%.3f,%.3f,%.3f,%d,%d,%d,%d,%d,%d,%d,%d,%lld,%d,%lld,%d,%lld,%lld\n"),
                           CropStep, Eye.X, Eye.Y, Eye.Z, Totals[0], Totals[1], Totals[2], Totals[3],
-                          RestCount, ViewMotion, TraceCount, Crops.Num()*(DeferredCrops ? 2 : 4), InstanceTriangles, Moves);
+                          RestCount, ViewMotion, TraceCount, Crops.Num()*(DeferredCrops ? 2 : 4), InstanceTriangles, Moves,
+                          InstanceCards, RayRest, RaySource, RayProxy);
     if (Test && Moves > 0)
     {
         UE_LOG(LogFarm, Display, TEXT("Site crop batches LOD=%d/%d/%d/%d changed=%d views=%d cut=%d"),
@@ -1268,6 +1441,7 @@ void FFarmSite::Update(AFarmMode& Owner, const FVector& Eye, TConstArrayView<FVe
         Owner.Stop(false);
         return;
     }
+    Lights.UpdateSampling(*Lens);
     Lights.Update(Eye, Cameras);
     if (Raster)
     {
@@ -1280,9 +1454,29 @@ void FFarmSite::Update(AFarmMode& Owner, const FVector& Eye, TConstArrayView<FVe
             for (const auto& Patch : Family.Patches)
             {
                 const auto* Batch = Family.Levels[Patch.Batch].Component.Get();
-                if (Batch)
-                    Shadows.Add(Batch->GetStaticMesh(), Patch.Placement,
-                                bFullCasters || Patch.bDeformed ? Patch.Base : 0.f, Patch.Circuit);
+                if (!Batch) continue;
+                const bool Moving = bFullCasters || Patch.bDeformed;
+                float Bend = -1.f;
+                if (Moving && !Family.JointLimits.IsEmpty())
+                {
+                    // Bound every vertex of every resident LOD by the current
+                    // translation plus |twist| times the longest weighted lever.
+                    const int32 First = FMath::RoundToInt(FMath::Abs(Patch.Base)) - 1;
+                    Bend = 0.f;
+                    for (int32 J = 0; J < Family.JointLimits.Num(); ++J)
+                    {
+                        if (!CropJoints.IsValidIndex(First + J)) { Bend = -1.f; break; }
+                        const int32 Id = int32(CropJoints[First + J]);
+                        if (Id == INDEX_NONE) continue;
+                        if (!Owner.Motion.IsValidIndex(Id)) { Bend = -1.f; break; }
+                        const auto& M = Owner.Motion[Id];
+                        const auto& W = Family.JointLimits[J];
+                        const float Radius = W.X * FMath::Sqrt(M.X*M.X + M.Y*M.Y + M.Z*M.Z) + W.Y * FMath::Abs(M.W);
+                        Bend = FMath::Max(Bend, 100.f * Radius + .1f);
+                    }
+                }
+                UStaticMesh* Projected = Family.ShadowMesh ? Family.ShadowMesh.Get() : Batch->GetStaticMesh().Get();
+                Shadows.Add(Projected, Patch.Placement, Moving ? Patch.Base : 0.f, Patch.Circuit, Bend);
             }
         }
         Raster->Aircraft(Owner.Body, Owner.Blades);
@@ -1305,6 +1499,9 @@ void FFarmSite::Close()
         CropAudit.Reset();
     }
     Ambient.Close();
+    if (Occlusion) Occlusion->Close();
+    Occlusion.Reset();
+    PlateGrid.Reset();
     Lights.Close();
     Raster.Reset();
     LightingData.Reset();

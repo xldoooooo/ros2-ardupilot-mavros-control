@@ -3,6 +3,7 @@
 #include "FarmMode.h"
 #include "FarmProfile.h"
 #include "GameFramework/GameUserSettings.h"
+#include "RHIGlobals.h"
 #include "Serialization/JsonSerializer.h"
 #if PLATFORM_WINDOWS
 #include "Windows/WindowsHWrapper.h"
@@ -35,8 +36,8 @@ const FFarmChoice& FFarmSettings::Field(int32 Id)
         {TEXT("focus"), TEXT("景深"), TEXT("巡检和环绕镜头对焦于观察目标。\n自由视角保持清晰，便于检查细节。"), Toggle, 1},
         {TEXT("bloom"), TEXT("泛光"), TEXT("控制 LED 灯条和反光表面周围的光晕。"), Toggle, 1},
         {TEXT("fog"), TEXT("体积雾"), TEXT("模拟厂房空气对光线的散射。\n关闭可降低部分渲染负载。"), Toggle, 1},
-        {TEXT("renderer"), TEXT("渲染模式"), TEXT("实时光栅无需硬件光追。\n切换需重启，画质、地图与灯路会保留。"),
-         {TEXT("硬件光追"), TEXT("实时光栅")}, 0}
+        {TEXT("renderer"), TEXT("渲染模式"), TEXT("高帧率光追在富阳整厂使用灯光缓存。\n切换需重启，保留画质、地图和灯路。"),
+         {TEXT("硬件光追"), TEXT("实时光栅"), TEXT("高帧率光追")}, 0}
     };
     static_assert(UE_ARRAY_COUNT(Fields) == Count);
     return Fields[Id];
@@ -45,19 +46,20 @@ const FFarmChoice& FFarmSettings::Field(int32 Id)
 FFarmSettings::FFarmSettings()
 {
     for (int32 I = 0; I < Count; ++I) Value[I] = Field(I).Default;
-    Value[Renderer] = FarmRaster(); // Resetting a quality preset never switches the device.
+    Value[Renderer] = FarmRendererIndex(); // Resetting a quality preset never switches the device.
 }
 
 // PostConfigInit reads the preference before the DX12 device exists.
-bool FFarmSettings::SavedRaster()
+int32 FFarmSettings::SavedRenderer()
 {
     const FString Path = FPaths::ProjectSavedDir() / TEXT("Explore.json");
     FString Json;
     TSharedPtr<FJsonObject> Object;
     double Choice;
-    return FPaths::FileExists(Path) && FFileHelper::LoadFileToString(Json, *Path) &&
-           FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Object) && Object &&
-           Object->TryGetNumberField(TEXT("renderer"), Choice) && Choice == 1.;
+    if (FPaths::FileExists(Path) && FFileHelper::LoadFileToString(Json, *Path) &&
+        FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Object) && Object &&
+        Object->TryGetNumberField(TEXT("renderer"), Choice) && (Choice == 1. || Choice == 2.)) return int32(Choice);
+    return 0;
 }
 
 bool FFarmSettings::HardwareUnavailable()
@@ -196,14 +198,79 @@ void FFarmSettings::ApplyRendering() const
     // changes the saved preset, screen percentage or scientific cameras.
     const TCHAR* Cmd = FCommandLine::Get();
     int32 Updates;
+    if (FarmRendererIndex() == 2)
+    {
+        // Restore ordinary Lumen and MegaLights when moving to a sample or external site.
+        const bool Fast = FarmFastSite();
+        Set(TEXT("r.MegaLights.Allowed"), Fast ? 0 : 1);
+        Set(TEXT("r.Lumen.HardwareRayTracing.LightingMode"), Fast ? 2 : 1);
+        if (Fast)
+        {
+            Set(TEXT("r.DynamicGlobalIlluminationMethod"), 0);
+            Set(TEXT("r.Lumen.HardwareRayTracing"), 1);
+            Set(TEXT("r.ReflectionMethod"), FarmTraceTrial(TEXT("FarmFastNoReflections")) ? 0 : 1);
+            Set(TEXT("r.Lumen.Reflections.DownsampleFactor"), Value[Reflections] == 3 ? 1 : 2);
+        }
+    }
+    else if (FarmTransferTrial())
+    {
+        // FFarmSiteLights routes all circuits into the transfer field. Keep
+        // standalone ray-traced reflections, but no second diffuse solution.
+        Set(TEXT("r.DynamicGlobalIlluminationMethod"), 0);
+        if (FarmTraceTrial(TEXT("FarmCircuitCache"))) Set(TEXT("r.MegaLights.Allowed"), 0);
+        Set(TEXT("r.Lumen.HardwareRayTracing.LightingMode"), 2);
+    }
+    else if (FarmTraceTrial(TEXT("FarmSurfaceGI")))
+    {
+        // Keep hardware visibility and reflection hit shading. Reuse Lumen
+        // surface lighting only for GI rays in this diagnostic.
+        Set(TEXT("r.Lumen.HardwareRayTracing.LightingMode"), 2);
+    }
+    if (FarmTraceTrial(TEXT("FarmAOReuse")))
+        Set(TEXT("r.Lumen.ScreenProbeGather.ShortRangeAO.DownsampleFactor"), 2);
+    // Test only indirect screen-probe hits on the front of two-sided
+    // foliage. Keep shadow rays, the off-screen fallback and reflections.
+    if (FarmTraceTrial(TEXT("FarmFoliageHits")) && !FarmTransferTrial())
+        Set(TEXT("r.Lumen.ScreenProbeGather.ScreenTraces.HZBTraversal.SkipFoliageHits"), 0);
+    if (FarmTraceTrial(TEXT("FarmFineTiles")))
+        Set(TEXT("r.Forward.LightGridPixelSize"), 32);
+    // Leave all instances in the ray scene. This diagnostic lets UE
+    // schedule dynamic geometry refits using previous ray hit feedback.
+    if (FarmTraceTrial(TEXT("FarmHitFeedback")) && GRHISupportsInlineRayTracing)
+        Set(TEXT("r.RayTracing.Scene.UseTracingFeedback"), 1);
+    if (FarmTraceTrial(TEXT("FarmLayerGrid")))
+    {
+        // Finer Z bins for the HZB and rect-light planes at shelf boundaries.
+        // World-space light lists for off-screen hits are unchanged.
+        Set(TEXT("r.Forward.LightGridSizeZ"), 64);
+    }
+    if (FarmTraceTrial(TEXT("FarmHalfSamples")))
+        Set(TEXT("r.MegaLights.NumSamplesPerPixel"), 2);
+    if (FarmTraceTrial(TEXT("FarmScreenFirst")))
+    {
+        // Test close blockers in current full-resolution depth first.
+        // Leave world tracing enabled for unresolved and off-screen rays.
+        Set(TEXT("r.MegaLights.ScreenTraces.Quality"), 1);
+        Set(TEXT("r.MegaLights.ScreenTraces"), 1);
+    }
+    if (FarmTraceTrial(TEXT("FarmShelfGrid")))
+    {
+        // RackGrid starts at 160 cm. Prepend a 5 cm cell level at
+        // resolution 32. Keep the original six levels and per-cell budget.
+        Set(TEXT("r.Forward.WorldLightGrid.ClipmapWorldExtent"), 80);
+        Set(TEXT("r.Forward.WorldLightGrid.NumClipmaps"), 7);
+    }
     if (FParse::Param(Cmd, TEXT("Explore")) && !FParse::Param(Cmd, TEXT("Research")) &&
         FParse::Value(Cmd, TEXT("ExploreProbeUpdates="), Updates) && Updates >= 8 && Updates <= 350)
         Set(TEXT("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget"), Updates);
+    // Refine the hit-lighting light list without changing its world extent,
+    // light budget, sample count or the saved quality preset.
+    if (FParse::Param(Cmd, TEXT("Explore")) && !FParse::Param(Cmd, TEXT("Research")) &&
+        FParse::Param(Cmd, TEXT("ExploreGrid32")))
+        Set(TEXT("r.Forward.WorldLightGrid.Resolution"), 32);
     // Keep diagnostic overrides separate from the optional viewer budget.
     if (FParse::Param(Cmd, TEXT("ExploreTiming")))
     {
-        if (FParse::Param(Cmd, TEXT("ExploreGrid32")))
-            Set(TEXT("r.Forward.WorldLightGrid.Resolution"), 32);
 #if PLATFORM_WINDOWS
         // Per-process work ordering trials for the opt-in Windows viewer.
         if (!GIsEditor && FParse::Param(Cmd, TEXT("Explore")) && !FParse::Param(Cmd, TEXT("Research")))
@@ -214,6 +281,10 @@ void FFarmSettings::ApplyRendering() const
                 Set(TEXT("r.Lumen.AsyncCompute"), 1);
             if (FParse::Param(Cmd, TEXT("ExploreTraceGroup16")))
                 Set(TEXT("r.MegaLights.TraceCompaction.ThreadGroupSize"), 16);
+            if (FParse::Param(Cmd, TEXT("ExploreAsyncLightSamples")))
+                Set(TEXT("r.MegaLights.AsyncCompute.GenerateSamples"), 1);
+            if (FParse::Param(Cmd, TEXT("ExploreReflectionTiles4")))
+                Set(TEXT("r.Lumen.Reflections.TraceCompaction.GroupSizeInTraceTiles"), 4);
         }
 #endif
         // Respect an explicit diagnostic grid after applying the preset.
@@ -221,6 +292,12 @@ void FFarmSettings::ApplyRendering() const
         int32 Grid;
         if (FParse::Value(Cmd, TEXT("LightDownsample="), Grid) && Grid >= 0 && Grid <= 2)
             Set(TEXT("r.MegaLights.DownsampleMode"), Grid);
+    }
+    if (FarmFastSite())
+    {
+        UE_LOG(LogFarm, Display, TEXT("Interactive FastRT preset=%d scale=%d GI=cache HW=1 reflections=%d direct=cache+projection plants=%d"),
+               Value[Preset], Scales[Value[Scale]], int32(!FarmTraceTrial(TEXT("FarmFastNoReflections"))), Value[Plants]);
+        return;
     }
     UE_LOG(LogFarm, Display, TEXT("Interactive preset=%d scale=%d GI=%d HW=%d mirror=%d direct=%d plants=%d"),
            Value[Preset], Scales[Value[Scale]], Value[GI], Value[Hardware], Value[Reflections], Value[Shadows], Value[Plants]);

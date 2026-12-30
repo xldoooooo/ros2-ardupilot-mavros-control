@@ -55,5 +55,17 @@
     float roughness = lerp(Relief.g, max(.33, Relief.g + change), dry);
     float tone = 1. + .036 * (swath - .5) + .018 * (fleck - .5)
                - .019 * buff - .014 * gloss - .023 * foot;
+    // Pigment viewed through the resin. Keep the reflected lobe separate.
+    // Schlick transmission relative to normal incidence, with Smith masking
+    // for the exposed grain. Use the slab normal, not the camera's pitch.
+    if (Coat > 0.)
+    {
+        float mu = saturate(abs(ToEye.z));
+        float a = clamp(roughness, .13, .95);
+        float mask = 2. * mu / (mu + sqrt(mu * mu + a * a * (1. - mu * mu)));
+        float f = 1. - mu;
+        float through = mask * (1. - f * f * f * f * f);
+        tone *= lerp(1., through, Coat);
+    }
     return float4(saturate(Albedo * tone), clamp(roughness, .13, .95));
 }

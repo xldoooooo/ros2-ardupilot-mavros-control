@@ -4,6 +4,7 @@
 #include "CoreMinimal.h"
 
 struct FFarmMap;
+class FJsonObject;
 
 struct FFarmSiteInstance
 {
@@ -36,3 +37,13 @@ bool MakeFarmSitePlan(const FFarmMap& Map, TArray<FFarmSiteInstance>& Instances,
                       bool bExtended = false, bool bFuyangKit = false, bool bStaticOnly = false,
                       TFunctionRef<bool()> Cancelled = []{ return false; }, bool bMixedHarvest = false,
                       TConstArrayView<FFarmHarvestProfile> Profiles = {});
+
+namespace FarmSiteData
+{
+// The transfer worker has its own parsed library. Share the same selection and
+// placement logic, including alternate poses, fruit load and the soil variants.
+bool PlaceDisplay(const FFarmMap& Map, const FJsonObject& Library,
+                  const TMap<FString, TSharedPtr<FJsonObject>>& Parts, bool Exhibit, int32 Alternates,
+                  TArray<FFarmSiteInstance>& Plan, TFunctionRef<bool()> Cancelled, FString& Error);
+bool HiddenVertices(FJsonObject& Part, const FFarmMap& Map, TArray<FIntPoint>& Hidden);
+}

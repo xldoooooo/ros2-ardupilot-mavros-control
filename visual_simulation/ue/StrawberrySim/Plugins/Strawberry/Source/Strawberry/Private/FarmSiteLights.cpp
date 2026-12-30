@@ -10,11 +10,13 @@
 #include "FarmMode.h"
 #include "FarmProfile.h"
 #include "FarmSitePlan.h"
+#include "Camera/CameraComponent.h"
 #include "Components/ExponentialHeightFogComponent.h"
 #include "Components/RectLightComponent.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Engine/World.h"
+#include "HAL/IConsoleManager.h"
 #include "Materials/MaterialInstanceDynamic.h"
 
 namespace FarmSiteLight
@@ -300,6 +302,36 @@ UExponentialHeightFogComponent* AddHaze(AActor& Owner, float Density)
 struct FPool
 {
     TSharedPtr<FFarmRaster> Raster;
+    bool bCachedDirect = false;
+    IConsoleVariable* SampleGrid = nullptr;
+    IConsoleVariable* SampleCount = nullptr;
+    IConsoleVariable* ProbeBudget = nullptr;
+    IConsoleVariable* OcclusionGrid = nullptr;
+    int32 StableGrid = 0;
+    int32 StableBudget = 0;
+    int32 RecoveryFrames = 8;
+    uint64 FullRateUntil = 0;
+    bool bTurning = false;
+    bool bRecoverAO = false;
+    bool bGuardAO = false;
+    TOptional<FQuat> PreviousLook;
+    uint64 GuardUntil = 0;
+    bool bViewerBudget = false;
+    int32 PreviousBudget = 0, PreviousAO = 0;
+
+    void SetSampling(bool Recovering)
+    {
+        // Return only the participating stages to their native benchmark
+        // settings. The renderer's independent histories stay enabled.
+        if (SampleGrid) SampleGrid->Set(Recovering ? 0 : StableGrid, ECVF_SetByCode);
+        if (SampleCount) SampleCount->Set(Recovering ? 4 : 2, ECVF_SetByCode);
+        if (ProbeBudget) ProbeBudget->Set(Recovering ? FMath::Max(150, StableBudget) : StableBudget, ECVF_SetByCode);
+        if (OcclusionGrid) OcclusionGrid->Set(Recovering || bTurning ? 1 : 2, ECVF_SetByCode);
+        UE_LOG(LogFarm, Display, TEXT("FarmLightRecovery frame=%llu grid=%d probes=%d ao=%d spp=%d"), uint64(GFrameCounter),
+               SampleGrid ? SampleGrid->GetInt() : -1, ProbeBudget ? ProbeBudget->GetInt() : -1,
+               OcclusionGrid ? OcclusionGrid->GetInt() : -1, SampleCount ? SampleCount->GetInt() : -1);
+        if (!Recovering) FullRateUntil = 0;
+    }
     TWeakObjectPtr<AActor> Owner;
     TWeakObjectPtr<UExponentialHeightFogComponent> Fog;
     TArray<TWeakObjectPtr<URectLightComponent>> All, Idle[4];
@@ -368,10 +400,18 @@ struct FPool
 
     void Drive(FCircuit& Circuit, float Value)
     {
+        // A new dimmer value makes the previous visibility history unreliable.
+        // Use native sampling during the first accumulation cycle.
+        if ((SampleGrid || SampleCount || ProbeBudget || bRecoverAO) && Circuit.Value != Value)
+        {
+            if (!FullRateUntil) SetSampling(true);
+            FullRateUntil = GFrameCounter + RecoveryFrames;
+        }
         Circuit.Value = Value;
         for (auto& Face : Circuit.Faces)
             if (auto* Lens = Face.Get()) Lens->SetScalarParameterValue(TEXT("Drive"),Value * Circuit.Luminance);
-        if (Raster) return Raster->Set(Circuit.Index, Value);
+        if (Raster) Raster->Set(Circuit.Index, Value);
+        if (bCachedDirect) return;
         for (auto& Bank : Circuit.Banks)
             for (auto& Beam : Bank.Beams) Power(Bank, Beam, Value);
     }
@@ -493,7 +533,28 @@ bool FFarmLightingJob::Compute(TSharedRef<FFarmTransfer> Grid, const FString& Ro
     Percentage.Store(10);
     Stage.Store(EStage::Hash);
     FFarmLightCache Cache;
-    const bool Opened = Map ? Cache.Open(*Map, Root, Grid->Version(), Cancelled, Error) :
+    FString Algorithm = Grid->Version();
+    const bool TrialMesh = FParse::Param(Cmd, TEXT("FarmMeshTransport")) && FParse::Param(Cmd, TEXT("FarmHardware")) &&
+        FParse::Param(Cmd, TEXT("ExploreTiming")) && !FParse::Param(Cmd, TEXT("Research")) &&
+        (FParse::Param(Cmd, TEXT("FarmBounceCache")) || FParse::Param(Cmd, TEXT("FarmCircuitCache")));
+    if (Map && (bFast || TrialMesh))
+    {
+        Grid->bPlantMesh = true;
+        Grid->bFlux = !bFast && FParse::Param(Cmd, TEXT("FarmFluxTransport"));
+        Grid->bAllCircuits = Grid->bFlux && FParse::Param(Cmd, TEXT("FarmAllCircuits"));
+        if (Grid->bAllCircuits) Algorithm += TEXT("/sparse1");
+        Grid->bDirectField = Grid->bFlux && FParse::Param(Cmd, TEXT("FarmCircuitCache")) &&
+                             FParse::Param(Cmd, TEXT("FarmSurfaceDirect"));
+        FParse::Value(Cmd, TEXT("FarmBounces="), Grid->Bounces);
+        FParse::Value(Cmd, TEXT("FarmPathScale="), Grid->PathScale);
+        Grid->Bounces = FMath::Clamp(Grid->Bounces, 1, 4);
+        Grid->PathScale = FMath::Clamp(Grid->PathScale, 1, 8);
+        const auto& D = Map->Display;
+        Algorithm += FString::Printf(TEXT("/leaf1-%d-%d-%d-%d/%.17g/%.17g/%.17g/%.17g"),
+            int32(Grid->bFlux), int32(Grid->bDirectField), Grid->Bounces, Grid->PathScale,
+            D.FruitSet, D.BloomRate, D.Ripeness, D.LeafAge);
+    }
+    const bool Opened = Map ? Cache.Open(*Map, Root, Algorithm, Cancelled, Error) :
                               Cache.OpenSample(Root, Grid->Version(), Cancelled, Error);
     if (!Opened) return false;
     Percentage.Store(30);
@@ -634,6 +695,36 @@ bool FFarmSiteLights::Open(AActor& Owner, const FFarmMap& Map)
     if (!IsValid(&Owner) || !Owner.GetWorld() || FParse::Param(FCommandLine::Get(),TEXT("Research"))) return false;
     auto S = MakeUnique<FState>();
     S->Pool.Owner = &Owner;
+    if (FarmTraceTrial(TEXT("FarmLightRecovery")) && !FarmTraceTrial(TEXT("FarmCircuitCache")))
+    {
+        auto& Pool = S->Pool;
+        auto& Console = IConsoleManager::Get();
+        FParse::Value(FCommandLine::Get(), TEXT("FarmRecoveryFrames="), Pool.RecoveryFrames);
+        Pool.RecoveryFrames = FMath::Clamp(Pool.RecoveryFrames, 1, 8);
+        if (FParse::Value(FCommandLine::Get(), TEXT("LightDownsample="), Pool.StableGrid) &&
+            Pool.StableGrid >= 1 && Pool.StableGrid <= 2)
+            Pool.SampleGrid = Console.FindConsoleVariable(TEXT("r.MegaLights.DownsampleMode"));
+        if (FarmTraceTrial(TEXT("FarmHalfSamples")))
+            Pool.SampleCount = Console.FindConsoleVariable(TEXT("r.MegaLights.NumSamplesPerPixel"));
+        if (!FarmTransferTrial())
+        {
+            Pool.bRecoverAO = FarmTraceTrial(TEXT("FarmAOReuse"));
+            // Isolate the cost of rebuilding near-field occlusion on a dimmer
+            // change. The radiance cache can keep its steady update budget.
+            const bool bKeepBudget = Pool.bRecoverAO && FarmTraceTrial(TEXT("FarmKeepProbeBudget"));
+            if (!bKeepBudget && FParse::Value(FCommandLine::Get(), TEXT("ExploreProbeUpdates="), Pool.StableBudget) &&
+                Pool.StableBudget >= 8 && Pool.StableBudget < 150)
+                Pool.ProbeBudget = Console.FindConsoleVariable(TEXT("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget"));
+        }
+    }
+    S->Pool.bGuardAO = FarmTraceTrial(TEXT("FarmGuardAO")) &&
+        FarmTraceTrial(TEXT("FarmAOReuse")) && !FarmTransferTrial();
+    if (S->Pool.bRecoverAO || S->Pool.bGuardAO)
+    {
+        S->Pool.OcclusionGrid = IConsoleManager::Get().FindConsoleVariable(
+            TEXT("r.Lumen.ScreenProbeGather.ShortRangeAO.DownsampleFactor"));
+        if (!S->Pool.OcclusionGrid) return false;
+    }
     const TCHAR* Cmd = FarmArguments();
     S->Test = Cmd && FParse::Param(Cmd,TEXT("SiteLightCheck"));
     if (Map.Lights)
@@ -673,10 +764,22 @@ bool FFarmSiteLights::Open(AActor& Owner, const FFarmMap& Map)
                 Circuit.Initial = Circuit.Value = Settings.Levels[Original];
             }
         }
-        if (!FarmRaster()) S->Pool.Fog = FarmSiteLight::AddHaze(Owner,Settings.Haze);
+        // The transfer pass integrates the fixture haze itself.
+        if (!FarmRaster() && !FarmFastSite() && !FarmTraceTrial(TEXT("FarmCircuitCache")))
+            S->Pool.Fog = FarmSiteLight::AddHaze(Owner,Settings.Haze);
     }
     State = MoveTemp(S);
     return true;
+}
+
+void FFarmSiteLights::VisitEmitters(TFunctionRef<void(FVector, float, float)> Visit) const
+{
+    if (!State) return;
+    for (const auto& Circuit : State->Circuits)
+        for (const auto& Bank : Circuit.Banks)
+            for (const auto& Beam : Bank.Beams)
+                if (Beam.Type != FarmSiteLight::EBeam::Shoulder)
+                    Visit(Beam.Center, Beam.Width, Beam.Height);
 }
 
 void FFarmSiteLights::Add(const FFarmSiteInstance& Instance, UMaterialInstanceDynamic* Material, const FJsonObject& Part)
@@ -716,8 +819,9 @@ bool FFarmSiteLights::Attach(TSharedRef<FFarmRaster> Renderer, TSharedRef<FFarmT
     const auto& S = P.Settings;
     if (Grid->ThrowCm != FVector2f(S.Throw, S.InnerThrow) * 100.f) return false;
     P.Raster = Renderer;
+    P.bCachedDirect = FarmRaster() || FarmFastSite() || FarmTraceTrial(TEXT("FarmCircuitCache"));
     Renderer->Install(Grid, S.Colour(false) * S.RackCd, S.Colour(true) * S.TopCd, S.Shoulder,
-                      S.Haze, S.Throw, S.InnerThrow, S.Opal);
+                      P.bCachedDirect ? S.Haze : 0.f, S.Throw, S.InnerThrow, S.Opal);
     for (auto& Circuit : State->Circuits) P.Drive(Circuit, Circuit.Value);
     return true;
 }
@@ -769,9 +873,62 @@ void FFarmSiteLights::Reset()
             if (C.Value != C.Initial) State->Pool.Drive(C,C.Initial);
 }
 
+void FFarmSiteLights::EnableAdaptiveSampling()
+{
+    // Only the local Fuyang viewer with fully loaded Nanite plants calls this.
+    const TCHAR* Launch = FCommandLine::Get();
+    if (!State || !FParse::Param(Launch, TEXT("FarmAdaptiveLighting")) ||
+        FParse::Param(Launch, TEXT("NoFarmAdaptiveLighting")) || !FParse::Param(Launch, TEXT("FarmHardware")) ||
+        FarmFastSite() || FarmTransferTrial() || FarmTraceTrial(TEXT("FarmLightRecovery")) || FarmTraceTrial(TEXT("FarmAOReuse"))) return;
+    auto& Console = IConsoleManager::Get();
+    auto* Budget = Console.FindConsoleVariable(TEXT("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget"));
+    auto* AO = Console.FindConsoleVariable(TEXT("r.Lumen.ScreenProbeGather.ShortRangeAO.DownsampleFactor"));
+    if (!Budget || !AO) return;
+    auto& Pool = State->Pool;
+    Pool.bViewerBudget = true;
+    Pool.ProbeBudget = Budget;
+    Pool.OcclusionGrid = AO;
+    Pool.PreviousBudget = Budget->GetInt();
+    Pool.PreviousAO = AO->GetInt();
+    Pool.bGuardAO = Pool.bRecoverAO = true;
+    Pool.RecoveryFrames = 4;
+    int32 Requested;
+    Pool.StableBudget = FParse::Value(Launch, TEXT("ExploreProbeUpdates="), Requested) &&
+        Requested >= 8 && Requested <= 350 ? Requested : 32;
+    Pool.SetSampling(false);
+}
+
+bool FFarmSiteLights::GuardsTurns() const
+{
+    return State && State->Pool.bGuardAO;
+}
+
+void FFarmSiteLights::ResetTurnHistory()
+{
+    if (!State) return;
+    State->Pool.PreviousLook.Reset();
+    State->Pool.GuardUntil = 0;
+}
+
+void FFarmSiteLights::SetTurnGuard(bool Turning)
+{
+    if (!State || !State->Pool.OcclusionGrid || State->Pool.bTurning == Turning) return;
+    auto& Pool = State->Pool;
+    Pool.bTurning = Turning;
+    // Never end a dimmer's native sampling window on a camera transition.
+    if (!Pool.FullRateUntil) Pool.OcclusionGrid->Set(Turning ? 1 : 2, ECVF_SetByCode);
+}
+
 void FFarmSiteLights::Close()
 {
     if (!State) return;
+    SetTurnGuard(false);
+    if (State->Pool.FullRateUntil) State->Pool.SetSampling(false);
+    if (State->Pool.bViewerBudget)
+    {
+        State->Pool.ProbeBudget->Set(State->Pool.PreviousBudget, ECVF_SetByCode);
+        State->Pool.OcclusionGrid->Set(State->Pool.PreviousAO, ECVF_SetByCode);
+    }
     if (State->Pool.Raster) State->Pool.Raster->Close();
     for (auto& Weak : State->Pool.All) if (auto* Light = Weak.Get()) Light->DestroyComponent();
     if (auto* Fog = State->Pool.Fog.Get()) Fog->DestroyComponent();
@@ -819,7 +976,7 @@ bool FFarmSiteLights::FState::Verify(FFarmSiteLights& Site)
                 for (const auto& Beam : Bank.Beams)
                 {
                     const auto* Light = Beam.Light.Get();
-                    if (Pool.Raster)
+                    if (Pool.bCachedDirect)
                     {
                         if (Light) return false;
                         if (Beam.Type == FarmSiteLight::EBeam::Ceiling || Beam.Type == FarmSiteLight::EBeam::Tube)
@@ -836,7 +993,7 @@ bool FFarmSiteLights::FState::Verify(FFarmSiteLights& Site)
                         !FMath::IsNearlyEqual(Light->SourceHeight,Beam.Height,.001f)) return false;
                     if (Beam.Type != FarmSiteLight::EBeam::Shoulder) Direct += Light->Intensity;
                 }
-                const double Expected = double(C.Value) * Bank.Rated * (Pool.Raster ? 1 : Bank.Coverage);
+                const double Expected = double(C.Value) * Bank.Rated * (Pool.bCachedDirect ? 1 : Bank.Coverage);
                 if (FMath::Abs(Direct - Expected) > .001 + Expected*1.e-5) return false;
             }
         }
@@ -876,6 +1033,28 @@ bool FFarmSiteLights::FState::Verify(FFarmSiteLights& Site)
     return Pass && Outputs();
 }
 
+void FFarmSiteLights::UpdateSampling(const UCameraComponent& Lens)
+{
+    if (!State) return;
+    auto& S = *State;
+    // Residual indirect light remains visible on dark shelves if the cache
+    // falls back to its steady update budget during a blackout. The next
+    // dimmer change starts a fresh recovery window in Drive.
+    if (S.Pool.FullRateUntil && GFrameCounter >= S.Pool.FullRateUntil &&
+        (!S.Pool.bViewerBudget || Level(INDEX_NONE, INDEX_NONE) > 0.f))
+        S.Pool.SetSampling(false);
+    if (S.Pool.bGuardAO)
+    {
+        // A turn in place exposes pixels even if the eye position is unchanged.
+        const FQuat Now = Lens.GetComponentQuat();
+        if (S.Pool.PreviousLook.IsSet() &&
+            S.Pool.PreviousLook->AngularDistance(Now) > FMath::DegreesToRadians(.01 * Lens.FieldOfView))
+            S.Pool.GuardUntil = GFrameCounter + 5; // current frame and four stable frames
+        S.Pool.PreviousLook = Now;
+        SetTurnGuard(GFrameCounter < S.Pool.GuardUntil);
+    }
+}
+
 void FFarmSiteLights::Update(const FVector& Eye, TConstArrayView<FVector> Others)
 {
     if (!State || !State->Good || !State->Pool.Owner.IsValid() || Eye.ContainsNaN()) return;
@@ -886,7 +1065,7 @@ void FFarmSiteLights::Update(const FVector& Eye, TConstArrayView<FVector> Others
     S.Eyes.Reset();
     S.Eyes.Add(Eye);
     for (const auto& P : Others) if (!P.ContainsNaN()) S.Eyes.Add(P);
-    if (!S.Pool.Raster) S.Refresh();
+    if (!S.Pool.bCachedDirect) S.Refresh();
     if (S.FirstFrame)
     {
         S.FirstFrame = false;

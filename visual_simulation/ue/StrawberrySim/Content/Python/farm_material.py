@@ -86,6 +86,10 @@ def build(name, *, still=False):
     atlas = node("TextureSampleParameter2D", -1740, -1100, parameter_name="Atlas", texture=default)
     relief = node("TextureSampleParameter2D", -1320, -1100, parameter_name="Relief", texture=default)
     kind = uv(3, -400)
+    if still:
+        # Nanite reconstructs attributes with barycentrics. Decode the
+        # discrete surface id once, keeping the continuous lever untouched.
+        kind = custom(-370, "return float2(Raw.x, round(Raw.y));", 2, Raw=kind)
     offsets = ue.WorldPositionIncludedOffsets
     if name == "Glass":
         put(custom(-700, "return float3(.006,.020,.044);"), "BASE_COLOR")
@@ -266,7 +270,12 @@ def build(name, *, still=False):
                                 parameter_name=key, default_value=ue.LinearColor(0, 0, 0, 0))
                       for i, key in enumerate(("FloorRoom", "FloorRows", "FloorGrid"))}
             finish_code = (SHADERS / "Floor.ush").read_text() + "\n" + (SHADERS / "Finish.ush").read_text()
+            # Surface-cache captures and secondary rays need the pigment without the view term.
+            coat = node("RayTracingQualitySwitch", -980, -2570)
+            connect(scalar("FloorCoat", 0, -2580), coat, "Normal")
+            connect(node("Constant", -1280, -2430, r=0.), coat, "RayTraced")
             finish = custom(-1330, finish_code, 4,
+                            Coat=coat, ToEye=node("CameraVectorWS", -1280, -2250),
                             Albedo=custom(-1610, "return Albedo * Soil.w;", Soil=soil, Albedo=atlas),
                             Relief=detail, Coord=coord, Hall=hall, Wear=scalar("Wear", 0, -1470),
                             WorldCm=world, Form=uv(2, 620), **layout)
@@ -281,11 +290,11 @@ def build(name, *, still=False):
                        Drive=scalar("Drive", 0, 110), Spectrum=node("VectorParameter", -1280, 275,
                            parameter_name="Spectrum", default_value=ue.LinearColor(1, .925, .98, 1))), "EMISSIVE_COLOR")
 
-    if name == "Farm":
-        # Editor-generated Nanite racks require a compiled material permutation.
+    if name == "Farm" or still:
+        # Nanite and conventional instances share the same surface graph.
         LIB.set_base_material_usage(material, ue.MaterialUsage.MATUSAGE_NANITE, True)
         if not LIB.has_material_usage(material, ue.MaterialUsage.MATUSAGE_NANITE):
-            raise RuntimeError("Nanite usage missing on the rack material")
+            raise RuntimeError(f"Nanite usage missing on {asset}")
     if crop or name == "Farm":
         LIB.set_base_material_usage(material, ue.MaterialUsage.MATUSAGE_INSTANCED_STATIC_MESHES, True)
     LIB.recompile_material(material)
@@ -325,6 +334,7 @@ def build_print():
 
 
 models = ("Farm", "Plant", "Berry", "Glass", "Shutter", "Optics")
+still_only = "-StillMaterials" in ue.SystemLibrary.get_command_line()
 if "-ShutterMaterial" in ue.SystemLibrary.get_command_line():
     models = ("Shutter",)
 elif "-RotorMaterials" in ue.SystemLibrary.get_command_line():
@@ -335,13 +345,14 @@ elif "-FixtureMaterials" in ue.SystemLibrary.get_command_line():
     models = ("Farm",)
 elif "-BerryMaterials" in ue.SystemLibrary.get_command_line():
     models = ("Berry",)
-elif "-CropMaterials" in ue.SystemLibrary.get_command_line():
+elif "-CropMaterials" in ue.SystemLibrary.get_command_line() or still_only:
     models = ("Plant", "Berry")
 elif "-SiteMaterials" in ue.SystemLibrary.get_command_line():
     models = ("Farm", "Plant", "Berry")
 if "Plant" in models and "Farm" in models:
     build_print()
 for model in models:
-    build(model)
+    if not still_only:
+        build(model)
     if model in ("Plant", "Berry"):
         build(model, still=True)

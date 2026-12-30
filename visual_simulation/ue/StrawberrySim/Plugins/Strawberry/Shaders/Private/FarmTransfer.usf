@@ -3,6 +3,34 @@
 
 StructuredBuffer<uint> FarmCoefficients;
 StructuredBuffer<float4> FarmPower;
+uint FarmSparse;
+#if FARM_BOUNDARY
+uint FarmBoundaryOffset;
+int2 FarmBoundarySize;
+RWTexture2D<float4> FarmBoundaryOut;
+
+[numthreads(8,8,1)]
+void FarmBoundaryCS(uint3 Id : SV_DispatchThreadID)
+{
+    if (any(Id.xy >= uint2(FarmBoundarySize))) return;
+    uint Key = Id.y * FarmBoundarySize.x + Id.x;
+    uint Start = FarmBoundaryOffset + Key * FARM_INPUTS;
+    uint Count = FARM_INPUTS;
+    if (FarmSparse)
+    {
+        Start = FarmCoefficients[FarmBoundaryOffset + Key];
+        Count = FarmCoefficients[FarmBoundaryOffset + Key + 1] - Start;
+    }
+    float3 Sum = 0;
+    [loop] for (uint I = 0; I < Count; ++I)
+    {
+        uint Pair = FarmCoefficients[Start + I];
+        if (!Pair) break;
+        Sum += f16tof32(Pair >> 16) * FarmPower[2 * (Pair & 65535u)].rgb;
+    }
+    FarmBoundaryOut[Id.xy] = float4(Sum, 0.);
+}
+#else
 StructuredBuffer<float4> FarmLayout;
 RWTexture3D<float4> FarmBounceOut;
 int3 FarmSize;
@@ -15,11 +43,29 @@ void FarmTransferCS(uint3 Cell : SV_DispatchThreadID)
     if (any(Cell >= uint3(FarmSize))) return;
     int Index = (Cell.z * FarmSize.y + Cell.y) * FarmSize.x + Cell.x;
     float X = FarmAbscissa.x + Cell.x * FarmAbscissa.y;
+#if FARM_ANGULAR
+    uint Base = FarmSize.x * FarmSize.y * FarmSize.z * FARM_INPUTS + 2 * Index * FARM_INPUTS;
+    float3 Incident[6];
+    [unroll] for (uint J = 0; J < 6; ++J) Incident[J] = 0;
+#endif
     float3 Sum = 0;
     float Ceiling = 0;
-    [loop] for (int I = 0; I < FARM_INPUTS; ++I)
+    uint Start = Index * FARM_INPUTS;
+    uint Count = FARM_INPUTS;
+#if FARM_ANGULAR
+    if (FarmSparse)
     {
-        uint Pair = FarmCoefficients[Index * FARM_INPUTS + I];
+        Start = FarmCoefficients[Index];
+        Count = (FarmCoefficients[Index + 1] - Start) / 3;
+    }
+#endif
+    [loop] for (uint I = 0; I < Count; ++I)
+    {
+#if FARM_ANGULAR
+        uint Pair = FarmCoefficients[Start + (FarmSparse ? 3 : 1) * I];
+#else
+        uint Pair = FarmCoefficients[Start + I];
+#endif
         if (!Pair) break;
         uint G = Pair & 65535u;
         float4 Drive = FarmPower[2 * G];
@@ -37,10 +83,27 @@ void FarmTransferCS(uint3 Cell : SV_DispatchThreadID)
             Weight *= 1 - Drive.a * lerp(L.z, R.z, smoothstep(L.x, R.x, X));
         }
         else Weight *= 1 - Drive.a * FarmLayout[First].z;
+#if FARM_ANGULAR
+        // The segment estimator includes 1/4 for a uniformly random normal.
+        // Undo it once for the six separately integrated cosine responses.
+        [unroll] for (uint Sign = 0; Sign < 2; ++Sign)
+        {
+            uint D = FarmCoefficients[(FarmSparse ? Start + 3 * I + 1 : Base + 2 * I) + Sign];
+            [unroll] for (uint Axis = 0; Axis < 3; ++Axis)
+                Incident[Sign * 3 + Axis] += Drive.rgb * (Weight * (4. / 1023.) * ((D >> (10*Axis)) & 1023));
+        }
+#else
         // All overhead circuits share one spectrum. Store the blue amplitude
         // separately so their wide return can illuminate upward-facing receivers.
         if (FarmLayout[FarmLanes + 3 * G].w == 0) Ceiling += Drive.b * Weight;
         else Sum += Drive.rgb * Weight * float3(.83, 1.07, .75);
+#endif
     }
+#if FARM_ANGULAR
+    [unroll] for (uint L = 0; L < 6; ++L)
+        FarmBounceOut[Cell + uint3(0, 0, L * FarmSize.z)] = float4(Incident[L], 0.);
+#else
     FarmBounceOut[Cell] = float4(Sum, Ceiling);
+#endif
 }
+#endif

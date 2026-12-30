@@ -227,6 +227,7 @@ int32 SFarmMenu::OnPaint(const FPaintArgs&, const FGeometry& G, const FSlateRect
     if (!App) return Z;
     const int32 Top = FFarmPainter(*this, G, Out, Z).Draw();
     LastPaint = App->SincePage;
+    App->MenuPaintQPC = FPlatformTime::Cycles64();
     bNeedFocus = false;
     return Top;
 }
@@ -241,7 +242,8 @@ void FFarmPainter::Header()
     Box({269,60,2,30},Hair);
     Label(295,75,TEXT("植物工厂仿真"),22,Silver,false,0,88);
     Label(1820,75,G::HardwareUnavailable() ? TEXT("设备或驱动不支持硬件光追    /    已启用实时光栅") :
-        FarmRaster() ? TEXT("当前模式    /    实时光栅") : TEXT("当前模式    /    硬件光追"),20,White,true,1);
+              FarmRaster() ? TEXT("当前模式    /    实时光栅") :
+              FarmRendererIndex() == 2 ? TEXT("当前模式    /    高帧率光追") : TEXT("当前模式    /    硬件光追"),20,White,true,1);
     const TCHAR* Names[] = {TEXT("主页"),TEXT("场景"),TEXT("飞行器"),TEXT("仿真模式"),TEXT("设置"),TEXT("退出")};
     const bool Local = S.bPlaying && S.Page != P::Loading;
     if (Local)
@@ -521,8 +523,10 @@ void FFarmPainter::Settings()
         return;
     }
 
-    const bool Raster = S.Draft.Value[G::Renderer] != 0;
-    const bool Switching = Raster != FarmRaster();
+    const int32 Renderer = S.Draft.Value[G::Renderer];
+    const bool Raster = Renderer == 1;
+    const bool Fast = Renderer == 2;
+    const bool Switching = Renderer != FarmRendererIndex();
     const int32 First[] = {G::Preset,G::Display,G::Focus,G::Renderer};
     int32 Detail = First[S.Category];
     if (S.Category == 0)
@@ -534,7 +538,7 @@ void FFarmPainter::Settings()
         Box({100,756,338,67},Hot ? Berry : Panel);
         Arrow(132,789,true);
         Arrow(406,789);
-        Label(269,788,G::Field(G::Renderer).Options[Raster],23,White,true,.5f);
+        Label(269,788,G::Field(G::Renderer).Options[Renderer],23,White,true,.5f);
     }
     auto Option = [Raster](int32 Id, int32 Value) -> FString
     {
@@ -545,7 +549,7 @@ void FFarmPainter::Settings()
         }
         return G::Field(Id).Options[Value];
     };
-    auto HardwareOnly = [Raster](int32 Id) { return Raster && (Id == G::GI || Id == G::Hardware || Id == G::Shadows); };
+    auto HardwareOnly = [Raster,Fast](int32 Id) { return (Raster || Fast) && (Id == G::GI || Id == G::Hardware || Id == G::Shadows); };
     for (int32 Id = First[S.Category]; Id < First[S.Category+1]; ++Id)
     {
         const float Y = 324.f + (Id-First[S.Category])*72;
@@ -554,7 +558,7 @@ void FFarmPainter::Settings()
         if (Hot) Detail = Id;
         Box({462,Y,766,67},Hot ? Berry : Panel);
         Label(489,Y+32,Field.Title,23,White,Hot);
-        if (HardwareOnly(Id)) Label(847,Y+32,TEXT("仅光追档"),18,Hot ? White : Dim,false,1);
+        if (HardwareOnly(Id)) Label(847,Y+32,Fast ? TEXT("常规光追档") : TEXT("仅光追档"),18,Hot ? White : Dim,false,1);
         Arrow(899,Y+34,true);
         Arrow(1192,Y+34);
         Label(1046,Y+32,Option(Id,S.Draft.Value[Id]),22,White,true,.5f);
@@ -567,13 +571,16 @@ void FFarmPainter::Settings()
     TArray<FString> Lines;
     const TCHAR* Hint = Field.Hint;
     if (HardwareOnly(Detail)) Hint = TEXT("仅保存硬件光追档的参数。\n实时光栅使用独立的灯光与阴影。");
+    if (Fast && HardwareOnly(Detail)) Hint = TEXT("此项留给常规光追。富阳高帧率模式\n使用灯路缓存、动态投影和硬件光追反射。");
+    if (Fast && Detail == G::Reflections) Hint = TEXT("富阳内置整厂始终使用硬件光追反射。\n精细使用原生分辨率，其他选择使用半分辨率。");
+    if (Fast && Detail == G::Renderer) Hint = TEXT("富阳整厂缓存间接光，保留硬件光追反射。\n其他场景沿用常规光追。切换需重启。");
     if (Raster && Detail == G::Reflections) Hint = TEXT("局部探针保留画面外的灯光反射。\n精细档增加采样，减少反光闪烁。");
     if (Raster && Detail == G::Preset) Hint = TEXT("巡检原画使用原生比例与自动植被细节。\n最高画质启用精细植被与反射。");
     FString(Hint).ParseIntoArrayLines(Lines);
     for (int32 I=0; I<Lines.Num(); ++I) Label(1283,662+I*36,Lines[I],21,Silver);
     Box({1283,752,501,1},Hair);
     Label(1283,785,Detail == G::Renderer ? TEXT("当前模式") : TEXT("默认值"),19,Dim);
-    Label(1789,785,Option(Detail,Detail == G::Renderer ? int32(FarmRaster()) : Field.Default),21,White,true,1);
+    Label(1789,785,Option(Detail,Detail == G::Renderer ? FarmRendererIndex() : Field.Default),21,White,true,1);
     Label(462,901,TEXT("左右方向键或滚轮调节"),20,Silver);
     Button({948,866,292,68},TEXT("恢复默认值"),A::Defaults);
     Button({1252,866,260,68},TEXT("取消"),A::Back);
@@ -726,8 +733,12 @@ int32 FFarmPainter::Draw()
 {
     if (S.Page == P::World) { Hud(); return Layer; }
     if (S.Page == P::Loading) { Loading(); return Layer; }
-    if (!S.bPlaying) Photo(Full,TEXT("row"),.55f);
-    if (S.Page != P::Lights) Blur(S.bPlaying ? 2.f : 5.f);
+    if (S.Page != P::Lights && !Menu.RestoreBackdrop(Out, Layer))
+    {
+        if (!S.bPlaying) Photo(Full,TEXT("row"),.55f);
+        Blur(S.bPlaying ? 2.f : 5.f);
+        Menu.SaveBackdrop(Out, Layer);
+    }
     if (S.Page == P::Lights)
     {
         Box({Full.X,Full.Y,1000-Full.X,Full.H},Ink(0x0B1117,.72f));

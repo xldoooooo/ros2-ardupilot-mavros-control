@@ -14,6 +14,7 @@
 #include "ImageUtils.h"
 #include "GameFramework/PlayerController.h"
 #include "InputKeyEventArgs.h"
+#include "Misc/FileHelper.h"
 #include "UnrealClient.h"
 
 namespace
@@ -242,12 +243,52 @@ void FFarmTour::Tick(FFarmExplore& S)
     case 60: Ok = Click(A::Tab,int32(P::Aircraft)); break;
     case 61: Ok = Click(A::Inspect); break;
     case 62:
+    {
+        // Check the actual screen projection, not just the azimuth convention.
+        FVector2f Nose;
+        if (!S.Model.Project(FVector(20,0,0), Nose)) return Farm.Stop(false);
+        const FVector2f Origin(630,498);
+        const FVector2f Shifts[] = {{80,0}, {-80,0}, {0,-80}, {0,80}};
+        const TCHAR* Shots[] = {TEXT("drag-right"), TEXT("drag-left"), TEXT("drag-up"), TEXT("drag-down")};
+        if (DragStep == 0)
+        {
+            StartU = Nose.X;
+            StartV = Nose.Y;
+            DragCsv = TEXT("step,azimuth,elevation,distance,u,v\n");
+        }
+        DragCsv.Appendf(TEXT("%d,%.4f,%.4f,%.4f,%.7f,%.7f\n"), DragStep, S.Model.Azimuth,
+                        S.Model.Elevation, S.Model.Distance, Nose.X, Nose.Y);
+        const FVector2f Motion(Nose.X - StartU, Nose.Y - StartV);
+        if (DragStep < 3 * int32(UE_ARRAY_COUNT(Shifts)))
+        {
+            const auto Shift = Shifts[DragStep / 3];
+            if (DragStep % 3 == 0)
+            {
+                if (Motion.Size() > .001f) return Farm.Stop(false);
+                Gesture(*S.Menu, Origin, Origin + Shift);
+            }
+            else if (DragStep % 3 == 1)
+            {
+                if (Motion.X * Shift.X + Motion.Y * Shift.Y <= 0 || S.Model.Distance != 139 ||
+                    (Shift.X != 0 && !FMath::IsNearlyEqual(S.Model.Elevation, 31.f, .001f)) ||
+                    (Shift.Y != 0 && !FMath::IsNearlyEqual(S.Model.Azimuth, 32.f, .001f)))
+                    return Farm.Stop(false);
+                Shot(Shots[DragStep / 3]);
+            }
+            else Gesture(*S.Menu, Origin + Shift, Origin);
+            ++DragStep;
+            Wait = 0;
+            return;
+        }
+        Ok = Motion.Size() <= .001f && FFileHelper::SaveStringToFile(DragCsv, *(Farm.Output / TEXT("drag.csv")),
+            FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
         Gesture(*S.Menu,{630,498},{840,368},1);
-        Ok = S.Model.Image() && S.Model.Azimuth < -40 && S.Model.Elevation < 0 && S.Model.Distance < 130;
+        Ok &= S.Model.Image() && S.Model.Azimuth > 105 && S.Model.Elevation < 0 && S.Model.Distance < 130;
         break;
+    }
     case 63: Shot(TEXT("rotated")); break;
     case 64: Ok = Click(A::AutoSpin); break;
-    case 65: Ok = S.Model.bAuto && S.Model.Azimuth > -41 && Click(A::Tab,int32(P::Quit)); break;
+    case 65: Ok = S.Model.bAuto && S.Model.Azimuth > 106 && Click(A::Tab,int32(P::Quit)); break;
     case 66: Ok = Click(A::Back) && S.Model.Image(); break;
     case 67: Ok = Click(A::ResetSpin) && !S.Model.bAuto && S.Model.Azimuth == 32; break;
     case 68: Ok = Click(A::Back) && !S.Model.Image() && Farm.Step == Held; break;
@@ -423,7 +464,7 @@ void FFarmTour::Tick(FFarmExplore& S)
         FJsonObject A7;
         S.Applied.Write(A7);
         A7.RemoveField(TEXT("renderer"));
-        Ok = Click(A::Back) && S.Page == P::Settings && S.Draft.Value[G::Renderer] == int32(FarmRaster()) &&
+        Ok = Click(A::Back) && S.Page == P::Settings && S.Draft.Value[G::Renderer] == FarmRendererIndex() &&
              FPaths::FileExists(S.SettingsPath) && Saved.Read(S.SettingsPath) && Legacy.Read(A7) &&
              S.bPaused && Farm.Step == Held;
         for (int32 I = 0; I < G::Count; ++I)

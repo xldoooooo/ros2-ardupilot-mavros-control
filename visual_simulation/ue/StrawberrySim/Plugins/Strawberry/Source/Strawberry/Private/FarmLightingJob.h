@@ -12,6 +12,7 @@ struct FFarmLightingJob
     TAtomic<EStage> Stage{EStage::Layout};
     TAtomic<int32> Percentage{0};
     TAtomic<bool> Cancel{false};
+    bool bFast = false;
     FVector2f ThrowMetres{0, 0}; // outer, inner; captured before the worker starts
     FString Error;
     TSharedPtr<FFarmTransfer> Output;

@@ -5,6 +5,7 @@
 
 class AActor;
 class FJsonObject;
+class UCameraComponent;
 class UMaterialInstanceDynamic;
 struct FFarmMap;
 struct FFarmSiteInstance;
@@ -25,12 +26,18 @@ public:
     ~FFarmSiteLights();
 
     bool Open(AActor& Owner, const FFarmMap& Map);
+    void EnableAdaptiveSampling();
     void Add(const FFarmSiteInstance& Instance, UMaterialInstanceDynamic* Material, const FJsonObject& Part);
     int32 Index(const FFarmSiteInstance& Instance) const;
     bool Attach(TSharedRef<class FFarmRaster> Renderer, TSharedRef<struct FFarmTransfer> Grid);
     bool Valid() const;
+    // All downward sources, including the unpowered alternatives of the light pool.
+    void VisitEmitters(TFunctionRef<void(FVector, float, float)> Visit) const;
     // World centimetres. Include each active preview so it receives the same lighting as the observer.
     void Update(const FVector& Eye, TConstArrayView<FVector> Others = {});
+    void UpdateSampling(const UCameraComponent& Lens);
+    bool GuardsTurns() const;
+    void ResetTurnHistory();
     void Close();
 
     // Local circuits: south bottom to top, north bottom to top, then ceiling.
@@ -42,6 +49,7 @@ public:
     void Reset();
 
 private:
+    void SetTurnGuard(bool Turning);
     struct FState;
     TUniquePtr<FState> State;
 };

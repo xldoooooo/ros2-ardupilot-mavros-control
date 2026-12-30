@@ -8,12 +8,13 @@
 class AActor;
 class USceneCaptureComponent2D;
 class UStaticMeshComponent;
+class UMaterialInterface;
 struct FProcMeshSection;
 
 class FFarmTurntable
 {
 public:
-    bool Open(UWorld& World, const FString& Folder, const FString& Model);
+    bool Open(UWorld& World, const FString& Folder, const FString& Model, UMaterialInterface* LoadedSkin = nullptr);
     void Close();
     void Update(float Delta);
     void Rotate(float DX, float DY);
@@ -36,7 +37,8 @@ public:
     bool bAuto = false;
 
 private:
-    bool LoadModel(AActor& Owner, const FString& Folder, const FString& Model, const FVector& Center);
+    bool LoadModel(AActor& Owner, const FString& Folder, const FString& Model, const FVector& Center,
+                   UMaterialInterface* Skin);
     TWeakObjectPtr<AActor> Stand;
     USceneCaptureComponent2D* Capture = nullptr;
     UStaticMeshComponent* Backdrop = nullptr;

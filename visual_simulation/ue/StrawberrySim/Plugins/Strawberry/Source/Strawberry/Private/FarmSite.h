@@ -38,6 +38,8 @@ private:
     bool Build(AFarmMode& Owner, FString& Error);
     FFarmAmbient Ambient;
     TSharedPtr<class FFarmRaster> Raster;
+    TSharedPtr<class FFarmOcclusion> Occlusion;
+    TSharedPtr<class FFarmPlateGrid> PlateGrid;
     TWeakObjectPtr<AActor> StaticRoot;
     // A ray tracing instance selects one mesh LOD for an entire ISM. Keep
     // each patch in exactly one single-LOD batch for every camera.
@@ -57,17 +59,23 @@ private:
         struct FBatch
         {
             TWeakObjectPtr<UInstancedStaticMeshComponent> Component;
+            // Optional RT-only copy of the resting far batch. Same slots and fruit data.
+            TWeakObjectPtr<UInstancedStaticMeshComponent> RayProxy;
             TArray<int32> Members, Arriving;
             int32 Model = INDEX_NONE;
             bool bTraceMotion = false;
         };
         TArray<FPatch> Patches;
+        // Cooked meshes have no per-site motion textures of their own.
+        TStrongObjectPtr<UMaterialInterface> MovingLeaves, MovingFruit;
+        TStrongObjectPtr<UStaticMesh> ShadowMesh;
         bool bStrawberry = false;
         int32 JointCount = 0;
         TArray<FVector2f> JointLimits;
         TArray<FBatch> Levels; // Four model slots, then independent raster-only and RT motion pages.
         void AddLevel(int32 Level, AActor& Owner, UStaticMesh* Mesh, UMaterialInterface* Skin,
-                      UMaterialInterface* Fruit, bool Rest, bool Recorded);
+                      UMaterialInterface* Fruit, bool Rest, bool Recorded,
+                      UStaticMesh* RayMesh = nullptr, bool TraceShadows = false);
         int32 MotionBatch(int32 Level, int32 Capacity, bool RayTracing);
     };
     struct FDeferredCrops;

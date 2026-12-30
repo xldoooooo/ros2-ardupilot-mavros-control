@@ -69,3 +69,19 @@ void FarmShadowVS(float3 Position : ATTRIBUTE0,
     // The bounded angle leaves a filter guard inside each individual row.
     Bounds = float4(Local.z, 1 - abs(Projected.y), 1. + Projected.x * Basis.w, 1. - Projected.x * Basis.w);
 }
+
+// All tube and ledge heights are multiples of eight. One entry gives
+// the source offset, a packed half-open copy interval and a mask of
+// invalid source columns. A set bit discards the entire 64-texel span.
+Texture2D<float> FarmPreviousDepth;
+StructuredBuffer<int4> FarmScrollLines;
+
+float FarmScrollPS(float4 Pixel : SV_Position) : SV_Depth
+{
+    int2 P = int2(Pixel.xy);
+    int4 Line = FarmScrollLines[P.y / 8];
+    if (P.x < (Line.z & 65535) || P.x >= (Line.z >> 16)) return 1.;
+    int2 Source = P + Line.xy;
+    if ((asuint(Line.w) >> (Source.x >> 6)) & 1u) return 1.;
+    return FarmPreviousDepth.Load(int3(Source, 0));
+}

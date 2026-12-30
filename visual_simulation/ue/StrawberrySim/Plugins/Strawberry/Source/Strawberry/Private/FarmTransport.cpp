@@ -3,6 +3,7 @@
 #include "FarmTransport.h"
 #include "FarmMap.h"
 #include "FarmSitePlan.h"
+#include "FarmSiteLights.h"
 #include "FarmTransfer.h"
 #include "Async/ParallelFor.h"
 #include "Dom/JsonObject.h"
@@ -139,6 +140,7 @@ struct FHit
 {
     float T, Rho = 0;
     FVec Normal = FVec(0.f);
+    int32 Part = INDEX_NONE;
 };
 
 struct FMesh
@@ -213,6 +215,8 @@ struct FScene
     TArray<FBounds> Boxes;
     FTree Tree;
     int32 FirstCanopy = 0;
+    int32 CropCount = 0;
+    TBitArray<> IsCrop;
 
     // MakeFarmSitePlan uses yaw plus nonuniform scale. Positions are inverse
     // transformed without renormalizing D, so every hit T is still in world cm.
@@ -231,6 +235,14 @@ struct FScene
     bool Build(const FFarmTransfer& Grid, const FFarmMap* Map, FCancel Cancelled)
     {
         if (Parts.IsEmpty()) return false;
+        if (Grid.bPlantMesh)
+        {
+            // The rest-pose meshes replace the bulk envelope, never add to it.
+            if (!Map || CropCount == 0) return false;
+            UE_LOG(LogTemp, Display, TEXT("FarmTransport mesh parts=%d plants=%d prototype_meshes=%d"),
+                   Parts.Num(), CropCount, Meshes.Num());
+            return Tree.Build(Boxes, Cancelled);
+        }
         // Fixed bulk envelope from bounce.py, independent of the live plant
         // population, wind and leaf silhouettes. No leaves enter either tree.
         FirstCanopy = Parts.Num();
@@ -285,6 +297,7 @@ struct FScene
             Meshes[P.Mesh].Trace(FRay(P.Local(Ray.P - P.Center), P.Local(Ray.D)), Hit);
             if (Hit.T < Before)
             {
+                Hit.Part = I;
                 Hit.Normal = P.Rotate(Hit.Normal * P.InverseScale).GetSafeNormal();
                 if (Hit.Normal.SizeSquared() < .5f) Hit.Rho = 0;
                 if (FVec::DotProduct(Hit.Normal, Ray.D) > 0) Hit.Normal = -Hit.Normal;
@@ -312,7 +325,7 @@ struct FPalette
 };
 
 bool Decode(FMesh& Mesh, const FPalette& Palette, const TArray<float>& Vertices,
-            const TArray<uint32>& Indices, FCancel Cancelled)
+            const TArray<uint32>& Indices, FCancel Cancelled, bool Plant, TConstArrayView<FIntPoint> Hidden)
 {
     const int32 Count = Vertices.Num() / 14;
     Mesh.Vertices.Reserve(Count);
@@ -323,13 +336,29 @@ bool Decode(FMesh& Mesh, const FPalette& Palette, const TArray<float>& Vertices,
         if (P.ContainsNaN() || !FMath::IsFinite(V[6] + V[7] + V[13])) return false;
         Mesh.Vertices.Add(P);
     }
+    TBitArray<> Omitted;
+    if (!Hidden.IsEmpty())
+    {
+        Omitted.Init(false, Count);
+        for (FIntPoint Range : Hidden)
+        {
+            if (Range.X < 0 || Range.Y > Count || Range.Y <= Range.X) return false;
+            Omitted.SetRange(Range.X, Range.Y - Range.X, true);
+        }
+    }
     Mesh.Faces.Reserve(Indices.Num() / 3);
     for (int32 I = 0; I < Indices.Num(); I += 3)
     {
         const uint32 A = Indices[I], B = Indices[I+1], C = Indices[I+2];
         if (FMath::Max3(A, B, C) >= uint32(Count)) return false;
-        // Primary triangles never cross atlas cells or surface IDs.
-        Mesh.Faces.Add({A, B, C, Palette.Reflectance(&Vertices[A * 14])});
+        if (!Hidden.IsEmpty())
+        {
+            if (Omitted[A] && Omitted[B] && Omitted[C]) continue;
+            if (Omitted[A] || Omitted[B] || Omitted[C]) return false;
+        }
+        // Keep the same measured foliage luminance as the volume model. The
+        // geometry switch alone must not recalibrate the emitted flux.
+        Mesh.Faces.Add({A, B, C, Plant ? .0766f : Palette.Reflectance(&Vertices[A * 14])});
     }
     return Mesh.Build(Cancelled);
 }
@@ -365,7 +394,8 @@ bool ReadPalette(const FString& Path, FPalette& Palette)
     return true;
 }
 
-bool ReadMesh(FArchive& File, const FJsonObject& Desc, const FPalette& Palette, FMesh& Out, FCancel Cancelled)
+bool ReadMesh(FArchive& File, const FJsonObject& Desc, const FPalette& Palette, FMesh& Out, FCancel Cancelled,
+              bool Plant = false, TConstArrayView<FIntPoint> Hidden = {})
 {
     int64 Offset = -1;
     int32 N = 0, M = 0;
@@ -381,10 +411,10 @@ bool ReadMesh(FArchive& File, const FJsonObject& Desc, const FPalette& Palette, 
     File.Seek(Offset);
     File.Serialize(Vertices.GetData(), int64(N) * 56);
     File.Serialize(Indices.GetData(), int64(M) * 4);
-    return !File.IsError() && !Cancelled() && Decode(Out, Palette, Vertices, Indices, Cancelled);
+    return !File.IsError() && !Cancelled() && Decode(Out, Palette, Vertices, Indices, Cancelled, Plant, Hidden);
 }
 
-bool Load(FScene& Scene, const FString& Root, const FFarmMap* Map, FCancel Cancelled,
+bool Load(FScene& Scene, bool UsePlants, const FString& Root, const FFarmMap* Map, FCancel Cancelled,
           FProgress Progress, FString& Error)
 {
     const FString Folder = Map ? Root / TEXT("site") : Root;
@@ -404,6 +434,8 @@ bool Load(FScene& Scene, const FString& Root, const FFarmMap* Map, FCancel Cance
         !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Json) || !Json ||
         !Json->TryGetArrayField(TEXT("parts"), Parts) || !Parts ||
         !Json->TryGetArrayField(TEXT("meshes"), Meshes) || !Meshes) return false;
+    TMap<FString, TSharedPtr<FJsonObject>> Library;
+    int32 Alternates = 0;
     TMap<FString, int32> Modules;
     TMap<int32, int32> Loaded;
     for (int32 J = 0; J < Parts->Num(); ++J)
@@ -415,7 +447,13 @@ bool Load(FScene& Scene, const FString& Root, const FFarmMap* Map, FCancel Cance
         int32 Count = 0, Index = INDEX_NONE;
         if (!Part || !Part->TryGetStringField(TEXT("name"), Name) ||
             !Part->TryGetBoolField(TEXT("body"), Body) || !Part->TryGetNumberField(TEXT("count"), Count)) return false;
-        if (Body || Count || Name.StartsWith(TEXT("crop-"))) continue;
+        if (Body) continue;
+        if (UsePlants)
+        {
+            Library.Add(Name, Part);
+            if (Name.StartsWith(TEXT("crop-strawberry-")) && Name.EndsWith(TEXT("-leaf"))) ++Alternates;
+        }
+        if (Count || Name.StartsWith(TEXT("crop-"))) continue;
         if (!Part->TryGetStringField(TEXT("texture"), Texture) ||
             !Part->TryGetNumberField(TEXT("mesh"), Index) || !Meshes->IsValidIndex(Index)) return false;
         const bool Floor = Texture == TEXT("slab.jpg");
@@ -446,7 +484,26 @@ bool Load(FScene& Scene, const FString& Root, const FFarmMap* Map, FCancel Cance
         const bool FullKit = Modules.Contains(TEXT("fy-rail")) && Modules.Contains(TEXT("fy-rail-1")) &&
                              Modules.Contains(TEXT("fy-rail-2")) && Modules.Contains(TEXT("fy-anchor"));
         TArray<FFarmSiteInstance> Plan;
-        if (!MakeFarmSitePlan(*Map, Plan, Error, Modules.Contains(TEXT("lamp-45")), FullKit, true, Cancelled)) return false;
+        if (UsePlants)
+        {
+            if (!FarmSiteData::PlaceDisplay(*Map, *Json, Library, true, Alternates, Plan, Cancelled, Error)) return false;
+            for (const auto& Item : Plan)
+            {
+                if (!Item.Name.StartsWith(TEXT("crop-")) || Modules.Contains(Item.Name)) continue;
+                if (Cancelled()) return false;
+                const auto Part = Library.FindRef(Item.Name);
+                int32 MeshId = INDEX_NONE;
+                if (!Part || !Part->TryGetNumberField(TEXT("mesh"), MeshId) || !Meshes->IsValidIndex(MeshId)) return false;
+                const auto Desc = (*Meshes)[MeshId]->AsObject();
+                TArray<FIntPoint> Hidden;
+                if (Item.Name.StartsWith(TEXT("crop-strawberry-")) && Part->HasField(TEXT("organ_spans")) &&
+                    !FarmSiteData::HiddenVertices(*Part, *Map, Hidden)) return false;
+                const int32 New = Scene.Meshes.AddDefaulted();
+                if (!Desc || !ReadMesh(*File, *Desc, Structure, Scene.Meshes[New], Cancelled, true, Hidden)) return false;
+                Modules.Add(Item.Name, New);
+            }
+        }
+        else if (!MakeFarmSitePlan(*Map, Plan, Error, Modules.Contains(TEXT("lamp-45")), FullKit, true, Cancelled)) return false;
         for (const auto& Item : Plan)
         {
             const int32* Id = Modules.Find(Item.Name);
@@ -459,6 +516,12 @@ bool Load(FScene& Scene, const FString& Root, const FFarmMap* Map, FCancel Cance
             const auto& T = Item.Placement;
             const FVec Axis(T.GetUnitAxis(EAxis::X)), Scale(T.GetScale3D());
             if (T.ContainsNaN() || Scale.X == 0 || Scale.Y == 0 || Scale.Z == 0) return false;
+            if (UsePlants)
+            {
+                const bool Plant = Item.Name.StartsWith(TEXT("crop-"));
+                Scene.IsCrop.Add(Plant);
+                if (Plant) ++Scene.CropCount;
+            }
             Scene.Place(*Id, FVec(T.GetTranslation()), Scale, Axis.X, Axis.Y);
         }
     }
@@ -475,6 +538,9 @@ struct FField
     FIntVector Start, Size;
     FVec Step;
     TArray<float> Energy;
+    TArray<float> Axes[6]; // +X -X +Y -Y +Z -Z, incoming direction
+    int32 PlantHits = 0, Within = 0, Between = 0;
+    int32 Deposits[4]{};
 
     void Init(const FFarmTransfer& Grid, const FFarmStrip& S)
     {
@@ -496,6 +562,8 @@ struct FField
             Bounds.Hi[K] = Bounds.Lo[K] + Size[K] * Step[K];
         }
         Energy.SetNumZeroed(Size.X * Size.Y * Size.Z);
+        if (Grid.bFlux)
+            for (auto& Axis : Axes) Axis.SetNumZeroed(Energy.Num());
     }
 
     void Deposit(const FRay& Ray, float End, float Flux)
@@ -520,7 +588,11 @@ struct FField
             int K = Next.X < Next.Y ? 0 : 1;
             if (Next.Z < Next[K]) K = 2;
             const float Until = FMath::Clamp(Next[K], At, End);
-            Energy[Index] += (Until - At) * Flux;
+            const float Value = (Until - At) * Flux;
+            Energy[Index] += Value;
+            if (!Axes[0].IsEmpty())
+                for (int A = 0; A < 3; ++A)
+                    Axes[A*2 + (Ray.D[A] > 0.f)][Index] += Value * FMath::Abs(Ray.D[A]);
             At = Until;
             Cell[K] += Sign[K];
             if (uint32(Cell[K]) >= uint32(Size[K])) break;
@@ -533,21 +605,28 @@ struct FField
     // sparsely lit side walls. Limit Z to one pass to keep tiers distinct.
     bool Filter(FCancel Cancelled)
     {
+        if (!Blur(Energy, Cancelled)) return false;
+        for (auto& Axis : Axes)
+            if (!Axis.IsEmpty() && !Blur(Axis, Cancelled)) return false;
+        return true;
+    }
+    bool Blur(TArray<float>& Values, FCancel Cancelled)
+    {
         TArray<float> Tmp;
-        Tmp.SetNumUninitialized(Energy.Num());
+        Tmp.SetNumUninitialized(Values.Num());
         for (int K : {0, 1, 1, 2})
         {
             const int32 Stride = K == 0 ? 1 : K == 1 ? Size.X : Size.X * Size.Y;
             const int32 Span = Stride * Size[K];
-            for (int32 I = 0; I < Energy.Num(); ++I)
+            for (int32 I = 0; I < Values.Num(); ++I)
             {
                 if ((I & 65535) == 0 && Cancelled()) return false;
                 const int32 J = I % Span;
                 const int32 A = J >= Stride ? I - Stride : I;
                 const int32 B = J + Stride < Span ? I + Stride : I;
-                Tmp[I] = .25f * (Energy[A] + 2.f * Energy[I] + Energy[B]);
+                Tmp[I] = .25f * (Values[A] + 2.f * Values[I] + Values[B]);
             }
-            Swap(Tmp, Energy);
+            Swap(Tmp, Values);
         }
         return true;
     }
@@ -582,7 +661,7 @@ bool Scatter(const FScene& Scene, const FFarmTransfer& Grid, int32 Group, FField
 {
     const auto& S = Grid.Strips[Group];
     Field.Init(Grid, S);
-    const int32 Paths = S.Side ? 512 : 1536;
+    const int32 Paths = (S.Side ? 512 : 1536) * Grid.PathScale;
     const float Coverage = S.RatedLength() * 100.f / (S.MaxX - S.MinX);
     // At one cd/m the tube emits pi * width (metres) lumens. Convert
     // path length / cell volume from cm to m, average incident irradiance
@@ -605,17 +684,26 @@ bool Scatter(const FScene& Scene, const FFarmTransfer& Grid, int32 Group, FField
             const uint32 Path = Mix(Seed + N);
             FHit Hit = Scene.Trace(FRay(Origin, D), Throw, Path);
             if (Hit.Rho <= 0) continue;
+            if (Grid.bPlantMesh && Scene.IsCrop[Hit.Part]) ++Field.PlantHits;
             FVec P = Origin + D * Hit.T;
             const float Dist2 = (P - Center).SizeSquared() / (Throw * Throw);
             float Flux = Unit * Bay.Width * FMath::Square(FMath::Max(0.f, 1.f - Dist2 * Dist2));
-            // Trace only the two reflected segments. Never deposit direct light.
-            for (int Order = 0; Order < 2 && Hit.Rho > 0; ++Order)
+            // The cache carries reflected segments only, never the primary.
+            constexpr uint32 Bases[] = {7, 11, 13, 17, 19, 23, 29, 31};
+            for (int Order = 0; Order < Grid.Bounces && Hit.Rho > 0; ++Order)
             {
                 Flux *= Hit.Rho;
-                const float U = Sample(N, Order ? 13 : 7, Seed + 3 + Order * 2);
-                const float V = Sample(N, Order ? 17 : 11, Seed + 4 + Order * 2);
+                const float U = Sample(N, Bases[2 * Order], Seed + 3 + Order * 2);
+                const float V = Sample(N, Bases[2 * Order + 1], Seed + 4 + Order * 2);
                 const FRay Out(P + Hit.Normal * Bias, Cosine(Hit.Normal, U, V));
+                const int32 Previous = Hit.Part;
                 Hit = Scene.Trace(Out, 750.f, Mix(Path + 1 + Order));
+                ++Field.Deposits[Order];
+                if (Grid.bPlantMesh && Hit.Part >= 0 && Scene.IsCrop[Previous] && Scene.IsCrop[Hit.Part])
+                {
+                    if (Previous == Hit.Part) ++Field.Within;
+                    else ++Field.Between;
+                }
                 Field.Deposit(Out, Hit.T, Flux);
                 P = Out.P + Out.D * Hit.T;
             }
@@ -688,7 +776,68 @@ float Combine(const FFarmStrip& S, float Y, float Z, float Prior, float Measured
     return Support * Value * (1.f + GroundGain * (1.f - FMath::SmoothStep(10.f, 24.f, Z)));
 }
 
-void Insert(uint32* Cell, int32 Group, float Weight)
+// Build independent slice lists on workers. Flatten once in receiver order.
+// Entries from the same cell always arrive in ascending driver order.
+struct FLinks
+{
+    struct FLink { int32 Cell; uint32 Pair, Positive, Negative; };
+    TArray<FLink> Items;
+};
+
+bool AppendLinks(TArray<uint32>& W, TArray<FLinks>& Slices, int32 Cells, int32 Stride)
+{
+    const int32 Start = W.Num();
+    int64 Records = 0;
+    for (const FLinks& Slice : Slices) Records += Slice.Items.Num();
+    if (Start + Cells + 1 + Stride * Records > FFarmTransfer::MaxSparseWords) return false;
+    W.AddZeroed(Cells + 1);
+    for (const FLinks& Slice : Slices)
+        for (const auto& Link : Slice.Items) W[Start + Link.Cell] += Stride;
+    int32 End = W.Num(), Peak = 0, Overflow = 0;
+    for (int I = 0; I <= Cells; ++I)
+    {
+        const int Count = W[Start + I];
+        Peak = FMath::Max(Peak, Count / Stride);
+        Overflow += FMath::Max(0, Count / Stride - FFarmTransfer::Inputs);
+        W[Start + I] = End;
+        End += Count;
+    }
+    W.SetNumUninitialized(End);
+    // Fill backwards, using the final offset of each cell as a cursor.
+    TArray<uint32> Cursor;
+    Cursor.Append(&W[Start + 1], Cells);
+    for (auto& Slice : Slices)
+    {
+        for (int32 K = Slice.Items.Num(); K-- > 0;)
+        {
+            const auto& Link = Slice.Items[K];
+            const int32 Pos = (Cursor[Link.Cell] -= Stride);
+            W[Pos] = Link.Pair;
+            if (Stride > 1)
+            {
+                W[Pos+1] = Link.Positive;
+                W[Pos+2] = Link.Negative;
+            }
+        }
+        Slice.Items.Empty();
+    }
+    UE_LOG(LogTemp, Display, TEXT("FarmTransport cells=%d stride=%d records=%lld beyond12=%d peak=%d"),
+           Cells, Stride, Records, Overflow, Peak);
+    return true;
+}
+
+uint32 PackAxis(const FField& Field, int32 Index, float Weight, int Sign)
+{
+    uint32 Packed = 0;
+    for (int K = 0; K < 3; ++K)
+    {
+        const float Cos = Field.Axes[K*2+Sign][Index] / Weight;
+        Packed |= uint32(FMath::Clamp(FMath::RoundToInt(1023.f * Cos), 0, 1023)) << (10*K);
+    }
+    return Packed;
+}
+
+void Insert(uint32* Cell, int32 Group, float Weight, uint32* Directions, const FField* Field, int32 Index)
 {
     if (Weight < .00001f) return;
     constexpr int32 Last = FFarmTransfer::Inputs - 1;
@@ -698,14 +847,24 @@ void Insert(uint32* Cell, int32 Group, float Weight)
     while (At && Half > (Cell[At-1] >> 16))
     {
         Cell[At] = Cell[At-1];
+        if (Directions)
+        {
+            Directions[2 * At] = Directions[2 * At - 2];
+            Directions[2 * At + 1] = Directions[2 * At - 1];
+        }
         --At;
     }
     Cell[At] = (Half << 16) | uint32(Group);
+    if (Directions)
+    {
+        Directions[2 * At] = PackAxis(*Field, Index, Weight, 0);
+        Directions[2 * At + 1] = PackAxis(*Field, Index, Weight, 1);
+    }
 }
 
 // Merge by group in a fixed order; equal half values keep the earlier
 // circuit. This also leaves all zero entries contiguous for FarmTransferCS.
-void MergeSlice(const FFarmTransfer& Grid, int32 Group, const FField& Field, TArray<uint32>& Out, int32 IZ)
+void MergeSlice(const FFarmTransfer& Grid, int32 Group, const FField& Field, TArray<uint32>& Out, int32 IZ, FLinks* Links)
 {
     const auto& S = Grid.Strips[Group];
     const int32 K = IZ - Field.Start.Z;
@@ -727,10 +886,156 @@ void MergeSlice(const FFarmTransfer& Grid, int32 Group, const FField& Field, TAr
             const float A = (P - S.MinX) * Inv;
             const float B = (S.MaxX - P) * Inv;
             const float Prior = Profile * (A * FMath::InvSqrt(1.f + A*A) + B * FMath::InvSqrt(1.f + B*B));
-            const float Weight = Combine(S, Y, Z, Prior, Field.Energy[J]);
-            Insert(&Out[(Row + X) * FFarmTransfer::Inputs], Group, Weight);
+            if (Links)
+            {
+                const float E = Field.Energy[J];
+                const uint32 Half = FFloat16(E).Encoded;
+                if (Half)
+                    Links->Items.Add({Row + X, (Half << 16) | uint32(Group),
+                                      PackAxis(Field, J, E, 0), PackAxis(Field, J, E, 1)});
+                continue;
+            }
+            const int32 At = (Row + X) * FFarmTransfer::Inputs;
+            uint32* Axes = Grid.bFlux ? &Out[Out.Num()/3 + 2*At] : nullptr;
+            const float Weight = Grid.bFlux ? Field.Energy[J] : Combine(S, Y, Z, Prior, Field.Energy[J]);
+            Insert(&Out[At], Group, Weight, Axes, &Field, J);
         }
     }
+}
+
+// A surface atlas for the actual inward-facing floor and the four opaque
+// boundary planes. Door frames, lamps, railings and crops retain live lighting.
+// Coefficients are incident lux at 1 cd per metre of one electrical circuit.
+struct FReceiver
+{
+    FVec P, N;
+    bool Locate(const FFarmTransfer& Grid, int X, int Y)
+    {
+        const auto& R = Grid.Room;
+        const int NX = Grid.Surfaces.X, NY = Grid.Surfaces.Y, NZ = Grid.Surfaces.Z;
+        const float U = (X + .5f) / NX;
+        if (Y < NY)
+        {
+            P = FVec(FMath::Lerp(R.X, R.Z, U), FMath::Lerp(R.Y, R.W, (Y + .5f)/NY), 0.f);
+            N = FVec(0, 0, 1);
+            return true;
+        }
+        const int Side = (Y - NY) / NZ;
+        const float Z = ((Y - NY) % NZ + .5f) * Grid.Height / NZ;
+        if (Side < 2)
+        {
+            P = FVec(FMath::Lerp(R.X, R.Z, U), Side ? R.W : R.Y, Z);
+            N = FVec(0, Side ? -1.f : 1.f, 0);
+        }
+        else
+        {
+            if (X >= NY) return false;
+            P = FVec(Side == 2 ? R.X : R.Z, FMath::Lerp(R.Y, R.W, (X + .5f)/NY), Z);
+            N = FVec(Side == 2 ? 1.f : -1.f, 0, 0);
+        }
+        P += Bias * N;
+        return true;
+    }
+
+    float Integrate(const FScene& Scene, const FFarmTransfer& Grid, const FFarmStrip& S,
+                    int64& Rays, int64& Visible) const
+    {
+        const float DZ = S.Z - .2f - P.Z;
+        if (DZ <= 0) return 0;
+        const float DY = FMath::Max(0.f, FMath::Abs(S.Y - P.Y) - S.HalfSpan - .5f*S.Height);
+        const float MaxRange = S.Side ? FMath::Max(Grid.ThrowCm.X, Grid.ThrowCm.Y) : 600.f;
+        if (DY*DY + DZ*DZ >= MaxRange*MaxRange) return 0;
+        // The ceiling hood clips the short side. Reject only points outside
+        // the aperture as seen from the entire emitter.
+        const float Hood = FarmSiteLight::HoodLengthCm * FMath::Cos(FMath::DegreesToRadians(FarmSiteLight::HoodAngle));
+        const float Slope = FMath::Tan(FMath::DegreesToRadians(FarmSiteLight::HoodAngle));
+        if (!S.Side && DZ > Hood && DY > DZ * (Slope + S.Height / Hood)) return 0;
+        float Sum = 0.f;
+        constexpr int Samples = 8;
+        for (const auto& Bay : S.Bays)
+        {
+            const float DX = Bay.X - P.X;
+            if (FMath::Abs(DX) >= MaxRange) continue;
+            for (int T = 0; T < (S.Side ? 3 : 1); ++T)
+            {
+                const float Y = S.Y + S.Side * (T - 1) * S.HalfSpan;
+                const float Radius = !S.Side ? 600.f : (T ? Grid.ThrowCm.Y : Grid.ThrowCm.X);
+                const float R2 = (DX*DX + DZ*DZ + FMath::Square(Y - P.Y)) / (Radius * Radius);
+                if (R2 >= 1.f) continue;
+                // Projected solid angle times incidence. Width is in cm, range in
+                // cm². Convert to m² and integrate the finite rectangle uniformly.
+                const float Gain = 100.f * Bay.Width * FMath::Square(1.f - R2*R2) / Samples;
+                for (int I = 0; I < Samples; ++I)
+                {
+                    const float Off = (((I*5) % Samples + .5f) / Samples - .5f) * S.Height;
+                    const FVec D(DX + ((I + .5f) / Samples - .5f) * Bay.Width, Y + Off - P.Y, DZ);
+                    const float Cosine = FVec::DotProduct(D, N);
+                    if (Cosine <= 0) continue;
+                    if (!S.Side && DZ > Hood && FMath::Abs(Off - Hood * D.Y / DZ) > .5f * S.Height + Hood * Slope) continue;
+                    // Fractional ray parameter is unsuitable for the centimetre
+                    // bias used by triangle intersection.
+                    const float Length = D.Size();
+                    const float Limit = Length - Bias;
+                    ++Rays;
+                    if (Scene.Trace(FRay(P, D / Length), Limit, 0).T < Limit) continue;
+                    ++Visible;
+                    Sum += Gain * (DZ * Cosine) / FMath::Square(Length * Length);
+                }
+            }
+        }
+        return Sum;
+    }
+};
+
+bool SolveReceivers(const FScene& Scene, FFarmTransfer& Grid, FCancel Cancelled, FProgress Progress)
+{
+    const int Width = Grid.Surfaces.X;
+    const int Rows = Grid.Surfaces.Y + 4 * Grid.Surfaces.Z;
+    const int Offset = Grid.Weights.Num();
+    TArray<FLinks> Links;
+    if (Grid.bAllCircuits) Links.SetNum(Rows);
+    else Grid.Weights.AddZeroed(Width * Rows * FFarmTransfer::Inputs);
+    int64 TotalRays = 0, TotalVisible = 0, Nonzero = 0;
+    FCriticalSection Gate;
+    for (int Begin = 0; Begin < Rows; Begin += 32)
+    {
+        if (Cancelled()) return false;
+        ParallelFor(FMath::Min(32, Rows - Begin), [&](int L)
+        {
+            int64 Rays = 0, Visible = 0, Lit = 0;
+            const int Y = Begin + L;
+            for (int X = 0; X < Width; ++X)
+            {
+                if ((X % 32) == 0) { FScopeLock Lock(&Gate); if (Cancelled()) return; }
+                FReceiver R;
+                if (!R.Locate(Grid, X, Y)) continue;
+                const int At = Y * Width + X;
+                uint32* Cell = Grid.bAllCircuits ? nullptr : &Grid.Weights[Offset + At * FFarmTransfer::Inputs];
+                bool Found = false;
+                for (int G = 0; G < Grid.Strips.Num(); ++G)
+                {
+                    const float W = R.Integrate(Scene, Grid, Grid.Strips[G], Rays, Visible);
+                    if (W <= 0.f) continue;
+                    if (Cell) Insert(Cell, G, W, nullptr, nullptr, 0);
+                    else
+                    {
+                        const uint32 Half = FFloat16(W).Encoded;
+                        if (Half) Links[Y].Items.Add({At, (Half << 16) | uint32(G), 0, 0});
+                        Found |= Half != 0;
+                    }
+                }
+                if (Cell ? *Cell != 0 : Found) ++Lit;
+            }
+            FScopeLock Lock(&Gate);
+            TotalRays += Rays;
+            TotalVisible += Visible;
+            Nonzero += Lit;
+        }, EParallelForFlags::BackgroundPriority);
+        Progress(.75f + .25f * FMath::Min(Begin + 32, Rows) / Rows);
+    }
+    UE_LOG(LogTemp, Display, TEXT("FarmTransport surfaces=%dx%d lit=%lld rays=%lld open=%lld"),
+           Width, Rows, Nonzero, TotalRays, TotalVisible);
+    return !Cancelled() && (!Grid.bAllCircuits || AppendLinks(Grid.Weights, Links, Width * Rows, 1));
 }
 
 bool Solve(FScene& Scene, FFarmTransfer& Grid, const FFarmMap* Map, FCancel Cancelled, FProgress Progress)
@@ -740,11 +1045,13 @@ bool Solve(FScene& Scene, FFarmTransfer& Grid, const FFarmMap* Map, FCancel Canc
     if (Cancelled()) return false;
     TArray<uint32> Result;
     const int32 Cells = Grid.Size.X * Grid.Size.Y * Grid.Size.Z;
-    Result.SetNumZeroed(Cells * FFarmTransfer::Inputs);
-    // Two float buffers per worker. Even fully overlapping grids use at
-    // most 128 MiB of scratch over the caller's supported grid sizes.
+    TArray<FLinks> Links;
+    if (Grid.bAllCircuits) Links.SetNum(Grid.Size.Z);
+    else Result.SetNumZeroed(Grid.VolumeWords());
+    // Up to 128 MiB of scratch. A directional field has six extra buffers.
+    int64 Hits = 0, Within = 0, Between = 0, Segments[4]{};
     constexpr int32 MaxBatch = 12;
-    const int32 Batch = FMath::Clamp((16 * 1024 * 1024) / Cells, 1, MaxBatch);
+    const int32 Batch = FMath::Clamp((16 * 1024 * 1024) / (Cells * (Grid.bFlux ? 4 : 1)), 1, MaxBatch);
     FCriticalSection Gate;
     for (int32 Begin = 0; Begin < Grid.Strips.Num(); Begin += Batch)
     {
@@ -757,18 +1064,34 @@ bool Solve(FScene& Scene, FFarmTransfer& Grid, const FFarmMap* Map, FCancel Canc
             auto Stop = [&]{ FScopeLock Lock(&Gate); return Cancelled(); };
             Ready[I] = Scatter(Scene, Grid, Begin + I, Fields[I], Stop);
         }, EParallelForFlags::BackgroundPriority);
-        for (int32 I = 0; I < Count; ++I) if (!Ready[I]) return false;
+        for (int32 I = 0; I < Count; ++I)
+        {
+            if (!Ready[I]) return false;
+            Hits += Fields[I].PlantHits;
+            Within += Fields[I].Within;
+            Between += Fields[I].Between;
+            for (int K = 0; K < 4; ++K) Segments[K] += Fields[I].Deposits[K];
+        }
         if (Cancelled()) return false;
         ParallelFor(Grid.Size.Z, [&](int32 Z)
         {
-            for (int32 I = 0; I < Count; ++I) MergeSlice(Grid, Begin + I, Fields[I], Result, Z);
+            for (int32 I = 0; I < Count; ++I)
+                MergeSlice(Grid, Begin + I, Fields[I], Result, Z, Grid.bAllCircuits ? &Links[Z] : nullptr);
         }, EParallelForFlags::BackgroundPriority);
         if (Cancelled()) return false;
-        Progress(.25f + .75f * (Begin + Count) / Grid.Strips.Num());
+        Progress(.25f + (Grid.bDirectField ? .5f : .75f) * (Begin + Count) / Grid.Strips.Num());
     }
     if (Cancelled()) return false;
+    if (Grid.bPlantMesh)
+        UE_LOG(LogTemp, Display, TEXT("FarmTransport primary_crop=%lld same_patch=%lld other_patch=%lld reflected=%lld,%lld,%lld,%lld flux=%d"),
+               Hits, Within, Between, Segments[0], Segments[1], Segments[2], Segments[3], int32(Grid.bFlux));
+    if (Grid.bAllCircuits)
+    {
+        if (!AppendLinks(Result, Links, Cells, 3)) return false;
+        Grid.SparseVolume = Result.Num();
+    }
     Grid.Weights = MoveTemp(Result);
-    return true;
+    return !Grid.bDirectField || SolveReceivers(Scene, Grid, Cancelled, Progress);
 }
 } // namespace FarmTransport
 
@@ -776,7 +1099,7 @@ bool FFarmTransport::Build(FFarmTransfer& Grid, const FString& Root, const FFarm
                            TFunctionRef<bool()> Cancelled, TFunctionRef<void(float)> Progress, FString& Error)
 {
     FarmTransport::FScene Scene;
-    if (!FarmTransport::Load(Scene, Root, Map, Cancelled, Progress, Error))
+    if (!FarmTransport::Load(Scene, Grid.bPlantMesh, Root, Map, Cancelled, Progress, Error))
     {
         if (Cancelled()) Error.Reset();
         else if (Error.IsEmpty()) Error = TEXT("静态光照的场景部件无效");

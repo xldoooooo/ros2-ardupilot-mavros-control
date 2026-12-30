@@ -36,9 +36,13 @@ struct FFarmViewTrace
     FString Options = TEXT("qpc,gi,hwrt,cache,cache_side,cache_updates,world_grid,probe_spacing,probe_side,")
                       TEXT("megalights,light_downsample,light_spp,mirror_divisor,")
                       TEXT("sort_probe_tiles,async_light_samples,trace_group,async_rdg,async_lumen,async_diffuse,")
+                      TEXT("grid_z,grid_hzb,grid_rect,light_temporal,light_spatial,gi_temporal,hit_lighting,")
+                      TEXT("world_extent_cm,world_levels,world_capacity,screen_first,screen_quality,")
+                      TEXT("ao_hw,ao_divisor,ao_history,grid_pixels,rt_feedback,gi_screen,skip_foliage,")
                       TEXT("light_level,light_min,light_max,light_count,plants_per_m,vigor,")
                       TEXT("raster,no_ray_tracing,rhi_rt,rhi_inline,rhi_shaders,rt_active,rt_shadows,reflections,mega_project,vsm,")
-                      TEXT("local_probes,ssr_quality,upload_pool_bytes,instance_occlusion\n");
+                      TEXT("local_probes,ssr_quality,upload_pool_bytes,instance_occlusion,instance_queries,")
+                      TEXT("rt_nanite_mode,rt_async_build,reflection_tiles\n");
 
     void Capture(FPostOpaqueRenderParameters& View)
     {
@@ -148,7 +152,19 @@ public:
                  TEXT("r.MegaLights.AsyncCompute.GenerateSamples"),
                  TEXT("r.MegaLights.TraceCompaction.ThreadGroupSize"),
                  TEXT("r.RDG.AsyncCompute"), TEXT("r.Lumen.AsyncCompute"),
-                 TEXT("r.Lumen.DiffuseIndirect.AsyncCompute")})
+                 TEXT("r.Lumen.DiffuseIndirect.AsyncCompute"), TEXT("r.Forward.LightGridSizeZ"),
+                 TEXT("r.Forward.LightGridHZBCull"), TEXT("r.Forward.LightGridDebug.RectLightBounds"),
+                 TEXT("r.MegaLights.Temporal"), TEXT("r.MegaLights.Spatial"),
+                 TEXT("r.Lumen.ScreenProbeGather.Temporal"), TEXT("r.Lumen.HardwareRayTracing.LightingMode"),
+                 TEXT("r.Forward.WorldLightGrid.ClipmapWorldExtent"), TEXT("r.Forward.WorldLightGrid.NumClipmaps"),
+                 TEXT("r.Forward.WorldLightGrid.MaxCount"), TEXT("r.MegaLights.ScreenTraces"),
+                 TEXT("r.MegaLights.ScreenTraces.Quality"),
+                 TEXT("r.Lumen.ScreenProbeGather.ShortRangeAO.HardwareRayTracing"),
+                 TEXT("r.Lumen.ScreenProbeGather.ShortRangeAO.DownsampleFactor"),
+                 TEXT("r.Lumen.ScreenProbeGather.ShortRangeAO.Temporal"),
+                 TEXT("r.Forward.LightGridPixelSize"), TEXT("r.RayTracing.Scene.UseTracingFeedback"),
+                 TEXT("r.Lumen.ScreenProbeGather.ScreenTraces"),
+                 TEXT("r.Lumen.ScreenProbeGather.ScreenTraces.HZBTraversal.SkipFoliageHits")})
                 Trace->Options += FString::Printf(TEXT(",%d"), Read(CVar));
             // Read actual dimmer values. The event's lights field is only the UI selection.
             int32 Count = 0;
@@ -168,7 +184,7 @@ public:
                     }
                 }
             }
-            Trace->Options += FString::Printf(TEXT(",%.6f,%.6f,%.6f,%d,%.6f,%.6f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n"),
+            Trace->Options += FString::Printf(TEXT(",%.6f,%.6f,%.6f,%d,%.6f,%.6f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n"),
                 Count ? Sum / Count : -1., Count ? Min : -1., Count ? Max : -1., Count,
                 Count ? Site->Map.PlantsPerM : -1., Count ? Site->Map.Display.Vigor : -1.,
                 int32(FarmRaster()), int32(FParse::Param(FCommandLine::Get(),TEXT("noraytracing"))),
@@ -176,7 +192,9 @@ public:
                 int32(IsRayTracingEnabled()), Read(TEXT("r.RayTracing.Shadows")), Read(TEXT("r.ReflectionMethod")),
                 Read(TEXT("r.MegaLights.EnableForProject")), Read(TEXT("r.Shadow.Virtual.Enable")),
                 FarmRaster() ? Read(TEXT("r.Farm.Probes")) : 0, Read(TEXT("r.SSR.Quality")),
-                Read(TEXT("d3d12.UploadHeap.BigBlock.PoolSize")), Read(TEXT("r.InstanceCulling.OcclusionCull")));
+                Read(TEXT("d3d12.UploadHeap.BigBlock.PoolSize")), Read(TEXT("r.InstanceCulling.OcclusionCull")),
+                Read(TEXT("r.InstanceCulling.OcclusionQueries")), Read(TEXT("r.RayTracing.Nanite.Mode")),
+                Read(TEXT("r.RayTracing.AsyncBuild")), Read(TEXT("r.Lumen.Reflections.TraceCompaction.GroupSizeInTraceTiles")));
         }
 #if PLATFORM_WINDOWS
         if (Adapter)

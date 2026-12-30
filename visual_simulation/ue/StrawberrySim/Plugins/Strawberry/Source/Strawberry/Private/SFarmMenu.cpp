@@ -111,7 +111,9 @@ void SFarmMenu::Drag(FVector2f Point)
     if (!App || !Zones.IsValidIndex(Pressed)) return;
     const auto& Target = Zones[Pressed];
     if (Target.Action == EFarmAction::Spin)
-        App->Model.Rotate(Point.X - LastDrag.X, Point.Y - LastDrag.Y);
+        // The turntable orbits the camera. Move the visible side of the
+        // aircraft with the horizontal drag, not with the camera.
+        App->Model.Rotate(LastDrag.X - Point.X, Point.Y - LastDrag.Y);
     else if (Target.Action == EFarmAction::Circuit)
         App->SetLevel(Target.Index, FMath::RoundToFloat((Point.X - Target.Rect.Left - 115) * 100 / 113) / 100);
     LastDrag = Point;

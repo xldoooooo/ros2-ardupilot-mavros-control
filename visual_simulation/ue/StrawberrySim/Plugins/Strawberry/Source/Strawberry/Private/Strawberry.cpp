@@ -48,12 +48,18 @@ public:
             UE::ConfigUtilities::OnSetCVarFromIniEntry(TEXT("StrawberrySim"),
                 TEXT("d3d12.UploadHeap.BigBlock.PoolSize"), TEXT("4194304"), ECVF_SetByProjectSetting);
         if (FParse::Param(Cmd, TEXT("noraytracing"))) return;
-        if (FParse::Param(Cmd, TEXT("FarmRaster")) ||
-            (Viewer && !FParse::Param(Cmd, TEXT("ExploreDefaults")) && !FParse::Param(Cmd, TEXT("FarmHardware")) &&
-             FFarmSettings::SavedRaster()))
+        const bool Fast = FParse::Param(Cmd, TEXT("FarmFastRT"));
+        const int32 Saved = Viewer && !Fast && !FParse::Param(Cmd, TEXT("ExploreDefaults")) &&
+                            !FParse::Param(Cmd, TEXT("FarmHardware")) ? FFarmSettings::SavedRenderer() : 0;
+        if (FParse::Param(Cmd, TEXT("FarmRaster")) || Saved == 1)
         {
             FCommandLine::Append(TEXT(" -noraytracing"));
             UE_LOG(LogTemp, Display, TEXT("StrawberrySim: raster selected before RHI startup (-noraytracing)"));
+        }
+        else if (Viewer && (Fast || Saved == 2))
+        {
+            if (!Fast) FCommandLine::Append(TEXT(" -FarmFastRT"));
+            if (!FParse::Param(FCommandLine::Get(), TEXT("FarmHardware"))) FCommandLine::Append(TEXT(" -FarmHardware"));
         }
 #endif
     }

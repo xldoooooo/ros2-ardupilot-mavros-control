@@ -118,10 +118,11 @@ void FarmWaitForRestart()
     const TCHAR* Cmd = FCommandLine::Get();
     if (!State->TryGetStringField(TEXT("target"),Target) || !FPaths::IsSamePath(Target,FPlatformProcess::ExecutablePath()) ||
         !State->TryGetNumberField(TEXT("written"),Written) || Written > Now || Written < Now-120 ||
-        !State->TryGetNumberField(TEXT("renderer"),Mode) || (Mode != 0 && Mode != 1) ||
+        !State->TryGetNumberField(TEXT("renderer"),Mode) || Mode < 0 || Mode > 2 ||
         FParse::Param(Cmd,TEXT("FarmRaster")) != (Mode == 1) ||
         FParse::Param(Cmd,TEXT("noraytracing")) != (Mode == 1) ||
-        FParse::Param(Cmd,TEXT("FarmHardware")) != (Mode == 0)) return;
+        FParse::Param(Cmd,TEXT("FarmHardware")) != (Mode != 1) ||
+        FParse::Param(Cmd,TEXT("FarmFastRT")) != (Mode == 2)) return;
     // Check and wait on the same handle, with no permission to modify the parent.
     auto Previous = ::OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, Parent);
     if (!Previous)
@@ -339,14 +340,18 @@ void FFarmExplore::RestartRenderer()
     // an offline job, a synthetic input tour or another one's resume token.
     FString Args = TEXT("-Explore -dx12 -windowed -NoScreenMessages -NoSplash -NoSound -NoTrace -NoMessaging ")
                    TEXT("-DisablePlugins=ModelContextProtocol,UdpMessaging,TcpMessaging -FarmResume=") + Name;
-    Args += Draft.Value[FFarmSettings::Renderer] ? TEXT(" -FarmRaster -noraytracing") : TEXT(" -FarmHardware");
+    const int32 Renderer = Draft.Value[FFarmSettings::Renderer];
+    Args += Renderer == 1 ? TEXT(" -FarmRaster -noraytracing") : TEXT(" -FarmHardware");
+    if (Renderer == 2) Args += TEXT(" -FarmFastRT");
     // The initial profile chooses its high-resolution history budget before
     // ApplyDisplay. Use the confirmed client size, including borderless mode.
     int32 Width = 0, Height = 0;
     Controller->GetViewportSize(Width, Height);
     if (Width > 0 && Height > 0) Args += FString::Printf(TEXT(" -ResX=%d -ResY=%d"), Width, Height);
     if (Spotlight.bOn) Args += TEXT(" -FarmSpot");
-    for (const TCHAR* Flag : {TEXT("ExploreTiming"), TEXT("ExploreViewTrace"), TEXT("SaveToUserDir"), TEXT("ForceRes")})
+    for (const TCHAR* Flag : {TEXT("ExploreTiming"), TEXT("ExploreViewTrace"), TEXT("SaveToUserDir"),
+                              TEXT("ForceRes"), TEXT("FarmNanitePlants"), TEXT("FarmAdaptiveLighting"),
+                              TEXT("NoFarmAdaptiveLighting")})
         if (FParse::Param(Cmd,Flag)) Args += FString(TEXT(" -")) + Flag;
     int32 X, Y;
     if (FParse::Value(Cmd,TEXT("WinX="),X) && FParse::Value(Cmd,TEXT("WinY="),Y))
@@ -407,7 +412,7 @@ void FFarmExplore::ReadResume()
         !Cards(EFarmPage::Modes).IsValidIndex(Mode) || !Cards(EFarmPage::Modes)[Mode].Available) return;
     if (!FarmRestart::LocalMap(Map)) return;
     Applied = Options;
-    Applied.Value[FFarmSettings::Renderer] = FarmRaster();
+    Applied.Value[FFarmSettings::Renderer] = FarmRendererIndex();
     Selected[0] = Scene;
     Selected[1] = ModelIndex;
     Selected[2] = Mode;

@@ -21,8 +21,6 @@ public:
 private:
     struct FRenderState;
     TSharedRef<FRenderState, ESPMode::ThreadSafe> State;
-    struct FInstanceOcclusion;
-    TSharedPtr<FInstanceOcclusion> InstanceOcclusion;
     TSharedPtr<const FFarmTransfer> Layout;
     TArray<FVector4f> Drivers;
     FVector3f Rated[2];
