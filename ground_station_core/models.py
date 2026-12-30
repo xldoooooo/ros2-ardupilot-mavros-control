@@ -205,6 +205,7 @@ class VehicleSnapshot:
     lease_owner: str = ""
     lease_active: bool = False
     lease_generation: int = 0
+    lease_grant_sequence: int = 0
     control_authority: bool = False
     active_command_sequence: int = 0
     active_command_source_id: str = ""
