@@ -411,8 +411,7 @@ class OnboardMedia:
                     except Exception as exc:
                         batches.clear()  # The next periodic notice rebuilds from the durable queue.
                         self._notice_result(f'机载媒体记录同步失败，将重新分批发送：{exc}')
-                upload_error = next((str(record['error']) for record in self.queue.records(for_notice=True)
-                                     if record.get('error')), '')
+                upload_error = self.queue.first_notice_error()
                 if upload_error:
                     self.error = upload_error
                 elif self._worker_error == self._upload_error:

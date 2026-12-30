@@ -66,7 +66,7 @@ def test_recovered_upload_clears_its_old_error_without_hiding_other_failures():
     media._shutdown = Mock()
     old_error = 'ssh: connect to host 192.168.112.111 port 22: Connection timed out'
     notice_error = '地面媒体通知失败'
-    media.queue.records.side_effect = [[{'error': old_error}], [], [{'error': old_error}], []]
+    media.queue.first_notice_error.side_effect = [old_error, '', old_error, '']
     observed = []
 
     def next_iteration(_timeout):

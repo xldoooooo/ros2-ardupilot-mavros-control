@@ -81,6 +81,47 @@ def test_unreadable_text_reports_first_damaged_row(queue, external):
     assert active.value.args == original.value.args
 
 
+def test_notice_error_rechecks_local_commits_and_rollback(queue):
+    """A poll may skip decoding, but must not retain a caller edit or rolled-back warning."""
+    active = queue.records(for_notice=True)[-1]
+    assert queue._save(active, error='local')
+    assert queue.first_notice_error() == 'local'
+    with patch.object(json, 'loads', side_effect=AssertionError('unexpected history scan')):
+        assert queue.first_notice_error() == 'local'
+    queue.records(for_notice=True)[-1]['error'] = 'caller edit'
+    assert queue.first_notice_error() == 'local'
+    queue.db.execute('UPDATE uploads SET data=? WHERE id=?',
+                     (json.dumps(dict(active, error='uncommitted')), active['id']))
+    assert queue.first_notice_error() == 'uncommitted'
+    queue.db.rollback()
+    assert queue.first_notice_error() == 'local'
+    assert queue._save(active, error='')
+    assert queue.first_notice_error() == ''
+
+
+def test_notice_read_rechecks_foreign_session_committed_during_scan(queue):
+    """A formerly visible legacy row can become foreign while fresh records are fetched."""
+    active = queue.records()[-1]
+    assert queue._save(active, error='was visible')
+    assert queue.first_notice_error() == 'was visible'
+    foreign = dict(active, id='foreign', aircraft_id='other', error='private')
+    with closing(sqlite3.connect(queue.root / 'uploads.sqlite3')) as writer:
+        def commit_foreign(sql):
+            if sql == 'SELECT data FROM uploads':
+                with writer:
+                    writer.execute('INSERT INTO uploads VALUES (?, ?)', ('foreign', json.dumps(foreign)))
+
+        queue.db.set_trace_callback(commit_foreign)
+        try:
+            assert [r['id'] for r in queue.records(for_notice=True)] == ['id-other']
+        finally:
+            queue.db.set_trace_callback(None)
+        assert queue.first_notice_error() == ''
+        with writer:
+            writer.execute("DELETE FROM uploads WHERE id='foreign'")
+        assert queue.first_notice_error() == 'was visible'
+
+
 def test_invalid_sort_key_written_through_queue(queue):
     """Saving an unrelated incomplete record cannot hide errors from the next check."""
     queue._insert(dict(id='incomplete', session_id='third', kind='video', state='held'))

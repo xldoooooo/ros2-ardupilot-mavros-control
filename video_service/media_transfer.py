@@ -57,6 +57,10 @@ class UploadQueue:
         for name in ('manifests', 'acks'):
             (self.root / name).mkdir(exist_ok=True)
         self._index = UploadIndex(self.aircraft_id)
+        # Only cache notice decisions, never the media metadata or mutable rows.
+        self._notice_revision = None
+        self._all_visible = False
+        self._notice_error = ''
         self._legacy_mismatches = {}
         for record in self._read_records(check_index=True):
             if record['state'] == 'uploading' and self._index.profile_allows(record):
@@ -171,13 +175,35 @@ class UploadQueue:
             self.db.execute('UPDATE uploads SET data=? WHERE id=?', (data, record['id']))
         self._index.record_written(record, new=new)
 
+    def _notices_current(self):
+        """Only reuse a complete scan of the same committed local and external revisions."""
+        return (not self.db.in_transaction
+                and self._notice_revision == (self.db.total_changes, self._index.owner_version)
+                and self._index.owner_version is not None and self._unchanged(self._index.owner_version))
+
+    def first_notice_error(self):
+        """Keep the one-second error poll independent of the length of an unchanged history."""
+        with self.lock:
+            if not self._notices_current():
+                self.records(for_notice=True)
+            return self._notice_error
+
     def records(self, *, for_notice=False):
         """Read all history by default. Legacy notices may include unlabelled summaries only."""
         if not for_notice:
             return self._read_records()
         with self.lock:
+            if self._all_visible and self._notices_current():
+                rows = self._read_records()
+                # A second connection can change ownership during SELECT.
+                if self._notices_current():
+                    return rows
             rows = self._read_records(check_index=True)
-            return [row for row in rows if self._index.includes_notice(row)]
+            visible = [row for row in rows if self._index.includes_notice(row)]
+            self._notice_error = next((str(r['error']) for r in visible if r.get('error')), '')
+            self._all_visible = len(visible) == len(rows)
+            self._notice_revision = (self._index.known_changes, self._index.owner_version)
+            return visible
 
     def _read_records(self, *, check_index=False):
         """Verify keys at recovery or after untracked writes, without a second full scan."""
