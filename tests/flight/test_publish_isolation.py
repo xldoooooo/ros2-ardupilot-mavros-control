@@ -65,7 +65,7 @@ def _sends(trigger):
 
 
 def _assert_attitude_spacing(trigger, delayed, duration):
-    """A 200 ms stall spans 20 ticks at 100 Hz. Neither half may lose all setpoints."""
+    """A 200 ms stall spans 20 ticks. Allow scheduling jitter, never a long output hole."""
     begin, end = (int(trigger.with_suffix(s).read_text()) for s in (".entered", ".returned"))
     sends = _sends(trigger)
     attitudes = [t for t, topic in sends if topic.endswith("/attitude") and begin < t < end]
@@ -73,8 +73,81 @@ def _assert_attitude_spacing(trigger, delayed, duration):
     gap = max(b - a for a, b in zip(bounds, bounds[1:])) / 1.e6
     print(f"{delayed}: {len(attitudes)} attitudes during {duration} ms, longest gap {gap:.3f} ms")
     assert end - begin >= duration * 1_000_000
-    assert gap < duration / 2
+    assert len(attitudes) >= 16  # At least 80% of the expected 100 Hz stream.
+    assert gap < 40.  # A missing run of four 10 ms periods is a regression.
     return sends
+
+
+@pytest.mark.parametrize("slow_notice", [
+    ("onboard/avoidance_path", 8000, "gate"), ("onboard/command_result", 8000, "gate"),
+], indirect=True)
+def test_backlog_delivers_every_ticket_to_the_real_ground_connection(slow_notice, avoidance_node, monkeypatch):
+    """Verify actual DDS receipt after a burst, including a failed LAND surrounded by other tickets."""
+    from ground_station_core import ros_connection
+    from ground_station_core.command_results import CommandResults
+    from ground_station_core.event_log import EventLog
+    from ground_station_core.models import CommandRequest
+    from guided_interfaces.srv import FlightCommand
+
+    h = avoidance_node
+    trigger, delayed, _ = slow_notice
+    prefix = h.mavros.removesuffix("_mavros") + "_onboard"
+    monkeypatch.setattr(ros_connection, "INTERFACE_PREFIX", prefix)
+    monkeypatch.setattr(ros_connection, "STATUS_TOPIC", prefix + "/status")
+    events = EventLog()
+    results = CommandResults(events)
+    connection = ros_connection.RosConnection(events)
+    expected = []
+    source = "avoidance-test"
+
+    def issue(name):
+        request = h.request(FlightCommand)
+        request.ttl_ms = 3000
+        request.command = request.COMMAND_LAND if name == "land" else request.COMMAND_CONFIGURE_RATES
+        results.submitted(CommandRequest(request.sequence, name), source)
+        assert h.call(h.flight, request).accepted
+        return request.sequence
+
+    try:
+        connection.open(
+            h.node.context.get_domain_id(), hardware=False, source_id=source,
+            telemetry=ros_connection.VehicleTelemetry(source), video=ros_connection.VideoTelemetry(),
+            backend=ros_connection.BackendTelemetry(), results=results, after_status=lambda *_: None,
+        )
+        h.until(lambda: h.status[-1].message_rates_configured
+                and h.node.count_subscribers(prefix + "/command_result") >= 2
+                and connection.status_publishers() == 1)
+        warmup = issue("set_rates")
+        deadline = time.monotonic() + 2.
+        while not results.wait_for_result(warmup, timeout=0) and time.monotonic() < deadline:
+            connection.spin_once(lambda: False, None)
+        cursor = results.wait_for_result(warmup, timeout=0).sequence
+        trigger.touch()
+        if delayed == "onboard/avoidance_path":
+            h.until(trigger.with_suffix(".entered").exists)
+        for index in range(125):
+            name = "land" if index == 30 else "set_rates"
+            ticket = issue(name)
+            if name == "land":
+                # The fixture intentionally has no SetMode service.
+                expected.append((ticket, name, False, True))
+                land = ticket
+            expected.append((ticket, name, True, name != "land"))
+        assert trigger.with_suffix(".entered").exists() and not trigger.with_suffix(".returned").exists()
+        trigger.with_suffix(".release").touch()
+        h.until(trigger.with_suffix(".returned").exists)
+        h.until(lambda: sum(topic == "onboard/command_result" for _, topic in _sends(trigger)) == len(expected))
+        h.spin(.14)  # The ground worker has not polled yet, even though every RCL send succeeded.
+        deadline = time.monotonic() + 2.
+        while len(results.results_after(cursor)) < len(expected) and time.monotonic() < deadline:
+            connection.spin_once(lambda: False, None)
+        observed = [(r.ticket, r.command, r.final, r.success) for r in results.results_after(cursor)]
+        print(f"{delayed}: real ground received {len(observed)}/{len(expected)} results")
+        assert results.wait_for_result(land, timeout=0) is not None
+        assert observed == expected
+    finally:
+        trigger.with_suffix(".release").touch()
+        connection.close()
 
 
 @pytest.mark.parametrize("avoidance_node", [{"video_prefix": "/avoidance_executor_double_video"}], indirect=True)

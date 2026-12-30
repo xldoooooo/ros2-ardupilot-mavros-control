@@ -72,7 +72,13 @@ extern "C" rcl_ret_t rcl_publish(
     const char * mode = std::getenv("ONBOARD_TEST_DELAY_MODE");
     fail_capture = mode && std::strcmp(mode, "capture_error") == 0 &&
       std::strcmp(topic, "/avoidance_executor_double_video/capture") == 0;
-    if (mode && std::strcmp(mode, "busy") == 0) {
+    if (mode && std::strcmp(mode, "gate") == 0) {
+      const std::string release = std::string(trigger) + ".release";
+      const auto end = std::chrono::steady_clock::now() + delay;
+      while (access(release.c_str(), F_OK) != 0 && std::chrono::steady_clock::now() < end) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    } else if (mode && std::strcmp(mode, "busy") == 0) {
       const auto end = std::chrono::steady_clock::now() + delay;
       while (std::chrono::steady_clock::now() < end) {}
     } else {
