@@ -4,6 +4,8 @@ import pytest
 from guided_interfaces.msg import CommandResult, ControlStatus, MotionIntent
 from guided_interfaces.srv import AcquireControl, FlightCommand
 
+from ground_station_core.upstream.inspection import failure_summary, interruption_reason, operator_feedback
+from ground_station_core.vehicle_telemetry import VehicleTelemetry
 from tests.support.avoidance_node import avoidance_node
 from tests.support.navigation_node import navigation_node, navigation_process_settings
 
@@ -28,6 +30,13 @@ def test_external_takeover_ends_map_timer(navigation_node):
     assert h.status[-1].lease_active and h.status[-1].armed and not h.status[-1].navigation_ready
     assert h.status[-1].autopilot_mode == "LOITER" and not h.arm_calls
     assert not h.mode_calls, h.status[-1].failsafe_reason
+    telemetry = VehicleTelemetry("avoidance-test")
+    telemetry.update(h.status[-1])
+    snapshot = telemetry.snapshot()
+    assert interruption_reason(snapshot, "waypoints") == ("外部接管", snapshot.failsafe_reason)
+    assert "请核对人工接管" in operator_feedback(snapshot, "")
+    assert [failure_summary(r.message, "waypoints") for r in h.results
+            if r.command == "waypoints" and r.final] == ["外部接管"]
 
 
 @pytest.mark.parametrize("event", ["recovered", "lease-expired", "mode-again", "hover", "land", "guided"])
