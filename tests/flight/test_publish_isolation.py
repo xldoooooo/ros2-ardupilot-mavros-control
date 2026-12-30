@@ -9,6 +9,7 @@ pytestmark = pytest.mark.integration
 
 from tests.support.avoidance_node import avoidance_node
 from tests.support.calibration_node import calibration_node, execute, point
+from tests.support.navigation_node import navigation_node, navigation_process_settings
 from tests.support.publish_delay import publish_delay_library
 
 
@@ -43,7 +44,8 @@ def slow_notice(publish_delay_library, tmp_path, monkeypatch, request):
     trigger = tmp_path / "trigger"
     monkeypatch.setenv("LD_PRELOAD", str(publish_delay_library))
     monkeypatch.setenv("ONBOARD_TEST_TRIGGER", str(trigger))
-    monkeypatch.setenv("ONBOARD_TEST_TOPIC", "/avoidance_executor_double_" + topic)
+    target = topic if topic == "/tf_static" else "/avoidance_executor_double_" + topic
+    monkeypatch.setenv("ONBOARD_TEST_TOPIC", target)
     monkeypatch.setenv("ONBOARD_TEST_DELAY_MS", str(duration))
     monkeypatch.setenv("ONBOARD_TEST_TRACE_SENDS", "1")
     return trigger, topic, duration
@@ -58,6 +60,19 @@ def _sends(trigger):
         assert rc == "0", line
         out.append((int(stamp), topic.removeprefix("/avoidance_executor_double_")))
     return out
+
+
+def _assert_attitude_spacing(trigger, delayed, duration):
+    """A 200 ms stall spans 20 ticks at 100 Hz. Neither half may lose all setpoints."""
+    begin, end = (int(trigger.with_suffix(s).read_text()) for s in (".entered", ".returned"))
+    sends = _sends(trigger)
+    attitudes = [t for t, topic in sends if topic.endswith("/attitude") and begin < t < end]
+    bounds = [begin, *attitudes, end]
+    gap = max(b - a for a, b in zip(bounds, bounds[1:])) / 1.e6
+    print(f"{delayed}: {len(attitudes)} attitudes during {duration} ms, longest gap {gap:.3f} ms")
+    assert end - begin >= duration * 1_000_000
+    assert gap < duration / 2
+    return sends
 
 
 @pytest.mark.parametrize("avoidance_node", [{"video_prefix": "/avoidance_executor_double_video"}], indirect=True)
@@ -89,15 +104,7 @@ def test_reliable_stall_keeps_attitudes_and_arrival_order(slow_notice, calibrati
         assert final.status == CommandResult.STATUS_SUCCEEDED and not h.land_calls
         assert (capture.source_id, capture.mission_sequence, capture.waypoint_index) == (
             final.source_id, final.sequence, 1)
-        begin, end = (int(trigger.with_suffix(s).read_text()) for s in (".entered", ".returned"))
-        sends = _sends(trigger)
-        attitudes = [t for t, topic in sends if topic.endswith("/attitude") and begin < t < end]
-        bounds = [begin, *attitudes, end]
-        gap = max(b - a for a, b in zip(bounds, bounds[1:])) / 1.e6
-        print(f"{delayed}: {len(attitudes)} attitudes during {duration} ms, longest gap {gap:.3f} ms")
-        assert end - begin >= duration * 1_000_000
-        # At 100 Hz a 200 ms stall spans 20 ticks. Neither half may lose all setpoints.
-        assert gap < duration / 2
+        sends = _assert_attitude_spacing(trigger, delayed, duration)
         notices = [topic for _, topic in sends if topic in
                    ("video/capture", "onboard/avoidance_path", "onboard/command_result", "video/control")]
         start = notices.index("video/capture")
@@ -107,6 +114,27 @@ def test_reliable_stall_keeps_attitudes_and_arrival_order(slow_notice, calibrati
             assert notices.count("video/control") == 2
     finally:
         h.node.destroy_subscription(sub)
+
+
+@pytest.mark.parametrize("slow_notice", [("/tf_static", 200)], indirect=True)
+def test_map_display_keeps_the_last_single_origin_update(slow_notice, navigation_node):
+    """Hold a local preview transform and send one final updated origin, without a refresh."""
+    trigger, delayed, duration = slow_notice
+    h = navigation_node
+    h.map_ready()
+    h.state.armed = True
+    h.until(lambda: h.status[-1].armed)
+    assert h.execute_navigation().accepted
+    h.until(lambda: h.attitudes and h.status[-1].controller_active)
+    trigger.touch()
+    h.until(trigger.with_suffix(".entered").exists)
+    h.origin_z = .058
+    h.emit_navigation()
+    h.nav_enabled = False
+    h.until(trigger.with_suffix(".returned").exists)
+    h.until(lambda: h.display_transforms[-1].transforms[0].transform.translation.z == -.058)
+    assert h.status[-1].navigation_ready and not h.mode_calls
+    _assert_attitude_spacing(trigger, delayed, duration)
 
 
 @pytest.mark.parametrize("slow_notice", [("onboard/command_result", 600)], indirect=True)
