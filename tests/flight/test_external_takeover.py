@@ -102,6 +102,36 @@ def test_late_first_map_cannot_replace_an_engaged_local_hover(navigation_node):
     h.until(lambda: "LAND" in h.mode_calls)
 
 
+@pytest.mark.parametrize("avoidance_node", [{"initially_connected": False}], indirect=True)
+def test_refused_land_cannot_restore_airborne_startup_frame_discovery(navigation_node, monkeypatch):
+    """Returning to IDLE after a failed LAND must keep the local frame used for hover."""
+    from mavros_msgs.srv import SetMode
+
+    h = navigation_node
+    h.state.armed = h.state.connected = True
+    h.until(lambda: h.status[-1].armed and h.status[-1].thrust_mode_verified)
+    assert h.status[-1].navigation_frame == "odom"
+    assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    h.until(lambda: h.attitudes and h.status[-1].controller_active)
+
+    def refuse(request, response):
+        h.mode_calls.append(request.custom_mode)
+        response.mode_sent = False
+        return response
+
+    monkeypatch.setattr(next(s for s in h.node.services if s.srv_type is SetMode), "callback", refuse)
+    assert h.command(FlightCommand.Request.COMMAND_LAND).accepted
+    h.until(lambda: any(r.command == "land" and r.final and r.status == CommandResult.STATUS_FAILED
+                        for r in h.results) and h.status[-1].control_mode == ControlStatus.MODE_IDLE)
+    assert h.status[-1].armed and h.status[-1].autopilot_mode == "GUIDED"
+    h.nav_enabled = True
+    h.until(lambda: h.status[-1].navigation_frame == "map")
+    h.spin(.3)
+    assert not h.status[-1].navigation_ready
+    assert "飞行中禁止改变" in h.status[-1].navigation_detail
+    assert not h.execute_navigation().accepted and h.mode_calls == ["LAND"]
+
+
 def test_external_takeover_ends_map_timer(navigation_node):
     """Do not switch mode after yielding to external LOITER."""
     h = navigation_node
