@@ -74,7 +74,8 @@ class GroundMediaReader:
 
     def fail_delivery(self, payload: Mapping[str, Any]) -> None:
         """只在内存排队交付终态，HTTP持久化由轮询线程完成。"""
-        value = {**payload, "action": "fail"}
+        # 旧服务会忽略未知字段，必须让它拒绝带代次的决定并保留重试。
+        value = {**payload, "action": "fail_mission" if payload.get("lease_generation") else "fail"}
         with self._pending_lock:
             self._pending_failures[self._failure_key(value)] = value
             self._pending_revision += 1

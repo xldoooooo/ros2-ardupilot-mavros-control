@@ -81,7 +81,7 @@ FPGA 模块是可移除的另一后端，内部仍包含 CPU 处理，真实求�
 | 控制器 ↔ 避障桥 | ROS 2；`AvoidanceRequest` / `AvoidanceResult` | 带任务身份的请求、轨迹段、规划状态与运动限额 |
 | 避障桥 ↔ 规划后端 | 外部 `path_planning` 接口 | `SetGoal`、`PlanMotion`、`PlanResult`；CPU / FPGA 使用不同命名空间 |
 | 修正调用方 ↔ 修正服务 ↔ extnav | ROS 2；[correction_interfaces](../src/correction_interfaces/) 2.0 | 资源所有权、采样/清窗/停止、候选应用、修正及最终样本身份 |
-| 控制器 / 视频面板 ↔ 视频节点 | ROS 2；独立视频接口 3.2 | `SetVideoState`、`VideoControl`、`VideoCapture`、`VideoStatus`、抓拍回执 |
+| 控制器 / 视频面板 ↔ 视频节点 | ROS 2；独立视频接口 3.3 | `SetVideoState`、`VideoControl`、`VideoCapture`、`VideoStatus`、抓拍回执 |
 | MAVROS ↔ FCU | MAVLink；实机串口、SITL 网络连接 | 遥测、参数、离散命令、外部导航观测及控制输出 |
 | FPGA 进程 ↔ 板卡 | UDP | 板卡身份、求解请求和结果；不传飞行控制命令 |
 | 飞机 ↔ 地面媒体 ↔ 外部客户端 | RTSP、HTTP、rsync/SSH、FTP | 视频流、媒体文件、事件通知、入库确认和交付路径 |
@@ -90,6 +90,7 @@ FPGA 模块是可移除的另一后端，内部仍包含 CPU 处理，真实求�
 
 - 连续续租保留代次。释放后再申请、过期后重新授权或用有效心跳恢复均换代。机载进程启动时随机化代次起点。心跳和主动释放须指向原代次。申请未获回执时只能用 `cancel_acquire_sequence` 撤销对应申请。
 - 运动、飞行、航点、导航和原点请求携带原持权代次。地面端从确认和入队开始绑定，等待 Tag 核验期间也不换代。机载端先核对代次，再消耗飞行序号。可靠回执按原票、来源、命令和代次归并，旧任务终态仍可返回原票。
+- `ControlStatus.active_command_source_id`、`active_command_lease_generation` 和 `active_command_sequence` 表示当前执行指令的原始身份。视频节点、媒体目录和上位机投影都按原航点指令识别本轮，详见[视频协议](../video_service/README.md#机载进程与-ros-接口-33)。
 
 机载有四个独立 systemd 服务。飞控服务监督 `MAVROS + Odin + extnav + onboard_control` 四组件；避障服务监督规划器、桥及后端管理器；视频、Tag 修正分别独立运行。独立服务的进程故障不通过 systemd 依赖停止飞控，但控制器会按任务需要处理定位、规划或校准不可用的状态。
 
