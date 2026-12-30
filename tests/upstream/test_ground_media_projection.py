@@ -258,6 +258,21 @@ def test_real_catalog_requires_its_own_grant_and_selected_session_before_08() ->
     assert [msg["uavStatus"] for msg in sent] == ["07", "08"]
 
 
+def test_legacy_failed_delivery_neither_releases_09_nor_fails_new_mission() -> None:
+    """旧服务把任务字段保留在照片而丢在决定中，不应借用这个会话的照片。"""
+    sent = []
+    projector = _projector(sent)
+    projector.begin_mission(8, "inspection", (10,), source_id="gui-one", lease_generation=42)
+    _complete(projector)
+    policy = {"kind": "delivery_policy"}
+    photo = _record(lease_generation=42)
+    previous = _record("delivery", state="failed")
+    projector.observe_ground_media((photo, previous, policy))
+    assert [msg["uavStatus"] for msg in sent] == ["07"]
+    projector.observe_ground_media((photo, dict(previous, lease_generation=42, state="waiting"), policy))
+    assert [msg["uavStatus"] for msg in sent] == ["07", "09"]
+
+
 def test_failed_delivery_sends_failure_and_releases_next_mission() -> None:
     """明确失败发0D并释放后轮；晚到视频或图片不能复活失败轮。"""
     sent, failures = [], []
