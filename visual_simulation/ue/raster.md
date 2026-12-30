@@ -162,6 +162,52 @@ foreach ($id in 'raster','rasterN','hardware','hardwareN') {
 
 离屏截图用 `-Capture -PlantCache`、原场地路径和 `-FarmGrowthAudit`，不带 `-FarmTiming`。近果、转廊、下洗分别用 free 33.3 秒起 0.36 秒 60 帧/秒、free 31.7 秒起 0.74 秒 30 帧/秒、follow 9 秒起 0.36 秒 60 帧/秒。近果另加 `-BenchLightPulse`，按 0 起始帧编号在第 5 帧全关、第 13 帧复位，并调用与调光界面一致的历史重置。此项只接受至少 18 帧的离屏截图。复用同一 UserDir 可检查 `FarmTransfer hit`，加 `-SiteLightCheck` 核对灯路隔离、输出与复位。
 
+### R95 调光、回光与阴影对照
+
+继续用 R94 的原硬件光追组、相机和灯档。新增开关仅供本地展示计时。日常入口不带这些开关。复跑时将上文的 `-Game R93` 换成同批次已打包的版本。只烘焙程序与植物模板时，用 `-Package Win64 -WinShipping -PlantCache`，在运行参数中显式传入 `"-FarmData=$previous\data"` 和 `"-Samples=$previous\samples"`。这里 `$previous` 指向同一场地完整包的 Windows 目录。开发版 GPU 计时改用 `-Capture -PlantCache` 及 `-Options` 内的 `-FarmTiming`。全程将起点和时长分别改为 0、64 秒，冷、热两遍均不写画面。
+
+以下三项各自独立，按单项、组合、组合加保护的顺序测试。
+
+| 变化 | 参数 | 核对项 |
+|---|---|---|
+| 辐射缓存更新 | `-ExploreProbeUpdates=75` 或 `-ExploreProbeUpdates=32` | 每帧探针更新预算从 150 降到 75 或 32。保留间距 32 和命中点着色 |
+| 近距遮蔽 | `-FarmAOReuse` | 2×2 重建。检查 `ao_hw=1`、`ao_divisor=2` 和 `ao_history=1` |
+| 直射光 | 分开试 `-LightDownsample=1` 和 `-FarmHalfSamples` | 前者 2×1 重建，后者保持原采样网格，每像素 4 → 2 样本 |
+
+上述实验可加 `-FarmLightRecovery -FarmRecoveryFrames=4`。调光时对参与实验的项目恢复最高档采样，从最后一次灯值变化起计 1～8 帧，省略帧数时为 8。再次变化重新计时。屏幕比例、主视图几何和材质不变。
+
+配合 `-FarmAOReuse`，在同一保护时长下另加 `-FarmKeepProbeBudget`。仅恢复近距遮蔽时，保持直射原样，比较逐帧 `ao_scale`、`probe_updates`、复亮后一秒内最长显示间隔及叶缘和槽沿。检查转动保护重叠时，遮蔽直到两种保护均结束才回到 2×2。比较下列两组，不在实显计时中读取截图。
+
+- 计时用 `-FarmBenchmark=free -BenchFrom=31 -BenchDuration=5 -BenchTimedPulse`。冷、热两轮各在第 2 秒关灯，2.5 秒恢复。实际生效时刻取首个跨界帧。
+- 离屏用 `-FarmBenchmark=free -BenchFrom=32.6875 -BenchDuration=2 -BenchCaptureFPS=16 -BenchLightPulse -FarmGrowthAudit`。第 5 帧关灯、第 13 帧恢复。核对 `benchmark.csv` 的 `circuit_mean`、`direct_grid`、`probe_updates`、`ao_scale`、`direct_spp`。调光后单独检查复亮首帧、保护结束帧及其后数帧。
+
+另两项单独测试。`-FarmFineTiles` 将前向光源格从 64 缩到 32 像素，保留世界网格。`-FarmHitFeedback` 试用 UE 的射线命中反馈来调度动态几何更新，检查 `rt_feedback`。跟飞 9 秒起 60 帧/秒的第 4、14 帧出现大片异常叶影，不用于正常展示。
+
+转动保护在 `-FarmAOReuse` 基础上加 `-FarmGuardAO`。相邻两帧镜头旋转超过水平视角的 1% 时恢复原生近距遮蔽，并维持到最后一次触发后的第 4 帧。调光与转动保护均结束才允许降采样。检查 `benchmark.csv` 每帧的 `ao_scale`，1 为原生，2 为重建。用 free 的三段 60 帧/秒截图复核。
+
+- 快速回头从 15.04 秒起取 0.48 秒，检查第 22 帧右上顶板及灯管边缘。
+- 转动结束从 15.38 秒起取 0.6 秒，检查切回重建时是否闪烁。
+- 侧看果实从 45 秒起取 0.36 秒，检查白果、转色果、叶脉和支架。
+
+`-FarmFoliageHits` 单独允许 Lumen 间接光探针使用叶面屏幕命中，核对 `gi_screen=1`、`skip_foliage=0`。MegaLights 仍取 `screen_first=0`，主视图和硬件射线场景不变。
+
+用 `-FarmPlateGrid` 单测货架底板遮挡。场地导入时核对 deck 网格的上下表面，按各跨实际变换生成长方形。只处理单视图、水平面光源和未旋转的底板。基础通道后，将整个发光面与受光网格八角的连线投到底板上。仅当交点全部落在同一块板的内部才从该网格的 MegaLights 候选表移除这盏灯。保留接缝、首末深度层、同格其他灯、世界灯光表和全部光追几何。`passes.csv` 的 `GPU/FarmPlateGrid` 计入额外成本。只在独立诊断中叠加 `-FarmPlateAudit`，按 `FarmPlateCounts` 读取参与判断的网格与灯引用数。引用数与实际出射光线数分开统计。升级引擎要核对 UE 5.9 前向光源数据排列、16 位索引、单元表头与回调顺序。
+
+再加 `-FarmReceiverPlate` 单独检查受光点上方的板。网格中心只用于查找候选板，实际剔除仍须满足整个体积的遮挡条件。低空返程用 `-FarmBenchmark=follow -BenchFrom=50 -BenchDuration=5`，顺序为原光追、灯下底板、两侧底板。两处筛选都不修改灯具强度、灯路、阴影分辨率或动态投影物。
+
+单独跑 `-FarmSurfaceGI`，只让 GI 射线读取 Lumen 表面缓存，反射仍在命中点着色。再分别在原光追和该试验中加 `-FarmCropCards`，在首批实例注册前为加载的植株模板建立表面卡片，检查 `crop-batches.csv` 的 `instance_cards`、下洗区的 `LumenSceneUpdate` 和近果亮度。v3 模板可能已分配空卡片对象，应核实实际张数。富阳 3600 个实例各 6 张，合计 21600 张。此项仅影响当前计时进程，不回写已烘焙的植物模板。
+
+短段之外用 64 秒原速回放对齐最慢区间。取图另起进程，free 从第 3 秒起取 5 秒、每秒 12 帧，follow 从第 50 秒起取 5 秒、每秒 10 帧。统计热跑最慢五秒时以整秒为起点每次滑动一秒。
+
+**混合照明单列**。先分别跑 `-FarmBounceCache` 和 `-FarmCircuitCache`。按下表每次只加一项，与上一步和原光追分别比较。
+
+| 实验 | 追加参数与作用 |
+|---|---|
+| 仅缓存回光 | `-FarmCanopyReturn` 保留叶片遮光投影，不再叠加直射。另加 `-FarmLeafReceivers` 可按受光叶片范围裁剪投影 |
+| 两种缓存 | `-FarmStaticAO` 保留原静态遮蔽强度，`-FarmFloorReturn` 取消地面重复增益，`-FarmUpChroma` 按受光面方向近似向上反射的叶片色度，沿用 `-LeafReturnChroma` |
+| 整套灯路 | `-FarmLineEnergy` 校正线积分单位，再加 `-FarmLeafBeam` 校正叶面直射。`-FarmExitCanopy` 单独评估远处跨廊灯光穿过源端冠层的损失 |
+| 投影复用 | `-FarmShadowRegions` 按区段失效，再加 `-FarmRestDepth` 分离静止和动态深度。`-FarmLedgeBounds` 单独约束槽沿投影。只在取图时加 `-FarmProjectionAudit` 查看各方向的提交三角数 |
+
 ### 诊断开关
 
 使用新输出目录，从同一场地、同一源时刻、同一机位和灯档起跑。保持曝光及画质不变，每次只改一项。正常交付和正式实显测量均不用以下开关。

@@ -9,6 +9,7 @@
 #include "FarmMesh.h"
 #include "FarmNanite.h"
 #include "FarmOcclusion.h"
+#include "FarmPlateGrid.h"
 #include "FarmMode.h"
 #include "FarmExplore.h"
 #include "FarmProfile.h"
@@ -313,7 +314,7 @@ struct FGroup
 UStaticMesh* Prototype(const FJsonObject& Part, const FJsonObject& Library,
                        FArchive& Geometry, UMaterialInterface* Parent, UMaterialInterface* Fruit,
                        int32 SingleLevel = INDEX_NONE, TArray<FVector2f>* Limits = nullptr,
-                       const FSeasonalCrop* Season = nullptr, bool Nanite = false)
+                       const FSeasonalCrop* Season = nullptr, bool Nanite = false, bool* ClosedPlate = nullptr)
 {
     const auto& Meshes = Library.GetArrayField(TEXT("meshes"));
     TArray<int32> Ids{Part.GetIntegerField(TEXT("mesh"))};
@@ -342,6 +343,7 @@ UStaticMesh* Prototype(const FJsonObject& Part, const FJsonObject& Library,
         Geometry.Seek(Offset);
         Geometry.Serialize(Bytes.GetData(), Length);
         if (Geometry.IsError() || !FarmLibrary::DecodeMesh(*Mesh, Bytes, Sections[I], Offset)) return nullptr;
+        if (ClosedPlate) *ClosedPlate = Ids.Num() == 1 && FFarmPlateGrid::Matches(Sections[I]);
         if (Fruit || Season)
         {
             // Each berry begins with one contiguous skin, separated from
@@ -454,6 +456,15 @@ void FFarmSite::FCrop::AddLevel(int32 Level, AActor& Owner, UStaticMesh* Mesh, U
                                 UMaterialInterface* Fruit, bool Rest, bool Recorded,
                                 UStaticMesh* RayMesh, bool TraceShadows)
 {
+    // Control for GI rays that read the Lumen surface cache. Populate the
+    // loaded template before registering the first batch. Never resave it.
+    if (!RayMesh && FarmTraceTrial(TEXT("FarmCropCards")))
+    {
+        const auto* Before = Mesh->GetRenderData()->LODResources[0].CardRepresentationData;
+        const int32 Existing = Before ? Before->MeshCardsBuildData.CardBuildData.Num() : INDEX_NONE;
+        const int32 Added = BuildFarmCards(Mesh, true);
+        UE_LOG(LogFarm, Display, TEXT("FarmCropCards level=%d previous=%d added=%d"), Level, Existing, Added);
+    }
     auto* Batch = MakeCropBatch(Owner, Mesh, Skin, Fruit, Rest, Recorded);
     if (RayMesh)
     {
@@ -913,6 +924,9 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     const bool FarProxy = FarRays || FarmTraceTrial(TEXT("FarmFarIndirect"));
     if (FarProxy && (!NanitePlants || !bHardwareCrops || bExternal)) return false;
     TMap<FString, UStaticMesh*> Meshes;
+    const bool TestPlates = bHardwareCrops && !bExternal && Map.Lights &&
+        FarmTraceTrial(TEXT("FarmPlateGrid")) && !FarmTransferTrial();
+    bool ClosedPlate = false;
     int64 FullTriangles = 0;
     for (auto& Entry : Groups)
     {
@@ -944,7 +958,7 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
                 Mesh = Prototype(*Group.Part, *Library, *Geometry, Crop ? Leaves : Solid,
                                  HasFruit ? Fruit : nullptr, Crop ? Level : INDEX_NONE,
                                  (Family && !Family->JointLimits.IsEmpty()) ? &Family->JointLimits : nullptr, Seasons.Find(Name),
-                                 Candidate);
+                                 Candidate, TestPlates && Name == TEXT("deck") ? &ClosedPlate : nullptr);
                 if (!Mesh) { Error = TEXT("无效网格  ") + Name; return false; }
                 if (Candidate)
                 {
@@ -1034,6 +1048,8 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     if (((Raster && !bHardwareCrops) || (bHardwareCrops && FParse::Param(FarmArguments(), TEXT("FarmHardwareOcclusion")))) &&
         !FParse::Param(FarmArguments(), TEXT("NoFarmOcclusion")))
         Occlusion = FSceneViewExtensions::NewExtension<FFarmOcclusion>(Owner.GetWorld());
+    if (ClosedPlate)
+        PlateGrid = FSceneViewExtensions::NewExtension<FFarmPlateGrid>(Owner.GetWorld(), TConstArrayView<FFarmSiteInstance>(Plan));
     UE_LOG(LogFarm, Display, TEXT("Built site %s parts=%d instances=%d batches=%d LOD0=%lld organs=%d joints=%d flowers=%d recorded=%d seconds=%.3f"),
            *Map.LayoutId, Meshes.Num(), Plan.Num(), Groups.Num()+(WarmLevels-1)*Crops.Num(), FullTriangles, Owner.Organs, Addresses,
            Binding.Flowers.Num(), bRecorded, FPlatformTime::Seconds()-Start);
@@ -1454,6 +1470,7 @@ void FFarmSite::Close()
     Ambient.Close();
     if (Occlusion) Occlusion->Close();
     Occlusion.Reset();
+    PlateGrid.Reset();
     Lights.Close();
     Raster.Reset();
     LightingData.Reset();

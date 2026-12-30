@@ -1,0 +1,176 @@
+// The receiver bounds include every pixel of the cluster, even when the
+// current depth buffer contains a single front-facing surface in this cell.
+#include "/Engine/Private/LightData.ush"
+#ifndef FARM_PLATE_COUNTS
+#define FARM_PLATE_COUNTS 0
+#endif
+#ifndef FARM_RECEIVER_PLATE
+#define FARM_RECEIVER_PLATE 0
+#endif
+
+StructuredBuffer<float4> FarmPlates;
+StructuredBuffer<float4> FarmLineLights;
+RWStructuredBuffer<float4> FarmOccluders;
+uint FarmLightCount;
+uint FarmPlateCount;
+float3 FarmTranslate;
+
+[numthreads(64,1,1)]
+void FarmPlateSetupCS(uint3 Dispatch : SV_DispatchThreadID)
+{
+    uint I = Dispatch.x;
+    if (I >= FarmLightCount) return;
+    uint Base = 6 * I; // UE 5.9 forward light data
+    FarmOccluders[4*I+2] = 0;
+    float4 D = FarmLineLights[Base+2];
+    if (UnpackLightType(asuint(D.w)) != LIGHT_TYPE_RECT || D.z < .999999f) return;
+    FForwardLightData Source = (FForwardLightData)0;
+    Source.SpotAnglesAndSourceRadiusPacked = FarmLineLights[Base+3];
+    float2 Size = float2(UnpackLightSourceRadius(Source), UnpackLightSourceLength(Source));
+    float3 Tangent = FarmLineLights[Base+4].xyz;
+    if (abs(Tangent.y) < .999999f || any(Size <= 0) || any(Size > 300)) return;
+    float3 P = FarmLineLights[Base].xyz - FarmTranslate;
+    // Support functions in the four inward directions +X,+Y,-X,-Y.
+    // Inflate the emitter to cover the half precision pack and shadow bias.
+    float4 Lens = float4(P.xy, -P.xy) - Size.xyxy - 1;
+    FarmOccluders[4*I+2] = float4(0, 0, P.z, 1);
+    FarmOccluders[4*I+3] = Lens;
+    float Gap = 1.e8f;
+    float4 Edges = 0;
+    for (uint J=0; J<FarmPlateCount; ++J)
+    {
+        float4 Board = FarmPlates[2*J];
+        float H = P.z - FarmPlates[2*J+1].x;
+        if (H > 5 && H < Gap && all(float4(P.xy,-P.xy) > Board))
+        {
+            Gap = H;
+            Edges = Board;
+        }
+    }
+    if (Gap >= 1.e8f) return;
+    FarmOccluders[4*I] = Edges;
+    FarmOccluders[4*I+1] = (Edges-Lens)/Gap;
+    FarmOccluders[4*I+2] = float4(P.z-Gap, 1, P.z, 1);
+}
+
+StructuredBuffer<float4> FarmShields;
+RWStructuredBuffer<uint> FarmHeaders;
+RWBuffer<uint> FarmIndices;
+#if FARM_PLATE_COUNTS
+RWStructuredBuffer<uint> FarmCounts;
+#endif
+int3 FarmGridSize;
+float3 FarmZGrid;
+uint FarmTilePixels;
+uint FarmCapacity;
+uint FarmMaxPerCell;
+
+void FarmCellBounds(uint3 Cell, out float3 Low, out float3 High)
+{
+    float2 UV = FarmTilePixels * View.ViewSizeAndInvSize.zw;
+    float Near = ComputeDepthFromZSlice(FarmZGrid, Cell.z);
+    float Far = ComputeDepthFromZSlice(FarmZGrid, Cell.z+1);
+    Low = 1.e8f;
+    High = -1.e8f;
+    [unroll] for (uint Corner=0; Corner<8; ++Corner)
+    {
+        float2 Edge = Cell.xy + uint2(Corner & 1, (Corner >> 1) & 1);
+        float2 Clip = Edge*UV*float2(2,-2) + float2(-1,1);
+        float DeviceZ = ConvertToDeviceZ(Corner < 4 ? Near : Far);
+        float4 P = mul(float4(Clip,DeviceZ,1), View.ClipToTranslatedWorld);
+        float3 W = P.xyz / P.w - FarmTranslate;
+        Low = min(Low, W);
+        High = max(High, W);
+    }
+    Low -= 2;
+    High += 2;
+}
+
+struct FFarmRoof
+{
+    float4 Edges;
+    float4 Slope;
+    float Z;
+    bool Found;
+};
+
+// A beam from another rack can miss its own plate yet be stopped by
+// the receiver's roof. Find one possible occluder per cell before looping
+// over lights. The cell centre is only a lookup key, never a shadow test.
+FFarmRoof FarmFindRoof(float3 Low, float3 High)
+{
+    FFarmRoof Roof = (FFarmRoof)0;
+#if FARM_RECEIVER_PLATE
+    float2 C = (Low.xy + High.xy)*.5;
+    uint J = 0;
+    while (J < FarmPlateCount)
+    {
+        float4 Board = FarmPlates[2*J];
+        float3 Level = FarmPlates[2*J+1].xyz;
+        if (C.y < Board.y || -C.y < Board.w) J = (uint)Level.z;
+        else if (C.x < Board.x || -C.x < Board.z) J = (uint)Level.y;
+        else if (Level.x <= High.z + .5) ++J;
+        else
+        {
+            float4 D = Board - float4(Low.xy,-High.xy);
+            Roof.Edges = Board;
+            Roof.Slope = max(D/(Level.x-Low.z), D/(Level.x-High.z));
+            Roof.Z = Level.x;
+            Roof.Found = true;
+            break;
+        }
+    }
+#endif
+    return Roof;
+}
+
+// At deck height B, the line between each light point and receiver is
+// inside the deck iff its coordinates lie within all four inward planes.
+// The permitted receiver edges vary linearly with B - receiver.z. Taking
+// the stricter edge at both Z endpoints bounds the entire receiver box.
+bool FarmBehindPlate(uint I, float3 Low, float3 High, FFarmRoof Roof)
+{
+    if (I >= FarmLightCount) return false;
+    float4 Board = FarmShields[4*I+2];
+#if FARM_RECEIVER_PLATE
+    if (Roof.Found && Board.w > 0 && Board.z > Roof.Z+5 &&
+        all(FarmShields[4*I+3] > Roof.Edges + (Board.z-Roof.Z)*Roof.Slope)) return true;
+#endif
+    if (Board.y == 0 || High.z >= Board.x) return false;
+    float4 Slope = FarmShields[4*I+1];
+    float4 Limits = FarmShields[4*I] + max((Board.x-Low.z)*Slope, (Board.x-High.z)*Slope);
+    return all(float4(Low.xy, -High.xy) > Limits);
+}
+
+// One owner per cell. Only compact the MegaLights suffix. Preserve order,
+// the offset, the non-MegaLights prefix, flags and reflection capture list.
+// Indirect and reflection rays still have the complete world light grid.
+[numthreads(8,4,1)]
+void FarmPlateGridCS(uint3 Cell : SV_DispatchThreadID)
+{
+    if (any(Cell >= (uint3)FarmGridSize) || Cell.z == 0 || Cell.z+1 == FarmGridSize.z) return;
+    uint Header = 2 * ((Cell.z * FarmGridSize.y + Cell.y) * FarmGridSize.x + Cell.x);
+    uint Packed = FarmHeaders[Header];
+    uint Total = Packed & 0xffffu;
+    uint Mega = Packed >> 16;
+    if (Mega == 0 || Mega > Total || Total > FarmMaxPerCell) return;
+    uint Start = FarmHeaders[Header+1] & 0x3fffffffu;
+    if (Start + Total > FarmCapacity) return;
+    float3 Low, High;
+    FarmCellBounds(Cell, Low, High);
+    FFarmRoof Roof = FarmFindRoof(Low, High);
+    uint Skip = 0;
+    for (uint K=Start + Total - Mega; K<Start+Total; ++K)
+    {
+        uint I = FarmIndices[K];
+        if (FarmBehindPlate(I, Low, High, Roof)) ++Skip;
+        else if (Skip > 0) FarmIndices[K-Skip] = I;
+    }
+    if (Skip > 0) FarmHeaders[Header] = (Total-Skip) | ((Mega-Skip) << 16);
+#if FARM_PLATE_COUNTS
+    InterlockedAdd(FarmCounts[0], Mega);
+    InterlockedAdd(FarmCounts[1], Skip);
+    InterlockedAdd(FarmCounts[2], 1u);
+    if (Skip > 0) InterlockedAdd(FarmCounts[3], 1u);
+#endif
+}

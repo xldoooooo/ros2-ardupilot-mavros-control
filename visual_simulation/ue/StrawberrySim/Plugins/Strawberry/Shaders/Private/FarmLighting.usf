@@ -12,6 +12,26 @@ float3 FarmInverse;
 float3 FarmCeilingTint;
 float4 FarmOptics;
 float4 FarmFactors;
+// 0 ordinary lighting, 1/3 calibrated direct light, 2/4 leaf return only.
+// Only 3 and 4 need the directional colour transform.
+static const bool FarmCanopyReturn = FARM_LIGHT_PATH == 2 || FARM_LIGHT_PATH == 4;
+#if FARM_LIGHT_PATH != 0
+int FarmFloorReturn;
+#else
+static const bool FarmFloorReturn = false;
+#endif
+#if FARM_LIGHT_PATH == 1 || FARM_LIGHT_PATH == 3
+int FarmLineEnergy;
+int FarmLeafBeam;
+int FarmExitCanopy;
+#else
+static const bool FarmLineEnergy = false;
+static const bool FarmLeafBeam = false;
+static const bool FarmExitCanopy = false;
+#endif
+#if FARM_LIGHT_PATH >= 3
+float FarmUpChroma;
+#endif
 int FarmLanes;
 int FarmProbes;
 int FarmWholeSite;
@@ -116,7 +136,10 @@ float3 FarmBRDF(FFarmReceiver R, float3 L, float Aperture)
     float Wrap = saturate((.5 - NoL) / 2.25);
     float Spread = 1. - .64 * Square(saturate(-dot(L, R.V)));
     float3 Forward = R.Transmission * Wrap * ((R.Leaf ? .44 : .41) / Square(Spread));
-    return ((R.Diffuse + Specular) * saturate(NoL) + Forward) * (1. / PI);
+    // Rect light proxies use half of width * height for the emitting
+    // area. Isolate this change on the lit side of two-sided foliage.
+    float Area = FarmLeafBeam && R.Leaf ? 2. : 1.;
+    return ((R.Diffuse + Specular) * (Area * saturate(NoL)) + Forward) * (1. / PI);
 }
 
 // A specular line samples a different point than the diffuse centre. Move
@@ -335,7 +358,8 @@ float3 FarmStripLight(FFarmReceiver R, int G, float4 Source, bool Ceiling, inout
             // Project the short edges of the work-light hood down the
             // aisle. The long axis remains open towards the next fixture.
             float Aperture = saturate(1. - max(0., Cross / Height - FarmHood.x) * FarmHood.y / Bank.w);
-            return Power.rgb * (200. * Height * Mask * Aperture / Square(Lateral)) *
+            float Scale = FarmLineEnergy ? 100. : 200.;
+            return Power.rgb * (Scale * Height * Mask * Aperture / Square(Lateral)) *
                    FarmCeilingRun(R, D.yz, Lateral, Bank, Power.a);
         }
         float Span = FarmLightSpan(R.P.x, Lateral, Bank, Power.a);
@@ -360,7 +384,7 @@ float3 FarmStripLight(FFarmReceiver R, int G, float4 Source, bool Ceiling, inout
         float D = length(float2(Height, Cross));
         float Span = FarmLightSpan(R.P.x, D, Bank, Power.a);
         float Falloff = Square(saturate(1. - Square((D * D + Reach * max(Reach, 0.)) / Square(FarmOptics.z))));
-        float E = 540. * Height * Span * Falloff * Gap / Square(D);
+        float E = (FarmLineEnergy ? 300. : 540.) * Height * Span * Falloff * Gap / Square(D);
         Back = Power.rgb * E * R.Diffuse * (Facing * Cross / (PI * D)) * Rear;
     }
     if (Rear == 1) return Back;
@@ -370,7 +394,7 @@ float3 FarmStripLight(FFarmReceiver R, int G, float4 Source, bool Ceiling, inout
     {
         // A small upward lobe from the round cover lights the underside only.
         float Rise = -Height - Bank.w;
-        if (Rise < 0 || Into < -8 || Rise > 10 || R.N.z >= 0.) return 0;
+        if (Rise < 0 || Into < -8 || Rise > 10 || R.N.z >= 0. || FarmCanopyReturn) return 0;
         float Falloff = 1 - smoothstep(Source.z, Source.z + 8., Cross);
         if (Falloff <= 0.) return 0;
         float Span = FarmLightSpan(R.P.x, 7., Bank, Power.a);
@@ -446,7 +470,7 @@ float3 FarmStripLight(FFarmReceiver R, int G, float4 Source, bool Ceiling, inout
         float Exposure = saturate(.55 * SideOpen + .45 * TopOpen);
         float Return = (1. - .42 * Closed) * lerp(1., .30 + .50 * Exposure, Unfiltered);
         SkyAccess.xyz = min(SkyAccess.xyz, float3(lerp(1., SideOpen, Lip), TopOpen, Return));
-        if (!Lit || V <= 0) return 0;
+        if (!Lit || V <= 0 || FarmCanopyReturn) return 0;
     }
     // Even outside all three direct lobes a crop can still need the
     // canopy return above. Reject only after updating SkyAccess.
@@ -463,12 +487,27 @@ float3 FarmStripLight(FFarmReceiver R, int G, float4 Source, bool Ceiling, inout
         Mask[I + 1] = Square(saturate(1. - Square(R2[I + 1] / Square(Radius))));
     }
     if (!any(Mask > 0.)) return Back;
+    // Far receivers can see a bank across the aisle through its own crop.
+    // Outside the 126 cm projection, use the same planted cross section and
+    // extinction as FarmTransport. Leave the resolved silhouette untouched.
+    [branch] if (FarmExitCanopy && Into < -36. && Reach < 0 && any(Distance > 126.))
+    {
+        float3 Inset = (Source.x - Limits.x + float3(-Source.z, 0., Source.z)) * Side;
+        float3 Depth = max(.01, Inset - Into);
+        float3 Enter = max(0., max((Source.y - Limits.y - 22.) / Height, (Inset - min(35., .5 * RackDepth)) / Depth));
+        float3 Leave = min(1., min((Source.y - Limits.y - 6.) / Height, Inset / Depth));
+        float3 Path = max(0., Leave - Enter) * Distance;
+        W *= lerp(1., exp(-.0766 * Path), smoothstep(126., 144., Distance) *
+                  smoothstep(36., 52., -Into) * smoothstep(0., 16., -Reach));
+    }
     W *= FarmAircraftVisibility(float3(X, Source.xy), R.P);
     float3 Spans = FarmTubeSpans(R.P.x, Distance, Bank, Power.a, Visible);
     [unroll] for (int J = 0; J < 3; ++J)
     {
         float3 D = Directions[J];
-        float E = 180. * Height * Mask[J] * Spans[J] / Square(Distance[J]);
+        // The lamp setting is cd/m. Integrating a strip in cm gives
+        // (100 cm/m)^2 / (100 cm/m) per unit length.
+        float E = (FarmLineEnergy ? 100. : 180.) * Height * Mask[J] * Spans[J] / Square(Distance[J]);
         float3 Scatter = FarmBRDF(R, D * rsqrt(R2[J]), .10);
         // The opal cover spreads part of the flux across a wider lobe.
         // Its apparent brightness, unlike the crop illuminance, varies
@@ -493,6 +532,7 @@ float3 FarmLaneLight(FFarmReceiver R, float4 Lane, float Shelter, out float4 Sky
     }
     // Each lane ends with one ceiling strip. Evaluate it once after the
     // shelf apertures have been accumulated, outside the tube loop.
+    if (FarmCanopyReturn) return 0;
     float Open = 1. - .85 * Shelter;
     if (FarmWholeSite)
     {
@@ -708,6 +748,18 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
     if (R.Berry) R.Transmission = .9 * ExtractSubsurfaceColor(GBuffer);
 
     float4 Volume = FarmIndirect.SampleLevel(FarmFilter, (R.P - FarmOrigin) * FarmInverse, 0);
+#if FARM_LIGHT_PATH >= 3
+    // Approximate the upward leaf return with the receiver's cosine lobe.
+    // Keep the lamp spectrum, the overhead channel and Rec.709 Y intact.
+    if (R.N.z < 0.)
+    {
+        float3 Tint = float3(.83, 1.07, .75);
+        float3 Y = float3(.2126, .7152, .0722);
+        float3 Incident = Volume.rgb / Tint;
+        float3 Neutral = Incident * (dot(Y, Volume.rgb) / max(1e-8, dot(Y, Incident)));
+        Volume.rgb = lerp(Volume.rgb, Neutral, (1. - FarmUpChroma) * smoothstep(0.,.32,-R.N.z));
+    }
+#endif
     float3 Direct = 0;
     float Nearest = 1.e10, Second = 1.e10;
     float4 Primary = 0, Other = 0;
@@ -741,7 +793,9 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
     // Outside the ends, both aisles illuminate the open turning area.
     float Blend = .5 * (1. - smoothstep(0., lerp(14., 93., Ends), Second - Nearest));
     float4 SkyAccess = 1;
-    if (FarmFactors.x > 0)
+    // Projected coverage of the return survives a hand-off of the direct
+    // term to MegaLights. Only leaf receivers consume the aperture here.
+    if (FarmCanopyReturn ? R.Leaf : FarmFactors.x > 0)
     {
         Direct = FarmLaneLight(R, Primary, Shelter, SkyAccess);
         [branch] if (Blend > 0)
@@ -752,7 +806,7 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
             SkyAccess.xy = lerp(SkyAccess.xy, Shared.xy, Blend * 1.5);
             SkyAccess.z = lerp(SkyAccess.z, Shared.z, smoothstep(0., .16, Blend));
         }
-        [branch] if (R.Pane > 0 && FarmProbes > 0)
+        [branch] if (!FarmCanopyReturn && R.Pane > 0 && FarmProbes > 0 && FarmFactors.x > 0)
         {
             float3 Image = FarmMirror(R, Primary);
             if (Blend > 0) Image = lerp(Image, FarmMirror(R, Other), Blend);
@@ -805,6 +859,10 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
         // The side of a bed is lit mainly by the adjacent aisle.
         float Enclosed = smoothstep(-23., 4., Nearest) * (1. - Ends) * (1. - Floor);
         Irradiance *= 1. - .43 * Enclosed * (1. - abs(R.N.z)) * (1. - R.Metal);
+        // The volume includes both sides of the aisle and a half-space
+        // correction at the slab. Do not apply the continuous-row fill again.
+        if (FarmFloorReturn)
+            Irradiance = lerp(Irradiance, Indirect * 1.6, Floor * (1. - Shelter));
     }
     // The area image already accounts for the tube glint. Diffuse sky
     // subtends a small angle in the rack and must not wash out dark housings.

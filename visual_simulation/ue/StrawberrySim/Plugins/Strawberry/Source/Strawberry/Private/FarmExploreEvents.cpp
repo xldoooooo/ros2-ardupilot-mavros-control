@@ -38,6 +38,7 @@ struct FFarmViewTrace
                       TEXT("sort_probe_tiles,async_light_samples,trace_group,async_rdg,async_lumen,async_diffuse,")
                       TEXT("grid_z,grid_hzb,grid_rect,light_temporal,light_spatial,gi_temporal,hit_lighting,")
                       TEXT("world_extent_cm,world_levels,world_capacity,screen_first,screen_quality,")
+                      TEXT("ao_hw,ao_divisor,ao_history,grid_pixels,rt_feedback,gi_screen,skip_foliage,")
                       TEXT("light_level,light_min,light_max,light_count,plants_per_m,vigor,")
                       TEXT("raster,no_ray_tracing,rhi_rt,rhi_inline,rhi_shaders,rt_active,rt_shadows,reflections,mega_project,vsm,")
                       TEXT("local_probes,ssr_quality,upload_pool_bytes,instance_occlusion,instance_queries,")
@@ -157,7 +158,13 @@ public:
                  TEXT("r.Lumen.ScreenProbeGather.Temporal"), TEXT("r.Lumen.HardwareRayTracing.LightingMode"),
                  TEXT("r.Forward.WorldLightGrid.ClipmapWorldExtent"), TEXT("r.Forward.WorldLightGrid.NumClipmaps"),
                  TEXT("r.Forward.WorldLightGrid.MaxCount"), TEXT("r.MegaLights.ScreenTraces"),
-                 TEXT("r.MegaLights.ScreenTraces.Quality")})
+                 TEXT("r.MegaLights.ScreenTraces.Quality"),
+                 TEXT("r.Lumen.ScreenProbeGather.ShortRangeAO.HardwareRayTracing"),
+                 TEXT("r.Lumen.ScreenProbeGather.ShortRangeAO.DownsampleFactor"),
+                 TEXT("r.Lumen.ScreenProbeGather.ShortRangeAO.Temporal"),
+                 TEXT("r.Forward.LightGridPixelSize"), TEXT("r.RayTracing.Scene.UseTracingFeedback"),
+                 TEXT("r.Lumen.ScreenProbeGather.ScreenTraces"),
+                 TEXT("r.Lumen.ScreenProbeGather.ScreenTraces.HZBTraversal.SkipFoliageHits")})
                 Trace->Options += FString::Printf(TEXT(",%d"), Read(CVar));
             // Read actual dimmer values. The event's lights field is only the UI selection.
             int32 Count = 0;

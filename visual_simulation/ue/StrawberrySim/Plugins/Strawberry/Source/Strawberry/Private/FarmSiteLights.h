@@ -31,6 +31,7 @@ public:
     bool Valid() const;
     // World centimetres. Include each active preview so it receives the same lighting as the observer.
     void Update(const FVector& Eye, TConstArrayView<FVector> Others = {});
+    void SetTurnGuard(bool Turning);
     void Close();
 
     // Local circuits: south bottom to top, north bottom to top, then ceiling.

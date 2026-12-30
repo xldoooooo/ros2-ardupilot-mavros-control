@@ -15,6 +15,7 @@
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Engine/World.h"
+#include "HAL/IConsoleManager.h"
 #include "Materials/MaterialInstanceDynamic.h"
 
 namespace FarmSiteLight
@@ -301,6 +302,30 @@ struct FPool
 {
     TSharedPtr<FFarmRaster> Raster;
     bool bCachedDirect = false;
+    IConsoleVariable* SampleGrid = nullptr;
+    IConsoleVariable* SampleCount = nullptr;
+    IConsoleVariable* ProbeBudget = nullptr;
+    IConsoleVariable* OcclusionGrid = nullptr;
+    int32 StableGrid = 0;
+    int32 StableBudget = 0;
+    int32 RecoveryFrames = 8;
+    uint64 FullRateUntil = 0;
+    bool bTurning = false;
+    bool bRecoverAO = false;
+
+    void SetSampling(bool Recovering)
+    {
+        // Return only the participating stages to their native benchmark
+        // settings. The renderer's independent histories stay enabled.
+        if (SampleGrid) SampleGrid->Set(Recovering ? 0 : StableGrid, ECVF_SetByCode);
+        if (SampleCount) SampleCount->Set(Recovering ? 4 : 2, ECVF_SetByCode);
+        if (ProbeBudget) ProbeBudget->Set(Recovering ? 150 : StableBudget, ECVF_SetByCode);
+        if (OcclusionGrid) OcclusionGrid->Set(Recovering || bTurning ? 1 : 2, ECVF_SetByCode);
+        UE_LOG(LogFarm, Display, TEXT("FarmLightRecovery frame=%llu grid=%d probes=%d ao=%d spp=%d"), uint64(GFrameCounter),
+               SampleGrid ? SampleGrid->GetInt() : -1, ProbeBudget ? ProbeBudget->GetInt() : -1,
+               OcclusionGrid ? OcclusionGrid->GetInt() : -1, SampleCount ? SampleCount->GetInt() : -1);
+        if (!Recovering) FullRateUntil = 0;
+    }
     TWeakObjectPtr<AActor> Owner;
     TWeakObjectPtr<UExponentialHeightFogComponent> Fog;
     TArray<TWeakObjectPtr<URectLightComponent>> All, Idle[4];
@@ -369,6 +394,13 @@ struct FPool
 
     void Drive(FCircuit& Circuit, float Value)
     {
+        // A new dimmer value makes the previous visibility history unreliable.
+        // Use native sampling during the first accumulation cycle.
+        if ((SampleGrid || SampleCount || ProbeBudget || bRecoverAO) && Circuit.Value != Value)
+        {
+            if (!FullRateUntil) SetSampling(true);
+            FullRateUntil = GFrameCounter + RecoveryFrames;
+        }
         Circuit.Value = Value;
         for (auto& Face : Circuit.Faces)
             if (auto* Lens = Face.Get()) Lens->SetScalarParameterValue(TEXT("Drive"),Value * Circuit.Luminance);
@@ -636,6 +668,35 @@ bool FFarmSiteLights::Open(AActor& Owner, const FFarmMap& Map)
     if (!IsValid(&Owner) || !Owner.GetWorld() || FParse::Param(FCommandLine::Get(),TEXT("Research"))) return false;
     auto S = MakeUnique<FState>();
     S->Pool.Owner = &Owner;
+    if (FarmTraceTrial(TEXT("FarmLightRecovery")) && !FarmTraceTrial(TEXT("FarmCircuitCache")))
+    {
+        auto& Pool = S->Pool;
+        auto& Console = IConsoleManager::Get();
+        FParse::Value(FCommandLine::Get(), TEXT("FarmRecoveryFrames="), Pool.RecoveryFrames);
+        Pool.RecoveryFrames = FMath::Clamp(Pool.RecoveryFrames, 1, 8);
+        if (FParse::Value(FCommandLine::Get(), TEXT("LightDownsample="), Pool.StableGrid) &&
+            Pool.StableGrid >= 1 && Pool.StableGrid <= 2)
+            Pool.SampleGrid = Console.FindConsoleVariable(TEXT("r.MegaLights.DownsampleMode"));
+        if (FarmTraceTrial(TEXT("FarmHalfSamples")))
+            Pool.SampleCount = Console.FindConsoleVariable(TEXT("r.MegaLights.NumSamplesPerPixel"));
+        if (!FarmTransferTrial())
+        {
+            Pool.bRecoverAO = FarmTraceTrial(TEXT("FarmAOReuse"));
+            // Isolate the cost of rebuilding near-field occlusion on a dimmer
+            // change. The radiance cache can keep its steady update budget.
+            const bool bKeepBudget = Pool.bRecoverAO && FarmTraceTrial(TEXT("FarmKeepProbeBudget"));
+            if (!bKeepBudget && FParse::Value(FCommandLine::Get(), TEXT("ExploreProbeUpdates="), Pool.StableBudget) &&
+                Pool.StableBudget >= 8 && Pool.StableBudget < 150)
+                Pool.ProbeBudget = Console.FindConsoleVariable(TEXT("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget"));
+        }
+    }
+    if (S->Pool.bRecoverAO || (FarmTraceTrial(TEXT("FarmGuardAO")) &&
+        FarmTraceTrial(TEXT("FarmAOReuse")) && !FarmTransferTrial()))
+    {
+        S->Pool.OcclusionGrid = IConsoleManager::Get().FindConsoleVariable(
+            TEXT("r.Lumen.ScreenProbeGather.ShortRangeAO.DownsampleFactor"));
+        if (!S->Pool.OcclusionGrid) return false;
+    }
     const TCHAR* Cmd = FarmArguments();
     S->Test = Cmd && FParse::Param(Cmd,TEXT("SiteLightCheck"));
     if (Map.Lights)
@@ -774,9 +835,20 @@ void FFarmSiteLights::Reset()
             if (C.Value != C.Initial) State->Pool.Drive(C,C.Initial);
 }
 
+void FFarmSiteLights::SetTurnGuard(bool Turning)
+{
+    if (!State || !State->Pool.OcclusionGrid || State->Pool.bTurning == Turning) return;
+    auto& Pool = State->Pool;
+    Pool.bTurning = Turning;
+    // Never end a dimmer's native sampling window on a camera transition.
+    if (!Pool.FullRateUntil) Pool.OcclusionGrid->Set(Turning ? 1 : 2, ECVF_SetByCode);
+}
+
 void FFarmSiteLights::Close()
 {
     if (!State) return;
+    SetTurnGuard(false);
+    if (State->Pool.FullRateUntil) State->Pool.SetSampling(false);
     if (State->Pool.Raster) State->Pool.Raster->Close();
     for (auto& Weak : State->Pool.All) if (auto* Light = Weak.Get()) Light->DestroyComponent();
     if (auto* Fog = State->Pool.Fog.Get()) Fog->DestroyComponent();
@@ -885,6 +957,7 @@ void FFarmSiteLights::Update(const FVector& Eye, TConstArrayView<FVector> Others
 {
     if (!State || !State->Good || !State->Pool.Owner.IsValid() || Eye.ContainsNaN()) return;
     auto& S = *State;
+    if (S.Pool.FullRateUntil && GFrameCounter >= S.Pool.FullRateUntil) S.Pool.SetSampling(false);
     bool Same = S.Eyes.Num() == Others.Num()+1 && S.Eyes[0] == Eye;
     for (int32 I = 0; Same && I < Others.Num(); ++I) Same = S.Eyes[I+1] == Others[I];
     if (Same) return;

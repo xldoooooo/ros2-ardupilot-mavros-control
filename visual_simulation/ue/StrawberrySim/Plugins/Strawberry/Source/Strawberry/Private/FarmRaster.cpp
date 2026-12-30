@@ -47,6 +47,9 @@ class FFarmLightingPS : public FGlobalShader
 {
     DECLARE_GLOBAL_SHADER(FFarmLightingPS);
     SHADER_USE_PARAMETER_STRUCT(FFarmLightingPS, FGlobalShader);
+public:
+    class FLightPath : SHADER_PERMUTATION_INT("FARM_LIGHT_PATH", 5);
+    using FPermutationDomain = TShaderPermutationDomain<FLightPath>;
     BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
         SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
         SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FSceneTextureUniformParameters, SceneTextures)
@@ -60,6 +63,11 @@ class FFarmLightingPS : public FGlobalShader
         SHADER_PARAMETER(FVector3f, FarmCeilingTint)
         SHADER_PARAMETER(FVector4f, FarmOptics)
         SHADER_PARAMETER(FVector4f, FarmFactors)
+        SHADER_PARAMETER(int32, FarmFloorReturn)
+        SHADER_PARAMETER(int32, FarmLineEnergy)
+        SHADER_PARAMETER(int32, FarmLeafBeam)
+        SHADER_PARAMETER(int32, FarmExitCanopy)
+        SHADER_PARAMETER(float, FarmUpChroma)
         SHADER_PARAMETER(int32, FarmProbes)
         SHADER_PARAMETER(int32, FarmWholeSite)
         SHADER_PARAMETER(FVector2f, FarmHood)
@@ -81,6 +89,13 @@ struct FFarmRaster::FRenderState
     FVector4f Optics, Factors;
     int32 Lanes = 0;
     bool bWholeSite = false;
+    bool bCanopyReturn = false;
+    bool bKeepStaticAO = false;
+    bool bFloorReturn = false;
+    bool bLineEnergy = false;
+    bool bLeafBeam = false;
+    bool bExitCanopy = false;
+    float UpChroma = 1.f;
     FVector2f Hood = FVector2f::ZeroVector;
     TRefCountPtr<FRDGPooledBuffer> Coefficients, Geometry, Gain;
     TRefCountPtr<IPooledRenderTarget> Bounce;
@@ -108,6 +123,18 @@ void FFarmRaster::Install(TSharedRef<FFarmTransfer> Data, FLinearColor Rack, FLi
                               !FParse::Param(Cmd, TEXT("NoFarmBounce")),
                               !FParse::Param(Cmd, TEXT("NoFarmContact")),
                               !FParse::Param(Cmd, TEXT("NoFarmGlints")));
+    State->bCanopyReturn = BounceOnly && State->Factors.Y > 0 && FarmTraceTrial(TEXT("FarmCanopyReturn"));
+    State->bKeepStaticAO = FarmTransferTrial() && FarmTraceTrial(TEXT("FarmStaticAO"));
+    State->bFloorReturn = FarmTransferTrial() && FarmTraceTrial(TEXT("FarmFloorReturn"));
+    State->bLineEnergy = FarmTraceTrial(TEXT("FarmCircuitCache")) && FarmTraceTrial(TEXT("FarmLineEnergy"));
+    State->bLeafBeam = State->bLineEnergy && FarmTraceTrial(TEXT("FarmLeafBeam"));
+    State->bExitCanopy = FarmTraceTrial(TEXT("FarmCircuitCache")) && FarmTraceTrial(TEXT("FarmExitCanopy"));
+    if (FarmTransferTrial() && FarmTraceTrial(TEXT("FarmUpChroma")))
+    {
+        State->UpChroma = .12f;
+        FParse::Value(Cmd, TEXT("LeafReturnChroma="), State->UpChroma);
+        State->UpChroma = FMath::Clamp(State->UpChroma, 0.f, 1.f);
+    }
     State->Lanes = Data->Lanes.Num();
     Rated[0] = FVector3f(Rack.R, Rack.G, Rack.B);
     Rated[1] = FVector3f(Top.R, Top.G, Top.B);
@@ -335,7 +362,7 @@ void FFarmRaster::SetupView(FSceneViewFamily& Family, FSceneView& View)
     // The base pass already contains projected shadows and contact lighting.
     // UE's static AO multiplies that whole result, even the direct light.
     // Only retain a small residual for unresolved creases.
-    View.FinalPostProcessSettings.AmbientOcclusionStaticFraction *= .12f;
+    if (!State->bKeepStaticAO) View.FinalPostProcessSettings.AmbientOcclusionStaticFraction *= .12f;
 }
 
 void FFarmRaster::BeginRenderViewFamily(FSceneViewFamily& Family)
@@ -404,7 +431,7 @@ void FFarmRaster::PostRenderBasePassDeferred_RenderThread(FRDGBuilder& Graph, FS
         R.Bounce = Graph.ConvertToExternalTexture(Out);
     }
     auto* PS = Graph.AllocParameters<FFarmLightingPS::FParameters>();
-    Shadow.Render(Graph, View, PS->Shadows, R.Power, R.Factors.X > 0);
+    Shadow.Render(Graph, View, PS->Shadows, R.Power, R.Factors.X > 0 || R.bCanopyReturn);
     RDG_EVENT_SCOPE_STAT(Graph, FarmLighting, "FarmLighting");
     PS->View = View.ViewUniformBuffer;
     PS->SceneTextures = CreateSceneTextureUniformBuffer(Graph, View,
@@ -421,12 +448,24 @@ void FFarmRaster::PostRenderBasePassDeferred_RenderThread(FRDGBuilder& Graph, FS
     static const auto* Fog = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VolumetricFog"));
     if (!View.Family->EngineShowFlags.Fog || (Fog && !Fog->GetInt())) PS->FarmOptics.Y = 0;
     PS->FarmFactors = R.Factors;
+    PS->FarmFloorReturn = R.bFloorReturn;
+    PS->FarmLineEnergy = R.bLineEnergy;
+    PS->FarmLeafBeam = R.bLeafBeam;
+    PS->FarmExitCanopy = R.bExitCanopy;
+    PS->FarmUpChroma = R.UpChroma;
     PS->FarmProbes = R.Factors.W > 0 ? CVarFarmProbes.GetValueOnRenderThread() : 0;
     PS->FarmLanes = R.Lanes;
     PS->FarmWholeSite = R.bWholeSite;
     PS->FarmHood = R.Hood;
     PS->RenderTargets[0] = FRenderTargetBinding(Targets[0].GetTexture(), ERenderTargetLoadAction::ELoad);
-    TShaderMapRef<FFarmLightingPS> Shader(ShaderMap);
+    // Keep the ordinary raster path free of experimental register pressure.
+    // Compile a smaller leaf-aperture shader for the GI-only experiment.
+    int32 Path = 0;
+    if (R.bCanopyReturn || R.bFloorReturn || R.bLineEnergy || R.bExitCanopy || R.UpChroma < 1.f)
+        Path = (R.bCanopyReturn ? 2 : 1) + (R.UpChroma < 1.f ? 2 : 0);
+    FFarmLightingPS::FPermutationDomain Permutation;
+    Permutation.Set<FFarmLightingPS::FLightPath>(Path);
+    TShaderMapRef<FFarmLightingPS> Shader(ShaderMap, Permutation);
     FPixelShaderUtils::AddFullscreenPass(Graph, ShaderMap, RDG_EVENT_NAME("Farm aisle lighting"), Shader, PS,
         UE::FXRenderingUtils::GetRawViewRectUnsafe(View),
         TStaticBlendState<CW_RGB, BO_Add, BF_One, BF_One>::GetRHI());

@@ -3,6 +3,7 @@
 #include "FarmMode.h"
 #include "FarmProfile.h"
 #include "GameFramework/GameUserSettings.h"
+#include "RHIGlobals.h"
 #include "Serialization/JsonSerializer.h"
 #if PLATFORM_WINDOWS
 #include "Windows/WindowsHWrapper.h"
@@ -204,6 +205,24 @@ void FFarmSettings::ApplyRendering() const
         if (FarmTraceTrial(TEXT("FarmCircuitCache"))) Set(TEXT("r.MegaLights.Allowed"), 0);
         Set(TEXT("r.Lumen.HardwareRayTracing.LightingMode"), 2);
     }
+    else if (FarmTraceTrial(TEXT("FarmSurfaceGI")))
+    {
+        // Keep hardware visibility and reflection hit shading. Reuse Lumen
+        // surface lighting only for GI rays in this diagnostic.
+        Set(TEXT("r.Lumen.HardwareRayTracing.LightingMode"), 2);
+    }
+    if (FarmTraceTrial(TEXT("FarmAOReuse")))
+        Set(TEXT("r.Lumen.ScreenProbeGather.ShortRangeAO.DownsampleFactor"), 2);
+    // Test only indirect screen-probe hits on the front of two-sided
+    // foliage. Keep shadow rays, the off-screen fallback and reflections.
+    if (FarmTraceTrial(TEXT("FarmFoliageHits")) && !FarmTransferTrial())
+        Set(TEXT("r.Lumen.ScreenProbeGather.ScreenTraces.HZBTraversal.SkipFoliageHits"), 0);
+    if (FarmTraceTrial(TEXT("FarmFineTiles")))
+        Set(TEXT("r.Forward.LightGridPixelSize"), 32);
+    // Leave all instances in the ray scene. This diagnostic lets UE
+    // schedule dynamic geometry refits using previous ray hit feedback.
+    if (FarmTraceTrial(TEXT("FarmHitFeedback")) && GRHISupportsInlineRayTracing)
+        Set(TEXT("r.RayTracing.Scene.UseTracingFeedback"), 1);
     if (FarmTraceTrial(TEXT("FarmLayerGrid")))
     {
         // Finer Z bins for the HZB and rect-light planes at shelf boundaries.
