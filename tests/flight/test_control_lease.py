@@ -1,5 +1,6 @@
 """Exercise the ground lease worker and its caller with in-memory service futures."""
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -135,3 +136,28 @@ def test_lost_grant_reply_does_not_block_a_later_acquisition(monkeypatch):
     requests[1][1].set_result(SimpleNamespace(granted=True, lease_generation=0))
     lease.update(endpoints, state, lambda: snapshot)
     assert not state.granted_hint and lease.error
+
+
+def test_status_can_recover_a_lost_ack_but_expired_authority_requires_a_new_grant(monkeypatch):
+    """Renew the observed term, adopt heartbeat recovery, then reacquire after a visible expiry."""
+    now = 20.
+    monkeypatch.setattr("time.monotonic", lambda: now)
+    lease, state, requests = ControlLease("test", EventLog()), LeaseProgress(), []
+    idle = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION)
+    beats = []
+    endpoints = replace(
+        _endpoints(requests), heartbeat_type=lambda: SimpleNamespace(header=SimpleNamespace()),
+        heartbeat_publisher=SimpleNamespace(publish=beats.append),
+    )
+    lease.enable()
+    lease.update(endpoints, state, lambda: idle)
+    for generation in (41, 42):
+        now += 1.
+        active = replace(idle, control_authority=True, lease_active=True, lease_generation=generation)
+        lease.update(endpoints, state, lambda: active)
+    assert [beat.lease_generation for beat in beats] == [41, 42]
+    assert len(requests) == 1 and requests[0][1].cancelled()
+    now += 1.
+    lease.update(endpoints, state, lambda: idle)
+    assert len(beats) == 2
+    assert [(r.sequence, r.lease_generation) for r, _ in requests] == [(1, 0), (4, 0)]
