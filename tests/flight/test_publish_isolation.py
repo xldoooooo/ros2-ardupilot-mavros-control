@@ -305,7 +305,7 @@ def test_map_display_keeps_the_last_single_origin_update(slow_notice, navigation
 def test_stuck_capture_does_not_strand_results(slow_notice, calibration_node, monkeypatch, land):
     """A blocked final capture must not hide a LAND rejection behind the old waypoint result."""
     from guided_interfaces.msg import CommandResult, ControlStatus, VideoCapture
-    from guided_interfaces.srv import FlightCommand
+    from guided_interfaces.srv import AcquireControl, FlightCommand
     from mavros_msgs.srv import SetMode
 
     h = calibration_node
@@ -318,6 +318,7 @@ def test_stuck_capture_does_not_strand_results(slow_notice, calibration_node, mo
         return response
 
     monkeypatch.setattr(service, "callback", refuse)
+    original_grant = h.lease_generation
     sub = h.node.create_subscription(VideoCapture, "/avoidance_executor_double_video/capture",
                                      h.captures.append, 10)
     try:
@@ -341,10 +342,23 @@ def test_stuck_capture_does_not_strand_results(slow_notice, calibration_node, mo
         h.until(lambda: "抓拍发布延迟，通知先行累计 1 次" in h.status[-1].status_message)
         assert not trigger.with_suffix(".returned").exists() and not h.captures
         assert not trigger.with_suffix(".late_attitude").exists()
+        assert original_grant and all(r.lease_generation == original_grant for r in h.results[before:])
+        # A same-name replacement must not acquire the photograph still in flight.
+        h.leased = False
+        release = h.request(AcquireControl)
+        release.release, release.lease_duration_ms = True, 3000
+        assert h.call(h.lease, release).granted
+        h.client_instance += 1
+        acquire = h.request(AcquireControl)
+        acquire.lease_duration_ms = 3000
+        assert h.call(h.lease, acquire).granted and h.lease_generation != original_grant
+        h.leased = True
+        h.until(lambda: h.status[-1].lease_generation == h.lease_generation)
         trigger.with_suffix(".release").touch()
         h.until(lambda: h.captures)
         capture, = h.captures
         assert (capture.mission_sequence, capture.waypoint_index) == (h.results[before].sequence, 1)
+        assert (capture.source_id, capture.lease_generation) == (acquire.source_id, original_grant)
     finally:
         trigger.with_suffix(".release").touch()
         h.node.destroy_subscription(sub)
