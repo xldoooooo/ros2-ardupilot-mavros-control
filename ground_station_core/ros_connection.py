@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from .command_results import CommandResults
+from .command_results import RESULT_WINDOW, CommandResults
 from .command_transport import CommandEndpoints, ServiceEndpoint
 from .config import INTERFACE_PREFIX, LINE_FOLLOW_PROTOCOL, TAG_SEARCH_PROTOCOL
 from .control_lease import LeaseEndpoints
@@ -81,6 +81,24 @@ class RosConnection:
         from rcl_interfaces.msg import Log as RosLog
         from rclpy.executors import SingleThreadedExecutor
 
+        # 本地混用旧生成物时，不能仅凭机载版本号开始申请控制权。
+        for kind in (
+            AcquireControl.Request, AcquireControl.Response, ControlHeartbeat, ControlStatus,
+            MotionIntent, RemoteCommandResult, FlightCommand.Request, ExecuteWaypoints.Request,
+            SetNavigationMode.Request, SetGpsOrigin.Request,
+        ):
+            fields = kind.get_fields_and_field_types()
+            required = ["lease_generation"]
+            if kind is AcquireControl.Request:
+                required.extend(("client_instance", "cancel_acquire_sequence"))
+            elif kind is ControlStatus:
+                required.extend(("lease_client_instance", "lease_grant_sequence", "active_command_lease_generation"))
+                if fields.get("active_command_source_id") != "string":
+                    raise RuntimeError("请重建 guided_interfaces，ControlStatus 缺少任务来源字段")
+            for field in required:
+                if fields.get(field) != "uint64":
+                    raise RuntimeError(f"请重建 guided_interfaces，缺少 {kind.__name__}.{field} 持权字段")
+
         self._context = context = rclpy.Context()
         rclpy.init(
             args=["--ros-args", "--log-level", "warn"],
@@ -151,7 +169,7 @@ class RosConnection:
                 RemoteCommandResult,
                 f"{INTERFACE_PREFIX}/command_result",
                 result_callback,
-                50,
+                RESULT_WINDOW,
             ),
             node.create_subscription(
                 VideoStatus,
@@ -163,16 +181,14 @@ class RosConnection:
                     durability=rclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL,
                 ),
             ),
-            node.create_subscription(
-                VideoCaptureResult,
-                "/video_service/capture_result",
-                video.add_capture,
-                rclpy.qos.QoSProfile(
-                    depth=256,
-                    reliability=rclpy.qos.ReliabilityPolicy.RELIABLE,
-                ),
-            ),
         )
+        if VideoCaptureResult.get_fields_and_field_types().get("lease_generation") == "uint64":
+            self._subscriptions += (node.create_subscription(
+                VideoCaptureResult, "/video_service/capture_result", video.add_capture,
+                rclpy.qos.QoSProfile(depth=256, reliability=rclpy.qos.ReliabilityPolicy.RELIABLE),
+            ),)
+        else:
+            self._events.warn("video", "已停用抓拍回执，需重建 guided_interfaces 以识别任务持权代次")
         if hardware:
             self._subscribe_calibration_config(node, status_qos, telemetry)
 

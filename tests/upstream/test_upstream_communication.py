@@ -377,7 +377,7 @@ def test_status_projector_matches_gui_progress_and_telemetry_rules() -> None:
     projector.observe_video_status(
         VideoServiceSnapshot(
             service_available=True,
-            interface_version="3.2",
+            interface_version="3.3",
             running=False,
             state="stopped",
             video_directory="/home/share",
@@ -486,7 +486,7 @@ def test_status_projector_never_reports_unfinalized_recording_as_video_path() ->
     projector.observe_video_status(
         VideoServiceSnapshot(
             service_available=True,
-            interface_version="3.2",
+            interface_version="3.3",
             running=True,
             state="running",
             image_directory="/home/share/jpg",
@@ -526,9 +526,9 @@ def _land_progress(
 ) -> CommandResult:
     """从实际可靠消息读取入口产生一条非终态回执。"""
     results = CommandResults(EventLog())
-    results.submitted(CommandRequest(ticket, "land"), source)
+    results.submitted(CommandRequest(ticket, "land", lease_generation=41), source)
     results.ingest(SimpleNamespace(
-        sequence=ticket, command="land", source_id=source, message=message, final=False,
+        sequence=ticket, command="land", source_id=source, lease_generation=41, message=message, final=False,
     ), True)
     return results.results_after(0)[0]
 
@@ -537,6 +537,7 @@ def _landing_snapshot(ticket: int) -> VehicleSnapshot:
     """准备机载与 FCU 回读一致且本来源持权的快照。"""
     return replace(
         _telemetry_snapshot(), active_mode=FlightMode.LAND, active_command_sequence=ticket,
+        active_command_source_id="station", active_command_lease_generation=41, lease_generation=41,
         autopilot_mode="LAND", control_authority=True, lease_owner="station", lease_active=True,
     )
 
@@ -585,7 +586,9 @@ def test_land_request_cannot_relabel_the_previous_fcu_mode(message):
     assert not sent
 
 
-@pytest.mark.parametrize("case", ["old", "external", "wrong-source", "requested", "disconnected", "conflict"])
+@pytest.mark.parametrize("case", [
+    "old", "external", "wrong-source", "requested", "disconnected", "conflict", "old-grant", "other-command",
+])
 def test_land_progress_needs_matching_fcu_evidence_before_07(case):
     """G6：旧状态、同号错源、FCU 未切入及断链均不能把迟到拒绝变成开始降落。"""
     sent = []
@@ -594,6 +597,7 @@ def test_land_progress_needs_matching_fcu_evidence_before_07(case):
     progress = _land_progress(6, "other" if case == "wrong-source" else "station")
     changes = {
         "old": dict(active_command_sequence=5), "external": dict(lease_owner="pilot", control_authority=False),
+        "old-grant": dict(active_command_lease_generation=40), "other-command": dict(active_command_source_id="other"),
         "wrong-source": {}, "requested": dict(autopilot_mode="GUIDED"), "disconnected": dict(connected=False),
         "conflict": dict(endpoint_conflict=True),
     }

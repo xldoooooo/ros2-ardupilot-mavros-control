@@ -1,6 +1,7 @@
 """Exercise media session identity without cameras, network calls or flight commands."""
 
 import threading
+import time
 from datetime import datetime
 from unittest.mock import Mock
 
@@ -12,6 +13,7 @@ import video_service.onboard_media as onboard_module
 def _onboard(last_recording=''):
     """Use real session methods with a fake controller, queue and notification sink."""
     media = OnboardMedia.__new__(OnboardMedia)
+    media._clock_ns = time.time_ns
     media.controller = Mock()
     media.controller.status.return_value = {'last_recording_file': str(last_recording)}
     media.queue = Mock()
@@ -108,7 +110,7 @@ def test_manual_photo_preserves_video_mission_and_its_own_manual_identity(tmp_pa
     """Manual photo metadata stays manual while the session retains its accepted mission."""
     media = _onboard()
     media.begin('onboard-flight')
-    media.update_mission('mission-gui', 8)
+    media.update_mission('mission-gui', 8, 42)
     photo = tmp_path / 'manual.jpg'
     photo.write_bytes(b'manual-photo')
     media.capture(photo, {
@@ -120,10 +122,12 @@ def test_manual_photo_preserves_video_mission_and_its_own_manual_identity(tmp_pa
     queued_metadata = media.queue.enqueue.call_args.args[3]
     assert queued_metadata['source_id'] == 'manual-gui'
     assert queued_metadata['mission_sequence'] == 0
+    assert queued_metadata['lease_generation'] == 0
     media.finish()
     end_metadata = media.queue.enqueue_event.call_args.args[2]
     assert end_metadata['source_id'] == 'mission-gui'
     assert end_metadata['mission_sequence'] == 8
+    assert end_metadata['lease_generation'] == 42
 
 
 def test_replayed_older_session_cannot_stop_current_ground_recording(tmp_path):

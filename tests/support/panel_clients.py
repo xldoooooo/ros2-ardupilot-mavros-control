@@ -161,7 +161,7 @@ class _FakeOnboardVideoClient:
         self.state_requests: list[bool] = []
         self.snapshot_requests = 0
         self.current_status: dict[str, object] = {
-            "interface_version": "3.2",
+            "interface_version": "3.3",
             "service_available": True,
             "running": True,
             "state": "running",

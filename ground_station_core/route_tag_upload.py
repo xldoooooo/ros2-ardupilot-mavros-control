@@ -47,7 +47,7 @@ def _check_flight(previous: VehicleSnapshot, current: VehicleSnapshot) -> None:
     if (current.endpoint_conflict or current.setpoint_conflict or current.vehicle_abnormal
             or current.reboot_in_progress or current.calibration_active):
         raise ValueError("飞机状态异常、客户端冲突或校准进行中")
-    fields = ("lease_owner", "active_mode", "active_command_sequence", "navigation_frame",
+    fields = ("lease_owner", "lease_generation", "active_mode", "active_command_identity", "navigation_frame",
               "navigation_map", "flight_strategy", "waypoint_configuration_locked",
               "locked_reference_generator", "locked_tracking_controller")
     if any(getattr(current, key) != getattr(previous, key) for key in fields):

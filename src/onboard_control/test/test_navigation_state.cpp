@@ -79,6 +79,38 @@ TEST(NavigationState, InvalidTfDoesNotEraseArmedBaselineAndRefreshLatchesTransfo
   EXPECT_TRUE(state.driver_ready(now(), reason));
 }
 
+TEST(NavigationState, AirborneStartupCanLearnOnlyTheFirstActualDriverIdentity)
+{
+  NavigationState state({}, now);
+  time_now = NavigationState::Time{} + 10s;
+  std::string reason;
+  state.on_arm(true);
+  EXPECT_THROW(state.observe_status("{}", armed), std::exception);
+  state.observe_status(map_status, armed);
+  EXPECT_FALSE(state.driver_ready(now(), reason));
+  EXPECT_EQ(reason, "Odin 地图定位关系无效或超时");
+  state.observe_transform({}, Eigen::Vector3d::Zero(), std::nullopt, armed);
+  EXPECT_TRUE(state.driver_ready(now(), reason));
+  state.observe_status(odom_status, armed);
+  EXPECT_FALSE(state.driver_ready(now(), reason));
+  EXPECT_EQ(reason, "飞行中禁止改变 Odin 工作模式、地图或设备会话");
+  state.observe_status(map_status, armed);
+  EXPECT_FALSE(state.driver_ready(now(), reason));
+}
+
+TEST(NavigationState, NormalArmingOrKnownDriverKeepsTheOriginalFrameLock)
+{
+  for (const bool cold : {false, true}) {
+    NavigationState state({}, now);
+    if (cold) {state.observe_status(odom_status, ground);}
+    state.on_arm(cold);
+    state.observe_status(map_status, armed);
+    std::string reason;
+    EXPECT_FALSE(state.driver_ready(now(), reason));
+    EXPECT_EQ(reason, "飞行中禁止改变 Odin 工作模式、地图或设备会话");
+  }
+}
+
 TEST(NavigationState, ArmedIdentityAndRestartTakePrecedenceOverHold)
 {
   NavigationState state({}, now);

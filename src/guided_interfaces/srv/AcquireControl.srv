@@ -5,8 +5,21 @@ string source_id
 uint64 sequence
 uint32 lease_duration_ms
 bool release
+# 非零客户端实例号，进程重启重新生成，独立于可配置的来源名。
+uint64 client_instance
+# 申请及重试填 0。续租回传已授予的代次。释放填最近确认的代次，未知时填 0。
+uint64 lease_generation
+# 每次使用新的 sequence。首次申请和续租本字段填 0。
+# release=false 重试未确认的申请时，本字段始终填本轮首笔序号。
+# 授权回执或本实例的新持权状态确认后结束该轮，后续独立申请本字段重新填 0。
+# release=true 撤销未确认的整轮申请时填其首笔序号，没有待撤申请时填 0。
+# 仅释放时可同时指定两个候选。仅当同一实例的当前授权匹配所填代次或申请轮次才释放。
+uint64 cancel_acquire_sequence
 ---
+# 释放成功只确认实际匹配的授权。仅拦截未到达的申请时仍返回 false。
 bool granted
 string owner
 uint32 lease_remaining_ms
 string message
+# 成功获取时返回非零值。续租保留，断期后的新授权更换。
+uint64 lease_generation

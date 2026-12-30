@@ -92,7 +92,8 @@ void OnboardControlNode::initialize_navigation()
       {
         // Odin owns the real map TF. Give FCU-local previews their own unambiguous frame.
         geometry_msgs::msg::TransformStamped transform;
-        transform.header.stamp = get_clock()->now();
+        const auto stamp = get_clock()->now();
+        transform.header.stamp = stamp;
         transform.header.frame_id = "odom";
         transform.child_frame_id = "fcu_local";
         transform.transform.translation.x = -message->lever_arm_x_m;
@@ -101,7 +102,11 @@ void OnboardControlNode::initialize_navigation()
         transform.transform.rotation.w = 1.0;
         tf2_msgs::msg::TFMessage tf;
         tf.transforms.push_back(transform);
-        navigation_local_tf_publisher_->publish(tf);
+        const auto & t = transform.transform.translation;
+        outputs_->submit(FlightOutputQueue::Kind::Frame, stamp.nanoseconds(),
+          [publisher = navigation_local_tf_publisher_, tf = std::move(tf)] {
+            publisher->publish(tf);
+          }, {t.x, t.y, t.z});
       }
     });
   navigation_mode_service_ = create_service<SetNavigationMode>(
@@ -115,8 +120,10 @@ void OnboardControlNode::on_navigation_status(const std_msgs::msg::String::Share
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   try {
+    // The last accepted identity survives cancellation or a refused LAND, even in IDLE.
     navigation_.observe_status(message->data,
-      {fcu_.state().armed, fcu_.landing().airborne, flight_.task() != ActiveTask::kNone});
+      {fcu_.state().armed, fcu_.landing().airborne,
+        flight_.engaged() || flight_.task() != ActiveTask::kNone, !flight_.command().source.empty()});
     navigation_.refresh_transform(local_origin(calibration_evidence_.samples().extnav));
   } catch (const std::exception & error) {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Invalid Odin navigation status: %s", error.what());
@@ -173,6 +180,9 @@ bool OnboardControlNode::navigation_ready(
 /** Retarget ordinary corrections or brake locally after localization failure. */
 void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt_seconds)
 {
+  // After an airborne restart this process only observes until a command takes control.
+  // An incomplete map must not create a flight task while FCU parameters are still arriving.
+  if (!flight_.engaged() && flight_.task() == ActiveTask::kNone) {return;}
   std::string reason;
   bool ready = navigation_ready(now, reason, true);
   if (ready && navigation_.frame() == "map" && flight_.task() == ActiveTask::kWaypoint &&
@@ -322,7 +332,7 @@ void OnboardControlNode::on_set_navigation_mode(const std::shared_ptr<SetNavigat
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   std::string reason;
   if (!authorize_command(
-      request->stamp, {request->source_id, request->sequence, request->ttl_ms}, reason))
+      request->stamp, {request->source_id, request->sequence, request->ttl_ms, request->lease_generation}, reason))
   {
     response->message = reason; return;
   }

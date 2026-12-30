@@ -66,12 +66,76 @@ def _key(delivery):
     identity = delivery['aircraft_id'], delivery['session_id']
     if all(identity):
         return identity
-    return str(identity[0]), str(identity[1]), str(delivery['source_id']), str(delivery['mission_sequence'])
+    key = str(identity[0]), str(identity[1]), str(delivery['source_id']), str(delivery['mission_sequence'])
+    generation = delivery.get('lease_generation', 0)
+    return (*key, str(generation)) if generation else key
 
 
 def _has_mission(source, ticket):
     """Ticket zero is shared by automatic recordings before mission binding."""
     return bool(source) and str(ticket).isdecimal() and int(ticket) > 0
+
+
+def accepts_grant(current, source, generation):
+    """A recording can be bound late, but it cannot move to another grant."""
+    previous = current.get('lease_generation', 0)
+    return (not current.get('mission_sequence') or not (previous or generation)
+            or (previous == generation and current.get('source_id') == source))
+
+
+def mission_fields(value):
+    """Copy one task identity atomically. Unbound notices cannot erase a later binding."""
+    source, ticket = value.get('source_id'), value.get('mission_sequence', 0)
+    generation = value.get('lease_generation', 0)
+    if type(generation) is not int or not 0 <= generation < 2**64:
+        raise ValueError('任务持权代次无效')
+    if not _has_mission(source, ticket):
+        if generation:
+            raise ValueError('任务持权代次需要来源及非零任务号')
+        return {}
+    fields = dict(source_id=source, mission_sequence=ticket)
+    if generation:
+        fields['lease_generation'] = generation
+    return fields
+
+
+def _same_mission(item, payload):
+    """The generation is part of the identity even if the source and ticket are reused."""
+    return (item.get('source_id') == payload.get('source_id')
+            and str(item.get('mission_sequence')) == str(payload.get('mission_sequence'))
+            and item.get('lease_generation', 0) == payload.get('lease_generation', 0))
+
+
+def matches_delivery(metadata, delivery):
+    """Keep legacy selection rules only when both sides predate mission grants."""
+    return (not (metadata.get('lease_generation') or delivery.get('lease_generation'))
+            or _same_mission(metadata, delivery))
+
+
+def can_bind_recording(current, notice):
+    """An unbound fragment needs the exact start carried by the aircraft throughout this recording."""
+    if matches_delivery(current, notice):
+        return True
+    if not notice.get('lease_generation') or not accepts_grant(
+            current, notice.get('source_id'), notice['lease_generation']):
+        return False
+    # A new waypoint submission can replace the previous one within the same recording.
+    previous, incoming = current.get('mission_sequence', 0), notice.get('mission_sequence')
+    start = current.get('started_at')
+    return (type(start) in (int, float) and start > 0 and start == notice.get('started_at')
+            and type(previous) is int and type(incoming) is int and incoming > previous)
+
+
+def accepts_notice(current, notice):
+    """Unbound start and end events cannot rely on a potentially reused session name alone."""
+    if not current.get('session_id'):
+        return True
+    if notice.get('mission_sequence'):
+        return can_bind_recording(current, notice)
+    start = current.get('started_at')
+    if current.get('lease_generation') or (start and notice.get('started_at')):
+        return type(start) in (int, float) and start > 0 and start == notice.get('started_at')
+    return True
 
 
 class DeliveryLedger:
@@ -103,7 +167,8 @@ class DeliveryLedger:
                    for aircraft, session in self._ended}
         for key, item in self._entries.items():
             if item.get('ended_at') or item['state'] in {'ready', 'failed'}:
-                name = '/'.join(key) if len(key) == 2 else 'mission:' + ':'.join(key)
+                prefix = 'mission-grant:' if len(key) == 5 else 'mission:'
+                name = '/'.join(key) if len(key) == 2 else prefix + ':'.join(key)
                 catalog[name] = dict(aircraft_id=item['aircraft_id'], session_id=item['session_id'],
                                      delivery=dict(item))
         return catalog
@@ -123,12 +188,14 @@ class DeliveryLedger:
     def receive(self, identity, payload):
         """Bind a notice and return a failure to apply before any recording can begin."""
         aircraft, session = identity
+        binding = mission_fields(payload)
         delivery = self._entries.setdefault(identity, dict(
             aircraft_id=aircraft, session_id=session, source_id=payload.get('source_id', ''),
             mission_sequence=payload.get('mission_sequence', 0), state='waiting', error='',
             ended_at=None, record_id=''))
-        if payload.get('mission_sequence'):
-            delivery.update(source_id=payload['source_id'], mission_sequence=payload['mission_sequence'])
+        delivery.update(binding)
+        if payload.get('started_at'):
+            delivery.setdefault('started_at', payload['started_at'])
         if payload.get('landed_at') and not delivery.get('landed_at'):
             # Recording may stop before landing. Only landing starts the delivery deadline.
             delivery['landed_at'] = float(payload['landed_at'])
@@ -142,6 +209,7 @@ class DeliveryLedger:
         aircraft, session = identity
         source = payload.get('source_id', '')
         ticket = payload.get('mission_sequence', 0)
+        binding = mission_fields(payload)
         if not (aircraft and session):
             if not _has_mission(source, ticket):
                 raise ValueError('交付失败缺少飞机及会话，或来源及非零任务号')
@@ -149,14 +217,19 @@ class DeliveryLedger:
                        if item['aircraft_id'] and item['session_id']
                        and (not aircraft or item['aircraft_id'] == aircraft)
                        and (not session or item['session_id'] == session)
-                       and item.get('source_id') == source
-                       and str(item.get('mission_sequence')) == str(ticket)]
+                       and _same_mission(item, payload)]
             if len(matches) > 1:
                 raise ValueError('交付失败匹配到多个录像，请指定飞机和会话')
             if matches:
                 return matches[0]
+        elif identity in self._entries and (
+                (binding and not _same_mission(self._entries[identity], payload))
+                or (payload.get('action') == 'fail' and self._entries[identity].get('lease_generation'))):
+            # A local session-only failure is valid. A GUI failure naming a task must match it.
+            raise ValueError('交付失败与当前录像的任务身份不一致')
         item = dict(aircraft_id=aircraft, session_id=session, source_id=source,
                     mission_sequence=ticket, ended_at=now, record_id='')
+        item.update(binding)
         return self._entries.setdefault(_key(item), item)
 
     def fail(self, identity, payload, now):
@@ -183,8 +256,7 @@ class DeliveryLedger:
         self.close(identity)
         delivery = self._entries.get(identity)
         if delivery is not None:
-            delivery.update(source_id=metadata.get('source_id', ''),
-                            mission_sequence=metadata.get('mission_sequence', 0))
+            delivery.update(mission_fields(metadata))
             if delivery.get('ended_at') is None:
                 delivery['ended_at'] = now
 
@@ -264,9 +336,11 @@ class UploadHistory:
             merged[key] = _copy_json(row)
         self._records[aircraft] = list(merged.values())
 
-    def original_choice(self, identity, originals):
+    def original_choice(self, identity, originals, delivery=None):
         aircraft, session_id = identity
-        return choose_original(originals, self._records.get(aircraft, []), session_id)
+        uploads = (row for row in self._records.get(aircraft, [])
+                   if delivery is None or matches_delivery(row.get('metadata') or {}, delivery))
+        return choose_original(originals, uploads, session_id)
 
     def include_in(self, records):
         """Join the last known aircraft cache state to a local inventory snapshot."""

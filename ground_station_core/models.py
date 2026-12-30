@@ -204,8 +204,13 @@ class VehicleSnapshot:
     avoidance_detail: str = ""
     lease_owner: str = ""
     lease_active: bool = False
+    lease_client_instance: int = 0
+    lease_generation: int = 0
+    lease_grant_sequence: int = 0
     control_authority: bool = False
     active_command_sequence: int = 0
+    active_command_source_id: str = ""
+    active_command_lease_generation: int = 0
     waypoint_index: int = 0
     waypoint_count: int = 0
     waypoint_arrival_failure_count: int = 0
@@ -262,6 +267,11 @@ class VehicleSnapshot:
         return ""
 
     @property
+    def active_command_identity(self) -> tuple[str, int, int]:
+        """任务受理身份独立于当前持权人，换权后的同号指令不可混用。"""
+        return self.active_command_source_id, self.active_command_lease_generation, self.active_command_sequence
+
+    @property
     def task_pose(self) -> tuple[float, float, float, float]:
         """Return task coordinates, retaining local odom defaults for older callers."""
         position = self.task_position or (self.x, self.y, self.z)
@@ -287,6 +297,8 @@ class CommandRequest:
     connection_generation: int = 0
     # 仅测量本地排队，网络时间戳仍由发送端现场取得。
     queued_at: float | None = None
+    # 用户最初发起命令时的持权代次，发送时不得替换。
+    lease_generation: int = 0
 
 
 @dataclass(frozen=True)
@@ -301,8 +313,9 @@ class CommandResult:
     final: bool = True
     waypoint_index: int = 0
     waypoint_count: int = 0
-    # 仅机载可靠回执带来源，供 LAND 等状态与遥测交叉核对。
+    # 仅机载可靠回执带来源与持权代次，供 LAND 等状态与遥测交叉核对。
     source_id: str = ""
+    lease_generation: int = 0
 
 
 @dataclass(frozen=True)
@@ -337,3 +350,4 @@ class VideoCaptureEvent:
     photo_no: str
     path: str
     message: str
+    lease_generation: int = 0

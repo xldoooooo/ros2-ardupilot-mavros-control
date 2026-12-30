@@ -70,6 +70,13 @@ def check_odometry_chain(observations, send):
     h.until(lambda: h.status[-1].armed and apply.service_is_ready() and status
             and node.count_publishers(RAW_TOPIC) == 1 and node.count_subscribers(RAW_TOPIC) >= 3)
 
+    # Native discovery can outlast the fixture's lease before the synthetic publisher exists.
+    # Follow this client's confirmed heartbeat recovery before creating a new flight ticket.
+    h.until(lambda: h.status[-1].lease_active and h.status[-1].lease_owner == "avoidance-test"
+            and h.status[-1].lease_client_instance == h.client_instance
+            and h.status[-1].lease_generation)
+    h.lease_generation = h.status[-1].lease_generation
+
     source_ns = 10_000_000_000  # Device uptime, independent of the host clock.
 
     def publish(x=-.125, imu_x_um=0):
@@ -107,7 +114,8 @@ def check_odometry_chain(observations, send):
     h.calibration.service_odin_session_id = initial.odin_session_id
     timer = node.create_timer(.025, lambda: publish())
     try:
-        assert execute(h, [point(), point(1.5, calibration=False)]).accepted
+        response = execute(h, [point(), point(1.5, calibration=False)])
+        assert response.accepted, response.message
         h.until(lambda: len(h.starts) == 1)
         timer.cancel()
         h.until(lambda: receiver.snapshot().header == source_ns == _stamp_ns(corrected[-1]))

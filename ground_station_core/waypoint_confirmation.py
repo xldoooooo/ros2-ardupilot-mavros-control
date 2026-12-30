@@ -16,7 +16,7 @@ Configuration = tuple[WaypointFlightStrategy, WaypointReferenceGenerator, Waypoi
 
 @dataclass(frozen=True)
 class WaypointSession:
-    """控制器实例由调用方核对，这里只记录连接的业务身份。"""
+    """只记录连接和客户端的值身份，组合跨阶段也不持有控制器。"""
 
     source_id: str
     domain_id: int | None
@@ -25,15 +25,20 @@ class WaypointSession:
     station: tuple[str, str] | None = None
     # 老客户端没有连接代次；真实客户端首次启动前的代次 0 仍须保留。
     connection_generation: int | None = None
+    lease_generation: int | None = None
+    client_instance: int | None = None
 
     def confirmed_options(self, snapshot: VehicleSnapshot | None = None) -> dict:
-        """只传递实机确认时的值，独立仿真仍沿用原调用方式。"""
+        """持权客户端在仿真中也须沿用确认代次，旧仿真不接收关键字。"""
         options = {}
-        if self.mode != "simulation":
-            if self.connection_generation is not None:
-                options["confirmed_generation"] = self.connection_generation
-            if snapshot is not None:
-                options["confirmed_navigation"] = (snapshot.navigation_frame, snapshot.navigation_map)
+        if self.mode == "simulation" and self.lease_generation is None:
+            return options
+        if self.connection_generation is not None:
+            options["confirmed_generation"] = self.connection_generation
+        if self.lease_generation is not None:
+            options["confirmed_lease_generation"] = self.lease_generation
+        if self.mode != "simulation" and snapshot is not None:
+            options["confirmed_navigation"] = (snapshot.navigation_frame, snapshot.navigation_map)
         return options
 
     def rejection(
@@ -43,13 +48,14 @@ class WaypointSession:
         if not same_client or self != session:
             return "连接会话已改变"
         if (not snapshot.control_authority or snapshot.lease_owner != previous.lease_owner
-                or snapshot.lease_active != previous.lease_active):
+                or snapshot.lease_active != previous.lease_active
+                or snapshot.lease_generation != previous.lease_generation):
             return "控制权已改变"
         if (snapshot.navigation_frame != previous.navigation_frame
                 or snapshot.navigation_map != previous.navigation_map):
             return "导航坐标系或地图已改变"
         if (snapshot.active_mode != previous.active_mode
-                or snapshot.active_command_sequence != previous.active_command_sequence):
+                or snapshot.active_command_identity != previous.active_command_identity):
             return "当前飞行任务已改变"
         return None
 

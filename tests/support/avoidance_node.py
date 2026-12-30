@@ -42,6 +42,8 @@ def avoidance_node(tmp_path, monkeypatch, request):
         state = State(connected=True, armed=True, mode="GUIDED")
         sequence = 0
         leased = False
+        client_instance = 7
+        lease_generation = 0
         policy = "silent"
         height = 1.
         position_x = 0.
@@ -133,6 +135,7 @@ def avoidance_node(tmp_path, monkeypatch, request):
             if self.leased:
                 self.sequence += 1
                 heartbeat = ControlHeartbeat(source_id="avoidance-test", sequence=self.sequence,
+                                             lease_generation=self.lease_generation,
                                              lease_duration_ms=3000)
                 heartbeat.header.stamp = node.get_clock().now().to_msg()
                 self.heartbeat.publish(heartbeat)
@@ -218,13 +221,20 @@ def avoidance_node(tmp_path, monkeypatch, request):
             self.sequence += 1
             request = kind.Request(source_id="avoidance-test", sequence=self.sequence)
             request.stamp = node.get_clock().now().to_msg()
+            request.lease_generation = self.lease_generation
+            if kind is AcquireControl:
+                request.client_instance = self.client_instance
             return request
 
         def call(self, client, request):
             """Wait for one asynchronous response from the isolated service."""
             future = client.call_async(request)
             self.until(future.done)
-            return future.result()
+            response = future.result()
+            if client is self.lease and response.granted:
+                self.lease_generation = response.lease_generation
+                assert bool(self.lease_generation) == (not request.release)
+            return response
 
         def execute(self, strategy=2, generator=2, tracking=1, goal_x=4., goal_yaw=0.):
             """Submit a waypoint to the real executor through its isolated command service."""
@@ -253,6 +263,7 @@ def avoidance_node(tmp_path, monkeypatch, request):
                         "avoidance_result_timeout_seconds": .3,
                         "avoidance_resume_seconds": .1}
     parameters.update(getattr(request, "param", {}))
+    harness.state.connected = parameters.pop("initially_connected", True)
     for name, value in parameters.items():
         if isinstance(value, bool):
             value = str(value).lower()
@@ -260,9 +271,11 @@ def avoidance_node(tmp_path, monkeypatch, request):
     with (tmp_path / "avoidance-onboard.log").open("w") as log:
         process = subprocess.Popen(args, env=env, stdout=log, stderr=log)
         try:
+            harness.process = process  # Allow shutdown probes to signal only this isolated child.
             harness.until(lambda: harness.status and harness.lease.service_is_ready()
                           and harness.waypoints.service_is_ready()
-                          and harness.status[-1].thrust_mode_verified
+                          and harness.status[-1].fcu_connected == harness.state.connected
+                          and (not harness.state.connected or harness.status[-1].thrust_mode_verified)
                           and harness.status[-1].avoidance_ready, 20)
             request = harness.request(AcquireControl)
             request.lease_duration_ms = 3000

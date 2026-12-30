@@ -9,3 +9,5 @@ uint32 waypoint_index
 string photo_no
 string path
 string message
+# 成功和失败均回显抓拍命令的原始持权代次。
+uint64 lease_generation

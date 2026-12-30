@@ -47,6 +47,18 @@ TEST(FlightMission, PreparationAndFinalHoldKeepDistinctTaskAndOutputLifetimes)
   EXPECT_TRUE(flight.matches(second));
 }
 
+TEST(FlightMission, AReusedTicketCannotAdmitThePreviousClientsLateClimbReply)
+{
+  Flight flight;
+  const CommandIdentity old{"pilot", 1, "takeoff", 42};
+  const CommandIdentity current{"pilot", 1, "takeoff", 43};
+  flight.start_takeoff(old, 1.);
+  flight.retire();
+  flight.start_takeoff(current, 1.);
+  EXPECT_FALSE(flight.matches(old));
+  EXPECT_TRUE(flight.matches(current));
+}
+
 TEST(FlightMission, TakeoffWaitsForBothPostArmSamplesAndRenewsClockOnAcceptance)
 {
   Flight flight;
@@ -122,6 +134,37 @@ TEST(FlightMission, LandConfirmationAndDisarmPreserveTheOriginalCommand)
   EXPECT_EQ(flight.mode(), FlightMode::kIdle);
 }
 
+TEST(FlightMission, AirborneRestartWaitsForAnOnlineStateAndDoesNotInventTakeover)
+{
+  Flight flight;
+  EXPECT_FALSE(flight.observe_control_mode(false, true, "GUIDED"));
+  EXPECT_FALSE(flight.has_online_state());
+  EXPECT_FALSE(flight.observe_control_mode(true, true, "GUIDED"));
+  EXPECT_TRUE(flight.has_online_state());
+  EXPECT_FALSE(flight.external_control());
+  EXPECT_FALSE(flight.observe_control_mode(false, true, "GUIDED"));
+  EXPECT_TRUE(flight.has_online_state());  // Normal in-flight disconnect protection stays active.
+}
+
+TEST(FlightMission, AwaitingLandReadbackDoesNotConfuseGuidedWithASecondSwitch)
+{
+  Flight flight;
+  flight.start_land({"pilot", 22, "land"});
+  EXPECT_FALSE(flight.observe_control_mode(true, true, "GUIDED"));
+  EXPECT_FALSE(flight.observe_control_mode(true, true, "LAND"));
+  flight.observe_land_mode();
+  EXPECT_FALSE(flight.observe_control_mode(true, true, "LAND"));
+  flight.retire();
+  EXPECT_FALSE(flight.observe_control_mode(true, true, "LAND"));
+  flight.start_land({"pilot", 23, "land"});
+  EXPECT_FALSE(flight.land_observed());  // A second ticket must establish its own readback.
+  EXPECT_FALSE(flight.observe_control_mode(false, true, "LOITER"));
+  EXPECT_TRUE(flight.observe_control_mode(true, true, "GUIDED"));
+  EXPECT_TRUE(flight.external_control());
+  EXPECT_FALSE(flight.observe_control_mode(true, true, "ALT_HOLD"));
+  EXPECT_EQ(flight.mode(), FlightMode::kIdle);
+}
+
 TEST(FlightMission, ManualAndExternalTakeoversRespectObserverSelectionOrder)
 {
   Flight flight;
@@ -135,10 +178,16 @@ TEST(FlightMission, ManualAndExternalTakeoversRespectObserverSelectionOrder)
   flight.start_waypoints(first);
   flight.waypoints_prepared();
   flight.track_waypoints();
-  flight.external_takeover();
+  ASSERT_TRUE(flight.observe_control_mode(true, true, "LOITER"));
   EXPECT_FALSE(flight.uses_attitude_control());
   EXPECT_FALSE(flight.engaged());
   flight.retire();
+  EXPECT_TRUE(flight.external_control());
+  EXPECT_FALSE(flight.observe_control_mode(false, false, ""));
+  EXPECT_FALSE(flight.observe_control_mode(true, true, "GUIDED"));
+  EXPECT_TRUE(flight.external_control());
+  EXPECT_FALSE(flight.observe_control_mode(true, false, "GUIDED"));
+  EXPECT_FALSE(flight.external_control());
   flight.hover(Hold::kFailsafe, true);
   EXPECT_TRUE(flight.uses_attitude_control());
   EXPECT_EQ(flight.mode(), FlightMode::kFailsafeHold);

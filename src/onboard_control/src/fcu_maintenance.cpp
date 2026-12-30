@@ -339,8 +339,11 @@ void OnboardControlNode::on_set_gps_origin(
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   std::string reason;
+  // A guarded origin queues without writing. Its tick rechecks authority, ground and height.
+  const auto height = origin_height();
   if (!authorize_command(
-      request->stamp, {request->source_id, request->sequence, request->ttl_ms}, reason))
+      request->stamp, {request->source_id, request->sequence, request->ttl_ms, request->lease_generation},
+      reason, height.guarded()))
   {
     response->message = reason;
     return;
@@ -351,7 +354,7 @@ void OnboardControlNode::on_set_gps_origin(
   }
   const auto decision = origin_confirmation_.request(
     {request->source_id, request->sequence, "set_gp_origin", authority_.generation()}, request->origin,
-    origin_height(), fcu_.state().armed, [this] {return origin_publisher_->get_subscription_count() != 0U;});
+    height, fcu_.state().armed, [this] {return origin_publisher_->get_subscription_count() != 0U;});
   apply_origin_decision(decision);
   response->message = decision.action == Origin::Action::kWrite ? status_message_ : decision.message;
   response->accepted = decision.action != Origin::Action::kReject;

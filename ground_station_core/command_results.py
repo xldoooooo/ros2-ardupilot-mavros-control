@@ -17,8 +17,8 @@ PendingServices = dict[int, tuple[object, CommandRequest, float | None]]
 # 这两个请求没有配套的命令结果话题，服务受理后由各自的状态回读核对。
 _SERVICE_ONLY = frozenset({"navigation_mode", "avoidance_backend"})
 
-# 增量窗口保持原容量。窗口外仅保留各命令最新票和在途、等待中的票。
-_RESULT_WINDOW = 512
+# 与机载结果发送上限和两端 DDS 历史一致。窗口外只保留最新票、在途和等待中的票。
+RESULT_WINDOW = 512
 
 
 def reconcile_gap(
@@ -84,16 +84,16 @@ class CommandResults:
         self._events = events
         self._condition = threading.Condition()
         self._sequence = 0
-        self._results: deque[CommandResult] = deque(maxlen=_RESULT_WINDOW)
+        self._results: deque[CommandResult] = deque(maxlen=RESULT_WINDOW)
         self._ticket_results: dict[int, CommandResult] = {}
-        self._submitted: dict[int, tuple[str, str]] = {}
+        self._submitted: dict[int, tuple[str, str, int]] = {}
         self._waiters: Counter[int] = Counter()
         self._latest_ticket: dict[str, int] = {}
 
     def submitted(self, command: CommandRequest, source_id: str) -> None:
         """在实际发送边界登记来源和命令，等待 Tag 或仍排队的票不接收回执。"""
         with self._condition:
-            self._submitted[command.ticket] = (source_id, command.name)
+            self._submitted[command.ticket] = (source_id, command.name, command.lease_generation)
 
     def disconnect(self) -> None:
         """ROS 会话串行更替，旧连接的未决票不再接收下一连接的回执。"""
@@ -106,7 +106,7 @@ class CommandResults:
     def _release_if_unused(self, ticket: int) -> None:
         """在条件锁内回收窗口外的旧票，等待线程取走后再释放其结果。"""
         result = self._ticket_results.get(ticket)
-        if (result is not None and result.sequence <= self._sequence - _RESULT_WINDOW
+        if (result is not None and result.sequence <= self._sequence - RESULT_WINDOW
                 and ticket not in self._submitted and ticket not in self._waiters
                 and ticket != self._latest_ticket.get(result.command)):
             del self._ticket_results[ticket]
@@ -166,12 +166,15 @@ class CommandResults:
                     self._release_if_unused(ticket)
 
     def ingest(self, message: object, successful: bool) -> None:
-        """只合并本连接、同来源、同命令的可靠结果，保留航点计数。"""
+        """只合并本连接、同来源、同持权期、同命令的可靠结果，保留航点计数。"""
         ticket = int(getattr(message, "sequence", 0))
         command = str(getattr(message, "command", ""))
         source_id = str(getattr(message, "source_id", ""))
+        generation = int(getattr(message, "lease_generation", 0))
+        if not generation:
+            return
         with self._condition:
-            if command in _SERVICE_ONLY or self._submitted.get(ticket) != (source_id, command):
+            if command in _SERVICE_ONLY or self._submitted.get(ticket) != (source_id, command, generation):
                 return
             self.record(
                 ticket, command, successful,
@@ -180,6 +183,7 @@ class CommandResults:
                 int(getattr(message, "waypoint_index", 0)),
                 int(getattr(message, "waypoint_count", 0)),
                 source_id,
+                generation,
             )
 
     def record(
@@ -192,6 +196,7 @@ class CommandResults:
         waypoint_index: int = 0,
         waypoint_count: int = 0,
         source_id: str = "",
+        lease_generation: int = 0,
     ) -> None:
         """统一保存本地传输错误与远端可靠命令结果。"""
         with self._condition:
@@ -215,8 +220,9 @@ class CommandResults:
                 waypoint_index,
                 waypoint_count,
                 source_id,
+                lease_generation,
             )
-            evicted = self._results[0] if len(self._results) == _RESULT_WINDOW else None
+            evicted = self._results[0] if len(self._results) == RESULT_WINDOW else None
             self._results.append(result)
             self._ticket_results[ticket] = result
             # 界面每类操作只追踪最新一票。旧 LAND 迟到也不能替换已重发的高票号。

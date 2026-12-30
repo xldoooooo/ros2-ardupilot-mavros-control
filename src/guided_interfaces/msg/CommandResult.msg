@@ -14,3 +14,5 @@ bool final
 string message
 uint32 waypoint_index
 uint32 waypoint_count
+# 原请求的持权代次，禁止用新租约覆盖迟到结果。机载自发保护命令可为 0。
+uint64 lease_generation

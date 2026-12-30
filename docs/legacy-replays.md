@@ -11,6 +11,12 @@
 # 开发机，Bash，工作区根目录。确保本树已完成 tests/build_native.sh。
 # 导出对话框会先保证默认目录存在，再询问保存位置。只读挂载前先建空目录。
 mkdir -p export
+for package in onboard_control avoidance_bridge
+do
+  if [[ -d "build/$package" ]]; then
+    mkdir -p "build/$package"/{Testing,test_results}
+  fi
+done
 function legacy_isolated() {
   local -a mounts=()
   local dir
@@ -30,6 +36,12 @@ function legacy_isolated() {
       -- "$@"
 }
 ```
+
+### 合成相机与逐机配置
+
+不使用现场标定时，先为私有挂载准备临时相机档案。用 `config/aircraft/simulation` 的 `odin_extrinsics.yaml` 和 `correction` 下的 `camera.conf`、`lens.conf`、`extrinsics.yaml`、`tag_pose.csv`、`general_settings.yaml` 作为模板。只改临时副本。将设备设为不存在的路径，图像设为 1920×1200。另造同尺寸的 `intrinsics.yaml`，主点 (960, 600)，五项畸变为零。共享相机测试中胶带占 39 px，带宽 0.015 m，相机离地 0.91 − 0.01726 m，所以两个焦距均为 `39 × (0.91 − 0.01726) / 0.015 = 2321.124` px。其他测试的 1150 px 焦距在这里会把带宽还原成约 30 mm，巡线不出几何结果。
+
+在上面函数拼装挂载时，用 `--ro-bind` 分别将这一套临时 `correction` 目录和外参文件映射到测试工作区的三个 `uav00*` 档案对应位置。确认私有进程读到临时设备路径，运行修正和航点组。逐机完整性测试 `test_aircraft_correction_configs_are_complete` 的 `uav001`、`uav002`、`uav003` 三项用 `--deselect` 明确排除并报告，保留 simulation 项。合成结果不计入设备验收。
 
 ### 离线仿真兼容组
 
@@ -153,9 +165,36 @@ ctest --test-dir build/avoidance_bridge --output-on-failure --no-tests=error
 bash tests/build_native.sh --packages correction_interfaces correction_native onboard_control extnav_bridge
 legacy_isolated bash tests/run.sh --group odometry-chain
 legacy_isolated bash tests/run.sh --tests tests/flight/replay_odin.py tests/flight/replay_control_profile.py tests/flight/replay_output_order.py -- -s --tb=short
+legacy_isolated bash tests/run.sh --tests tests/flight/test_external_takeover.py \
+  tests/flight/test_flight_authority.py tests/flight/test_start_authority.py \
+  tests/flight/test_flight_state.py tests/flight/test_navigation_executor.py -- -ra --tb=short
 ```
 
+F1 自动回归使用飞控替身。在线且已武装时，机载端在当前进程中观察到非预期模式才判为外部接管。测试覆盖切回 GUIDED、失联、同名续租、解除武装证据、LAND 票据更换及空中重启。启动后首次在线状态为已武装 GUIDED 时允许主动下令。未在线过的缓存状态不得触发控制。有效飞行中真实断流仍应触发原保护。
+
+**F1 仿真联测**。另在私有网络、PID、IPC 和虚拟设备环境重建一套 ArduCopter SITL、MAVROS、机载进程和地面 ROS 客户端。只允许回环，确认心跳来自本轮新建的模拟器。按[容量约定](../visual_simulation/storage.md)预留独立仿真目录，SITL 只用新建参数和日志，飞行节点用 simulation 配置。旁路计数 MAVROS 发往模拟器的姿态、模式和飞行动作，同时记录飞控心跳与机载状态。虚拟 RC 输入直接交给模拟器，不能用程序调用切模服务代替。
+
+1. 仿照[导航替身](../tests/support/navigation_node.py)发合成地图状态、零偏移和单位变换。模拟飞行进入三点航段后只停 TF，等默认 5 s 失效进入本地制动。保持持权、不切模式，检查默认 15 s 等待后有且仅有一次程序 LAND，最终由模拟器回报在地和解除武装。
+2. 用相同输入重跑，制动后虚拟 RC 切 LOITER。确认机载已让权后释放租约，保持 TF 中断超过 15 s，再恢复 TF、重新获权、切回 GUIDED。原航点有且仅有原票终态，新的悬停和降落均被拒绝。检查接管后姿态和飞行动作没有增加，再由虚拟 RC 选择降落并核对解武。 最后保持同一个机载进程和持权期，模拟器解武并回到待机后先静置，确认无旧动作恢复。模拟环境重新完成检查，以新票开始第二架次，验证新起飞、悬停和降落，等第二次解武回读。
+3. 独立复测进程重启。接管后切回 GUIDED，只重启隔离环境内的机载进程。首次在线回报为已武装 GUIDED，重获新租约且完成参数和遥测检查后，旧任务不续跑。新的主动悬停应有输出，再切 LOITER 后输出应停止。另在重启前停发 TF，保留定位状态。参数和持权就绪后继续等待超过 15 s，核对无新增姿态或切模。恢复 TF 也不能自动开始控制。用[可控回放](../tests/flight/test_external_takeover.py)分别让飞控状态和地图先到，暂扣参数，随后恢复定位和参数、主动悬停，再次断图应进入保护。
+4. 单独或在航点前复测同名重获。模拟器进入悬停后构造一张带原持权期的 HOVER 票，暂不发送。让同一个客户端释放并重新获权，在原票 TTL 内首次发出旧票，再用同序号提交真实的新请求。记录服务响应、实际等待时间和原票终态。验证旧票不能被受理或消耗新票，另以正常续租作对照。
+
+对可靠发布的回放同时查姿态源间隔、阻塞窗内输出、接收端按票统计和关停。观察到本地发送成功不能证明对端已收到。对照时分开记录无阻塞和注入阻塞的样本。[发布隔离组](../tests/flight/test_publish_isolation.py)用真实 ROS 客户端核对 126 和 512 条积压结果。另将末点抓拍保持阻塞，检查 LAND 拒绝和普通超时两条路径都可先返回终态，解除阻塞后只补发一次原票抓拍。详见[拥塞顺序例外](architecture.md#通知与控制时序)。
+
 [发送顺序回放](../tests/flight/replay_output_order.py)临时编译 [RCL 探针](../tests/support/output_order.cpp)，核对抓拍、航线清空、进度或终态、姿态及校准中 LAND 的先后。它只观察本地发送入口，不能证明接收端顺序。
+
+用[队列原生测试](../src/onboard_control/test/test_flight_output_queue.cpp)复核旧刷新与到达事件的先后。先让已受理的刷新在交接时限内延迟，紧接着提交抓拍、清路和终态，四项发送顺序须不变。再将刷新阻塞到远超 3 ms，验证释放前抓拍及降落回执都能发出。隔离 ROS 回放另用 `test_reliable_stall_keeps_attitudes_and_arrival_order`，包含录像开关阻塞 200 ms 的到点用例。
+
+机载 CTest 的 `test_dob_controller` 已包含队列单测。需独立检查数据竞争时，可在上面的临时文件系统内另行编译。若 ThreadSanitizer 在进入测试前报 `unexpected memory mapping`，该次没有执行测试，须单记为运行环境问题。检查退出码、每轮结果和运行时诊断，不能只看最后一行。
+
+```bash
+legacy_isolated bash -ec '
+cd src/onboard_control
+g++ -Iinclude -std=c++17 -O1 -g -fno-omit-frame-pointer -fno-sanitize-recover=all -fsanitize=thread \
+    -fno-pie -no-pie -pthread test/test_flight_output_queue.cpp -lgtest_main -lgtest -o /tmp/output_test
+TSAN_OPTIONS=halt_on_error=1 /tmp/output_test --gtest_repeat=15 --gtest_shuffle --gtest_random_seed=17
+'
+```
 
 调度修改另跑 `legacy_isolated bash tests/run.sh --tests tests/flight/test_flight_protection.py tests/flight/test_publish_isolation.py -- -s --tb=short`。F4 同步对照 State 的 DDS 时间、回调入口及拿锁时间。状态发送阻塞期间注入人工 LAND、第二个姿态发布者、单路与多路真实停发，核对请求时刻、末次姿态与恢复后的状态源戳。正在发送的一帧仍可能晚到，未发送的快照仅保留最新一帧。
 
@@ -289,7 +328,12 @@ legacy_isolated bash tests/run.sh --tests tests/*/replay_*.py -- -s -ra --tb=sho
 | 入口 | 触发和观察 |
 | --- | --- |
 | [A、B、F2–F6（已转常规）](../tests/flight/test_flight_protection.py) | 延迟 GUIDED 回执、LAND 证据、残缺导航、终态、状态发布阻塞与真实断流、过期心跳、落地证据中断。配合 `test_start_authority.py`、`test_flight_state.py` 和 `test_navigation_executor.py` 复测 |
-| [跨持权期首次送达、F1 与到点告警](../tests/flight/replay_flight.py) | 对比同源重获后在 TTL 内首次抵达的旧 HOVER、约 140 ms 发端时钟回拨及普通续租。接管是否撤销地图倒计时仍需裁决，候选断言独立保留。另观察模式、恢复、降落、失权的重叠，以及到点告警后持续漂移、重新停稳与明确取消的抓拍和索引 |
+| [跨持权期首次送达](../tests/flight/test_flight_authority.py) | 同名重获后，旧 HOVER 即使仍在 TTL 内也须拒绝。另测新持权期时钟回拨约 140 ms、普通续租、同名客户端重启、旧释放和五类命令的跨期重放 |
+| [未确认申请撤销](../tests/flight/test_control_lease.py) | 申请、重试和撤销用全部六种到达顺序复测。再保留首次授权前的空闲快照，令重试拒绝、无回执或已获新授权。检查下一实例能否立即获权。机载用 [FlightAuthority](../src/onboard_control/test/test_flight_authority.cpp)，跨进程用 [ROS 服务](../tests/flight/test_flight_authority.py) |
+| [撤销后再申请](../tests/flight/test_control_lease.py) | 第一笔已获权但地面未见状态与回执。序号 2 撤销首笔，3 重获，交错投递 1 和 3 对应状态，分别丢弃或交付两次回执。心跳、出站命令和退出目标不能退回旧代次。另测按 1→3→2 抵达，3 被拒后再退出须发送 4 撤销 1，收到真实释放回执才能确认。再模拟退出时释放服务不可用，恢复后不重新申请而直接再次退出 |
+| [组合任务跨期](../tests/upstream/test_task_lifecycle.py) | 对同一来源和连接，依次提供起飞、航点和降落时的持权代次。41→41→41 正常完成，41→42→42 止于起飞，41→41→42 止于航点。再测切客户端、倒计时内取消、异常清除、独立人工降落、旧仿真调用 |
+| [F1 外部接管](../tests/flight/test_external_takeover.py) | 先后切换地图、飞控模式及心跳，检查重获授权、返回 GUIDED、断联默认未武装、降落票变更及延迟回执。飞控在线解除武装前须无新 LAND、姿态输出或任务。以无人接管时保护照常触发为对照 |
+| [到点告警](../tests/flight/replay_flight.py) | 观察到点告警后持续漂移、重新停稳与明确取消的抓拍和索引 |
 | [C、D、G1（已转常规）](../tests/upstream/test_station_routing.py) | 内存报文经过收件、V5 与投影器。无效替换、切站、同号异站、无 UUID 旧工具、迟到回执和拒绝后的人工处置入口 |
 | [G3、G7（已转常规）](../tests/waypoints/test_submission_confirmation.py) | 确认期间的状态、权限与导航变化，入队后换图及 511/512/513 条运动进度或 512 条悬停终态。使用地面客户端队列和内存端点，不启动 ROS 客户端线程 |
 | [E（已转常规）](../tests/flight/test_calibration_fusion.py) | 暂停位置、速度或两路，检查超时前的中间进度和最终票据。再对照单路迟到、过期帧重送、零修正，以及冻结样本、作业、会话或版本中断后的完整判稳时间。与正常、超出容差、寻码和取消分开复核 |
@@ -299,7 +343,7 @@ legacy_isolated bash tests/run.sh --tests tests/*/replay_*.py -- -s -ra --tb=sho
 | [机型选择（已转常规）](../tests/runtime/test_aircraft_selector.py) | 临时选择文件分别交给 Python、Bash 和 Odin 直接入口，检查所选路径以及非法输入能否被拒绝 |
 | [K7 路径、TF 和连接](../tests/runtime/replay_odin_shutdown.py) | 用替身 SDK 和虚构 USB 探测临时编译驱动、深度图和重投影入口，核对搬迁、根目录退出、异常长度、无效姿态、旧连接回调、重连和收尾。不接设备 |
 
-复核降落时一起跑 [机载顺序](../tests/flight/test_flight_state.py) 和 [上位机投影](../tests/upstream/test_upstream_communication.py)。为保持已有消息布局，可靠进度使用 `飞控已回读 LAND，等待落地和解除武装`。改动时同步核对机载 `kLandConfirmed` 和地面 `_LAND_CONFIRMED`。服务只确认发送、快照显示上一拍 LAND 时均不报 07。只有可靠终态的旧端会延至成功补报。
+复核降落时一起跑 [机载顺序](../tests/flight/test_flight_state.py) 和 [上位机投影](../tests/upstream/test_upstream_communication.py)。可靠进度沿用 `飞控已回读 LAND，等待落地和解除武装`。改动时同步核对机载 `kLandConfirmed` 和地面 `_LAND_CONFIRMED`。服务只确认发送、快照显示上一拍 LAND 或活动命令与回执同票但来源或持权代次不同，均不报 07。若缺少确认进度，可靠成功终态仍可补报。
 
 第二次主批复跑时，[原共享相机用例](../tests/correction/test_shared_camera.py)在 `mismatch.latest()` 偶发断管。原断言保留在常规回归。用下面的命令同时查看自然调度和固定顺序结果。测试只使用合成输入，不会启动真实相机。
 
@@ -329,7 +373,7 @@ legacy_isolated bash tests/run.sh --tests tests/flight/replay_tracking.py -- -s 
 
 - **判稳**　用[同一执行器](../tests/flight/test_calibration_fusion.py)设置保持 300 ms、超时 500 ms。将任一路改为每 25 ms 交付一帧、源戳只走 1 ms。分别在开始时及三帧正常数据后将源钟拨快 400 ms。另测拨快 200 ms 后每帧走 12 ms。记录可靠进度和四路回调进入时间，单独复测零保持、固定偏移的匀速钟和正常收包。对应的精确边界见[原生时钟测试](../src/onboard_control/test/test_calibration_state.cpp)。
 - **飞控时序**　私有、无外路由的静止 SITL 保持未解锁。用仿真原点、EKF3、外部定位和 MAVROS，以 100 Hz 静止合成 raw 经过原生桥。取 `VISO_POS_M_NSE` 为 0.10 和 0.45，校正后的 X 依次取 0、0.05、0.75、0 m。每次变化后记录 8 s，保留四路消息头、到达相对时间与确认时刻。把各段起始 X 归零并将 Z 平移到替身高度，按原时间轴送入隔离执行器。另从首段应用回执前 35 ms 起停 FCU 位置、速度或两者。以桥服务返回应用回执为零点，分别记录状态确认与航点推进。此对照不含解锁、飞行或执行器到仿真机体的反馈。
-- **里程计**　沿用[长短包发布器](../tests/flight/replay_odin.py)，依次发送设备戳 10、10、9.9、9.5、10.01 s，补偿后 X 为 0、0.13、0.26、0.39、0.01 m，间隔 190 ms。分别设设备时间、主机时间和模拟对时。对时先固定偏移 −10 s，再在第二包前减 10 μs。逐包记录 ROS 戳和原生快照，等桥状态更新后核对 `raw_messages`。地图 TF 另由连接回放核验，不从里程计结果推断。
+- **里程计**　使用[长短包发布器](../tests/flight/replay_odin.py)依次发送设备戳 10、10、9.9、9.5、10.01 s，补偿后 X 为 0、0.13、0.26、0.39、0.01 m，间隔 190 ms。分别设设备时间、主机时间和模拟对时。对时先固定偏移 −10 s，再在第二包前减 10 μs。检查驱动直接输出及桥的 `raw_messages` 均只有首尾两帧，原生快照 X 依次为 0、0、0、0、0.01 m。换包格式、普通与高频通道、断线后旧回调和地图 TF 另查[连接回放](../tests/runtime/replay_odin_shutdown.py)。
 
 ## K6 人工时钟偏移
 

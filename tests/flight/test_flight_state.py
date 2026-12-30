@@ -92,7 +92,7 @@ def test_land_retires_route_before_delivery_and_keeps_ticket_until_disarm(avoida
 
 
 @pytest.mark.parametrize("event", [
-    "hover", "disconnect", "external", "no-mode", "ground-first", "boot", "mode-first", "refused",
+    "hover", "disconnect", "external", "guided", "no-mode", "ground-first", "boot", "mode-first", "refused",
 ])
 def test_land_ends_once_even_if_mode_service_replies_late(avoidance_node, monkeypatch, event):
     """A new ticket, a broken session or an external takeover must invalidate old LAND replies."""
@@ -144,8 +144,8 @@ def test_land_ends_once_even_if_mode_service_replies_late(avoidance_node, monkey
                 h.state.armed = False
             else:
                 expected = CommandResult.STATUS_FAILED
-        elif event == "external":
-            h.state.mode = "LOITER"
+        elif event in ("external", "guided"):
+            h.state.mode = "LOITER" if event == "external" else "GUIDED"
         elif event == "boot":
             from mavros_msgs.msg import TimesyncStatus
 
@@ -178,6 +178,10 @@ def test_land_ends_once_even_if_mode_service_replies_late(avoidance_node, monkey
             1 if event == "mode-first" else 0)
     assert h.status[-1].controller_active == (event == "hover")
     assert h.status[-1].control_mode != ControlStatus.MODE_LAND
+    if event in ("external", "guided"):
+        assert "接管" in h.status[-1].failsafe_reason
+        assert not h.command(FlightCommand.Request.COMMAND_LAND).accepted
+        assert calls == ["LAND", "returned"]
 
 
 @pytest.mark.parametrize("avoidance_node", [{"land_confirmation_timeout_seconds": 10.}], indirect=True)
@@ -264,7 +268,7 @@ def test_motion_integrates_each_control_sample_and_hover_reanchors(avoidance_nod
 
     def move(x, y, z, yaw_rate):
         h.sequence += 1
-        message = MotionIntent(source_id="avoidance-test", sequence=h.sequence, ttl_ms=3000)
+        message = MotionIntent(lease_generation=h.lease_generation, source_id="avoidance-test", sequence=h.sequence, ttl_ms=3000)
         message.header.stamp = h.node.get_clock().now().to_msg()
         message.velocity_delta.x, message.velocity_delta.y, message.velocity_delta.z = x, y, z
         message.yaw_rate_delta = yaw_rate

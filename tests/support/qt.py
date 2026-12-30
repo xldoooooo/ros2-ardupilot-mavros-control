@@ -90,8 +90,10 @@ class _FakeRosController:
             altitude, strategy, reference_generator, tracking_controller,
         ))
 
-    def request_land(self, *, confirmed_generation: int | None = None) -> int:
-        """记录原始降落请求，连接代次由传输测试核对。"""
+    def request_land(
+        self, *, confirmed_generation: int | None = None, confirmed_lease_generation: int | None = None,
+    ) -> int:
+        """记录原始降落请求，连接和持权代次由传输测试核对。"""
         return self._record("land")
 
     def request_clear_abnormal(self) -> int:
@@ -273,7 +275,8 @@ class _FakeUpstreamService:
 
     def begin_mission(
         self, ticket: int, kind: str, point_indexes: tuple[int, ...],
-        *, source_id: str = "", aircraft_id: str = "", command_id: str = "", waypoints=None, origin=None,
+        *, source_id: str = "", lease_generation: int = 0, aircraft_id: str = "",
+        command_id: str = "", waypoints=None, origin=None,
     ) -> None:
         """Accept mission identity while preserving existing call assertions."""
         self.mission_waypoints = waypoints

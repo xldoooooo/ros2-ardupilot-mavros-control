@@ -74,6 +74,7 @@ class UploadIndex:
     def _identify_owners(self, records):
         """Reuse the verified queue scan. The decision table is keyed only by session."""
         self._source_ids = {}
+        self._video_missions = {}
         self._registered_sessions = set()
         self._unverified_sessions = set()
         starts, duplicates = set(), set()
@@ -114,11 +115,31 @@ class UploadIndex:
                                and r['session_id'] in blocked and isinstance(r.get('path'), str)
                                and r['path'] and r.get('state') != 'cache_deleted'}
 
+    @staticmethod
+    def _video_mission(metadata):
+        """Empty means legacy. Unknown or incomplete generation evidence cannot release an original."""
+        if not isinstance(metadata, dict):
+            return None
+        generation = metadata.get('lease_generation', 0)
+        if type(generation) is not int or not 0 <= generation < 2**64:
+            return None
+        if not generation:
+            return ()
+        source, ticket = metadata.get('source_id'), metadata.get('mission_sequence')
+        if not isinstance(source, str) or not source or type(ticket) is not int or ticket <= 0:
+            return None
+        return source, ticket, generation
+
     def _track_record(self, record, *, loading=False):
         """Track registered sessions and every live reference to their originals."""
         if isinstance(record.get('session_id'), str):
             sessions = self._registered_sessions if self.verified_id(record) else self._unverified_sessions
             sessions.add(record['session_id'])
+            if record.get('kind') == 'video':
+                session = record['session_id']
+                mission = self._video_mission(record.get('metadata', {})) if self.verified_id(record) else None
+                if self._video_missions.setdefault(session, mission) != mission:
+                    self._video_missions[session] = None
         path, key = record.get('path'), record.get('id')
         if not isinstance(path, str) or not path or not isinstance(key, str):
             return
@@ -194,13 +215,21 @@ class UploadIndex:
     def registered(self, session_id):
         return session_id in self._registered_sessions
 
-    def accepts_decision(self, session_id):
+    def accepts_decision(self, session_id, *, decision=None, local_failure=False):
         """Only a registered, unambiguous session can receive a delivery decision."""
         if session_id in self._blocked_sessions:
             return False
         if not self.registered(session_id):
             logging.warning('没有对应的队列记录，已忽略交付决定：%s', session_id)
             return False
+        if local_failure:
+            return True  # The caller already verified the failed upload in this transaction.
+        mission = self._video_missions.get(session_id, ())
+        evidence = {} if decision is None else decision
+        if (mission is None or mission != self._video_mission(evidence)
+                or evidence.get('aircraft_id', self.aircraft_id) != self.aircraft_id
+                or evidence.get('session_id', session_id) != session_id):
+            raise ValueError(f'地面交付决定与原片任务不一致，已保留原片：{session_id}')
         return True
 
     def ambiguous_key(self, key):

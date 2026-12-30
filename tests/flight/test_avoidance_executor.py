@@ -275,7 +275,7 @@ def test_dob_survives_motion_hover_and_waypoint_cancel_until_control_stops(avoid
     h.height = 1.
     h.until(lambda: h.attitudes and _issued_acceleration(h.attitudes[-1])[2] < pd - .1)
     h.sequence += 1
-    motion = MotionIntent(source_id="avoidance-test", sequence=h.sequence, ttl_ms=3000)
+    motion = MotionIntent(lease_generation=h.lease_generation, source_id="avoidance-test", sequence=h.sequence, ttl_ms=3000)
     motion.header.stamp = h.node.get_clock().now().to_msg()
     motion.yaw_rate_delta = .1
     h.motion.publish(motion)
@@ -310,6 +310,12 @@ def test_dob_survives_motion_hover_and_waypoint_cancel_until_control_stops(avoid
     h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_IDLE)
     h.state.mode = "GUIDED"
     h.until(lambda: h.status[-1].autopilot_mode == "GUIDED")
+    # Returning the switch alone cannot undo pilot takeover during this sortie.
+    assert not h.command(hover).accepted
+    h.state.armed = False
+    h.until(lambda: h.status[-1].on_ground)
+    h.state.armed = True
+    h.until(lambda: h.status[-1].armed)
     assert h.command(hover).accepted
     h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_HOVER)
     h.spin(.1)
@@ -340,7 +346,7 @@ def test_output_jerk_follows_runtime_mode(avoidance_node, mode, override):
             h.policy, h.active_plan = "silent", None
     elif mode == "motion":
         h.sequence += 1
-        motion = MotionIntent(source_id="avoidance-test", sequence=h.sequence, ttl_ms=3000)
+        motion = MotionIntent(lease_generation=h.lease_generation, source_id="avoidance-test", sequence=h.sequence, ttl_ms=3000)
         motion.header.stamp = h.node.get_clock().now().to_msg()
         motion.velocity_delta.x = .1
         h.motion.publish(motion)
@@ -546,7 +552,7 @@ def test_timeout_land_retries_pending_expiry_and_disarm_latch(avoidance_node):
     assert not h.command(FlightCommand.Request.COMMAND_HOVER).accepted
     assert not h.execute().accepted
     h.sequence += 1
-    motion = MotionIntent(source_id="avoidance-test", sequence=h.sequence, ttl_ms=3000)
+    motion = MotionIntent(lease_generation=h.lease_generation, source_id="avoidance-test", sequence=h.sequence, ttl_ms=3000)
     motion.header.stamp = h.node.get_clock().now().to_msg()
     motion.velocity_delta.x = .1
     h.motion.publish(motion)

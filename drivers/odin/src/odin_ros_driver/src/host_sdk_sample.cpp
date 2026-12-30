@@ -189,13 +189,14 @@ std::filesystem::path map_root_dir_;
 
 char driver_start_time[32];
 
-#ifdef ROS2
-// Navigation evidence belongs to one driver process and one hardware connection.
-static std::mutex navigation_mutex;
 // Change connections between odometry publications without serializing the streams against each other.
 static std::shared_mutex odometry_connection_mutex;
 // The SDK can recycle a handle; the callback cookie identifies the registration instead.
 static std::atomic<std::uintptr_t> navigation_connection{0};
+
+#ifdef ROS2
+// Navigation evidence belongs to one driver process and one hardware connection.
+static std::mutex navigation_mutex;
 // Only a successful device map_mode command can establish a supported runtime mode.
 static std::atomic<int> navigation_device_mode{-1};
 static std::chrono::steady_clock::time_point navigation_last_tf{};
@@ -218,17 +219,6 @@ static std::string navigation_json_string(const std::string& value) {
     }
     output << '"';
     return output.str();
-}
-
-// A reconnect invalidates previous localization evidence even in the same process.
-static void reset_navigation_connection() {
-    std::unique_lock<std::shared_mutex> outputs(odometry_connection_mutex);
-    std::lock_guard<std::mutex> lock(navigation_mutex);
-    deviceConnected = false;
-    ++navigation_connection;
-    navigation_last_tf = {};
-    navigation_device_mode.store(-1);
-    g_relocalization_success_msg_printed = false;
 }
 
 // Report the selected device mode and actual receipt of the native odom->map TF.
@@ -255,6 +245,19 @@ static std_msgs::msg::String navigation_status_message() {
     return message;
 }
 #endif
+
+// A reconnect invalidates previous localization evidence even in the same process.
+static void reset_navigation_connection() {
+    std::unique_lock<std::shared_mutex> outputs(odometry_connection_mutex);
+#ifdef ROS2
+    std::lock_guard<std::mutex> lock(navigation_mutex);
+    navigation_last_tf = {};
+    navigation_device_mode.store(-1);
+    g_relocalization_success_msg_printed = false;
+#endif
+    deviceConnected = false;
+    ++navigation_connection;
+}
 
 typedef struct  {
     struct timespec start = {0, 0};
@@ -974,7 +977,6 @@ static void lidar_data_callback(const lidar_data_t *data, void *user_data)
         printf("Invalid device handle or data.\n");
         return;
     }
-    #ifdef ROS2
     const auto connection = reinterpret_cast<std::uintptr_t>(user_data);
     if (connection != navigation_connection.load()) return;
     std::shared_lock<std::shared_mutex> output(odometry_connection_mutex, std::defer_lock);
@@ -984,7 +986,6 @@ static void lidar_data_callback(const lidar_data_t *data, void *user_data)
         output.lock();
         if (!deviceConnected || connection != navigation_connection.load()) return;
     }
-    #endif
     imu_convert_data_t *imudata = nullptr;
     lidar_device_status_t *dev_info_data;
     
@@ -1035,7 +1036,8 @@ static void lidar_data_callback(const lidar_data_t *data, void *user_data)
             break;
         case LIDAR_DT_SLAM_ODOMETRY:
             if (g_sendodom) {
-                g_ros_object->publishOdometry((capture_Image_List_t *)&data->stream, OdometryType::STANDARD, g_show_path, g_show_camerapose);
+                g_ros_object->publishOdometry((capture_Image_List_t *)&data->stream,
+                    OdometryType::STANDARD, g_show_path, g_show_camerapose, connection);
             }
             update_count(&slam_odom_rx_fps);
             break;
@@ -1191,7 +1193,8 @@ static void lidar_data_callback(const lidar_data_t *data, void *user_data)
             case LIDAR_DT_SLAM_ODOMETRY_HIGHFREQ:
             {
                 if (g_sendodom) {
-                    g_ros_object->publishOdometry((capture_Image_List_t *)&data->stream, OdometryType::HIGHFREQ, false, false);
+                    g_ros_object->publishOdometry((capture_Image_List_t *)&data->stream,
+                        OdometryType::HIGHFREQ, false, false, connection);
                 }
                 update_count(&slam_odom_highfreq_rx_fps);
             }
@@ -1324,9 +1327,7 @@ try
     static bool software_connect_timing = false; 
     
     if(attach == true) {
-        #ifdef ROS2
         reset_navigation_connection();
-        #endif
         #ifdef ROS2
             RCLCPP_INFO(rclcpp::get_logger("device_cb"), "Hardware connected, starting software connection...");
         #else
@@ -1851,12 +1852,8 @@ try
  
         lidar_data_callback_info_t data_callback_info;
         data_callback_info.data_callback = lidar_data_callback;
-        #ifdef ROS2
         // The Linux SDK passes this opaque value back unchanged. It is never dereferenced.
         data_callback_info.user_data = reinterpret_cast<void*>(navigation_connection.load());
-        #else
-        data_callback_info.user_data = &odinDevice;
-        #endif
 
         if (g_shutdown_requested) {
             return;
@@ -2012,11 +2009,7 @@ try
             ROS_INFO("Device detaching...");
         #endif
 
-        #ifdef ROS2
         reset_navigation_connection();
-        #else
-        deviceConnected = false;
-        #endif
         deviceDisconnected = true;
         // Forget only this detached handle. A failed reattach can still own a new one.
         odinDevice = nullptr;

@@ -8,8 +8,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <string>
-#include <unordered_map>
+#include <utility>
 
 namespace onboard_control
 {
@@ -25,6 +26,14 @@ public:
     const std::string & source;
     std::uint64_t sequence;
     std::uint32_t ttl_ms;
+    std::uint64_t generation{};
+  };
+
+  struct Lease
+  {
+    bool release;
+    std::uint64_t client_instance;
+    std::uint64_t cancel_acquire_sequence{};
   };
 
   struct LeaseDecision
@@ -33,14 +42,16 @@ public:
     const char * message;
   };
 
-  explicit FlightAuthority(double max_clock_skew_seconds = 2.0)
-  : max_clock_skew_seconds_(max_clock_skew_seconds) {}
+  explicit FlightAuthority(double max_clock_skew_seconds = 2.0, std::uint64_t seed = 0)
+  : max_clock_skew_seconds_(max_clock_skew_seconds), generation_(seed) {}
 
-  const std::string & owner() const {return owner_;}
+  const std::string & owner() const {return owner_.first;}
+  std::uint64_t client_instance() const {return owner_.second;}
   /** A renewal can extend one continuous grant but cannot revive work from a previous grant. */
   std::uint64_t generation() const {return generation_;}
-  bool active() const {return !owner_.empty() && Clock::now() < deadline_;}
-  bool controls(const std::string & source) const {return active() && owner_ == source;}
+  std::uint64_t grant_sequence() const {return owner().empty() ? 0 : grant_sequence_;}
+  bool active() const {return !owner().empty() && Clock::now() < deadline_;}
+  bool controls(const std::string & source) const {return active() && owner() == source;}
 
   /** Check a deferred operation against the grant that admitted it. */
   bool controls(const std::string & source, std::uint64_t generation) const
@@ -56,29 +67,59 @@ public:
     return static_cast<std::uint32_t>(std::max<std::int64_t>(0, remaining));
   }
 
-  /** Requests spend their sequence before ownership arbitration. Release keeps both histories. */
+  /** Keep lease and command sequences separate and scoped to one client lifetime. */
   template<typename Stamp, typename Warn>
-  LeaseDecision request(const Envelope & event, bool release, Stamp stamp_ns, Warn warn)
+  LeaseDecision request(const Envelope & event, Lease lease, Stamp stamp_ns, Warn warn)
   {
     if (!valid_duration(event.ttl_ms)) {return {false, "租约时长超出允许范围"};}
     if (const auto error = field_error(event, stamp_ns)) {return {false, error};}
-    if (!advance(lease_sequences_[event.source], event.sequence)) {
-      return {false, "租约请求序号重复或乱序"};
+    if (!lease.client_instance) {return {false, "缺少客户端实例号，请升级飞行接口"};}
+    const Client client{event.source, lease.client_instance};
+    auto & history = sequences_[client];
+    if (event.sequence <= history.lease) {return {false, "租约请求序号重复或乱序"};}
+    const auto first = lease.cancel_acquire_sequence;
+    if (first && (first >= event.sequence || (!lease.release && event.generation))) {
+      return {false, "未确认申请的首笔序号或持权代次无效"};
     }
-    if (release) {
-      if (owner_ != event.source) {return {false, "当前客户端不是控制权持有者"};}
-      owner_.clear();
+    if (lease.release) {
+      // If a status went stale, either the last confirmed term or its unconfirmed
+      // replacement may still own the lease. Neither identifies any other client or term.
+      const bool known = owner_ == client && event.generation && event.generation == generation_;
+      const bool pending = owner_ == client && first && first == acquire_sequence_;
+      if (first && !known && !pending) {
+        // A refused first request can still have retries in transit. Only fence this round,
+        // leaving the shared sequence cursor available for unrelated heartbeats.
+        auto & through = history.cancelled[first];
+        through = std::max(through, event.sequence - 1);
+        return {false, "已撤销该轮申请，未释放现有控制权"};
+      }
+      if (owner_ != client) {return {false, "当前客户端不是控制权持有者"};}
+      if (!known && !pending) {
+        return {false, "释放请求与当前持权代次不符"};
+      }
+      history.record_lease(event.sequence);
+      owner_ = {};
       deadline_ = Time{};
       anchor_ = {};
-      return {true, "控制权已主动释放"};
+      return {true, known ? "控制权已主动释放" : "已撤销该轮申请并释放对应控制权"};
     }
+
+    const auto application = first ? first : event.sequence;
+    if (history.cancelled.count(application)) {return {false, "该租约申请已撤销"};}
     const auto received = Clock::now();
-    if (owner_.empty() || received >= deadline_) {
-      ++generation_;
-    } else if (owner_ != event.source) {
-      return {false, "控制权正由另一客户端持有"};
+    if (event.generation && (client != owner_ || event.generation != generation_)) {
+      return {false, "续租请求与当前持权代次不符"};
     }
-    owner_ = event.source;
+    // As before, an application refused during arbitration cannot be replayed later.
+    history.record_lease(event.sequence);
+    if (owner().empty() || received >= deadline_) {
+      new_grant(event.sequence, event.generation ? 0 : application);
+    } else if (owner_ != client) {
+      return {false, "控制权正由另一客户端持有"};
+    } else if (!event.generation) {
+      return {false, "续租须提供当前持权代次"};
+    }
+    owner_ = client;
     deadline_ = received + std::chrono::milliseconds(event.ttl_ms);
     align(event.source, stamp_ns, warn);
     return {true, "控制权已授予"};
@@ -88,7 +129,9 @@ public:
   template<typename Stamp, typename Warn>
   bool heartbeat(const Envelope & event, Stamp stamp_ns, Warn warn)
   {
-    if (!valid_duration(event.ttl_ms) || owner_ != event.source || field_error(event, stamp_ns)) {
+    if (!valid_duration(event.ttl_ms) || owner() != event.source ||
+      event.generation != generation_ || field_error(event, stamp_ns))
+    {
       return false;
     }
     const auto received = Clock::now();
@@ -99,14 +142,16 @@ public:
       const auto age = anchor_.receiver_elapsed(received) - anchor_.sender_elapsed(stamp_ns());
       if (age < -max_clock_skew_seconds_ || age * 1000.0 > event.ttl_ms) {return false;}
     }
-    if (!advance(lease_sequences_[event.source], event.sequence)) {return false;}
-    if (expired) {++generation_;}
+    auto & history = sequences_.at(owner_);
+    if (event.sequence <= history.lease) {return false;}
+    history.record_lease(event.sequence);
+    if (expired) {new_grant(event.sequence, 0);}
     align(event.source, stamp_ns, warn);
     deadline_ = received + std::chrono::milliseconds(event.ttl_ms);
     return true;
   }
 
-  /** All flight inputs share one per-source sequence, independent of lease traffic. */
+  /** Validate the original term before spending the shared flight command sequence. */
   template<typename Stamp>
   bool authorize(const Envelope & event, Stamp stamp_ns, bool rebooting, std::string & reason)
   {
@@ -138,7 +183,11 @@ public:
       reason = active() ? "当前客户端没有控制权" : "控制权租约未建立或已过期";
       return false;
     }
-    if (!advance(flight_sequences_[event.source], event.sequence)) {
+    if (!event.generation || event.generation != generation_) {
+      reason = "命令与当前持权代次不符";
+      return false;
+    }
+    if (!advance(sequences_.at(owner_).flight, event.sequence)) {
       reason = "命令序号重复或乱序";
       return false;
     }
@@ -212,12 +261,40 @@ private:
     anchor_.received = received;
   }
 
+  /** Seed once per node boot and reserve zero for unbound packets. */
+  void new_grant(std::uint64_t sequence, std::uint64_t application)
+  {
+    if (++generation_ == 0) {++generation_;}
+    grant_sequence_ = sequence;         // Actual event, including recovery after expiry.
+    acquire_sequence_ = application;    // Only the first request in a cancellable round.
+  }
+
+  using Client = std::pair<std::string, std::uint64_t>;
+  struct Sequences
+  {
+    std::uint64_t lease{}, flight{};
+    // First application -> last possible retry, one entry regardless of retry count.
+    std::map<std::uint64_t, std::uint64_t> cancelled;
+
+    /** Once the shared cursor covers every possible retry, it alone fences the round. */
+    void record_lease(std::uint64_t next)
+    {
+      lease = next;
+      for (auto it = cancelled.begin(); it != cancelled.end(); ) {
+        if (it->second <= next) {
+          it = cancelled.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+  };
+
   double max_clock_skew_seconds_;
-  std::string owner_;
-  std::uint64_t generation_{};  // Local only. Wire sequences remain monotonic per source.
+  Client owner_;
+  std::uint64_t generation_{}, grant_sequence_{}, acquire_sequence_{};
   Time deadline_{};
   SenderClock anchor_;
-  std::unordered_map<std::string, std::uint64_t> lease_sequences_;
-  std::unordered_map<std::string, std::uint64_t> flight_sequences_;
+  std::map<Client, Sequences> sequences_;
 };
 }  // namespace onboard_control

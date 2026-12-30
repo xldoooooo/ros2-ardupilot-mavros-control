@@ -39,11 +39,11 @@ def test_waypoint_result_keeps_authoritative_terminal_progress() -> None:
     """本地结果队列必须保留机载终态的航点计数。"""
     controller = GroundStationRosController(source_id="pytest-waypoint-result")
 
-    controller._command_results.submitted(CommandRequest(7, "waypoints"), controller.source_id)
+    controller._command_results.submitted(CommandRequest(7, "waypoints", lease_generation=41), controller.source_id)
     controller._command_results.ingest(
         SimpleNamespace(
             source_id=controller.source_id,
-            sequence=7,
+            sequence=7, lease_generation=41,
             command="waypoints",
             message="航点任务完成",
             final=True,
@@ -132,7 +132,8 @@ def test_waypoint_transport_writes_all_method_fields_to_ros_request() -> None:
     controller._state._snapshot = VehicleSnapshot(
         onboard_available=True,
         interface_version=INTERFACE_VERSION,
-        control_authority=True,
+        lease_grant_sequence=controller._lease.next_sequence(),
+        control_authority=True, lease_generation=41,
         lease_owner="gcs-waypoint-transport",
     )
     controller._state._last_status_time = time.monotonic()
@@ -398,6 +399,8 @@ def test_line_follow_uses_negotiated_protocol_for_takeoff_and_waypoints(generato
     controller.enable_control()
     status = ControlStatus(
         interface_version=INTERFACE_VERSION, lease_active=True, lease_owner="line-test",
+        lease_generation=41, lease_client_instance=controller._lease.client_instance,
+        lease_grant_sequence=controller._lease.next_sequence(),
         navigation_frame="odom", line_follow_protocol=LINE_FOLLOW_PROTOCOL,
         line_follow_detail="相机不可用，直线跟踪", avoidance_ready=False,
     )
@@ -449,10 +452,12 @@ def test_line_follow_rejects_old_or_mixed_interfaces_and_revoked_capability() ->
     controller.enable_control()
     status = ControlStatus(
         interface_version=INTERFACE_VERSION, lease_active=True, lease_owner="line-test",
+        lease_generation=41, lease_client_instance=controller._lease.client_instance,
+        lease_grant_sequence=controller._lease.next_sequence(),
         navigation_frame="odom", flight_strategy=3, line_follow_protocol=1,
     )
     point = Waypoint(1.0, 0.0, 0.9, 0.0)
-    for version, capability, valid in (("3.7", 1, True), ("3.9", 0, True), ("3.9", 2, True), ("3.9", 1, False)):
+    for version, capability, valid in (("3.7", 1, True), ("3.10", 0, True), ("3.10", 2, True), ("3.10", 1, False)):
         status.interface_version, status.line_follow_protocol = version, capability
         controller._state.update(status, line_interfaces_valid=valid)
         with pytest.raises(ValueError, match="巡线协议不兼容"):
@@ -503,8 +508,10 @@ def test_tag_search_requires_matching_types_and_current_capability() -> None:
     controller.enable_control()
     point = Waypoint(1.0, 0.0, 0.9, 0.0, True, True, 0)
     status = ControlStatus(interface_version=INTERFACE_VERSION, navigation_frame="odom",
-                           lease_active=True, lease_owner="search")
-    for version, capability, valid in (("3.7", 1, True), ("3.9", 0, True), ("3.9", 2, True), ("3.9", 1, False)):
+                           lease_active=True, lease_owner="search", lease_generation=41,
+                           lease_client_instance=controller._lease.client_instance,
+                           lease_grant_sequence=controller._lease.next_sequence())
+    for version, capability, valid in (("3.7", 1, True), ("3.10", 0, True), ("3.10", 2, True), ("3.10", 1, False)):
         status.interface_version, status.tag_search_protocol = version, capability
         controller._state.update(status, tag_search_valid=valid)
         with pytest.raises(ValueError, match="自动寻码协议不兼容"):
@@ -538,6 +545,8 @@ def test_tag_search_roundtrip_preserves_original_waypoints(strategy) -> None:
     controller.enable_control()
     status = ControlStatus(
         interface_version=INTERFACE_VERSION, lease_active=True, lease_owner="search",
+        lease_generation=41, lease_client_instance=controller._lease.client_instance,
+        lease_grant_sequence=controller._lease.next_sequence(),
         navigation_frame="odom", line_follow_protocol=1, tag_search_protocol=1,
         tag_search_id=0, tag_search_seen=True, tag_search_phase="backward",
         tag_search_offset_m=-0.3, tag_search_limit_m=0.5, tag_search_detail="沿入段后退",
@@ -587,7 +596,8 @@ def test_control_status_preserves_authoritative_calibration_fields() -> None:
 
 
 @pytest.mark.parametrize("failure", [
-    "timeout", "rejected", "mismatch", "new_instance", "revision", "authority", "takeover", "conflict",
+    "timeout", "rejected", "mismatch", "new_instance", "revision", "authority", "reacquire", "takeover", "conflict",
+    "same_ticket_other_source", "same_ticket_other_grant",
     "missing_fingerprint", "invalid_window", "unsupported_search", "land_during_encoding",
     "release_during_encoding", "cancel", "land", "disconnect",
 ])
@@ -627,8 +637,10 @@ def test_failed_tag_upload_does_not_submit_waypoints(failure, monkeypatch):
     monkeypatch.setattr(RosSession, "domain_id", HARDWARE_DOMAIN_ID)
     controller._state._snapshot = VehicleSnapshot(
         onboard_available=True, interface_version=INTERFACE_VERSION, connected=True, armed=True,
-        control_authority=True, lease_owner=controller.source_id, lease_active=True,
+        lease_grant_sequence=controller._lease.next_sequence(),
+        control_authority=True, lease_generation=41, lease_owner=controller.source_id, lease_active=True,
         thrust_mode_verified=True, local_position_valid=True, active_mode=FlightMode.HOVER,
+        active_command_source_id=controller.source_id, active_command_sequence=17, active_command_lease_generation=41,
         tag_search_protocol=TAG_SEARCH_PROTOCOL,
     )
     controller._state._last_status_time = time.monotonic()
@@ -688,6 +700,13 @@ def test_failed_tag_upload_does_not_submit_waypoints(failure, monkeypatch):
         status.service_instance_id = "changed"
     elif failure == "authority":
         controller._state._snapshot = replace(controller._state._snapshot, control_authority=False)
+    elif failure == "reacquire":
+        controller._state._snapshot = replace(controller._state._snapshot, lease_generation=42,
+                                              lease_grant_sequence=controller._lease.next_sequence())
+    elif failure == "same_ticket_other_source":
+        controller._state._snapshot = replace(controller._state._snapshot, active_command_source_id="other")
+    elif failure == "same_ticket_other_grant":
+        controller._state._snapshot = replace(controller._state._snapshot, active_command_lease_generation=40)
     elif failure == "takeover":
         controller.request_hover()
     elif failure == "cancel":
@@ -706,6 +725,8 @@ def test_failed_tag_upload_does_not_submit_waypoints(failure, monkeypatch):
         ))
     transport.send_one()
     transport.send_one()
+    if failure in ("same_ticket_other_source", "same_ticket_other_grant"):
+        assert not flights, "Tag 回读期间同号活动任务已经换人，旧航点仍发送"
     assert not transport.uploading_tags and not callbacks and ticket not in transport.pending_deadlines()
     result = controller.results_after(0)[0]
     assert result.final and not result.success and "航点未发送" in result.message

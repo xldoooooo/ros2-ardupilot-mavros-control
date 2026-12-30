@@ -41,6 +41,7 @@ class _MissionState:
     origin: CommandOrigin
     waypoints: WaypointCollection | None = None
     source_id: str = ""
+    lease_generation: int = 0
     aircraft_id: str = ""
     command_id: str = ""
     simulated_photos: dict[int, str] = field(default_factory=dict)
@@ -92,13 +93,14 @@ class UpstreamStatusProjector:
         self._low_power_reported = False
         self._mission: _MissionState | None = None
         self._landing_ticket: int | None = None
-        self._landing_source_id = ""
+        self._landing_progress: CommandResult | None = None
         self._landing_reported = False
         self._pending_landings: deque[tuple[str, CommandOrigin]] = deque()
         self._standby_blocked = False
         self._standby_reported = False
         self._generic_state_notice_logged = False
         self._media_records: tuple[Mapping[str, Any], ...] = ()
+        self._has_delivery_policy = False
         self._has_failed_images = False
         self._media_error = ""
         self._video_error = ""
@@ -147,6 +149,7 @@ class UpstreamStatusProjector:
         point_indexes: tuple[int, ...],
         *,
         source_id: str = "",
+        lease_generation: int = 0,
         aircraft_id: str = "",
         command_id: str = "",
         waypoints: WaypointCollection | None = None,
@@ -163,6 +166,7 @@ class UpstreamStatusProjector:
                 point_indexes=tuple(point_indexes),
                 waypoints=points,
                 source_id=source_id,
+                lease_generation=lease_generation,
                 aircraft_id=aircraft_id,
                 origin=origin or CommandOrigin("", self._client_no(), self._flight_type),
                 command_id=command_id,
@@ -174,7 +178,7 @@ class UpstreamStatusProjector:
             self._landing_ticket = int(ticket)
             self._landing_command_id = command_id
             self._landing_origin = origin or CommandOrigin("", self._client_no(), self._flight_type)
-            self._landing_source_id = ""
+            self._landing_progress = None
             self._landing_reported = False
 
     def observe_vehicle(
@@ -206,11 +210,13 @@ class UpstreamStatusProjector:
                 and self._landing_origin is not None
                 and self._flight_type == self._landing_origin.flight_type
                 # RUNNING 也可能只表示请求中，必须核对本来源当前活动票和 FCU。
-                and self._landing_source_id
-                and self._landing_source_id == snapshot.lease_owner
+                and self._landing_progress is not None
+                and self._landing_progress.source_id == snapshot.lease_owner
                 and snapshot.onboard_available and snapshot.connected and snapshot.armed
                 and snapshot.lease_active and snapshot.control_authority and not snapshot.endpoint_conflict
-                and snapshot.active_command_sequence == self._landing_ticket
+                and snapshot.active_command_identity == (
+                    self._landing_progress.source_id, self._landing_progress.lease_generation, self._landing_ticket,
+                )
                 and snapshot.active_mode is FlightMode.LAND
                 and snapshot.autopilot_mode == "LAND"
             ):
@@ -261,8 +267,9 @@ class UpstreamStatusProjector:
         """用同一可靠终态驱动 GUI 完成态与上位机 08，杜绝推测完成。"""
         with self._lock:
             if result.command == "land" and result.ticket == self._landing_ticket:
-                if result.success and not result.final and result.message == _LAND_CONFIRMED:
-                    self._landing_source_id = result.source_id
+                if (result.success and not result.final and result.source_id and result.lease_generation
+                        and result.message == _LAND_CONFIRMED):
+                    self._landing_progress = result
                 if result.success and result.final:
                     self._confirm_landing()
                     self._flush_landing()
@@ -326,9 +333,11 @@ class UpstreamStatusProjector:
             self._media_records = records
             # 可读目录中的全局告警也可能来自其他航次，由通信服务单独报告。
             self._media_error = "" if records else error
+            self._has_delivery_policy = False
             self._has_failed_images = False
             for record in records:
                 if record.get("kind") == "delivery_policy":
+                    self._has_delivery_policy = True
                     try:
                         seconds = float(record.get("delivery_timeout_seconds", 600.0))
                         self._delivery_timeout_seconds = (
@@ -360,6 +369,7 @@ class UpstreamStatusProjector:
             mission = next((item for item in missions if (
                 item is not None and item.kind == "inspection"
                 and event.mission_sequence == item.ticket
+                and event.lease_generation == item.lease_generation
                 and (not item.source_id or event.source_id == item.source_id)
                 and 1 <= event.waypoint_index <= len(item.point_indexes)
                 and (item.waypoints is None or item.waypoints[event.waypoint_index - 1].is_inspection)
@@ -403,7 +413,7 @@ class UpstreamStatusProjector:
             self._mission = None
             self._landing_ticket = None
             self._landing_reported = False
-            self._landing_source_id = ""
+            self._landing_progress = None
             self._last_telemetry_at = 0.0
             self._low_power_reported = False
             self._standby_blocked = False
@@ -413,7 +423,8 @@ class UpstreamStatusProjector:
     def _observe_mission(self, snapshot: VehicleSnapshot) -> None:
         """按机载 current-target 索引计算已完成格数，与 GUI 采用同一规则。"""
         mission = self._mission
-        if mission is None:
+        if (mission is None or snapshot.active_command_lease_generation != mission.lease_generation
+                or (mission.lease_generation and snapshot.active_command_source_id != mission.source_id)):
             return
         if (
             snapshot.active_mode is FlightMode.WAYPOINT
@@ -450,17 +461,30 @@ class UpstreamStatusProjector:
         if not mission.source_id:
             return []
         records = []
+        conflicts = set()
         for record in self._media_records:
             metadata = record.get("metadata") or {}
             if not isinstance(metadata, Mapping):
                 continue
             sequence = record.get("mission_sequence", metadata.get("mission_sequence"))
+            # 旧目录无代次，只能匹配旧任务。双处标注不一致时也不得借用。
+            generation = record.get("lease_generation", metadata.get("lease_generation", 0))
+            owned = (str(metadata.get("source_id", "")) == mission.source_id
+                     and str(generation) == str(mission.lease_generation)
+                     and str(metadata.get("lease_generation", generation)) == str(generation))
+            # 旧服务可能保留照片字段，却在同会话的交付决定中丢失持权代次。
+            if (not owned and self._has_delivery_policy and mission.lease_generation
+                    and record.get("kind") == "delivery" and record.get("session_id")):
+                conflicts.add((str(record.get("aircraft_id")), str(record["session_id"])))
             if (
-                str(metadata.get("source_id", "")) == mission.source_id
+                owned
                 and str(sequence) == str(mission.ticket)
                 and (not mission.aircraft_id or record.get("aircraft_id") == mission.aircraft_id)
             ):
                 records.append(record)
+        if conflicts:
+            return [r for r in records if r.get("kind") != "image"
+                    or (str(r.get("aircraft_id")), str(r.get("session_id"))) not in conflicts]
         return records
 
     def _select_media(
@@ -658,11 +682,17 @@ class UpstreamStatusProjector:
         records = self._mission_records(mission)
         videos = [r for r in records if r.get("kind") == "video"]
         delivery = next((r for r in records if r.get("kind") == "delivery"), {})
-        if delivery:
-            # 媒体中心完成整轮片段校验/合并前，不可抢先交付某个已就绪片段。
+        authoritative = self._has_delivery_policy and mission.lease_generation != 0
+        if delivery or authoritative:
+            # 旧服务可透传片段元数据却丢失交付代次，不能用该片段代替本轮交付决定。
             videos = [record for record in videos if (
                 delivery.get("state") == "ready"
                 and record.get("id") == delivery.get("record_id")
+                and (not authoritative or (
+                    delivery.get("record_id") and delivery.get("session_id") and delivery.get("aircraft_id")
+                    and record.get("aircraft_id") == delivery["aircraft_id"]
+                    and record.get("session_id") == delivery["session_id"]
+                ))
             )]
         video = self._select_media(videos)
         video_path = processed_download(video)
@@ -692,6 +722,8 @@ class UpstreamStatusProjector:
                     "aircraft_id": mission.aircraft_id, "source_id": mission.source_id,
                     "mission_sequence": mission.ticket, "error": reason,
                 }
+                if mission.lease_generation:
+                    payload["lease_generation"] = mission.lease_generation
                 session_id = str(delivery.get("session_id") or video.get("session_id") or "")
                 if session_id:
                     payload["session_id"] = session_id

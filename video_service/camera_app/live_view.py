@@ -382,7 +382,7 @@ class InspectionPreview(LiveCard):
                 if self.identity or data.get('last_error') or time.monotonic() - self.started > 6:
                     self.shutdown(data.get('last_error') or '未发现巡检服务')
                 return
-            if data.get('interface_version') != '3.2':
+            if data.get('interface_version') != '3.3':
                 return self.shutdown('巡检视频接口版本不兼容')
             if not data.get('running'):
                 return self.shutdown('巡检未开流，请在巡检设置中检查真机摄像头')

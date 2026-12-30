@@ -69,12 +69,13 @@ class GroundMediaReader:
     def _failure_key(value: Mapping[str, Any]) -> tuple[str, ...]:
         """同机同票也可能分属不同航次，旧通知没有会话号时保留原匹配范围。"""
         return tuple(str(value.get(name, "")) for name in (
-            "aircraft_id", "session_id", "source_id", "mission_sequence"
+            "aircraft_id", "session_id", "source_id", "lease_generation", "mission_sequence"
         ))
 
     def fail_delivery(self, payload: Mapping[str, Any]) -> None:
         """只在内存排队交付终态，HTTP持久化由轮询线程完成。"""
-        value = {**payload, "action": "fail"}
+        # 旧服务会忽略未知字段，必须让它拒绝带代次的决定并保留重试。
+        value = {**payload, "action": "fail_mission" if payload.get("lease_generation") else "fail"}
         with self._pending_lock:
             self._pending_failures[self._failure_key(value)] = value
             self._pending_revision += 1

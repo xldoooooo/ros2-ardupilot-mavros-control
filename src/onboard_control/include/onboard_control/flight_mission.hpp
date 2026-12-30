@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <string_view>
 
 #include "onboard_control/command_identity.hpp"
 #include "onboard_control/dob_controller.hpp"
@@ -42,12 +43,41 @@ public:
   FlightMode mode() const {return mode_;}
   std::uint8_t mode_code() const {return static_cast<std::uint8_t>(mode_);}
   bool engaged() const {return engaged_;}
+  bool has_online_state() const {return control_ != Control::kUnknown;}
+  bool external_control() const {return control_ == Control::kExternal;}
+  bool fcu_landing() const {return control_ == Control::kLanding;}
 
-  /** Existing asynchronous replies identify a running task by source and sequence. */
+  /** Yield once on an unexpected armed mode. A disconnected State cannot end
+   * the pilot's sortie, even when its default value says armed=false. */
+  bool observe_control_mode(bool connected, bool armed, std::string_view mode)
+  {
+    if (!connected) {return false;}
+    if (!armed) {
+      control_ = Control::kGuided;
+      return false;
+    }
+    if (external_control()) {return false;}
+    // Changing tickets must not erase an observed LAND or certify a new ticket's readback.
+    if (mode == "LAND" && (fcu_landing() || task_ == ActiveTask::kLand)) {
+      control_ = Control::kLanding;
+      return false;
+    }
+    // An online armed GUIDED at process start permits explicit commands. Never infer
+    // an earlier handover from a restart, or unlock an observed one on reconnect.
+    if (mode == "GUIDED" && !fcu_landing()) {
+      control_ = Control::kGuided;
+      return false;
+    }
+    control_ = Control::kExternal;
+    idle();
+    return true;
+  }
+
+  /** A restarted client may reuse both its source and ticket. Keep the original grant. */
   bool matches(const CommandIdentity & reply) const
   {
     return task_ != ActiveTask::kNone && command_.source == reply.source &&
-           command_.sequence == reply.sequence;
+           command_.sequence == reply.sequence && command_.lease_generation == reply.lease_generation;
   }
 
   bool blocks_motion() const {return task_ == ActiveTask::kTakeoff || task_ == ActiveTask::kLand;}
@@ -193,7 +223,6 @@ public:
   // Retiring a task invalidates pending replies without replacing its result identity or mode.
   void retire() {task_ = ActiveTask::kNone;}
   void idle() {mode_ = FlightMode::kIdle; engaged_ = false;}
-  void external_takeover() {engaged_ = false; mode_ = FlightMode::kIdle;}
 
 private:
   void begin(const CommandIdentity & command, ActiveTask task)
@@ -207,6 +236,8 @@ private:
   ActiveTask task_{ActiveTask::kNone};
   FlightMode mode_{FlightMode::kIdle};
   bool engaged_{};
+  enum class Control {kUnknown, kGuided, kLanding, kExternal};
+  Control control_{Control::kUnknown};  // Independent of task cancellation, leases and reconnects.
   Time started_{}, height_wait_started_{};
   Time land_requested_{};  // Unlike the timeout clock, ACKs cannot renew the evidence boundary.
   bool land_sent_{}, land_observed_{};

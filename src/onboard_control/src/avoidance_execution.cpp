@@ -114,23 +114,22 @@ void OnboardControlNode::avoidance_tick()
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   // 地面preview按接收超时撤销显示；重复发布也让飞行期间新打开的RViz看到当前轨迹。
-  publish_avoidance_path();
+  publish_avoidance_path(true);
   const auto steady_now = SteadyClock::now();
   const auto & state = fcu_.state();
+  // Do not let the independent retry timer reclaim control from the pilot.
+  if (flight_.external_control()) {return;}
   if (avoidance_land_latched_ && state.armed && state.connected && state.mode != "LAND") {
+    if (!avoidance_last_land_attempt_) {return;}
+    const auto elapsed = std::chrono::duration<double>(steady_now - *avoidance_last_land_attempt_);
     // A negative ACK or temporarily missing service must not strand a latched timeout in GUIDED.
     // Only this avoidance timeout path retries; original non-avoidance LAND semantics remain intact.
-    if (avoidance_land_service_request_ &&
-      std::chrono::duration<double>(steady_now - avoidance_last_land_attempt_).count() > 2.0)
-    {
+    if (avoidance_land_service_request_ && elapsed.count() > 2.0) {
       set_mode_client_->remove_pending_request(*avoidance_land_service_request_);
       avoidance_land_service_request_.reset();
       ++avoidance_land_request_generation_;
     }
-    if (!avoidance_land_service_request_ &&
-      std::chrono::duration<double>(steady_now - avoidance_last_land_attempt_).count() >= 1.0)
-    {
-      avoidance_last_land_attempt_ = steady_now;
+    if (!avoidance_land_service_request_ && elapsed.count() >= 1.0) {
       if (flight_.task() == ActiveTask::kLand) {send_land_mode_request(flight_.command(), true);}
       else {start_land(CommandIdentity{"onboard-avoidance-land",
           ++avoidance_request_sequence_, "failsafe_land"}, true);}
@@ -469,7 +468,7 @@ bool OnboardControlNode::update_avoidance_reference(const SteadyTime & now, doub
 }
 
 /** Publish the currently executable trajectory, explicitly clearing revoked plans. */
-void OnboardControlNode::publish_avoidance_path()
+void OnboardControlNode::publish_avoidance_path(bool refresh)
 {
   if (!avoidance_path_publisher_) {return;}
   nav_msgs::msg::Path path;
@@ -490,6 +489,9 @@ void OnboardControlNode::publish_avoidance_path()
     }
   }
   // Empty paths explicitly revoke a previous success on failure, cancel, or a new task.
-  avoidance_path_publisher_->publish(path);
+  outputs_->submit(refresh ? FlightOutputQueue::Kind::Refresh : FlightOutputQueue::Kind::Path,
+    flight_.command().sequence, [publisher = avoidance_path_publisher_, path = std::move(path)] {
+      publisher->publish(path);
+    });
 }
 }  // namespace onboard_control

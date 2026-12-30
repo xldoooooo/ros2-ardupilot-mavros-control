@@ -168,6 +168,86 @@ def sender(tmp_path, url, aircraft='uav002'):
         yield service
 
 
+@pytest.mark.integration
+def test_same_recording_advances_ticket_only_within_the_original_grant(tmp_path):
+    """A replacement waypoint task keeps the same recording. Old notices cannot roll it back."""
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
+        assert service.begin('onboard-flight')
+        session = service.session['session_id']
+        assert service.update_mission('station', 1, 41, stamp_ns=time.time_ns())
+        service._notify('update')
+        earlier = dict(service.session, aircraft_id='uav002')
+        assert service.update_mission('station', 2, 41, stamp_ns=time.time_ns())
+        service._notify('update')
+        assert media.delivery_status('uav002', session)['mission_sequence'] == 2
+        post(url, earlier)
+        assert not service.update_mission('station', 1, 41, stamp_ns=time.time_ns())
+        source = tmp_path / 'new.mp4'
+        source.write_bytes(b'new recording')
+        service.controller.status.return_value = dict(state='stopped', last_recording_file=str(source))
+        service.finish()
+        media._finalize_uploaded_videos()
+        assert media.delivery_status('uav002', session)['state'] == 'fallback'
+        service._poll_delivery()
+        video, = [row for row in service.queue.records() if row['kind'] == 'video']
+        assert video['metadata']['mission_sequence'] == 2 and video['state'] == 'queued'
+
+
+@pytest.mark.integration
+def test_generation_aware_http_failure_cannot_fall_back_to_legacy_action(tmp_path):
+    """An old receiver ignores extra JSON fields. Use an action it cannot mistake for fail."""
+    from ground_station_core.ground_media_reader import GroundMediaReader
+
+    with receiver(tmp_path) as (media, url):
+        reader = GroundMediaReader(lambda *_: None, config_path=tmp_path / 'settings.json')
+        identity = dict(aircraft_id='uav002', session_id='now', source_id='station',
+                        mission_sequence=1, lease_generation=42)
+        post(url, identity)
+        reader.fail_delivery(dict(identity, error='current'))
+        pending, = reader._pending_failures.values()
+        assert pending['action'] == 'fail_mission'
+
+        def legacy(handler):
+            payload = json.loads(handler.rfile.read(int(handler.headers['Content-Length'])))
+            if payload.get('action') != 'fail':
+                return handler._json({'error': 'Unsupported delivery action'}, 400)
+            handler._json(handler.server.media.fail_delivery(payload))
+
+        with patch.object(MediaHandler, 'do_POST', legacy):
+            assert reader._flush_failures(url)
+        assert list(reader._pending_failures.values()) == [pending]
+        with pytest.raises(HTTPError) as rejected:
+            post(url, dict(identity, action='fail', error='old action'), 'delivery')
+        assert rejected.value.code == 400
+        assert media.delivery_status('uav002', 'now')['state'] == 'waiting'
+        assert not reader._flush_failures(url)
+        assert not reader._pending_failures
+        assert media.delivery_status('uav002', 'now')['error'] == 'current'
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('stale', [{}, {'lease_generation': 41}, {'lease_generation': 42, 'mission_sequence': 2}])
+def test_unrelated_http_decision_never_releases_the_new_original(tmp_path, stale):
+    """The session path alone cannot authorize deleting a newer task's original file."""
+    with receiver(tmp_path) as (media, url), sender(tmp_path, url) as service:
+        source = tmp_path / 'new.mp4'
+        source.write_bytes(b'new recording')
+        task = dict(source_id='station', mission_sequence=1, lease_generation=42)
+        service.queue.enqueue(source, 'video', 'now', task, held=True)
+        service.queue.retain_seconds = 0
+        with patch.object(media, 'delivery_status', return_value={
+                'source_id': 'station', 'mission_sequence': 1, 'state': 'ready', **stale}):
+            service._poll_delivery()
+        service.queue._cleanup()
+        assert source.exists() and service.queue.records()[0]['state'] == 'held'
+        assert '任务' in service.error
+        with pytest.raises(ValueError, match='任务'):
+            service.queue.set_delivery('now', 'ready')
+        with patch.object(media, 'delivery_status', return_value=dict(task, state='ready')):
+            service._poll_delivery()
+        assert service.queue.records()[0]['state'] == 'retained'
+
+
 def sync_history(service, send=urlopen):
     """Run one periodic notification and several worker ticks without sleeping."""
     ticks = iter([False] * 5 + [True])

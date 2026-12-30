@@ -90,6 +90,13 @@ def test_delayed_put_cannot_replay_intent_in_a_new_context(monkeypatch, restart)
     monkeypatch.setattr(threading, "Thread", lambda **kwargs: _Worker(**kwargs))
     client = GroundStationRosController(source_id="offline")
     client.start(timeout=0, domain_id=228, discovery_range="LOCALHOST")
+    grant = ControlStatus(
+        interface_version=INTERFACE_VERSION, lease_owner="offline", lease_active=True,
+        lease_generation=41, lease_client_instance=client._lease.client_instance,
+        lease_grant_sequence=client._lease.next_sequence(),
+    )
+    client._state.update(grant)
+    client.enable_control()
     put = client._command_queue.put
     held, resume = threading.Event(), threading.Event()
 
@@ -111,7 +118,9 @@ def test_delayed_put_cannot_replay_intent_in_a_new_context(monkeypatch, restart)
         resume.set()
         producer.join(5)
     assert not producer.is_alive()
-    client._state.update(ControlStatus(interface_version=INTERFACE_VERSION, lease_owner="offline", lease_active=True))
+    if restart:
+        grant.lease_grant_sequence = client._lease.next_sequence()
+    client._state.update(grant)
     client.enable_control()
     sent = []
     clock = SimpleNamespace(now=lambda: SimpleNamespace(to_msg=Time))
@@ -152,6 +161,8 @@ def test_reconnect_during_preparation_cannot_replay_a_request(monkeypatch, opera
             fcu_connected=True, on_ground=True, local_position_valid=True, navigation_ready=True,
             origin_confirmed=True, home_altitude_received=True, message_rates_configured=True,
             thrust_mode_verified=True, height_ready=True, minimum_takeoff_z=.2, maximum_takeoff_z=20.,
+            lease_generation=41, lease_client_instance=client._lease.client_instance,
+            lease_grant_sequence=client._lease.next_sequence(),
         ))
 
     def submit():
@@ -242,3 +253,24 @@ def test_partial_ros_open_reports_original_error_and_attempts_all_cleanup(monkey
     assert calls == [("init", 228), "add_node", "publisher", "executor", "node", "context"]
     assert not client.ready and client.error == "publisher"
     assert any("线程异常：publisher" in item.message for item in client.event_log.snapshot())
+
+
+@pytest.mark.parametrize("name, missing", [
+    ("MotionIntent", "lease_generation"), ("ControlStatus", "lease_grant_sequence"),
+])
+def test_stale_motion_overlay_fails_before_creating_a_ros_context(monkeypatch, name, missing):
+    """本机混装一个旧类型也要明确拒绝，不能直到第一次操作才出现属性错误。"""
+    import rclpy
+    from guided_interfaces import msg
+
+    kind = getattr(msg, name)
+    fields = kind.get_fields_and_field_types().copy()
+    del fields[missing]
+    monkeypatch.setattr(kind, "get_fields_and_field_types", staticmethod(lambda: fields))
+    monkeypatch.setattr(rclpy, "Context", lambda: pytest.fail("旧生成物不得建立连接"))
+    monkeypatch.setattr(threading, "Thread", lambda target, args, **_: SimpleNamespace(
+        start=lambda: target(*args), is_alive=lambda: False,
+    ))
+    client = GroundStationRosController(source_id="offline")
+    client.start(timeout=0, domain_id=228, discovery_range="LOCALHOST")
+    assert not client.ready and f"{name}.{missing}" in client.error

@@ -116,6 +116,80 @@ static void replay_transforms(lidar_device_callback_t callback, lidar_device_inf
     for (const auto x : translations) std::cout << "MAP " << x << std::endl;
 }
 
+// Drive standard, IMU diagnostic and high-rate topics through the real registration callback.
+static void replay_odometry(lidar_device_callback_t callback, lidar_device_info_t& device) {
+    const auto reader = std::make_shared<rclcpp::Node>("odin_order_monitor");
+    auto listen = [&](const char* topic) {
+        return reader->create_subscription<ros::Odometry>(topic, 32,
+            [topic](ros::Odometry::ConstSharedPtr msg) {
+                std::cout << "ODOM " << topic << " " << msg->child_frame_id << " "
+                          << msg->pose.pose.position.x << std::endl;
+            });
+    };
+    auto standard = listen("odin1/odometry");
+    auto high = listen("odin1/odometry_highfreq");
+    auto imu = listen("odin1/odometry_imu");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while ((!g_ros_object->odom_publisher_->get_subscription_count() ||
+            !g_ros_object->odom_highfreq_publisher_->get_subscription_count() ||
+            !g_ros_object->odom_imu_publisher_->get_subscription_count()) &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    rclcpp::executors::SingleThreadedExecutor executor;
+    executor.add_node(reader);
+    CloudDownsampleConfig down;
+    down.enabled = true;
+    g_ros_object->configureCloudDownsample(down);
+    const auto original = stream_slot;
+    auto send = [&](auto slot, auto type, auto payload, uint64_t seconds, int x, bool valid = true) {
+        payload.timestamp_ns = seconds * 1000000000ULL;
+        payload.pos[0] = x * 1000000;
+        payload.orient[3] = valid ? 1000000 : 0;
+        lidar_data_t data{};
+        data.type = type;
+        data.stream.imageCount = 1;
+        data.stream.imageList[0].pAddr = &payload;
+        data.stream.imageList[0].length = sizeof(payload);
+        slot.data_callback(&data, slot.user_data);
+        executor.spin_some();
+    };
+    // Both channels may legitimately carry the same stamp; wire layouts may alternate.
+    for (auto type : {LIDAR_DT_SLAM_ODOMETRY, LIDAR_DT_SLAM_ODOMETRY_HIGHFREQ}) {
+        g_use_host_ros_time = 1;
+        send(original, type, ros2_odom_convert_t{}, 0, 90);
+        // This would narrow to a plausible positive ROS second and poison a uint64 watermark.
+        send(original, type, ros2_odom_convert_t{}, (1ULL << 32) + 1, 98);
+        send(original, type, ros_odom_convert_complete_t{}, 10, 1);
+        send(original, type, ros2_odom_convert_t{}, 10, 91);
+        send(original, type, ros_odom_convert_complete_t{}, 9, 92);
+        send(original, type, ros_odom_convert_complete_t{}, 15, 93, false);
+        send(original, type, ros2_odom_convert_t{}, 11, 2);
+        // No valid ROS stamp yet. The same source sample remains usable after alignment.
+        g_use_host_ros_time = 2;
+        g_ptp_offset_smooth.store(12.);
+        send(original, type, ros2_odom_convert_t{}, 12, 94);
+        g_ptp_offset_smooth.store(-4294967296.);
+        send(original, type, ros_odom_convert_complete_t{}, 12, 99);
+        g_ptp_offset_smooth.store(-10.);
+        send(original, type, ros_odom_convert_complete_t{}, 12, 3);
+    }
+    // A suspended old callback must not prime the new connection's smaller source clock.
+    before_odometry_dispatch = [&]() {callback(&device, false); callback(&device, true);};
+    send(original, LIDAR_DT_SLAM_ODOMETRY_HIGHFREQ, ros2_odom_convert_t{}, 25, 95);
+    before_odometry_dispatch = {};
+    g_use_host_ros_time = 1;
+    for (auto type : {LIDAR_DT_SLAM_ODOMETRY, LIDAR_DT_SLAM_ODOMETRY_HIGHFREQ}) {
+        send(stream_slot, type, ros2_odom_convert_t{}, 1, 4);
+        send(original, type, ros_odom_convert_complete_t{}, 30, 96);
+        send(stream_slot, type, ros_odom_convert_complete_t{}, 2, 5);
+        send(stream_slot, type, ros2_odom_convert_t{}, 1, 97);
+    }
+    const auto drain = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    while (std::chrono::steady_clock::now() < drain)
+        executor.spin_once(std::chrono::milliseconds(10));
+    std::cout << "CENTER " << g_ros_object->downsample_center_[0] << std::endl;
+}
+
 // Report discovery events on a worker before the init call returns.
 int lidar_system_init(lidar_device_callback_t callback) {
     event("init");
@@ -131,8 +205,9 @@ int lidar_system_init(lidar_device_callback_t callback) {
             signal_handler(SIGTERM);
         }
         if (scenario == "detached" || scenario == "reconnect_busy") callback(&device, false);
-        if (scenario == "tf") {
-            replay_transforms(callback, device);
+        if (scenario == "tf" || scenario == "odometry") {
+            if (scenario == "tf") replay_transforms(callback, device);
+            else replay_odometry(callback, device);
             signal_handler(SIGTERM);
         }
         if (scenario == "reconnect_busy") {
@@ -353,6 +428,24 @@ def test_tf_requires_valid_payload_and_current_connection(driver, tmp_path):
     assert readings["compact"][1]["session_id"] != readings["reconnected"][1]["session_id"]
     assert readings["inflight"][1]["session_id"] == readings["reconnected"][1]["session_id"]
     assert positions == [4., 5., 9.]
+
+
+def test_odometry_source_stamps_belong_to_one_channel_and_connection(driver, tmp_path):
+    """Discard repeats before side effects, but admit good packets after faults and reconnects."""
+    env = dict(os.environ, ODIN_TEST_CASE="odometry", ODIN_CALIB_DIR=str(tmp_path))
+    env["LD_LIBRARY_PATH"] = os.pathsep.join([str(driver.parent), env["LD_LIBRARY_PATH"]])
+    result = subprocess.run([driver], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    streams = {}
+    for topic, child, x in re.findall(r"^ODOM (\S+) (\w+) (.+)$", result.stdout, re.M):
+        streams.setdefault((topic, child), []).append(float(x))
+    print("Odin reconnect", streams)
+    assert streams == {("odin1/odometry", "fcu"): [1., 2., 3., 4., 5.],
+                       ("odin1/odometry_imu", "imu"): [1., 2., 3., 4., 5.],
+                       ("odin1/odometry_highfreq", "fcu"): [1., 2., 3., 4., 5.]}
+    assert re.findall(r"^CENTER (.+)$", result.stdout, re.M) == ["5"]
+    for channel in ("odometry", "odometry_highfreq"):
+        assert f"Odin {channel} dropped" in result.stderr
 
 
 def test_orphaned_driver_reaches_filesystem_root_without_reading_build_tree(driver, tmp_path):

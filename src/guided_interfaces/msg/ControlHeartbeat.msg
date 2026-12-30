@@ -4,3 +4,5 @@ std_msgs/Header header
 string source_id
 uint64 sequence
 uint32 lease_duration_ms
+# 绑定机载签发的连续持权代次，释放或租约到期后失效。
+uint64 lease_generation

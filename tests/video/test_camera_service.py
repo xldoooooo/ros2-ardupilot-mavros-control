@@ -1264,7 +1264,7 @@ def test_incompatible_onboard_blocks_device_until_recovery_not_player() -> None:
         assert not onboard.state_requests and not onboard.snapshot_requests
         assert window.play_pause_button.isEnabled() and window.copy_url_button.isEnabled()
         assert window.rtsp_url_input.isEnabled()
-        onboard.current_status["interface_version"] = "3.2"
+        onboard.current_status["interface_version"] = "3.3"
         window._poll_onboard_status()
         assert window.start_button.isEnabled() and window.stop_button.isEnabled()
         assert window.snapshot_button.isEnabled()

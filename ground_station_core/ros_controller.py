@@ -57,10 +57,10 @@ class GroundStationRosController:
             "GROUND_STATION_SOURCE_ID", default_source
         )
         self._events = event_log or EventLog()
-        self._state = _VehicleStateStore(self._source_id)
         # 校准服务按来源独立去重，即使飞控来源由环境固定也不跨进程复用序号。
         self._tag_source = f"gcs-route-{uuid.uuid4().hex}"
         self._lease = ControlLease(self._source_id, self._events)
+        self._state = _VehicleStateStore(self._source_id, self._lease.client_instance, self._lease.observe_grant)
         self._command_queue: queue.Queue[CommandRequest] = queue.Queue()
         self._preview = WaypointPreview(self._events)
         self._ticket_lock = threading.Lock()
@@ -77,6 +77,11 @@ class GroundStationRosController:
     def source_id(self) -> str:
         """返回本次地面站进程的唯一控制来源标识。"""
         return self._source_id
+
+    @property
+    def client_instance(self) -> int:
+        """同名地面站也须区分申请控制权的客户端实例。"""
+        return self._lease.client_instance
 
     @property
     def event_log(self) -> EventLog:
@@ -102,6 +107,11 @@ class GroundStationRosController:
     def connection_generation(self) -> int:
         """同域重建也须使旧请求和模态确认失效。"""
         return self._session.generation
+
+    @property
+    def lease_generation(self) -> int:
+        """输入时的机载授权代次，未持权时为零。"""
+        return self._state.captured_grant()
 
     @property
     def discovery_range(self) -> str:
@@ -214,10 +224,12 @@ class GroundStationRosController:
         reference_generator: object = 0, tracking_controller: object = 0,
         *, confirmed_navigation: tuple[str, str] | None = None,
         confirmed_generation: int | None = None,
+        confirmed_lease_generation: int | None = None,
     ) -> int:
         """请求起飞并原子提交本次飞行锁定的策略及跟踪配置。"""
         # 快照读取和参数转换都可能跨越同域重连，不能在入队时重新认领旧意图。
         generation = self.connection_generation if confirmed_generation is None else confirmed_generation
+        grant = self.lease_generation if confirmed_lease_generation is None else confirmed_lease_generation
         strategy_value = int(WaypointFlightStrategy(int(strategy)))
         generator_value = int(WaypointReferenceGenerator(int(reference_generator)))
         controller_value = int(WaypointTrackingController(int(tracking_controller)))
@@ -230,17 +242,26 @@ class GroundStationRosController:
             "altitude": float(altitude), "strategy": strategy_value,
             "reference_generator": generator_value,
             "tracking_controller": controller_value,
-        }, confirmed_navigation=confirmed_navigation, connection_generation=generation)
+        }, confirmed_navigation=confirmed_navigation, connection_generation=generation, lease_generation=grant)
 
-    def request_reboot_fcu(self) -> int:
+    def request_reboot_fcu(
+        self, *, confirmed_generation: int | None = None, confirmed_lease_generation: int | None = None,
+    ) -> int:
         """请求机载未解锁重启事务；服务端复核落地和待机条件。"""
-        return self._enqueue("reboot_fcu")
+        return self._enqueue(
+            "reboot_fcu", connection_generation=confirmed_generation, lease_generation=confirmed_lease_generation,
+        )
 
-    def request_navigation_mode(self, mode: str) -> int:
+    def request_navigation_mode(
+        self, mode: str, *, confirmed_generation: int | None = None, confirmed_lease_generation: int | None = None,
+    ) -> int:
         """Request an onboard ground-only restart into odom or map mode."""
         if mode not in {"odom", "map"}:
             raise ValueError("导航模式必须是 odom 或 map")
-        return self._enqueue("navigation_mode", mode)
+        return self._enqueue(
+            "navigation_mode", mode, connection_generation=confirmed_generation,
+            lease_generation=confirmed_lease_generation,
+        )
 
     def request_avoidance_backend(self, backend: str) -> int:
         """异步选择可选规划后端；实际选择只由管理器状态回读确认。"""
@@ -248,17 +269,25 @@ class GroundStationRosController:
             raise ValueError("避障后端必须是 cpu 或 fpga")
         return self._enqueue("avoidance_backend", backend)
 
-    def request_land(self, *, confirmed_generation: int | None = None) -> int:
+    def request_land(
+        self, *, confirmed_generation: int | None = None, confirmed_lease_generation: int | None = None,
+    ) -> int:
         """请求机载端切换 LAND。"""
-        return self._enqueue("land", connection_generation=confirmed_generation)
+        return self._enqueue(
+            "land", connection_generation=confirmed_generation, lease_generation=confirmed_lease_generation,
+        )
 
     def request_set_rates(self) -> int:
         """请求机载 MAVROS 配置必要高频消息。"""
         return self._enqueue("set_rates")
 
-    def request_clear_abnormal(self) -> int:
+    def request_clear_abnormal(
+        self, *, confirmed_generation: int | None = None, confirmed_lease_generation: int | None = None,
+    ) -> int:
         """在已降落且地面站确认入库后清除机载异常标志。"""
-        return self._enqueue("clear_abnormal")
+        return self._enqueue(
+            "clear_abnormal", connection_generation=confirmed_generation, lease_generation=confirmed_lease_generation,
+        )
 
     def request_waypoints(
         self,
@@ -273,10 +302,12 @@ class GroundStationRosController:
         tag_search: bool = False,
         confirmed_navigation: tuple[str, str] | None = None,
         confirmed_generation: int | None = None,
+        confirmed_lease_generation: int | None = None,
     ) -> int:
         """上传航点和起飞时锁定的三项配置，由机载端复核一致性。"""
         # 同一次提交的航点、标记表和导航快照必须属于同一连接。
         generation = self.connection_generation if confirmed_generation is None else confirmed_generation
+        grant = self.lease_generation if confirmed_lease_generation is None else confirmed_lease_generation
         strategy_value = int(WaypointFlightStrategy(int(strategy)))
         generator_value = int(WaypointReferenceGenerator(int(reference_generator)))
         controller_value = int(WaypointTrackingController(int(tracking_controller)))
@@ -323,7 +354,7 @@ class GroundStationRosController:
                 **tag_payload,
             },
             confirmed_navigation=confirmed_navigation,
-            connection_generation=generation,
+            connection_generation=generation, lease_generation=grant,
         )
 
     def publish_waypoint_preview(self, waypoints) -> bool:
@@ -338,11 +369,13 @@ class GroundStationRosController:
 
     def _enqueue(
         self, name: str, argument=None, *, confirmed_navigation: tuple[str, str] | None = None,
-        connection_generation: int | None = None,
+        connection_generation: int | None = None, lease_generation: int | None = None,
     ) -> int:
         """为所有高层输入分配同一单调序号并投递给 ROS 线程。"""
         if connection_generation is None:
             connection_generation = self.connection_generation
+        if lease_generation is None:
+            lease_generation = self.lease_generation
         with self._ticket_lock:
             ticket = self._next_ticket
             self._next_ticket += 1
@@ -350,6 +383,7 @@ class GroundStationRosController:
             self._command_queue.put(CommandRequest(
                 ticket, name, argument, confirmed_navigation,
                 connection_generation=connection_generation, queued_at=time.monotonic(),
+                lease_generation=lease_generation,
             ))
         self._events.debug("command", f"命令已排队：{name} (ticket={ticket})")
         return ticket

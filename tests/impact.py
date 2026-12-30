@@ -268,6 +268,9 @@ RULES = {
     "src/onboard_control/include/onboard_control/local_measurements.hpp": ("flight", "waypoints", "odometry-chain"),
     "src/onboard_control/include/onboard_control/flight_authority.hpp": ("flight", "waypoints"),
     "src/onboard_control/include/onboard_control/flight_mission.hpp": ("flight", "waypoints", "video"),
+    "src/onboard_control/include/onboard_control/flight_output_queue.hpp": (
+        "flight", "waypoints", "video", "odometry-chain",
+    ),
     "src/onboard_control/include/onboard_control/raw_observation.hpp": (
         "flight", "waypoints", "odometry-chain", "visual_simulation",
     ),
@@ -320,6 +323,7 @@ RULES = {
     "src/onboard_control/test/test_local_measurements.cpp": ("flight",),
     "src/onboard_control/test/test_flight_authority.cpp": ("flight",),
     "src/onboard_control/test/test_flight_mission.cpp": ("flight",),
+    "src/onboard_control/test/test_flight_output_queue.cpp": ("flight",),
     "src/onboard_control/test/test_calibration_state.cpp": ("waypoints",),
     "src/onboard_control/test/test_reference_state.cpp": ("waypoints",),
     "src/onboard_control/test/test_tag_search.cpp": ("waypoints",),

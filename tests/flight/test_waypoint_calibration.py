@@ -26,6 +26,10 @@ def test_simulation_waits_five_seconds_and_keeps_existing_arrival_actions(avoida
                            point(calibration=False), point(calibration=False, inspection=True)]).accepted
         h.until(lambda: h.status[-1].calibration_active and len(captures) == 1)
         assert captures[0].waypoint_index == 1
+        active = h.status[-1]
+        assert active.active_command_source_id == captures[0].source_id == "avoidance-test"
+        assert active.active_command_lease_generation == captures[0].lease_generation == h.lease_generation != 0
+        assert active.active_command_sequence == captures[0].mission_sequence != 0
         h.spin(4.)
         assert h.status[-1].waypoint_index == 1
         h.until(lambda: h.status[-1].waypoint_index == 2 and h.status[-1].calibration_active)
@@ -35,6 +39,7 @@ def test_simulation_waits_five_seconds_and_keeps_existing_arrival_actions(avoida
         assert h.results[-1].status == CommandResult.STATUS_SUCCEEDED
         h.until(lambda: len(captures) == 2)
         assert [capture.waypoint_index for capture in captures] == [1, 4]
+        assert captures[1].lease_generation == h.results[-1].lease_generation == captures[0].lease_generation
     finally:
         h.node.destroy_subscription(subscription)
 
