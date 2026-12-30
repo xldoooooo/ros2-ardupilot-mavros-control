@@ -176,12 +176,14 @@ F1 自动回归使用飞控替身。在线且已武装时，机载端在当前�
 
 1. 仿照[导航替身](../tests/support/navigation_node.py)发合成地图状态、零偏移和单位变换。模拟飞行进入三点航段后只停 TF，等默认 5 s 失效进入本地制动。保持持权、不切模式，检查默认 15 s 等待后有且仅有一次程序 LAND，最终由模拟器回报在地和解除武装。
 2. 用相同输入重跑，制动后虚拟 RC 切 LOITER。确认机载已让权后释放租约，保持 TF 中断超过 15 s，再恢复 TF、重新获权、切回 GUIDED。原航点有且仅有原票终态，新的悬停和降落均被拒绝。检查接管后姿态和飞行动作没有增加，再由虚拟 RC 选择降落并核对解武。
-3. 独立复测进程重启。接管后切回 GUIDED，只重启隔离环境内的机载进程。首次在线回报为已武装 GUIDED，重获新租约且完成参数和遥测检查后，旧任务不续跑。新的主动悬停应有输出，再切 LOITER 后输出应停止。
+3. 独立复测进程重启。接管后切回 GUIDED，只重启隔离环境内的机载进程。首次在线回报为已武装 GUIDED，重获新租约且完成参数和遥测检查后，旧任务不续跑。新的主动悬停应有输出，再切 LOITER 后输出应停止。另在重启前停发 TF，保留定位状态。参数和持权就绪后继续等待超过 15 s，核对无新增姿态或切模。恢复 TF 也不能自动开始控制。用[可控回放](../tests/flight/test_external_takeover.py)分别让飞控状态和地图先到，暂扣参数，随后恢复定位和参数、主动悬停，再次断图应进入保护。
 4. 单独或在航点前复测同名重获。模拟器进入悬停后构造一张带原持权期的 HOVER 票，暂不发送。让同一个客户端释放并重新获权，在原票 TTL 内首次发出旧票，再用同序号提交真实的新请求。记录服务响应、实际等待时间和原票终态。验证旧票不能被受理或消耗新票，另以正常续租作对照。
 
 对可靠发布的回放同时查姿态源间隔、阻塞窗内输出、接收端按票统计和关停。观察到本地发送成功不能证明对端已收到。对照时分开记录无阻塞和注入阻塞的样本。[发布隔离组](../tests/flight/test_publish_isolation.py)用真实 ROS 客户端核对 126 和 512 条积压结果。另将末点抓拍保持阻塞，检查 LAND 拒绝和普通超时两条路径都可先返回终态，解除阻塞后只补发一次原票抓拍。详见[拥塞顺序例外](architecture.md#通知与控制时序)。
 
 [发送顺序回放](../tests/flight/replay_output_order.py)临时编译 [RCL 探针](../tests/support/output_order.cpp)，核对抓拍、航线清空、进度或终态、姿态及校准中 LAND 的先后。它只观察本地发送入口，不能证明接收端顺序。
+
+用[队列原生测试](../src/onboard_control/test/test_flight_output_queue.cpp)复核旧刷新与到达事件的先后。先让已受理的刷新在交接时限内延迟，紧接着提交抓拍、清路和终态，四项发送顺序须不变。再将刷新阻塞到远超 3 ms，验证释放前抓拍及降落回执都能发出。隔离 ROS 回放另用 `test_reliable_stall_keeps_attitudes_and_arrival_order`，包含录像开关阻塞 200 ms 的到点用例。
 
 调度修改另跑 `legacy_isolated bash tests/run.sh --tests tests/flight/test_flight_protection.py tests/flight/test_publish_isolation.py -- -s --tb=short`。F4 同步对照 State 的 DDS 时间、回调入口及拿锁时间。状态发送阻塞期间注入人工 LAND、第二个姿态发布者、单路与多路真实停发，核对请求时刻、末次姿态与恢复后的状态源戳。正在发送的一帧仍可能晚到，未发送的快照仅保留最新一帧。
 
@@ -317,6 +319,7 @@ legacy_isolated bash tests/run.sh --tests tests/*/replay_*.py -- -s -ra --tb=sho
 | [A、B、F2–F6（已转常规）](../tests/flight/test_flight_protection.py) | 延迟 GUIDED 回执、LAND 证据、残缺导航、终态、状态发布阻塞与真实断流、过期心跳、落地证据中断。配合 `test_start_authority.py`、`test_flight_state.py` 和 `test_navigation_executor.py` 复测 |
 | [跨持权期首次送达](../tests/flight/test_flight_authority.py) | 同名重获后，旧 HOVER 即使仍在 TTL 内也须拒绝。另测新持权期时钟回拨约 140 ms、普通续租、同名客户端重启、旧释放和五类命令的跨期重放 |
 | [未确认申请撤销](../tests/flight/test_control_lease.py) | 申请、重试和撤销用全部六种到达顺序复测。再保留首次授权前的空闲快照，令重试拒绝、无回执或已获新授权。检查下一实例能否立即获权。机载用 [FlightAuthority](../src/onboard_control/test/test_flight_authority.cpp)，跨进程用 [ROS 服务](../tests/flight/test_flight_authority.py) |
+| [撤销后再申请](../tests/flight/test_control_lease.py) | 第一笔已获权但地面未见状态与回执。序号 2 撤销首笔，3 重获，交错投递 1 和 3 对应状态，分别丢弃或交付两次回执。心跳、出站命令和退出目标不能退回旧代次。另测按 1→3→2 抵达，3 被拒后再退出须发送 4 撤销 1，收到真实释放回执才能确认。再模拟退出时释放服务不可用，恢复后不重新申请而直接再次退出 |
 | [组合任务跨期](../tests/upstream/test_task_lifecycle.py) | 对同一来源和连接，依次提供起飞、航点和降落时的持权代次。41→41→41 正常完成，41→42→42 止于起飞，41→41→42 止于航点。再测切客户端、倒计时内取消、异常清除、独立人工降落、旧仿真调用 |
 | [F1 外部接管](../tests/flight/test_external_takeover.py) | 先后切换地图、飞控模式及心跳，检查重获授权、返回 GUIDED、断联默认未武装、降落票变更及延迟回执。飞控在线解除武装前须无新 LAND、姿态输出或任务。以无人接管时保护照常触发为对照 |
 | [到点告警](../tests/flight/replay_flight.py) | 观察到点告警后持续漂移、重新停稳与明确取消的抓拍和索引 |
