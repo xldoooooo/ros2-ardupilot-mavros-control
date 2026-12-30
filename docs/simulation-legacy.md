@@ -4,7 +4,7 @@
 
 ## 首版可移除的旁路
 
-- [隔离子窗](../visual_simulation/station.py)的 `_send_waypoints` 临时改写 [Session.tags](../visual_simulation/session.py)，回调返回后清空。主窗和子窗都改由[航点提交](../ground_station_core/waypoint_submission.py)按请求冻结有效表后，删除临时写入、清空及对应成员。验证指定 CSV 优先级、改线撤销、未绑定表和取消回读。
+- P2 已删除隔离子窗的航点发送重载和 Session.tags 临时读写。各入口由[航点提交](../ground_station_core/waypoint_submission.py)一次冻结当前请求的有效表。参见[跨入口用例](../tests/visual_simulation/test_station_submission.py)和[验收记录](simulation-acceptance.md)。
 - P1 已删除[确认快照](../ground_station_core/waypoint_confirmation.py)中跳过仿真持权代次的分支。两种客户端都在入队前复核输入身份，缺项直接拒绝。见[确认测试](../tests/waypoints/test_confirmation_policy.py)和[通道测试](../tests/visual_simulation/test_session_contract.py)。
 
 ## 有独立调用方的旧实现

@@ -90,7 +90,6 @@ class Session:
         self.number = self._first_request = 0
         self.busy = self.stopping = False
         self.error = self.terminal = self.capture = ""
-        self.tags = {}
         self.truth = None
         self.elapsed = 0.0
 
@@ -163,7 +162,6 @@ class Session:
             self.id = uuid4().hex
             self.path = self.root / self.id
             self.draft = None
-            self.tags = {}
             self.revision = 0
             # StationWindow can reopen this same client. Neither cursor may run backwards.
             self._first_request = self.number + 1
@@ -369,7 +367,7 @@ class Session:
             if tag_search and not self.options["tag_search"]:
                 raise ValueError("本轮未启用自动寻码能力")
             return self._send(
-                "waypoints", points=points, profile=profile, tags=self.tags if route_tags is None else route_tags,
+                "waypoints", points=points, profile=profile, tags=route_tags or {},
                 photo_nos=tuple(photo_nos), search=tag_search, local_coordinates=local_coordinates, **confirmed,
             )
 

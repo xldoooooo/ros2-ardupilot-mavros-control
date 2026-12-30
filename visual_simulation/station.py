@@ -326,17 +326,6 @@ class StationWindow(GroundStationWindow):
         route = getattr(self.waypoints, "route", None)
         return route.tags if route else {}
 
-    def _send_waypoints(self, waypoints, *args, **kwargs):
-        points = tuple(waypoints)
-        if self.session.options["native_planner"] and any(getattr(p, "is_calibration", False) for p in points):
-            self.activity_banner.set_message("原生规划不能提交校准航点，请使用视觉会话", LogLevel.WARN)
-            return None
-        self.session.tags = self._route_tags() if points == self.waypoints.waypoints else {}
-        try:
-            return super()._send_waypoints(points, *args, **kwargs)
-        finally:
-            self.session.tags = {}
-
     def _on_environment_done(self, success, message):
         if not success:
             self._reset_session()
