@@ -53,7 +53,7 @@ class WaypointSession:
                 or snapshot.navigation_map != previous.navigation_map):
             return "导航坐标系或地图已改变"
         if (snapshot.active_mode != previous.active_mode
-                or snapshot.active_command_sequence != previous.active_command_sequence):
+                or snapshot.active_command_identity != previous.active_command_identity):
             return "当前飞行任务已改变"
         return None
 

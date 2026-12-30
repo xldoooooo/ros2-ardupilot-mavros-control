@@ -272,6 +272,7 @@ class WaypointPanel(QWidget):
         self.completed_count = 0
         self.progress_summary = "尚未执行"
         self._progress_ticket: int | None = None
+        self._progress_owner = ("", 0)
         self._submitted_count = 0
         self._editing_enabled = True
         self._inspection_locked = False
@@ -1075,14 +1076,19 @@ class WaypointPanel(QWidget):
             f"已从 {source_label} 导入 {count} 个航点，尚未上传。",
         )
 
-    def queue_progress(self, ticket: int, count: int) -> None:
+    def queue_progress(
+        self, ticket: int, count: int, *, source_id: str = "", lease_generation: int | None = None,
+    ) -> None:
         """每次新提交都重置上轮结果，仅按新请求的点数显示等待进度。"""
         self.reset_progress(ticket, count)
+        if lease_generation:
+            self._progress_owner = (source_id, lease_generation)
         self.set_result("", running=True)
 
     def reset_progress(self, ticket: int | None = None, count: int = 0) -> None:
         """草稿修改解除旧任务进度关联，失败原因保留到下一次提交。"""
         self._progress_ticket = ticket
+        self._progress_owner = ("", 0)
         self._submitted_count = count
         self._progress_tracking = False
         self._progress_completed = False
@@ -1206,12 +1212,12 @@ class WaypointPanel(QWidget):
         self._update_local_controls()
 
     def matches_task(self, snapshot: VehicleSnapshot) -> bool:
-        """真实请求按机载活动命令号及总数关联，不能仅根据相同点数推测。"""
+        """按提交者、持权代次、票号及点数关联，不用后来的持权人替换任务身份。"""
         return self._progress_ticket is not None and (
             snapshot.onboard_available and snapshot.connected and not snapshot.endpoint_conflict
             and snapshot.control_authority
             and snapshot.active_mode is FlightMode.WAYPOINT
-            and snapshot.active_command_sequence == self._progress_ticket
+            and snapshot.active_command_identity == (*self._progress_owner, self._progress_ticket)
             and snapshot.waypoint_count == self._submitted_count
         )
 

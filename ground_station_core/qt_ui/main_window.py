@@ -1733,7 +1733,9 @@ class GroundStationWindow(QMainWindow):
                 plan.waypoints, "上位机返航组合"
             )
             # 替换列表会清除之前的进度，重新关联这次实际提交的返航请求。
-            self.waypoints.queue_progress(ticket, len(plan.waypoints))
+            self.waypoints.queue_progress(
+                ticket, len(plan.waypoints), source_id=session.source_id, lease_generation=session.lease_generation,
+            )
             self._task.editor_synced(1)
         self._events.info(
             "upstream",
@@ -2520,7 +2522,9 @@ class GroundStationWindow(QMainWindow):
             self._apply_task_notices(self._task.interrupt("地面站手动接管", "人工下发航点"))
         self._task.queued("waypoints")
         # 新任务先清掉上一任务进度；同一任务后续 RUNNING 回报不会重置。
-        self.waypoints.queue_progress(ticket, len(values))
+        self.waypoints.queue_progress(
+            ticket, len(values), source_id=session.source_id, lease_generation=session.lease_generation,
+        )
         self.activity_banner.set_message(
             "正在下发并核对机载 Tag，航点尚未发送。" if tags and not simulation
             else self.waypoints.QUEUE_MESSAGE, LogLevel.INFO, state="busy"
