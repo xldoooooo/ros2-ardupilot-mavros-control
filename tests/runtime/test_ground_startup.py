@@ -80,9 +80,9 @@ def test_failed_first_connection_retries_and_simulation_stays_selected(tmp_path,
     window, ros = _startup_window(tmp_path / "startup.json", environment)
     attempts = []
 
-    def connect(origin, _status, done) -> bool:
+    def connect(_status, done) -> bool:
         """首轮模拟离线，次轮模拟飞机上线。"""
-        attempts.append(origin)
+        attempts.append(retry_clock.now)
         done(len(attempts) > 1, "离线" if len(attempts) == 1 else "已连接")
         return True
 
@@ -117,13 +117,13 @@ def test_returning_link_maintains_origin_only_after_disarm(tmp_path, auto_connec
         done(len(maintenance_attempts) > 1, "维护完成" if len(maintenance_attempts) > 1 else "稍后重试")
         return True
 
-    environment.maintain_hardware_connection = maintain
     try:
         window.auto_connect_checkbox.setChecked(auto_connect)
         window._auto_connect_hardware()
         if not auto_connect:
             assert not window._environment_active and environment.last_origin is None
             window._connect_hardware_workflow()
+        environment.maintain_hardware_connection = maintain
         retry_clock.now += 5.
         ros.current_snapshot = replace(ros.current_snapshot, onboard_available=False)
         # 10 Hz 刷新须立即锁住恢复状态，不能等待较慢的自动连接定时器。

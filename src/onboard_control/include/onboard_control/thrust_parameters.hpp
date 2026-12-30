@@ -33,6 +33,8 @@ public:
   enum class Update {kNone, kBadType, kWaiting, kTimeout, kVerified, kBitDisabled, kInvalidHover};
 
   bool verified() const {return verified_;}
+  const auto & options() const {return options_;}
+  const auto & hover() const {return hover_;}
 
   /** Called only after the transport request is removed. Retain any verified cache. */
   void cancel_check() {inflight_ = false;}

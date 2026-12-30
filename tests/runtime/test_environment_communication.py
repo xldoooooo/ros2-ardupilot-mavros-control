@@ -191,6 +191,8 @@ class _FullConnectionRos:
             onboard_available=True,
             interface_version=INTERFACE_VERSION,
             connected=True,
+            on_ground=True,
+            height_ready=True,
             local_position_valid=True,
             control_authority=True,
             thrust_mode_verified=True,
@@ -585,7 +587,7 @@ def test_wrong_domain_stops_hardware_setup_before_process_access() -> None:
     supervisor = Mock(spec_set=ProcessSupervisor)
     initializer = EnvironmentInitializer(ros, supervisor)
     with pytest.raises(_PreflightFailed, match="ROS context domain 错误"):
-        initializer._hardware_workflow((31.0, 121.0, 10.0), lambda *_: None)
+        initializer._hardware_workflow(lambda *_: None)
     ros.start.assert_called_once_with(domain_id=HARDWARE_DOMAIN_ID, discovery_range=HARDWARE_DISCOVERY_RANGE)
     assert not supervisor.mock_calls
 
@@ -622,15 +624,8 @@ def test_failed_hardware_connection_stops_dds_and_clears_live_telemetry() -> Non
     finished = threading.Event()
     results: list[tuple[bool, str]] = []
 
-    def fail_after_connecting(_origin, _status) -> str:
-        """模拟原点确认失败前已经建立状态、日志和租约链路。"""
-        ros.enable_remote_logs()
-        ros.enable_control()
-        raise RuntimeError("GPS 原点确认超时")
-
-    initializer._hardware_workflow = fail_after_connecting
+    ros._snapshot = replace(ros._snapshot, interface_version="3.8")
     assert initializer.initialize_hardware(
-        (30.0, 120.0, 10.0),
         lambda *_args: None,
         lambda success, message: (
             results.append((success, message)),
@@ -640,13 +635,13 @@ def test_failed_hardware_connection_stops_dds_and_clears_live_telemetry() -> Non
     assert finished.wait(2.0)
 
     assert results and not results[0][0]
-    assert "GPS 原点确认超时" in results[0][1]
+    assert "接口版本不兼容" in results[0][1]
     assert "本地 ROS 连接与仿真进程已清理" in results[0][1]
     assert not ros.ready
     assert ros.domain_id is None
     assert not ros.control_enabled
     assert not ros.remote_logs_enabled
-    assert supervisor.terminate_calls == 1
+    assert supervisor.terminate_calls == 2  # 连接前清理本地仿真，失败后释放会话。
     assert ros.calls[-1] == ("stop", None)
 
 
@@ -764,24 +759,25 @@ def test_communication_rejects_existing_control_session_without_side_effects() -
     assert supervisor.terminate_calls == 0
 
 
-def test_full_hardware_connection_restores_control_rates_and_origin() -> None:
-    """原连接实机按钮仍须申请控制、配置频率、写原点并保留远端日志。"""
+@pytest.mark.parametrize("failure", [{}, {"connected": False}, {"height_ready": False},
+                                     {"local_position_valid": False}, {"thrust_mode_verified": False}])
+def test_hardware_connection_keeps_control_before_flight_checks(failure) -> None:
+    """持权即完成通信连接，飞行准备不足也不能清除会话或主动写原点。"""
     events = EventLog()
     ros = _FullConnectionRos(events)
     supervisor = _TrackingSupervisor()
     initializer = EnvironmentInitializer(
         ros, supervisor=supervisor, event_log=events
     )
-    origin = (31.0, 121.0, 10.0)
-
-    result = initializer._hardware_workflow(origin, lambda *_args: None)
+    ros._snapshot = replace(ros._snapshot, **failure)
+    result = initializer._hardware_workflow(lambda *_args: None)
 
     assert "连接完成" in result
     assert ros.control_enabled
     assert ros.remote_logs_enabled
     assert ("enable_control", None) in ros.calls
-    assert ("set_rates", None) in ros.calls
-    assert ("set_gp_origin", origin) in ros.calls
+    assert ("set_rates", None) not in ros.calls
+    assert not any(name == "set_gp_origin" for name, _ in ros.calls)
     assert supervisor.run_calls == 1
     assert supervisor.terminate_calls == 1
 

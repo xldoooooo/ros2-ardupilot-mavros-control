@@ -149,6 +149,9 @@ def test_reconnect_during_preparation_cannot_replay_a_request(monkeypatch, opera
         client._state.update(ControlStatus(
             interface_version=INTERFACE_VERSION, navigation_frame="odom",
             lease_owner=client.source_id, lease_active=True,
+            fcu_connected=True, on_ground=True, local_position_valid=True, navigation_ready=True,
+            origin_confirmed=True, home_altitude_received=True, message_rates_configured=True,
+            thrust_mode_verified=True, height_ready=True, minimum_takeoff_z=.2, maximum_takeoff_z=20.,
         ))
 
     def submit():

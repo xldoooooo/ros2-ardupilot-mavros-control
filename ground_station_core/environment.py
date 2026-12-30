@@ -26,6 +26,7 @@ from .config import (
     ros_setup_files,
     ros_discovery_environment,
 )
+from .connection_workflow import can_prepare_hardware
 from .event_log import EventLog, LogLevel
 from .models import VehicleSnapshot
 from .process_manager import CleanupReport, ManagedProcess, ProcessSupervisor
@@ -108,14 +109,13 @@ class EnvironmentInitializer:
 
     def initialize_hardware(
         self,
-        origin: tuple[float, float, float],
         status: StatusCallback,
         done: DoneCallback,
     ) -> bool:
-        """异步完整连接局域网机载服务，不远程管理无人机进程。"""
+        """只建立机载控制会话，原点配置由连接后的维护流程接收。"""
         return self._start_workflow(
             "hardware",
-            lambda: self._hardware_workflow(origin, status),
+            lambda: self._hardware_workflow(status),
             status,
             done,
         )
@@ -501,10 +501,8 @@ class EnvironmentInitializer:
                                  + (f" 日志：{process.log_path}" if process is not None else ""))
             return False
 
-    def _hardware_workflow(
-        self, origin: tuple[float, float, float], status: StatusCallback
-    ) -> str:
-        """完整连接远端机载服务，校验租约/飞控并执行连接维护命令。"""
+    def _hardware_workflow(self, status: StatusCallback) -> str:
+        """连接以唯一机载服务和持权为界，飞控初始化在会话内独立进行。"""
         try:
             self._ensure_ros_ready(
                 HARDWARE_DOMAIN_ID, HARDWARE_DISCOVERY_RANGE
@@ -529,7 +527,7 @@ class EnvironmentInitializer:
         self._check_cancelled()
 
         self._publish_status(
-            status, LogLevel.INFO, "1/4 正在等待局域网机载控制服务..."
+            status, LogLevel.INFO, "1/2 正在等待局域网机载控制服务..."
         )
         self._wait_onboard(30.0)
         snapshot = self._ros.snapshot()
@@ -540,59 +538,20 @@ class EnvironmentInitializer:
             )
 
         self._publish_status(
-            status, LogLevel.INFO, "2/4 正在申请单一控制权并等待飞控连接..."
+            status, LogLevel.INFO, "2/2 正在申请单一控制权..."
         )
         self._wait_control_authority(15.0)
-        self._wait_connected(35.0)
-        # Real FCUs can need more than 35 seconds to finish the MAVROS parameter pull.
-        self._wait_thrust_mode(60.0)
-
-        self._publish_status(
-            status,
-            LogLevel.INFO,
-            "3/4 正在由机载 MAVROS 配置消息频率并写入飞控原点...",
-        )
-        rate_result = self._wait_ticket(self._ros.request_set_rates(), 25.0)
-        if rate_result is None or not rate_result.success:
-            raise RuntimeError(
-                rate_result.message if rate_result is not None else "消息频率配置超时"
-            )
-        origin_result = self._wait_ticket(
-            self._ros.request_set_gp_origin(*origin), 10.0
-        )
-        if origin_result is None or not origin_result.success:
-            raise RuntimeError(
-                origin_result.message
-                if origin_result is not None
-                else "飞控原点设置超时"
-            )
-
-        self._publish_status(
-            status, LogLevel.INFO, "4/4 正在等待远端本地位置就绪..."
-        )
-        self._wait_local_position(40.0)
-        return (
-            "实机机载服务连接完成；地面站已持有高层命令租约，"
-            "MAVROS/驱动/控制循环均在无人机上运行"
-        )
+        return "实机机载服务连接完成，已获得控制权，等待飞行自检"
 
     def _check_hardware_maintenance_ready(self) -> None:
         """每次维护请求前重新确认当前实机会话在线、持权且未解锁落地。"""
         self._check_cancelled()
         snapshot = self._ros.snapshot()
-        if (
-            not self._ros.ready or self._ros.domain_id != HARDWARE_DOMAIN_ID
-            or not snapshot.onboard_available or not snapshot.connected
-            or not snapshot.control_authority or snapshot.interface_version != INTERFACE_VERSION
-            or snapshot.armed or not snapshot.on_ground or snapshot.controller_active
-            or snapshot.reboot_in_progress
-        ):
+        if not self._ros.ready or self._ros.domain_id != HARDWARE_DOMAIN_ID or not can_prepare_hardware(snapshot):
             raise RuntimeError("等待实机会话在线、持权、未解锁且落地后再维护")
 
     def _hardware_maintenance_workflow(self, origin: tuple[float, float, float]) -> str:
         """在每次维护请求前复核控制权限和飞行状态。"""
-        self._check_hardware_maintenance_ready()
-        self._wait_thrust_mode(60.0)
         self._check_hardware_maintenance_ready()
         rate_result = self._wait_ticket(self._ros.request_set_rates(), 25.0)
         if rate_result is None or not rate_result.success:
@@ -601,7 +560,6 @@ class EnvironmentInitializer:
         origin_result = self._wait_ticket(self._ros.request_set_gp_origin(*origin), 10.0)
         if origin_result is None or not origin_result.success:
             raise RuntimeError(origin_result.message if origin_result is not None else "飞控原点设置超时")
-        self._wait_local_position(40.0)
         return "实机连接维护完成；原 ROS 会话与控制租约保持"
 
     def _communication_workflow(self, status: StatusCallback) -> str:

@@ -27,6 +27,12 @@ public:
     Time local_time, external_time;
     double local_z, external_z, timeout_seconds, tolerance_m;
     bool guarded() const {return tolerance_m > 0.0;}
+    bool available(Time now) const
+    {
+      const auto oldest = std::min(local_time, external_time);
+      return connected && pose_valid && oldest != Time{} && std::isfinite(external_z) &&
+             std::chrono::duration<double>(now - oldest).count() <= timeout_seconds;
+    }
   };
   enum class Action {kWait, kReject, kQueued, kWrite, kSucceeded, kFailed};
   struct Decision
@@ -40,6 +46,17 @@ public:
   bool active() const {return pending_.has_value();}
   bool observed() const {return observed_.has_value();}
   bool confirms(const Origin & expected) const {return observed_ && matches(expected, *observed_);}
+  bool confirmed() const {return !pending_ && expected_ && confirms(*expected_);}
+
+  /** Publishing diagnostics must not start or advance the agreement timer. */
+  bool height_agreed(Time now, const Height & height) const
+  {
+    if (!height.guarded()) {return true;}
+    const auto oldest = std::min(height.local_time, height.external_time);
+    return height.available(now) && std::abs(height.local_z - height.external_z) <= height.tolerance_m &&
+           agreement_since_ != Time{} &&
+           std::chrono::duration<double>(oldest - agreement_since_).count() >= height.timeout_seconds;
+  }
 
   static bool matches(const Origin & expected, const Origin & observed)
   {
@@ -82,11 +99,7 @@ public:
   bool height_ready(Time now, const Height & height, std::string & reason)
   {
     if (!height.guarded()) {return true;}
-    const auto oldest = std::min(height.local_time, height.external_time);
-    if (!height.connected || !height.pose_valid || oldest == Time{} ||
-      !std::isfinite(height.external_z) ||
-      std::chrono::duration<double>(now - oldest).count() > height.timeout_seconds)
-    {
+    if (!height.available(now)) {
       agreement_since_ = Time{};
       reason = "等待 Odin 与飞控本地定位更新";
       return false;
@@ -99,7 +112,7 @@ public:
       return false;
     }
     if (agreement_since_ == Time{}) {agreement_since_ = now;}
-    if (std::chrono::duration<double>(oldest - agreement_since_).count() < height.timeout_seconds) {
+    if (!height_agreed(now, height)) {
       reason = "等待飞控与 Odin 高度持续一致";
       return false;
     }
@@ -109,7 +122,7 @@ public:
   bool ground_ready(const Height & height, std::string & reason)
   {
     if (!height.guarded()) {return true;}
-    if (!observed_ || pending_) {
+    if (!observed_ || pending_ || (expected_ && !confirms(*expected_))) {
       reason = "等待飞控原点回读和高度确认";
       return false;
     }
@@ -132,7 +145,10 @@ public:
       return {Action::kReject, {}, "已有 GPS 原点请求正在等待飞控回读确认", {}};
     }
     std::string reason;
-    if (height.connected && confirms(origin) && (armed || ground_ready(height, reason))) {
+    if (height.connected && confirms(origin) &&
+      (armed || !height.guarded() || height_ready(Clock::now(), height, reason)))
+    {
+      expected_ = origin;
       std::ostringstream text;
       text << "GPS 原点已由飞控回读确认，当前值已匹配，无需重复写入 (lat="
            << observed_->latitude << ", lon=" << observed_->longitude
@@ -142,6 +158,7 @@ public:
     if (!subscribed()) {
       return {Action::kReject, {}, "MAVROS GPS 原点订阅尚未就绪", {}};
     }
+    expected_ = origin;
     pending_ = Pending{command, origin};
     pending_->started = Clock::now();
     if (!height.guarded()) {return write();}
@@ -209,6 +226,7 @@ private:
   }
 
   std::optional<Origin> observed_;
+  std::optional<Origin> expected_;  // A different FCU echo cannot satisfy the last accepted request.
   Time agreement_since_{};
   std::optional<Pending> pending_;
 };

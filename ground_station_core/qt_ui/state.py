@@ -2,28 +2,13 @@
 
 from __future__ import annotations
 
-import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from ..config import HARDWARE_LOW_VOLTAGE
+from ..config import INTERFACE_VERSION
+from ..flight_checks import FlightCheck, flight_checks, takeoff_voltage_reason
 from ..models import FlightMode, VehicleSnapshot, WaypointFlightStrategy
 
-
-def takeoff_voltage_reason(snapshot: VehicleSnapshot, connection_mode: str) -> str:
-    """仅对落地实机的有效低电压生成起飞拒绝原因。"""
-    voltage = snapshot.battery_voltage
-    if (
-        connection_mode == "hardware"
-        and snapshot.on_ground
-        and snapshot.battery_valid
-        and math.isfinite(voltage)
-        and 0.0 < voltage < HARDWARE_LOW_VOLTAGE
-    ):
-        return (
-            f"电池电压 {voltage:.2f} V 低于阈值 {HARDWARE_LOW_VOLTAGE:.2f} V，"
-            "落地状态禁止起飞"
-        )
-    return ""
+__all__ = ["UiAvailability", "derive_availability", "takeoff_voltage_reason"]
 
 
 @dataclass(frozen=True)
@@ -45,6 +30,8 @@ class UiAvailability:
     waypoint_configuration: bool
     reboot_fcu: bool
     flight_reason: str
+    # 数值刷新不应使主窗反复应用相同的按钮状态。
+    checks: tuple[FlightCheck, ...] = field(default=(), compare=False)
 
 
 def derive_availability(
@@ -60,6 +47,7 @@ def derive_availability(
     waypoint_count: int,
     waypoint_running: bool,
     flight_sequence_active: bool = False,
+    takeoff_altitude: float | None = None,
     selected_strategy: object = WaypointFlightStrategy.STRAIGHT,
 ) -> UiAvailability:
     """按连接、租约、飞行安全状态和任务状态计算互斥操作。"""
@@ -81,6 +69,15 @@ def derive_availability(
     # 原点齿轮仅本地缓存，但会话中/工作流进行中禁止改，避免与已启动环境语义混淆。
     origin_settings = not closing and not busy and not environment_active
 
+    strategy = WaypointFlightStrategy(int(selected_strategy))
+    checks = flight_checks(
+        snapshot, hardware=mode == "hardware", strategy=strategy,
+        altitude=takeoff_altitude, recovery_pending=connection_recovery_pending,
+    ) if environment_active else ()
+    # 先提示已确定的异常，避免「等待原点」遮住真正的阻塞原因。
+    failure = next((item.reason for item in checks if item.reason and not item.waiting), "")
+    rejection = failure or next((item.reason for item in checks if item.reason), "")
+
     if closing:
         reason = "地面站正在安全退出"
     elif busy:
@@ -93,12 +90,14 @@ def derive_availability(
         reason = "尚未连接机载控制服务"
     elif snapshot.endpoint_conflict:
         reason = "检测到多个机载状态发布者，已禁止控制"
+    elif snapshot.interface_version != INTERFACE_VERSION:
+        reason = "飞行接口版本不兼容"
     elif not snapshot.connected:
         reason = "机载服务尚未连接飞控"
     elif not snapshot.control_authority:
         reason = "当前地面站没有控制权"
     elif connection_recovery_pending and not snapshot.armed:
-        reason = "实机连接恢复初始化尚未完成，等待消息频率与原点确认"
+        reason = failure or "实机恢复初始化中，等待消息频率与原点确认"
     elif not snapshot.navigation_ready:
         reason = f"{snapshot.navigation_frame} 定位未就绪：{snapshot.navigation_detail or '等待重定位'}"
     elif not snapshot.local_position_valid:
@@ -122,6 +121,7 @@ def derive_availability(
         and environment_active
         and snapshot.onboard_available
         and not snapshot.endpoint_conflict
+        and snapshot.interface_version == INTERFACE_VERSION
         and snapshot.connected
         and snapshot.control_authority
     )
@@ -138,13 +138,12 @@ def derive_availability(
         FlightMode.HOVER,
         FlightMode.WAYPOINT,
     }
-    strategy_error = snapshot.strategy_error(WaypointFlightStrategy(int(selected_strategy)))
+    strategy_error = snapshot.strategy_error(strategy)
     if strategy_error and reason == "飞行控制链路已就绪":
         reason = strategy_error
 
-    voltage_reason = takeoff_voltage_reason(snapshot, mode)
-    if voltage_reason and reason == "飞行控制链路已就绪":
-        reason = voltage_reason
+    if rejection and not snapshot.armed and reason == "飞行控制链路已就绪":
+        reason = rejection
 
     return UiAvailability(
         start_environment=start_environment,
@@ -156,7 +155,7 @@ def derive_availability(
             control_ready
             and not connection_recovery_pending
             and not strategy_error
-            and not voltage_reason
+            and not rejection
             and not snapshot.vehicle_abnormal
             and not flight_sequence_active
             and not snapshot.armed
@@ -204,7 +203,8 @@ def derive_availability(
             command_link and mode == "hardware" and snapshot.on_ground
             and not snapshot.armed and snapshot.active_mode is FlightMode.IDLE
             and not snapshot.controller_active and not waypoint_running
-            and not flight_sequence_active
+            and not flight_sequence_active and not snapshot.origin_pending
         ),
         flight_reason=reason,
+        checks=checks,
     )

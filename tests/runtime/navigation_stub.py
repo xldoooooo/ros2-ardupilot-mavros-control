@@ -80,7 +80,9 @@ def spin_once(node, timeout_sec):
                     continue
                 busy = SCENARIO.split("-")[source] == "busy"
                 message = SimpleNamespace(
-                    fcu_connected=True, local_position_valid=True, armed=busy, on_ground=True,
+                    fcu_connected=True, local_position_valid=SCENARIO != "lost-position-map",
+                    navigation_frame="map" if SCENARIO == "lost-position-map" else "odom",
+                    armed=busy, on_ground=True,
                     reboot_in_progress=False, controller_active=False,
                     control_mode=0, MODE_IDLE=0, MODE_HOVER=3, waypoint_count=0,
                 )

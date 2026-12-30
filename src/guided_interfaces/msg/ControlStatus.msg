@@ -121,3 +121,20 @@ string tag_search_phase
 float64 tag_search_offset_m
 float64 tag_search_limit_m
 string tag_search_detail
+
+# 飞行自检取机载同一帧证据。无有效样本时年龄为 -1，无可用高度或悬停参数时为 NaN。
+float64 pose_age_seconds
+float64 velocity_age_seconds
+float64 pose_timeout_seconds
+bool home_altitude_received
+bool origin_confirmed
+bool origin_pending
+float64 origin_height_tolerance_m
+float64 external_z
+bool height_ready
+# 飞控参数原值，GUID_OPTIONS 未收到时为 -1。
+int64 guid_options
+float64 mot_thst_hover
+# 当前任务坐标系内允许的起飞目标区间。
+float64 minimum_takeoff_z
+float64 maximum_takeoff_z
