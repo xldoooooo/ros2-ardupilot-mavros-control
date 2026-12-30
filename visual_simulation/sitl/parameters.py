@@ -57,13 +57,12 @@ def _save(path, data):
 def write_configs(rec):
     """Write only under an empty experiment's own directory. No live aircraft selector."""
     root = rec.path / "config"
-    folder = root / "correction"
-    folder.mkdir(parents=True)
+    root.mkdir(parents=True)
     profile = workspace() / "config/aircraft"
     for source in ("control.yaml", "mavros/apm_config.yaml"):
         shutil.copyfile(profile / "simulation" / source, root / Path(source).name)
     m = rec.manifest
-    experiment, scene, c = m["experiment"], m["scene"], m["calibration"]
+    experiment = m["experiment"]
     if experiment.get("cruise_m_s") is not None:
         control = root / "control.yaml"
         data = yaml.safe_load(control.read_text())
@@ -92,6 +91,11 @@ def write_configs(rec):
             "/extnav_to_vision_pose": {"ros__parameters": {"vision_rate_hz": 40.0, "ctrl_rate_hz": 100.0}},
         },
     )
+    if experiment["video"]["backend"] == "none":
+        return root
+    folder = root / "correction"
+    folder.mkdir()
+    scene, c = m["scene"], m["calibration"]
     general = yaml.safe_load((profile / "simulation/correction/general_settings.yaml").read_text())
     general["logging"]["directory"] = "../../service"
     general["detection"].update(roi_enabled=True, image_scale=1.0, opencv_threads=1)

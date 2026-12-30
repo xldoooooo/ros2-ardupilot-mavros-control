@@ -15,8 +15,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from ..camera import camera_transform
-from ..coordinates import wrap
+from ..coordinates import mount_transform, wrap
 from .propeller import HEIGHT_M, MOTORS, TIP
 
 HZ = 120  # Physics only. Never derive this step from the display or camera rate.
@@ -300,7 +299,7 @@ class Dynamics:
 
     def _physics(self, pose, velocity, rpm):
         """Store each rotor origin and axis in world space, then integrate the plants once."""
-        rotation, center = camera_transform(pose, IDENTITY)
+        rotation, center = mount_transform(pose, IDENTITY)
         head = self._tick % WAKE
         sample = self._history[head]
         sample[:3] = -rotation[:, 2]

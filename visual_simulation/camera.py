@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 import yaml
 
+from .coordinates import mount_transform as camera_transform
 from .ground import SKY, Ground, clip_polygon, map_image, tag_extent, tag_image
 from .scene import DEFAULT_WIDTH, tag_corners
 
@@ -119,19 +120,6 @@ def image_camera(lens, video):
         residual[5:] = d[5:]
     camera.update(D=residual.tolist(), residual_px=scale * shift)
     return camera
-
-
-def camera_transform(pose, mount):
-    """Compose ENU <- FCU <- optical, rotating the physical offset exactly once."""
-    if np.shape(pose) != (6,) or not np.isfinite(pose).all():
-        raise ValueError("位姿需要有限的 [x, y, z, roll, pitch, yaw]，角度用弧度")
-    sr, sp, sy = np.sin(pose[3:])
-    cr, cp, cy = np.cos(pose[3:])
-    rotation = np.array([[cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
-                         [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
-                         [-sp, cp * sr, cp * cr]])
-    mount = np.asarray(mount)
-    return rotation @ mount[:3, :3], pose[:3] + rotation @ mount[:3, 3]
 
 
 def _inverse_lens(pixels, k, d):

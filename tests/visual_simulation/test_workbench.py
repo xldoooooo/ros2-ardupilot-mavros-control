@@ -352,6 +352,7 @@ def test_clone_sitl_settings_and_inspect_cli_without_starting_it(window, tmp_pat
     from visual_simulation.workbench import processes
 
     calls = []
+    monkeypatch.setattr("visual_simulation.workbench.window.resources", lambda _: [])
     monkeypatch.setattr(processes, "RUNS", tmp_path / "drafts")
     monkeypatch.setattr(processes.Child, "start", lambda self, program, args: calls.append((program, args)))
     scene, camera, profile = load_scene("mixed"), load_camera("refresh"), load_experiment("multi")

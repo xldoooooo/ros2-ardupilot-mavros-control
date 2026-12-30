@@ -83,12 +83,13 @@ class Observer(Node):
             (TrackingSample, "/onboard_control/tracking_sample", self._tracking, diagnostic_qos),
             (CommandResult, "/onboard_control/command_result", self._command, 50),
             (ExtnavCorrectionStatus, "/extnav/correction_status", self._correction, 32),
-            (CorrectionStatus, "/correction_service/status", self._tag, 32),
-            (CorrectionResult, "/correction_service/result", self._result, 16),
-            (String, "/visual_simulation/observations", self._observation, 100),
         ):
             self.create_subscription(cls, topic, callback, qos)
         experiment = rec.manifest["experiment"]
+        if experiment["correction"] != "off":
+            self.create_subscription(CorrectionStatus, "/correction_service/status", self._tag, 32)
+            self.create_subscription(CorrectionResult, "/correction_service/result", self._result, 16)
+            self.create_subscription(String, "/visual_simulation/observations", self._observation, 100)
         if experiment["tag_search"]:
             from correction_interfaces.msg import TagObservation
 
@@ -235,6 +236,7 @@ class Observer(Node):
         )
 
     def _status(self, m):
+        """Keep the current lease distinct from the original onboard command identity."""
         self.status = m
         t = self.rec.seconds(_stamp(m))
         if m.control_mode == m.MODE_WAYPOINT and m.waypoint_index > 0:
@@ -254,6 +256,13 @@ class Observer(Node):
             autopilot=m.autopilot_mode,
             detail=m.status_message,
             waypoint=self.waypoint,
+            lease_active=m.lease_active,
+            lease_owner=m.lease_owner,
+            lease_client_instance=m.lease_client_instance,
+            lease_generation=m.lease_generation,
+            active_command_source_id=m.active_command_source_id,
+            active_command_lease_generation=m.active_command_lease_generation,
+            active_command_sequence=m.active_command_sequence,
             failsafe=m.failsafe_reason,
             job=m.calibration_job_id,
             calibration=m.calibration_active,
@@ -305,6 +314,7 @@ class Observer(Node):
         }
 
     def _command(self, msg):
+        """Record the unmodified ROS ticket, including late receipts after an authority change."""
         t = self.rec.seconds(_stamp(msg))
         stage = "command"
         if msg.command == "waypoints" and not msg.final and msg.waypoint_index > 0:
@@ -321,6 +331,8 @@ class Observer(Node):
             command=msg.command,
             final=msg.final,
             status=msg.status,
+            source_id=msg.source_id,
+            lease_generation=msg.lease_generation,
             sequence=msg.sequence,
             waypoint=self.waypoint,
             job=self.tag.job_id if self.tag else "",

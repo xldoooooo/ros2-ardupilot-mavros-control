@@ -6,7 +6,6 @@ the frozen mission and the actual private network before dispatch.
 
 from pathlib import Path
 
-from .camera import load_camera, scene_camera
 from .experiment import RIG_RETENTION, load_experiment, navigation_lenses
 from .scene import load_scene
 
@@ -17,9 +16,13 @@ def resolve_inputs(scene, camera, opts):
     # Manual missions have their own submitted waypoints, independent of this survey.
     rig = opts["camera_rig"] if opts["inspection"] else None
     scene = load_scene(scene, rig=rig)
+    if opts["video"]["backend"] == "none":
+        return scene, None, None
     if opts["camera_rig"]:
         physical, assumed = navigation_lenses(opts)
     else:
+        from .camera import load_camera, scene_camera
+
         physical = scene_camera(scene, camera)
         assumed = load_camera(opts["calibration"] or camera)
     if any(physical[k] != assumed[k] for k in ("width", "height")):
@@ -34,6 +37,8 @@ def prepare(mode, scene, camera, experiment, seed, *, manual=False):
     opts = load_experiment(experiment)
     if manual and mode != "sitl":
         raise ValueError("ground_station 手动控制只适用于隔离 SITL")
+    if mode != "sitl" and (opts["video"]["backend"] == "none" or opts.get("timed_calibration")):
+        raise ValueError("无图模式和机载定时校准仅用于隔离 SITL")
     source = scene
     scene, physical, assumed = resolve_inputs(scene, camera, opts)
     world = scene.get("world", {})
@@ -104,6 +109,10 @@ def describe(spec, *, manual=False, output=None, missing=None):
     if spec["mode"] != "sitl":
         control = "记录生成 · 无飞控"
     lines = [f"{site} · {options['video']['backend'].upper()} · {control} · 种子 {spec['seed']}"]
+    calibration = "定时 · 每个校准点停留 5 秒" if options.get("timed_calibration") else {
+        "off": "关闭", "single": "视觉单码", "multi": "视觉多码",
+    }[options["correction"]]
+    lines.append(f"校准 · {calibration}")
     if options["video"]["backend"] == "ue":
         lines.append(f"科研照明 · MegaLights {options['video'].get('ue_mega', '关闭')}")
         if options["video"].get("ue_opaque"):
@@ -121,7 +130,9 @@ def describe(spec, *, manual=False, output=None, missing=None):
         purpose = "预览计划，实际提交另检" if manual else "计划"
         lines.append(f"{purpose} {plan['plan_hash'][:12]} · {len(plan['aisles'])} 廊 · "
                      f"{len(plan['cells'])} 架面层位 · {len(plan['checkpoints'])} 抓拍点")
-    if rig := options["camera_rig"]:
+    if options["video"]["backend"] == "none":
+        lines.append("无图 · 保留模拟 Odin、外部定位和飞控记录，不启用虚拟相机或巡线")
+    elif rig := options["camera_rig"]:
         from .camera_rig import cameras
         from .experiment import rig_differences
 
@@ -145,9 +156,10 @@ def describe(spec, *, manual=False, output=None, missing=None):
         lines.append(f"下视 {lens['name']} · {lens['width']}×{lens['height']} · {options['video']['fps']:g} Hz"
                      + (" · 巡检媒体" if options["inspection"] else " · 单路记录"))
     # These are the sensor profiles, before applying the output rectification grid.
-    different = [key for key in ("K", "D", "T_fcu_camera") if spec["camera"][key] != spec["calibration"][key]]
-    if different:
-        lines.append(f"下视物理与算法标定差异 · {', '.join(different)}")
+    if spec["camera"] is not None:
+        different = [key for key in ("K", "D", "T_fcu_camera") if spec["camera"][key] != spec["calibration"][key]]
+        if different:
+            lines.append(f"下视物理与算法标定差异 · {', '.join(different)}")
     lines.append(storage_summary(spec, output, manual=manual))
     if missing is None:
         missing = resources(spec)

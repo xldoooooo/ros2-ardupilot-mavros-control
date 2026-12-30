@@ -60,6 +60,8 @@ def test_rig_archive_mount_rechecked_before_recording(tmp_path, monkeypatch):
         (archive / "prior").write_bytes(b"keep")
         Recorder(**spec)
 
+    # The fake worker only writes a recording, so it needs neither a local overlay nor EGL.
+    monkeypatch.setattr("visual_simulation.__main__.resources", lambda _: [])
     monkeypatch.setattr("visual_simulation.sitl.isolation.launch", launch)
     with pytest.raises(FileExistsError, match="记录目录非空"):
         run_experiment("sitl", "factory", "refresh", cfg, tmp_path, 42)

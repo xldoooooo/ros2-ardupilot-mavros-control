@@ -484,7 +484,7 @@ def _case(root, row, folder, profile, base):
         if not m.get("finished_ns"):
             raise ValueError(f"进程返回 {row.get('code')}，缺少正常结束记录")
         case.update(
-            camera=m["camera"]["name"],
+            camera=m["camera"]["name"] if m["camera"] is not None else "无图",
             seed=m["seed"],
             renderer=m.get("egl_device"),
             flight_status=m.get("flight_status"),

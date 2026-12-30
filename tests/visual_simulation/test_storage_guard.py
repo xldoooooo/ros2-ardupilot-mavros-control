@@ -77,9 +77,18 @@ def test_budget_ignores_links_and_other_directories(tmp_path):
     f = root / "one"
     f.write_bytes(b"x" * 10000)
     (root / "two").hardlink_to(f)
-    (tmp_path / "other").write_bytes(b"unrelated")
+    other = tmp_path / "archive"
+    other.mkdir()
+    archived = other / "saved"
+    archived.write_bytes(b"frame")
+    (root / "frames").symlink_to(other)
     (root / "cycle").symlink_to(tmp_path)
     assert guard._usage(root, f.stat().st_dev, set()) == f.stat().st_blocks * 512
+    device = f.stat().st_dev
+    used, spare = guard.usage([root, root / "frames"], device)
+    assert used == (f.stat().st_blocks + archived.stat().st_blocks) * 512 and spare > 0
+    with pytest.raises(ValueError, match="存储设备已变化"):
+        guard.usage([root], device + 1)
 
 
 @pytest.mark.parametrize("dry", [False, True])

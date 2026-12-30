@@ -33,6 +33,7 @@ GROUND_GUI = (
     "tests/runtime/test_connection_workflow.py",
     "tests/runtime/test_station_workflow.py",
     "tests/visual_simulation/test_session_contract.py",
+    "tests/visual_simulation/test_station_submission.py",
     "tests/waypoints/test_waypoint_submission.py",
     "tests/flight/test_flight_gui.py",
     "tests/flight/test_navigation_ground.py",

@@ -290,7 +290,7 @@ def output_directory(path, mode, experiment, *, create=False):
         if "rig_frames" not in mounts:
             kind = "记录" if create else "实验"
             raise FileExistsError(f"{kind}目录非空，拒绝覆盖 {folder}")
-    if create and "frames" not in mounts:
+    if create and "frames" not in mounts and experiment.get("video", {}).get("backend") != "none":
         (folder / "frames").mkdir()
     return folder
 
@@ -299,10 +299,12 @@ class Recorder:
     """Save effective inputs and output rows in a new experiment directory."""
 
     def __init__(self, path, scene, camera, calibration, experiment, seed, mode, flight=None, batch_jobs=None):
-        from .camera import image_camera
         from .scene import save_scene
 
+        imaging = experiment["video"].get("backend") != "none"
         rig = experiment.get("camera_rig")
+        if not imaging and (camera is not None or calibration is not None or rig):
+            raise ValueError("无图记录不能包含相机或标定")
         if rig:
             from .experiment import navigation_lenses
 
@@ -314,16 +316,27 @@ class Recorder:
             from .factory import checked_asset
 
             checked_asset(world, "hall")
-        view = image_camera(camera, experiment["video"])
-        # Keep the residual a property of the generated image, invisible to the estimator.
-        original = calibration
-        if view["rectified"] and not rig:
-            calibration = dict(calibration, D=[0.] * len(calibration["D"]))
+        view = None
+        snapshots = {"experiment": dict(experiment, calibration=None)}
+        if imaging:
+            from .camera import image_camera
+
+            view = image_camera(camera, experiment["video"])
+            # Keep the residual a property of the generated image, invisible to the estimator.
+            original = calibration
+            if view["rectified"] and not rig:
+                calibration = dict(calibration, D=[0.] * len(calibration["D"]))
+            snapshots.update(camera=camera, calibration=calibration)
+            if original != calibration:
+                snapshots["sensor_calibration"] = original
+            if not rig:
+                source = "sensor_calibration.yaml" if original != calibration else "calibration.yaml"
+                snapshots["experiment"]["calibration"] = source
         self.path = output_directory(path, mode, experiment, create=True)
         self._lock = threading.Lock()
         self.stages = set()
         timeline = self.path / "timeline.jsonl"
-        self._async = bool(rig and mode == "sitl")
+        self._async = mode == "sitl" and (bool(rig) or not imaging)
         self._offline = False
         if not self._async:
             self._stream = timeline.open("x", encoding="utf-8", buffering=1)
@@ -331,7 +344,7 @@ class Recorder:
             obj[key]
             for obj in [scene["background"], *scene["tags"]]
             for key in ("texture", "editable_texture")
-            if obj.get(key)
+            if imaging and obj.get(key)
         }
         model = world.get("asset")
         if model and Path(model).is_file():
@@ -348,14 +361,9 @@ class Recorder:
         else:
             save_scene(scene, self.path / "scene.yaml")
         # Snapshot file paths are portable. Input textures are referenced by hash.
-        snapshots = {"camera": camera, "calibration": calibration}
-        if original != calibration:
-            snapshots["sensor_calibration"] = original
-        source = "sensor_calibration.yaml" if original != calibration else "calibration.yaml"
-        snapshots["experiment"] = dict(experiment, calibration=source)
         if rig:
             write_json(self.path / "camera_rig.json", rig)
-            snapshots["experiment"].update(camera_rig="camera_rig.json", calibration=None)
+            snapshots["experiment"]["camera_rig"] = "camera_rig.json"
         for name, values in snapshots.items():
             (self.path / f"{name}.yaml").write_text(
                 yaml.safe_dump(values, sort_keys=False, allow_unicode=True), encoding="utf-8"
@@ -366,7 +374,7 @@ class Recorder:
         else:
             command.extend(["run", "--mode", mode])
         command.extend(["--seed", str(seed)])
-        for name in ("scene", "camera", "experiment"):
+        for name in ("scene", "camera", "experiment") if imaging else ("scene", "experiment"):
             command.extend(["--" + name, str(self.path / f"{name}.yaml")])
         self.manifest = {
             "schema": SCHEMA,

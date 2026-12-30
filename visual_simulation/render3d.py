@@ -124,7 +124,8 @@ def _body(world):
 
 
 def _optics(down, gimbal):
-    yield from _frustum_edges(down, "#009c67")
+    if down:
+        yield from _frustum_edges(down, "#009c67")
     if gimbal:
         yield from _frustum_edges(gimbal, "#ef8523")
 
@@ -324,8 +325,8 @@ class WorldView(QQuickWidget):
     def set_scene(self, scene, camera, *, fit=True):
         """Refresh physical surfaces independently from the calibration table."""
         world = scene.get("world", {})
-        down = frustum(camera["width"], camera["height"], camera["K"], camera["T_fcu_camera"])
-        camera_options = world.get("cameras", {}).get("gimbal")
+        down = frustum(camera["width"], camera["height"], camera["K"], camera["T_fcu_camera"]) if camera else None
+        camera_options = world.get("cameras", {}).get("gimbal") if camera else None
         gimbal = _gimbal(camera_options) if camera_options else None
         lower, upper = _bounds(scene)
         center = position([*(0.5 * (lower + upper)), scene["ground_z"] + 1.5])

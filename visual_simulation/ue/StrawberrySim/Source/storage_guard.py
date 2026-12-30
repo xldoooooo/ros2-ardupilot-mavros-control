@@ -90,6 +90,23 @@ def _link(info):
     return stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
 
 
+def usage(paths, device):
+    """Measure a writer's current files and free bytes above policy, never crossing its approved drive."""
+    roots = {Path(path).resolve() for path in paths}
+    spare = []
+    for root in roots:
+        path = _existing(root)
+        if path.stat().st_dev != device:
+            raise ValueError(f"记录目录的存储设备已变化，原预留不可用 · {path}")
+        disk = shutil.disk_usage(path)
+        floor, _, _ = _policy(path, device, disk.total)
+        spare.append(disk.free - floor)
+    # A named archive can be a sibling mount, a link or a subdirectory already counted above.
+    seen = set()
+    size = sum(_usage(root, device, seen) for root in roots if roots.isdisjoint(root.parents))
+    return size, min(spare)
+
+
 def _active(pid, created):
     if not pid:
         return time.time() - created < UPLOAD_TTL

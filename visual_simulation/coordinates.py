@@ -14,6 +14,19 @@ def wrap(angle):
     return (angle + pi) % (2 * pi) - pi
 
 
+def mount_transform(pose, mount):
+    """Compose ENU <- FCU <- mount once for sensor projection and physical clearance."""
+    if np.shape(pose) != (6,) or not np.isfinite(pose).all():
+        raise ValueError("位姿需要有限的 [x, y, z, roll, pitch, yaw]，角度用弧度")
+    sr, sp, sy = np.sin(pose[3:])
+    cr, cp, cy = np.cos(pose[3:])
+    rotation = np.array([[cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+                         [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+                         [-sp, cp * sr, cp * cr]])
+    mount = np.asarray(mount)
+    return rotation @ mount[:3, :3], pose[:3] + rotation @ mount[:3, 3]
+
+
 def rpy(x, y, z, w):
     """Intrinsic ZYX angles from a quaternion, allowing for JSON rounding."""
     norm = hypot(x, y, z, w)

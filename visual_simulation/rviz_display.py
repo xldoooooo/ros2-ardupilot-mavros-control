@@ -191,7 +191,8 @@ def picture(record, static, t, stamp):
             display.vehicle(name, frame, t)
             if name == record.pose_stream:
                 camera = record.manifest.get("image_camera", record.manifest["camera"])
-                display.frustum(row["pose"], camera, record.manifest["scene"]["ground_z"])
+                if camera is not None:
+                    display.frustum(row["pose"], camera, record.manifest["scene"]["ground_z"])
     reset = Marker(action=Marker.DELETEALL)
     reset.header.frame_id = WORLD
     return MarkerArray(markers=[reset, *static.markers, *display.markers]), transforms

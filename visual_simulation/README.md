@@ -2,6 +2,8 @@
 
 运行 `.venv/bin/python -m visual_simulation workbench` 打开[综合仿真工作台](workbench/README.md#四种模式)。默认选中快速仿真，可按任务切换到高保真仿真、场景探索或后台实验。选择模式后先预检，再显式启动。
 
+**无图直线飞行**可用 `.venv/bin/python -m visual_simulation station --experiment timed --no-watch`。按[手动说明](station.md)准备隔离构建。此配置保留 FDM、Odin、飞控与命令时间线，校准点由机载端等待 5 秒。回放按实测位姿步进。
+
 **[十点巡检与无界面批处理](integration.md)** 支持隔离 ground_station 手动飞行、只读三维工作台、本机 02/03 自动巡检、共享下视、原生避障、故障注入及中断续跑。直接运行 `.venv/bin/python -m visual_simulation station` 进入 ground_station 待命。首次飞行先按下文构建。
 
 **[工业厂房和草莓工厂](factory/README.md)** 内置参数化叶丛、分层补光与四旋翼。先用 `.venv/bin/python -m visual_simulation.factory.dynamics --build` 构建可选的 C++17 植株求解器，再用 `.venv/bin/python -m visual_simulation workbench --scene strawberry_fuyang` 打开。三维机体视角可点「演示」和「气流」。运行无需 Blender。见[动态建模与复测](realism.md)和[二期验收](phase2-results.md)。

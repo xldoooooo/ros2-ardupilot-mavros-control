@@ -297,15 +297,18 @@ class Evidence(QTabWidget):
     def _phases(self):
         """Use observed times only. Missing final samples and fusion stay unknown after ACK."""
         jobs = self.stats[0].get("jobs", [])
-        self.phases.setRowCount(max(1, len(jobs)*len(PHASES)))
-        if not jobs:
+        groups = [(f"T{job.get('tag_id')}   {job.get('job')}", job["times"], PHASES) for job in jobs]
+        for interval in self.stats[0].get("timed_holds", ()):
+            point = interval["waypoint"]
+            title = f"航点 {point + 1}" if point >= 0 else "未知航点"
+            groups.append((title, interval, {"start": "进入定时校准", "end": "退出定时校准"}))
+        self.phases.setRowCount(max(1, sum(len(stages) for _, _, stages in groups)))
+        if not groups:
             self.phases.setItem(0, 0, QTableWidgetItem("无校准记录"))
         i = 0
-        for job in jobs:
-            times = job["times"]
-            title = f"T{job.get('tag_id')}   {job.get('job')}"
+        for title, times, stages in groups:
             start = times.get("start")
-            for key, stage in PHASES.items():
+            for key, stage in stages.items():
                 stamp = times.get(key)
                 if stamp is not None:
                     self.phase_index.append((stamp, i))

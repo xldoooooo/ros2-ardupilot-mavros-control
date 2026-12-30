@@ -137,7 +137,7 @@ class WorldPanel(QWidget):
         self.scene, self.camera, self.camera_rig = scene, camera, rig
         self.dirty, self.fit = True, fit
         self.sensors, self.assembly, self.optics_state = sensors, None, None
-        mounted = "gimbal" in scene.get("world", {}).get("cameras", {})
+        mounted = camera is not None and "gimbal" in scene.get("world", {}).get("cameras", {})
         with QSignalBlocker(self.optic):
             previous = self.optic.currentText()
             self.optic.clear()
@@ -152,7 +152,10 @@ class WorldPanel(QWidget):
                 if previous:
                     self.optic.setCurrentText(previous)
                 mounted = self.optic.count() > 0
+        self.mode.model().item(5).setEnabled(camera is not None)
         self.mode.model().item(6).setEnabled(mounted)
+        if self.mode.currentText() in ("下视", "云台") and camera is None:
+            self.mode.setCurrentIndex(0)
         if self.mode.currentIndex():
             self.refresh()
         else:

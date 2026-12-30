@@ -15,6 +15,7 @@ import numpy as np
 from .coordinates import wrap
 from .extensions import cross_track
 from .recording import TIME, write_json
+from .replay import station_executions
 
 TRACKS = ("truth", "raw", "extnav", "ekf", "reference")
 # The deployment matcher admits 20 ms on either side. Do not bridge larger holes.
@@ -52,9 +53,10 @@ def _legs(r):
     if executions:
         # ground_station may edit the next route after landing. Missing submission times
         # leave the execution ordinal ambiguous, even if the coordinates agree.
-        if [e["ticket"] for e in executions] != [e.get("ticket") for e in sent]:
+        try:
+            routes = [e["points"] for e in station_executions(r.manifest, sent)]
+        except ValueError:
             return [], [], {}
-        routes = [e["points"] for e in executions]
     elif not sent:
         starts, routes = [float("-inf")], [scene]  # Samples and legacy single flights.
     elif r.manifest.get("experiment", {}).get("baseline_hold_s"):
@@ -415,6 +417,25 @@ def _camera_recovery(streams):
     return recoveries
 
 
+def _timed_holds(rows):
+    """Measure the onboard wait flag on the reference clock. Never bridge a missing control tick."""
+    intervals = []
+    previous = None
+    for row in rows:
+        contiguous = previous is not None and row["seq"] == previous["seq"] + 1
+        active = row["calibration"]
+        if active and (not contiguous or not previous["calibration"]):
+            intervals.append({"waypoint": row["waypoint"], "start": row["t"] if contiguous else None,
+                              "end": None, "duration_s": None})
+        elif not active and contiguous and previous["calibration"]:
+            interval = intervals[-1]
+            interval["end"] = row["t"]
+            if interval["start"] is not None:
+                interval["duration_s"] = row["t"] - interval["start"]
+        previous = row
+    return intervals
+
+
 def _error_stats(recording):
     """Reduce one full-rate track at a time, without building unrelated display curves."""
     result = {name: {"xy_m": None, "yaw_deg": None} for name in (*TRACKS[1:], "local")}
@@ -451,6 +472,11 @@ def evaluate(recording):
     if recording.manifest["mode"] == "sitl":
         from .phases import phases
 
+        options = recording.manifest["experiment"]
+        if options.get("video", {}).get("backend") == "none":
+            metrics["camera"]["enabled"] = False
+        if options.get("timed_calibration"):
+            metrics["timed_holds"] = _timed_holds(recording.streams.get("reference", ()))
         if "rig_capture" in recording.manifest:
             metrics["rig_capture"] = recording.manifest["rig_capture"]
         metrics.update(phases(recording))

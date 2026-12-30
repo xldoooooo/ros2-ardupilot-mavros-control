@@ -1,11 +1,97 @@
-"""Check multi-camera preflight estimates without creating recordings or mounts."""
+"""Check per-drive estimates and resident session grants without starting a simulation."""
 
+import sqlite3
+from contextlib import closing
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
 
 from visual_simulation import capacity
 from visual_simulation.experiment import load_experiment
+
+
+def _headless():
+    cfg = load_experiment({"video": {"backend": "none"}, "timed_calibration": True})
+    return {"scene": {"waypoints": [{"x": 100, "y": 0, "z": 1, "tag_id": 0}]},
+            "experiment": cfg, "mode": "sitl", "camera": None}
+
+
+def test_no_image_keeps_standby_timeline_bin_and_timed_holds(tmp_path):
+    spec = _headless()
+    report = capacity.storage_summary(spec, tmp_path, manual=True)
+    assert "待机" in report and "BIN" in report and "时间线" in report
+    assert all(name not in report for name in ("JPEG", "原片", "frames", "录像"))
+    _, manual, rates = capacity._payload(spec, True)
+    assert set(rates) == {"."} and manual["."] == rates["."] * capacity._MANUAL_S > 0
+    _, timed, _ = capacity._payload(spec, False)
+    spec["experiment"]["timed_calibration"] = False
+    _, ordinary, _ = capacity._payload(spec, False)
+    assert timed["."] - ordinary["."] == pytest.approx(5 * rates["."])
+    assert not list(tmp_path.iterdir())
+
+
+def _grants():
+    with closing(sqlite3.connect(capacity.storage_guard.DB)) as db:
+        return [row[0] for row in db.execute("SELECT bytes FROM leases")]
+
+
+def test_session_renews_once_for_live_bytes_then_releases_after_archive(tmp_path, monkeypatch):
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(capacity, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    spec = _headless()
+    _, sizes, rates = capacity._payload(spec, True)
+    # Simulate a long standby without allocating the actual files.
+    live = SimpleNamespace(used=0)
+    monkeypatch.setattr(capacity.storage_guard, "usage", lambda *a: (live.used, 2**40))
+    with capacity.session_storage(spec, tmp_path) as budget:
+        assert _grants() == [(sizes["."] + capacity._LOG_BYTES) * 5 // 4]
+        clock.now = capacity._MANUAL_S - 2 * capacity._CLOSE_S
+        live.used = clock.now * rates["."]
+        budget.refresh()
+        assert len(_grants()) == 2 and sum(_grants()) == (2 * sizes["."] + capacity._LOG_BYTES) * 5 // 4
+        live.used = 0  # An intermediate was consumed; don't count every past write as current use.
+        budget.refresh()
+        assert len(_grants()) == 2
+        budget.check(next_round=True)
+    assert not _grants()
+
+
+def test_session_denied_increment_preserves_original_grant_and_reports_failure(tmp_path, monkeypatch):
+    guard = capacity.storage_guard
+    spec = _headless()
+    _, sizes, rates = capacity._payload(spec, True)
+    with capacity.session_storage(spec, tmp_path) as budget:
+        original = _grants()
+        with monkeypatch.context() as patch:
+            # A near-full session has room to close, but not for a new 30 min grant.
+            now = budget.started + capacity._MANUAL_S - 2 * capacity._CLOSE_S
+            patch.setattr(capacity, "time", SimpleNamespace(monotonic=lambda: now))
+            used = sizes["."] - rates["."] * 1.5 * capacity._CLOSE_S
+            patch.setattr(guard, "usage", lambda *a: (used, 2**40))
+            patch.setattr(guard, "_policy", lambda *a: (0, sum(original), []))
+            entered, resume = Event(), Event()
+            admit = guard._admit
+
+            def delayed(*args):
+                entered.set()
+                resume.wait()
+                return admit(*args)
+
+            patch.setattr(guard, "_admit", delayed)
+            try:
+                budget.check(next_round=True)
+                assert entered.wait(5)
+                budget.check()
+                with pytest.raises(ValueError, match="仅供收尾"):
+                    budget.check(next_round=True)
+            finally:
+                resume.set()
+            budget.thread.join(timeout=5)
+            with pytest.raises(ValueError, match="容量复核失败.*临时数据预算"):
+                budget.check(next_round=True)
+            assert _grants() == original
+    assert not _grants()
 
 
 def test_fixed_sample_and_manual_single_camera_use_distinct_time_bases(tmp_path):
@@ -18,6 +104,9 @@ def test_fixed_sample_and_manual_single_camera_use_distinct_time_bases(tmp_path)
     spec["mode"] = "sitl"
     description = capacity.storage_summary(spec, tmp_path, manual=True)
     assert "手动时长未定" in description and "JPEG" in description and "录像" not in description
+    cfg.update(shared_camera=True, shared_recording=True)
+    _, size, rates = capacity._payload(spec, True)
+    assert size["downcam"] == size["frames"] and rates["downcam"] == rates["frames"]
 
 
 def test_archive_budget_follows_retention_selection_video_and_rounds(tmp_path):

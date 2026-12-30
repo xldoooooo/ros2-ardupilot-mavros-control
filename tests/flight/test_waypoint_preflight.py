@@ -64,6 +64,16 @@ def test_calibration_window_and_route_overrides():
     assert len(errors) == 2 and "Tag 7" in errors[0] and "尺寸非法" in errors[1]
 
 
+def test_preflight_uses_only_the_current_simulation_calibration_source():
+    snapshot = replace(_operational_snapshot(armed=False), calibration_config=_CONFIG)
+    options = {"simulation": True, "snapshot": snapshot, "tags": {42: Mock()}}
+    assert not _errors(_CAL, calibration_mode="timed", **options)
+    assert "定时校准" in _errors(_CAL, search=True, calibration_mode="timed", **options)[0]
+    assert "关闭校准" in _errors(_CAL, calibration_mode="off", **options)[0]
+    assert "缺少 Tag 5" in _errors(_CAL, calibration_mode="multi", **options)[0]
+    assert not _errors(_CAL, simulation=True, calibration_mode="multi", snapshot=snapshot)
+
+
 def test_dictionary_preflight_checks_required_codes_with_old_and_new_services(monkeypatch):
     """新服务回传有效子集，旧服务含坏码，未使用的旧码都不应影响合法任务。"""
     good = _CAL._replace(calibration_tag_id=586)

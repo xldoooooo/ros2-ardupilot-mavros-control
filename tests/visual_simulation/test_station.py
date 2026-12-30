@@ -2,7 +2,9 @@
 
 import json
 import socket
+import threading
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -211,6 +213,37 @@ def test_active_stop_signals_a_pending_gate_and_reaches_the_command_loop_once(tm
         assert right.recv(1024) == b""
         right.send(b"final receipts still accepted")
         assert left.recv(1024) == b"final receipts still accepted"
+
+
+def test_standby_capacity_failure_requests_stop_and_drains_peer(tmp_path, monkeypatch):
+    """The receiver owns the budget even before the first display packet."""
+    visual, worker, budget, done = session.Session(tmp_path, experiment="timed"), Mock(), Mock(), Mock()
+    budget.check.side_effect = ValueError("仿真容量复核失败")
+    monkeypatch.setattr(session, "session_storage", lambda *_: nullcontext(budget))
+    ready = threading.Event()
+    peer = None
+
+    def spawn(spec, *, control):
+        nonlocal peer
+        peer = control.dup()
+        peer.settimeout(3)
+        ready.set()
+        visual.path.mkdir()
+        data = {"station_id": spec["station_id"], "status": "cancelled"}
+        (visual.path / "manifest.json").write_text(json.dumps(data))
+        worker.wait.return_value = 130
+        return worker
+
+    monkeypatch.setattr(session, "spawn", spawn)
+    assert visual.initialize_simulation(Mock(), done)
+    assert ready.wait(3)
+    with peer:
+        assert json.loads(peer.recv(4096))["op"] == "stop"
+        assert peer.recv(4096) == b""
+    visual.thread.join(3)
+    done.assert_called_once_with(False, "仿真容量复核失败")
+    worker.wait.assert_called_once()
+    assert not visual.ready and not visual._budget and not visual.worker
 
 
 def test_worker_failure_shows_final_reason_and_cleans_observer(tmp_path, monkeypatch):

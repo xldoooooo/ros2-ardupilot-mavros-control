@@ -13,7 +13,7 @@ from .models import (
 )
 from .waypoint_coordinates import task_waypoint_to_local
 from .waypoint_io import RouteTag, WaypointCollection, normalize_waypoint
-from .waypoint_submission import hardware_tag_error
+from .waypoint_submission import hardware_tag_error, validate_calibration
 
 if TYPE_CHECKING:
     from .upstream.sequence import ExecutionPlan
@@ -25,7 +25,7 @@ _MIN_Z, _MAX_Z = 0.1, 50.0
 def waypoint_errors(
     points: WaypointCollection, snapshot: VehicleSnapshot, *, strategy: WaypointFlightStrategy,
     generator: WaypointReferenceGenerator, controller: WaypointTrackingController,
-    search: bool, simulation: bool, tags: Mapping[int, RouteTag],
+    search: bool, simulation: bool, tags: Mapping[int, RouteTag], calibration_mode: str | None = None,
 ) -> list[str]:
     """汇总确定会被当前提交链路拒绝的原因，不从暂时未就绪推断任务失败。"""
     if not points:
@@ -43,7 +43,11 @@ def waypoint_errors(
         snapshot.onboard_available and snapshot.connected and not snapshot.endpoint_conflict
         and snapshot.interface_version == INTERFACE_VERSION
     )
-    config = snapshot.calibration_config if trusted and not simulation else None
+    if not simulation:
+        calibration_mode = None
+    if calibration_mode in ("off", "timed"):
+        tags = {}
+    config = snapshot.calibration_config if trusted and (not simulation or calibration_mode == "multi") else None
     window = deque(maxlen=config.window_size if config else 0)
     required = set()
     for index, record in enumerate(points, 1):
@@ -67,6 +71,11 @@ def waypoint_errors(
                     errors.append(f"{label} · 本地高度 {z} m 超出 [{_MIN_Z}, {_MAX_Z:g}] m。")
         if not point.is_calibration:
             continue
+        if not required:
+            try:
+                validate_calibration((point,), calibration_mode, search)
+            except ValueError as exc:
+                errors.append(str(exc))
         tag_id = point.calibration_tag_id
         required.add(tag_id)
         if trusted and snapshot.navigation_frame == "map":
@@ -94,7 +103,7 @@ def waypoint_errors(
             tag.validate()
         except ValueError as exc:
             errors.append(f"Tag {tag_id} · {exc}")
-    if search and required and trusted:
+    if search and required and trusted and calibration_mode not in ("off", "timed"):
         # 机载协议 0 也可能只是校准心跳暂时中断，不能据此判断实机不兼容。
         if simulation and snapshot.tag_search_protocol == 0:
             errors.append("自动寻码协议不兼容，仿真等待校准不支持自动寻码。")
@@ -107,12 +116,13 @@ def waypoint_errors(
 
 def inspection_error(
     plan: ExecutionPlan, snapshot: VehicleSnapshot, *, simulation: bool, tags: Mapping[int, RouteTag],
+    calibration_mode: str | None = None,
 ) -> str:
     """按 03 实际执行副本和本次生效的 Tag 检查，保留错误顺序与原提示。"""
     errors = waypoint_errors(
         plan.waypoints, snapshot, strategy=plan.strategy,
         generator=plan.reference_generator, controller=plan.tracking_controller,
-        search=plan.tag_search, simulation=simulation, tags=tags,
+        search=plan.tag_search, simulation=simulation, tags=tags, calibration_mode=calibration_mode,
     )
     if not errors:
         return ""

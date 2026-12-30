@@ -103,6 +103,7 @@ def test_unfinished_worker_does_not_leave_a_running_record(tmp_path, monkeypatch
         rec.close("running")
         return -11
 
+    monkeypatch.setattr("visual_simulation.__main__.resources", lambda _: [])
     monkeypatch.setattr(isolation, "launch", exited)
     assert (
         run_experiment("sitl", "standard", "refresh", {}, tmp_path / "exit", 42) == -11

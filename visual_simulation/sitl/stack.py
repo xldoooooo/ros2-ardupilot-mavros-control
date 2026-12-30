@@ -128,12 +128,13 @@ class Stack:
             )
         defaults = self.ap / "Tools/autotest/default_params/copter.parm"
         revision = self.ws / "revision"
+        node = self.ws / "correction_service/correction_service/node.py"
         watch = self.ws / "correction_service/correction_service/tag_watch.py"
         self.rec.update(
             stack={
                 "home": HOME,
                 "revision": revision.read_text().strip() if revision.is_file() else None,
-                "node_sha256": sha256(self.ws / "correction_service/correction_service/node.py"),
+                "node_sha256": sha256(node) if node.is_file() else None,
                 "tag_watch_sha256": sha256(watch) if watch.is_file() else None,
                 "controller_sha256": sha256(self.ws / "install/onboard_control/lib/onboard_control/onboard_control_node"),
                 "defaults_sha256": sha256(defaults),
@@ -184,7 +185,7 @@ class Stack:
         # ground_station may choose straight or line at takeoff. Both need a safe virtual
         # worker configured before the onboard process starts.
         visual_station = self.rec.manifest.get("driver") in STATION_DRIVERS and not experiment["native_planner"]
-        if experiment["strategy"] == "line" or visual_station:
+        if experiment["video"]["backend"] != "none" and (experiment["strategy"] == "line" or visual_station):
             from line_follow.config import load_settings
 
             adapter = ROOT / "visual_simulation/line/ros_input.py"
@@ -215,7 +216,7 @@ class Stack:
                 *suffix,
                 self.config / "control.yaml",
                 "-p",
-                "simulation_calibration:=false",
+                "simulation_calibration:=" + ("true" if experiment.get("timed_calibration") else "false"),
                 "-p",
                 "require_odin:=true",
                 *options,

@@ -105,8 +105,8 @@ class _Detector:
 
         from .sitl.isolation import workspace
 
-        root = workspace() / "config/aircraft"
-        general = yaml.safe_load((root / "uav002/correction/general_settings.yaml").read_text())
+        root = workspace() / "config/aircraft/simulation"
+        general = yaml.safe_load((root / "correction/general_settings.yaml").read_text())
         detection = DetectionSettings(**dict(general["detection"], image_scale=1.0, roi_enabled=True))
         k = np.asarray(lens["K"])
         self.mount = np.asarray(lens["T_fcu_camera"])
@@ -119,7 +119,7 @@ class _Detector:
         self.detector = AprilTagDetector(
             Intrinsics(lens["width"], lens["height"], k, np.asarray(lens["D"]), None), detection
         )
-        settings = load_settings(root / "simulation")
+        settings = load_settings(root)
         self.line = Detector(settings.image_scale, settings.roi_enabled)
 
     def observe(self, jpeg, stamp):

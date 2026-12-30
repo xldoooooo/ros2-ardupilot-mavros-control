@@ -59,6 +59,18 @@ def pair(tmp_path):
         yield client, server
 
 
+def test_capacity_refuses_new_round_but_allows_takeover_and_landing(pair):
+    client, server = pair
+    client._budget = Mock()
+    client._budget.check.side_effect = ValueError("仅供收尾")
+    with pytest.raises(ValueError, match="仅供收尾"):
+        client.request_takeoff(1.2, *_PROFILE, **_CONFIRM)
+    assert client.request_hover(**_CONFIRM) == 1
+    assert client.request_land(**_CONFIRM) == 2
+    client._budget.check.assert_called_once_with(next_round=True)
+    assert [packets.receive(server.channel)["op"] for _ in range(2)] == ["hover", "land"]
+
+
 def test_local_preview_and_authorization_expire_together(pair):
     client, server = pair
     snapshot, instance, generation, grant = client.command_context()

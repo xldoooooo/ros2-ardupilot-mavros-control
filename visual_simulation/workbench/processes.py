@@ -52,7 +52,10 @@ def prepare_run(scene, camera, mode, options, seed, parent=None, *, flight=None)
     else:
         scene_file = base / "scene.yaml"
         save_scene(scene, scene_file)
-    for name, values in (("camera", camera), ("experiment", options)):
+    inputs = {"experiment": options}
+    if options["video"]["backend"] != "none":
+        inputs["camera"] = camera
+    for name, values in inputs.items():
         (base/f"{name}.yaml").write_text(
             yaml.safe_dump(values, allow_unicode=True, sort_keys=False), encoding="utf-8")
     output = base / "record"
@@ -60,10 +63,11 @@ def prepare_run(scene, camera, mode, options, seed, parent=None, *, flight=None)
     if flight:
         path, number = flight
         command = ["from-log", str(path), "--flight", str(number)]
-    return output, [
-        *command, "--scene", str(scene_file), "--camera", str(base/"camera.yaml"),
-        "--experiment", str(base/"experiment.yaml"), "--output", str(output), "--seed", str(seed),
-    ]
+    command.extend(["--scene", str(scene_file)])
+    if "camera" in inputs:
+        command.extend(["--camera", str(base / "camera.yaml")])
+    return output, [*command, "--experiment", str(base / "experiment.yaml"), "--output", str(output),
+                    "--seed", str(seed)]
 
 
 class Child(QProcess):

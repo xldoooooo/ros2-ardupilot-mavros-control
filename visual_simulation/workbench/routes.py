@@ -8,6 +8,7 @@ from math import degrees
 
 from PySide6.QtWidgets import QDialog, QTableWidget, QTableWidgetItem, QVBoxLayout
 
+from ..replay import station_executions
 from ..scene import line_paths, validate_scene
 from .ui import button, label
 
@@ -105,14 +106,17 @@ def _round_routes(saved, inspection, events, label="", first=0.0):
 
 def _station_routes(record, events, scene):
     """Older ground_station records contain the full copy only on the submission event."""
-    executions = {item["ticket"]: item["points"] for item in record.manifest.get("executions", [])}
+    executions = station_executions(record.manifest, events)
     yield "初始场景", 0.0, scene["waypoints"]
-    for event in events:
-        ticket = event["ticket"]
-        points = executions.pop(ticket) if ticket in executions else event["points"]
-        yield f"ground_station 执行 #{ticket}", event["t"], points
-    if executions:
-        raise ValueError("清单有执行副本但缺少对应的 submitted 时间")
+    for execution, event in zip(executions, events, strict=True):
+        points = execution["points"]
+        request = execution.get("request", {})
+        if numbers := request.get("photo_nos"):
+            points = [dict(p, photo_no=number) for p, number in zip(points, numbers, strict=True)]
+        title = f"ground_station 执行 #{execution['ticket']}"
+        if "number" in request:
+            title += f" · 请求 #{request['number']}"
+        yield title, event["t"], points
 
 
 def replay_routes(record, scene):

@@ -420,7 +420,7 @@ def _expand(plan, *, base=None):
     """Use explicit Cartesian axes. Never mutate aliases shared between YAML cases."""
     axes = plan.get("matrix", {})
     allowed = {"scene", "camera", "seed", "strategy", "fault", "correction", "generator", "tracker",
-               "camera_rig", "sensors", "rig_retention", "backend"}
+               "camera_rig", "sensors", "rig_retention", "backend", "timed_calibration"}
     if (
         not isinstance(axes, dict)
         or axes.keys() - allowed
@@ -572,8 +572,6 @@ def _input_digest(scene, experiment, camera, calibration):
 
 def _resolve(path, case):
     """Fingerprint resolved YAML inputs, including external camera and experiment files."""
-    from .camera import load_camera
-
     values = deepcopy(case)
     for key in ("scene", "camera"):
         if isinstance(values.get(key), str) and Path(values[key]).suffix:
@@ -596,7 +594,11 @@ def _resolve(path, case):
         fields.pop("rig_retention", None)
     cfg = load_experiment(fields, backend=values.get("backend"), camera_rig=selected)
     camera = values.get("camera", "refresh")
-    if not cfg["camera_rig"]:
+    if cfg["video"]["backend"] == "none":
+        camera = None
+    elif not cfg["camera_rig"]:
+        from .camera import load_camera
+
         camera = load_camera(camera)
     scene, physical, assumed = resolve_inputs(source, camera, cfg)
     values.update(experiment=cfg, camera=camera)
@@ -802,7 +804,7 @@ def main(args=None):
                 command.add_argument("--camera-rig", help="多相机配置文件或预设 01、03、04、04-ue、04-fixed")
                 command.add_argument("--sensors", help="装配中的 all 或逗号分隔的实例 ID")
                 command.add_argument("--rig-retention", choices=tuple(RIG_RETENTION), help="巡检录像期间的原片保留范围")
-                command.add_argument("--backend", choices=("egl", "ue"), help="隔离 SITL 的成像后端")
+                command.add_argument("--backend", choices=("none", "egl", "ue"), help="隔离 SITL 的成像后端，none 关闭成像")
             command.add_argument("--rectify", action=argparse.BooleanOptionalAction,
                                  help="输出去畸变画面，--no-rectify 保留原始镜头畸变")
             command.add_argument("--residual-px", type=float, help="去畸变后角点残差，0 为理想针孔")

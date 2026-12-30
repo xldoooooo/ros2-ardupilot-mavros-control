@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import select
 import socket
 import subprocess
 import sys
@@ -23,15 +24,10 @@ from ground_station_core.models import (
     WaypointTrackingController,
 )
 from ground_station_core.process_manager import CleanupReport
+from ground_station_core.waypoint_submission import validate_calibration
 
-from .capacity import (
-    capture_line,
-    check_storage,
-    storage_estimate,
-    storage_guard,
-    writes,
-)
-from .experiment import experiment_fields
+from .capacity import capture_line, check_storage, session_storage
+from .experiment import calibration_mode, experiment_fields
 from .preflight import describe, prepare
 from .recording import ROOT, write_json
 from .sitl import station_packets
@@ -78,7 +74,9 @@ class Session:
             experiment = dict(experiment_fields(experiment), tag_search=True)
         self.spec = prepare("sitl", scene, "refresh", experiment, seed, manual=True)
         self.scene, self.options = self.spec["scene"], self.spec["experiment"]
+        self.calibration_mode = calibration_mode(self.options)
         self.strategies = strategies(self.options)
+        self._budget = None
         self.path = self.channel = self.worker = self.viewer = None
         self.thread = None
         self.lock = threading.RLock()
@@ -183,9 +181,12 @@ class Session:
     def _run(self, status, done):
         """Reserve before opening the station socket, through worker shutdown."""
         try:
-            requests = writes([storage_estimate(self.spec, self.path, manual=True)])
-            with storage_guard.reserve(requests):
-                self._receive(status, done)
+            with session_storage(self.spec, self.path) as budget:
+                self._budget = budget
+                try:
+                    self._receive(status, done)
+                finally:
+                    self._budget = None
         except (OSError, ValueError, RuntimeError) as exc:
             with self.lock:
                 self.error = str(exc)
@@ -244,6 +245,7 @@ class Session:
     def _receive(self, status, done):
         """Receive display data outside the Qt thread, retaining every command outcome."""
         notified = False
+        capacity_stop = False
         try:
             status(LogLevel.INFO, f"ground_station 手动 · 隔离 SITL 预检 · 等待 EKF 和传感器 · {self.path}")
             spec = dict(self.spec, path=str(self.path), station_id=self.id)
@@ -252,7 +254,22 @@ class Session:
                 if self.stopping:
                     return
                 self.worker = spawn(spec, control=peer)
-            while (frame := station_packets.receive(self.channel)) is not None:
+            while True:
+                if not self.stopping:
+                    try:
+                        self._budget.check()
+                    except ValueError as exc:
+                        # Use the ordinary STOP half-close and continue to drain reliable events.
+                        capacity_stop = True
+                        self.error = str(exc)
+                        status(LogLevel.ERROR, self.error)
+                        self.cleanup()
+                # Also observe the storage monitor during long, silent startup waits.
+                if not select.select([self.channel], [], [], 0.5)[0]:
+                    continue
+                frame = station_packets.receive(self.channel)
+                if frame is None:
+                    break
                 with self.lock:
                     self._accept(frame)
                     if not notified and self.ready:
@@ -261,7 +278,7 @@ class Session:
                         choices = " / ".join(item.label for item in self.strategies.values())
                         done(True, f"隔离仿真就绪 · {choices} · {self.path}")
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
-            self.error = f"仿真连接失败 · {exc}"
+            self.error = self.error or f"仿真连接失败 · {exc}"
         finally:
             with self.lock:
                 self._received_at = None
@@ -296,7 +313,7 @@ class Session:
                 self.truth = None
                 self.worker = None
                 self.busy = False
-            if self.error and not self.stopping:
+            if self.error and (not self.stopping or capacity_stop):
                 done(False, self.error)
 
     def _send(self, op, *, confirmed_generation=None, confirmed_lease_generation=None,
@@ -306,6 +323,8 @@ class Session:
             if op != "stop":
                 if not self.ready or not self.channel:
                     raise ValueError("隔离会话未就绪")
+                if op == "takeoff" and self._budget is not None:
+                    self._budget.check(next_round=True)
                 snapshot, instance, generation, grant = self.command_context()
                 if (confirmed_generation is None) != (confirmed_lease_generation is None):
                     raise ValueError("缺少确认时的连接或持权代次")
@@ -346,6 +365,7 @@ class Session:
             points = tuple(waypoints)
             if self.options["native_planner"] and any(point.is_calibration for point in points):
                 raise ValueError("原生规划会话不支持校准航点")
+            validate_calibration(points, self.calibration_mode, tag_search)
             if tag_search and not self.options["tag_search"]:
                 raise ValueError("本轮未启用自动寻码能力")
             return self._send(

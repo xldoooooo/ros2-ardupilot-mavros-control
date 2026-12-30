@@ -34,10 +34,8 @@ from ground_station_core.qt_ui.preview_tags import PreviewTags
 from ground_station_core.qt_ui.theme import apply_theme
 from ground_station_core.upstream.journal import RawFrameJournal
 from ground_station_core.upstream.models import UpstreamConnectionSnapshot
-from ground_station_core.waypoint_io import Waypoint
+from ground_station_core.waypoint_io import Route, RouteTag, Waypoint
 
-from .camera import CAMERAS
-from .cameras.schema import AIRCRAFT_RIGS, load_rig
 from .experiment import experiment_fields, inspection04_imaging
 from .layout import LAYOUTS, layout_choices, load_layout
 from .preflight import resources
@@ -114,9 +112,9 @@ class _Tags(PreviewTags):
 
     def _load_simulation(self):
         """Read only the session-local effective file, never the lightweight demo table."""
-        if self.session.options["native_planner"]:
+        if self.session.calibration_mode != "multi":
             self.invalidate()
-            self.reason = "原生规划会话未启用校准"
+            self.reason = "当前仿真未启用视觉校准，不使用 Tag 表"
             return
         try:
             path = self.session.path / "config/correction/tag_pose.csv"
@@ -166,7 +164,7 @@ class StationWindow(GroundStationWindow):
         self.replay_button.clicked.connect(self._replay)
         self.sim_options = QPushButton("仿真选项")
         menu = QMenu(self.sim_options)
-        if not session.options["native_planner"]:
+        if session.calibration_mode == "multi":
             menu.addAction("为当前航线指定 Tag CSV…", self._import_tags)
             menu.addAction("撤销指定，使用航线表或会话缓存", self._clear_tags)
             menu.addSeparator()
@@ -177,11 +175,15 @@ class StationWindow(GroundStationWindow):
             ("中断 Odin", "odin_outage"),
         ):
             item = menu.addAction(label + " 2 秒", lambda checked=False, key=action: self._inject(key))
+            if action in ("hide_tags", "camera_stop") and imaging == "NONE":
+                item.setEnabled(False)
+                item.setText(f"{label} · 无图模式未启用下视")
             if action == "hide_tags" and session.options["video"]["backend"] == "ue":
                 item.setEnabled(False)
                 item.setText("遮挡 Tag · UE 直传不支持运行期遮挡")
         self.sim_options.setMenu(menu)
         self.bound_route = self.bound_tags = None
+        self.waypoints.waypoints_changed.connect(self._revoke_bound_tags)
         truth = QCheckBox("真值点")
         for button in (self.view_button, self.replay_button, self.sim_options, truth):
             self.nav_left.layout().addWidget(button)
@@ -291,7 +293,7 @@ class StationWindow(GroundStationWindow):
         try:
             table = _read_tags(Path(path))
             self.bound_tags = {
-                k: (v.x, v.y, v.z, math.degrees(v.yaw_rad), v.size_m) for k, v in table.items()
+                k: RouteTag(v.x, v.y, v.z, math.degrees(v.yaw_rad), v.size_m) for k, v in table.items()
             }
             self.bound_route = self.waypoints.waypoints
             self.sim_options.setText(f"仿真表 · {len(table)} 码")
@@ -304,12 +306,23 @@ class StationWindow(GroundStationWindow):
         self.bound_route = self.bound_tags = None
         self.sim_options.setText("仿真选项")
 
+    def _revoke_bound_tags(self):
+        """An edit followed by undo must not resurrect a previously imported CSV."""
+        if self.bound_route is not None:
+            self._clear_tags()
+            self.activity_banner.set_message("航点已改动，已撤销本轮指定的 Tag 表", LogLevel.WARN)
+
+    def _editor_route(self):
+        """The shared submission step freezes the selected table alongside the edited points."""
+        return Route(self.waypoints.waypoints, self._route_tags())
+
     def _route_tags(self):
+        if self.session.calibration_mode != "multi":
+            return {}
         if self.bound_route is not None:
             if self.bound_route == self.waypoints.waypoints:
                 return self.bound_tags
-            self._clear_tags()
-            self.activity_banner.set_message("航点已改动，已撤销本轮指定的 Tag 表", LogLevel.WARN)
+            self._revoke_bound_tags()
         route = getattr(self.waypoints, "route", None)
         return route.tags if route else {}
 
@@ -538,6 +551,9 @@ def _manual_options(profile, *, native, imaging, rig, search, shared):
 
 def choose_session(owner):
     """Preflight one frozen manual session before leaving an idle ground_station window."""
+    from .camera import CAMERAS
+    from .cameras.schema import AIRCRAFT_RIGS, load_rig
+
     def idle():
         snapshot = owner._ros.snapshot()
         return not (

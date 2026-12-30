@@ -204,6 +204,7 @@ def test_old_profiles_keep_original_02_and_local_insertions(tmp_path, name):
 def test_camera_error_aborts_execution_but_allows_cleanup_observation(monkeypatch):
     mission = Mission.__new__(Mission)
     mission.node = SimpleNamespace(feed=SimpleNamespace(error="camera failure"))
+    mission.poll_control = Mock()
     mission.rec = SimpleNamespace(timeline_error=None)
     mission.stack, mission.telemetry, mission.cleaning = Mock(), None, False
     monkeypatch.setattr("select.select", lambda *_: ([], [], []))
@@ -222,7 +223,8 @@ def test_camera_error_aborts_execution_but_allows_cleanup_observation(monkeypatc
 
 def test_unsupported_ue_live_tag_hiding_is_rejected_without_scheduling():
     feed = SimpleNamespace(ue=True, schedule=Mock())
-    mission = SimpleNamespace(ctrl=Mock(), node=SimpleNamespace(feed=feed), rec=Mock())
+    mission = SimpleNamespace(ctrl=Mock(), node=SimpleNamespace(feed=feed), rec=Mock(),
+                              options={"video": {"backend": "ue"}})
     command = {"op": "inject", "action": "hide_tags", "duration_s": 2}
     client, server = socket.socketpair()
     with client, server:

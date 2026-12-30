@@ -6,7 +6,7 @@ GLB triangles. Body distance keeps separate rigid, berry and soft-foliage estima
 
 import numpy as np
 
-from ..camera import camera_transform
+from ..coordinates import mount_transform
 from ..geometry import boxes_at
 from ..scanner import _signed, first_hits
 from .propeller import guard_rails
@@ -125,7 +125,7 @@ class Survey:
             for i, (mid, half) in enumerate(zip((lo + hi) * 0.5, (hi - lo) * 0.5)):
                 bounds["fruit" if self.fruit[part.begin + i] else "soft"].append((mid, half))
         body = self.world["body"]
-        rotation, center = camera_transform(pose, np.eye(4))
+        rotation, center = mount_transform(pose, np.eye(4))
         h = body["hub_xy_m"]
         hubs = [[h * i, h * j, 0.0] for i in (-1, 1) for j in (-1, 1)]
         result = {"intrusion_m": float(overhang)}

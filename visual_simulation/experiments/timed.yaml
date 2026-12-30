@@ -1,0 +1,4 @@
+# Ground station default. The onboard controller waits five seconds at each calibration point.
+video: {backend: none}
+correction: 'off'
+timed_calibration: true

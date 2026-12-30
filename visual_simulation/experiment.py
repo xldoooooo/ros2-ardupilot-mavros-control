@@ -206,10 +206,10 @@ def inspection04_imaging(backend):
 
 def standard_04(rig, backend):
     """Only an unmodified preset can follow a backend switch automatically."""
-    from .camera_rig import load_rig
-
     if backend not in ("egl", "ue") or not rig:
         return False
+    from .camera_rig import load_rig
+
     if isinstance(rig, dict) and rig.get("aircraft_id") == "04":
         # Compare the entire frozen assembly. Trusting its ID or a stale hash could lose edits.
         try:
@@ -288,11 +288,22 @@ def rig_differences(cfg):
     return differences
 
 
+def calibration_mode(options):
+    """Describe the effective behavior of a calibration waypoint in a validated experiment."""
+    return "timed" if options.get("timed_calibration") else options["correction"]
+
+
 def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None, rig_retention=None):
     """Merge a full or partial YAML experiment into fresh independent defaults."""
     cfg = deepcopy(DEFAULTS)
     data = experiment_fields(path)
     for name, values in data.items():
+        # Keep the optional timing switch out of pre-existing visual batch fingerprints.
+        if name == "timed_calibration":
+            if not isinstance(values, bool):
+                raise TypeError("timed_calibration 必须是布尔值")
+            cfg[name] = values
+            continue
         if (name, values) in (("rig_archive", "tar"), ("rig_video", "nvenc")):
             cfg[name] = values  # Keep old frozen experiments and batch fingerprints unchanged.
             continue
@@ -315,6 +326,8 @@ def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None, r
         cfg["sensors"] = sensors
     if rig_retention is not None:
         cfg["rig_retention"] = rig_retention
+    if video["backend"] == "none" and cfg["camera_rig"] is not None:
+        raise ValueError("无图模式不能启用 camera_rig，请移除装配或选择对应成像后端")
     retention = cfg["rig_retention"]
     if not isinstance(retention, str) or retention not in RIG_RETENTION:
         raise ValueError("rig_retention 仅支持 full、events 或 checkpoints")
@@ -333,6 +346,21 @@ def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None, r
         cfg["correction"] = "off"
     if cfg["correction"] not in ("off", "single", "multi"):
         raise ValueError("correction 仅支持 off / single / multi")
+    if cfg.get("timed_calibration") and (cfg["correction"] != "off" or cfg["baseline_hold_s"]):
+        raise ValueError("定时校准需要 correction=off，不能与视觉校准或分段悬停并用")
+    if (cfg.get("timed_calibration") or video["backend"] == "none") and cfg["fault"] in (
+        "restart", "timeout", "late_result", "delay_raw", "session_after",
+    ):
+        raise ValueError("该故障注入依赖视觉校准服务或其应用结果")
+    if video["backend"] == "none":
+        cfg.setdefault("timed_calibration", False)
+        if cfg["correction"] != "off" or cfg["tag_search"]:
+            raise ValueError("无图模式不能使用视觉校准和自动寻码，请选择定时校准或关闭校准")
+        if cfg["inspection"] or cfg["shared_camera"] or cfg["strategy"] == "line":
+            raise ValueError("无图模式不支持虚拟巡检录像、共享下视或视觉巡线")
+        if (video["effects"] or video["fps_changes"] or video["drop"]
+                or any(event["action"] in ("camera_stop", "hide_tags") for event in cfg["disturbances"])):
+            raise ValueError("无图模式不支持相机效果、帧率变化、掉图或隐藏 Tag")
     if not isinstance(cfg["inspection"], bool) or (
         cfg["inspection"] and (cfg["baseline_hold_s"] or cfg["correction"] != "multi")
     ):
@@ -356,7 +384,7 @@ def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None, r
         raise ValueError("自主避障需要 native_planner")
     if cfg["inspection"] and cfg["strategy"] == "hover_on_obstacle" and not cfg["native_planner"]:
         raise ValueError("上位机巡检不得使用模拟 CHECK_LINE 应答，请单独运行原生遇障悬停")
-    if cfg["native_planner"] and (cfg["correction"] != "off" or cfg["strategy"] not in
+    if cfg["native_planner"] and (cfg["correction"] != "off" or cfg.get("timed_calibration") or cfg["strategy"] not in
                                   ("avoid", "hover_on_obstacle")):
         raise ValueError("原生规划仅用于不校准的避障或遇障悬停实验")
     if cfg["strategy"] not in ("straight", "line", "line_no_camera", "hover_on_obstacle", "avoid"):
@@ -386,8 +414,8 @@ def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None, r
         raise ValueError("视觉退出注入只支持已启用巡线相机的非负秒数")
     _vector(cfg["offset"], 3)
     odin, video = cfg["odin"], cfg["video"]
-    if video["backend"] not in ("opencv", "egl", "ue"):
-        raise ValueError("video.backend 仅支持 opencv、egl 或 ue")
+    if video["backend"] not in ("none", "opencv", "egl", "ue"):
+        raise ValueError("video.backend 仅支持 none、opencv、egl 或 ue")
     if "ue_mega" in video and (video["backend"] != "ue" or type(video["ue_mega"]) is not int
                               or video["ue_mega"] not in (0, 1, 2)):
         raise ValueError("video.ue_mega 仅支持 UE 的光照网格 0、1 或 2")
@@ -409,9 +437,10 @@ def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None, r
         or any(event["action"] == "hide_tags" for event in cfg["disturbances"])
     ):
         raise ValueError("UE 的 JPEG 和 H.264 直通均不支持额外图像效果或隐藏 Tag")
-    from .camera import validate_effects
+    if video["backend"] != "none":
+        from .camera import validate_effects
 
-    validate_effects(video["effects"])
+        validate_effects(video["effects"])
     if not isinstance(video["rectify"], bool):
         raise ValueError("video.rectify 需要 true 或 false")  # noqa: TRY004 - YAML validation uses ValueError.
     residual = video["residual_px"]

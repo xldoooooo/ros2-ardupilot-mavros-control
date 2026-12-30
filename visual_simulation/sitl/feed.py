@@ -13,10 +13,8 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CompressedImage
 
-from ..camera import Renderer
 from ..coordinates import from_sitl
 from ..disturbances import Schedule
-from ..frames import FrameArchive, store_frame
 from ..sensors import Exposures, Odin
 from . import STATION_DRIVERS
 from .clock import SampleClock
@@ -44,42 +42,13 @@ class Feed:
         backend = self.cfg["video"]["backend"]
         self.gpu = backend in ("egl", "ue")
         self.ue = backend == "ue"
-        self.rig = None
-        if self.cfg.get("camera_rig"):
-            # Only annotations use the pinhole renderer. Physical pixels come from the rig.
-            self.renderer = Renderer(rec.manifest["scene"], rec.manifest["image_camera"])
-        elif self.ue:
-            from ..ue.sensor import Downcam
-
-            self.renderer = Downcam(rec.manifest["scene"], rec.manifest["image_camera"],
-                                    rec.path, self.cfg["inspection"], mega=self.cfg["video"].get("ue_mega"))
-        elif self.gpu:
-            from ..egl import Downcam
-
-            self.renderer = Downcam(rec.manifest["scene"], rec.manifest["image_camera"])
-        else:
-            self.renderer = Renderer(rec.manifest["scene"], rec.manifest["image_camera"])
-        self.blind = None
-        self.occluded = self.camera_stopped = False
-        if (self.cfg["fault"] in ("miss_enroute", "lost_on_stop") or rec.manifest.get("driver") in STATION_DRIVERS
-                or any(item["action"] == "hide_tags" for item in self.cfg["disturbances"])):
-            scene = dict(rec.manifest["scene"], tags=[])
-            if scene.get("world", {}).get("layout"):
-                # Hide only the physical print. Preserve the controller's entrance map.
-                scene.setdefault("configured_tags", rec.manifest["scene"]["tags"])
-            self.blind = Renderer(scene, rec.manifest["image_camera"])
-            self.occluded = self.cfg["fault"] == "miss_enroute"
         self.odin = Odin(self.cfg, rec.manifest["seed"])
         self.odom = None
-        self.images = node.create_publisher(
-            CompressedImage, "/correction_service/image_raw/compressed", qos_profile_sensor_data
-        )
-        if self.cfg.get("camera_rig"):
-            from .rig_feed import RigFeed
-
-            self.rig = RigFeed(self)
-        else:
-            self._prepare_single(backend)
+        self.rig = self.renderer = self.images = self.exposures = None
+        self.blind = None
+        self.occluded = self.camera_stopped = False
+        if backend != "none":
+            self._prepare_camera(backend)
         self.finished = threading.Event()
         self.stop = threading.Event()
         self.threads = []
@@ -97,6 +66,43 @@ class Feed:
         self.delivered = 0
         self.frames = {}
         self.frame_count = self.backpressure = self.gaps = 0
+
+    def _prepare_camera(self, backend):
+        """No image modules, renderer or ROS camera publisher are needed for odometry."""
+        from ..camera import Renderer
+
+        rec = self.rec
+        if self.cfg.get("camera_rig"):
+            # Only annotations use the pinhole renderer. Physical pixels come from the rig.
+            self.renderer = Renderer(rec.manifest["scene"], rec.manifest["image_camera"])
+        elif self.ue:
+            from ..ue.sensor import Downcam
+
+            self.renderer = Downcam(rec.manifest["scene"], rec.manifest["image_camera"],
+                                    rec.path, self.cfg["inspection"], mega=self.cfg["video"].get("ue_mega"))
+        elif self.gpu:
+            from ..egl import Downcam
+
+            self.renderer = Downcam(rec.manifest["scene"], rec.manifest["image_camera"])
+        else:
+            self.renderer = Renderer(rec.manifest["scene"], rec.manifest["image_camera"])
+        if (self.cfg["fault"] in ("miss_enroute", "lost_on_stop") or rec.manifest.get("driver") in STATION_DRIVERS
+                or any(item["action"] == "hide_tags" for item in self.cfg["disturbances"])):
+            scene = dict(rec.manifest["scene"], tags=[])
+            if scene.get("world", {}).get("layout"):
+                # Hide only the physical print. Preserve the controller's entrance map.
+                scene.setdefault("configured_tags", rec.manifest["scene"]["tags"])
+            self.blind = Renderer(scene, rec.manifest["image_camera"])
+            self.occluded = self.cfg["fault"] == "miss_enroute"
+        self.images = self.node.create_publisher(
+            CompressedImage, "/correction_service/image_raw/compressed", qos_profile_sensor_data
+        )
+        if self.cfg.get("camera_rig"):
+            from .rig_feed import RigFeed
+
+            self.rig = RigFeed(self)
+        else:
+            self._prepare_single(backend)
 
     def _prepare_single(self, backend):
         """Keep the original one-camera entry point and its queue limits intact."""
@@ -129,8 +135,12 @@ class Feed:
         """Separate producers share only truth-derived exposure jobs and ROS publishers."""
         self.channel = channel
         self.prepare_shared()
-        self.archive = None if self.rig else FrameArchive(self.rec)
-        targets = (self._physics,) if self.rig else (self._physics, self._camera)
+        targets = [self._physics]
+        if self.exposures is not None:
+            from ..frames import FrameArchive
+
+            self.archive = FrameArchive(self.rec)
+            targets.append(self._camera)
         for target in targets:
             worker = threading.Thread(target=self._worker, args=(target,), daemon=True)
             self.threads.append(worker)
@@ -269,6 +279,7 @@ class Feed:
                 self.rig.sample(seq, source, pose, t, stamp, self.clock.speed, gyro, drive, arrival=receipt,
                                 blind=self.occluded or "hide_tags" in self.schedule.until,
                                 stopped=self.camera_stopped or "camera_stop" in self.schedule.until)
+            if self.exposures is None:
                 continue
             exposure = self.exposures.due(source)
             if exposure is None:
@@ -317,6 +328,8 @@ class Feed:
 
     def _render(self, pose, exposure, t, stamp, speed, source, blind, queued_ns, raw):
         """Process in parallel. Workers never publish or wait for the next FDM sample."""
+        from ..frames import store_frame
+
         renderer = self.blind if blind and not self.gpu else self.renderer
         prepared = None
         wait_s = (time.monotonic_ns() - queued_ns) * 1e-9
@@ -396,12 +409,13 @@ class Feed:
             self.rec.append("drops", row["t"], frame=number, missed=row["missed"], reason="shutdown")
 
     def close(self):
+        """Settle active producers and drain real Odin receipts even without any exposures."""
         self.stop.set()
         for worker in self.threads:
             worker.join()
         if self.rig:
             self.rig.close()
-        else:
+        elif self.exposures is not None:
             if self.gpu:
                 self.encoding.shutdown()
                 self.pool.submit(self.renderer.close).result()

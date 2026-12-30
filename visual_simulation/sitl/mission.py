@@ -170,12 +170,13 @@ class Mission:
             values = future.result().values
         finally:
             self.node.destroy_client(client)
+        timed = self.options.get("timed_calibration", False)
         if (
             len(values) != len(names)
             or values[0].type != ParameterType.PARAMETER_BOOL
-            or values[0].bool_value
+            or values[0].bool_value != timed
         ):
-            raise RuntimeError("未确认关闭机载演示校准")
+            raise RuntimeError(f"机载参数 simulation_calibration 回读不符，期望 {timed}")
         onboard = {k: v.double_value for k, v in zip(names[1:], values[1:])}
         if (self.options["cruise_m_s"] is not None
                 and onboard["straight_max_velocity_xy"] != self.options["cruise_m_s"]):
@@ -351,11 +352,12 @@ class Mission:
         from ground_station_core.waypoint_io import Waypoint
 
         mode = self.options["correction"]
+        timed = self.options.get("timed_calibration", False)
         points = []
         calibrated = False
         for row in self.node.points:
             selected = row.get("tag_id") is not None and (
-                mode == "multi" or (mode == "single" and not calibrated)
+                timed or mode == "multi" or (mode == "single" and not calibrated)
             )
             points.append(
                 Waypoint(
@@ -372,7 +374,7 @@ class Mission:
             calibrated |= selected
         if not points or (mode != "off" and not calibrated):
             raise ValueError("SITL 需要航点，启用校准还需至少一个指定 tag_id 的航点")
-        if self.options["baseline_hold_s"] and mode != "off":
+        if self.options["baseline_hold_s"] and (timed or mode != "off"):
             raise ValueError("首点分段悬停仅用于无校准对照，校准任务须保留完整滑窗")
         strategy = self.options["strategy"]
         profile = (
@@ -568,7 +570,6 @@ def _check_layout(rec):
 def run(spec):
     """Use a separate ROS context for monitoring. Only this worker owns the namespace."""
     check_namespace()
-    import cv2
     import rclpy
     from rclpy.executors import SingleThreadedExecutor
 
@@ -582,6 +583,13 @@ def run(spec):
 
     # Validate again at the process boundary, including defaults of optional sensors.
     spec["experiment"] = load_experiment(spec["experiment"])
+    imaging = spec["experiment"]["video"]["backend"] != "none"
+    if imaging:
+        import cv2
+
+        cv2.setNumThreads(1)
+    elif spec.get("camera") is not None or spec.get("calibration") is not None:
+        raise ValueError("无图 SITL 不接受镜头或标定输入")
     if spec["experiment"]["camera_rig"]:
         # UE packing repeatedly returns from native code while the tap and JPEG workers run.
         # Limit interpreter contention inside this worker only. Keep the FDM and camera clocks.
@@ -592,7 +600,6 @@ def run(spec):
         os.environ["VISUAL_SIM_RELEASE_DELAY"] = (
             "0.5" if rec.manifest["experiment"]["fault"] == "late_result" else "0.04"
         )
-    cv2.setNumThreads(1)
 
     def monitor():
         try:
@@ -718,12 +725,13 @@ def run(spec):
                 archived = True
         # Replaying a whole flight's line decisions can exceed the live queue in milliseconds.
         rec.end_live()
-        with cleanup_step():
-            from ..line.collect import append_line, trace_file
+        if imaging and obs:
+            with cleanup_step():
+                from ..line.collect import append_line, trace_file
 
-            if obs and (rec.manifest["experiment"]["strategy"].startswith("line")
+                if (rec.manifest["experiment"]["strategy"].startswith("line")
                         or (station_fd is not None and trace_file(rec.path / "logs/line-input.jsonl"))):
-                append_line(rec, obs.feed.frames)
+                    append_line(rec, obs.feed.frames)
         final = {}
         if station_fd is not None:
             final["archive_status"] = "complete" if archived and not rec.timeline_error else "failed"

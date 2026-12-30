@@ -74,15 +74,21 @@ def _summary(text):
     return widget
 
 
+def _calibration_name(options):
+    if options.get("timed_calibration"):
+        return "定时校准 · 5 秒"
+    return CORRECTION.get(options.get("correction"), "修正配置未知")
+
+
 def _mode_name(manifest):
     if manifest["mode"] == "sample":
         return "样例 · 无 EKF 和校准服务"
     if manifest["mode"] == "flight":
         flight = manifest["flight"]
         return f"实飞轨迹 · {Path(flight['file']).name} · 第 {flight['number']} 航次"
-    correction = manifest["experiment"].get("correction")
-    strategy = STRATEGY.get(strategy_key(manifest["experiment"]), "未知策略")
-    return f"本地 SITL · {strategy} · {CORRECTION.get(correction, '修正配置未知')}"
+    options = manifest["experiment"]
+    strategy = STRATEGY.get(strategy_key(options), "未知策略")
+    return f"本地 SITL · {strategy} · {_calibration_name(options)}"
 
 
 def _split(first, second, ratio, direction=Qt.Orientation.Horizontal):
@@ -140,7 +146,9 @@ class WorkbenchWindow(QMainWindow):
         self.rig_pinned = False
         self.seed = 42
         self.scene_path = None
-        self.camera = load_camera(camera)
+        # Defer the editor's lens while opening a recording with its own (or no) imager.
+        self._default_camera = None if record else camera
+        self.camera = load_camera(self._default_camera) if self._default_camera is not None else None
         self.renderer = None
         self.record = self.other = self.other_index = self.video = None
         self.frame_details = None
@@ -170,10 +178,13 @@ class WorkbenchWindow(QMainWindow):
             self.load_scene("standard")
             self.warn(f"{reason}。已打开标准场景。")
         if record:
+            self._default_camera = camera
             if Path(record).suffix.lower() in (".mkv", ".mp4", ".mov"):
                 self.open_video(record)
             else:
                 self.open_record(record)
+            if self.editing:
+                self._scene_changed(self.editor.scene)
         # Drop the splitter hint measured while every layer's action was still visible.
         self.editor.layout().activate()
         area = QApplication.primaryScreen().availableGeometry()
@@ -427,7 +438,7 @@ class WorkbenchWindow(QMainWindow):
             widget.hide()
         self.live_controls.show()
         self._session_badge()
-        if not self.map.scene.get("layout_hash"):
+        if self.camera is not None and not self.map.scene.get("layout_hash"):
             self.world.mode.setCurrentIndex(1)
         self.setWindowTitle("巡检仿真 · 只读工作台")
 
@@ -451,7 +462,9 @@ class WorkbenchWindow(QMainWindow):
                                  sensors=self.options.get("sensors", "all"))
             try:
                 # Route drafts do not change a frozen factory's ground, camera or collision boxes.
-                if scene.get("layout_hash") and scene["layout_hash"] == self.editor.scene.get("layout_hash"):
+                if camera is None:
+                    self.renderer = None
+                elif scene.get("layout_hash") and scene["layout_hash"] == self.editor.scene.get("layout_hash"):
                     if self.renderer is None or self.renderer.camera != camera:
                         self.renderer = Renderer(self.editor.scene, camera)
                 else:
@@ -481,7 +494,7 @@ class WorkbenchWindow(QMainWindow):
             self.image.playing = True
             self.image.preview(self.renderer, observe, self.options["video"]["effects"], self.seed, t or 0.0)
         else:
-            self.image.clear("缺少位姿或场景资源")
+            self.image.clear("已关闭虚拟成像" if self.world.camera is None else "缺少位姿或场景资源")
         self.map.display(0. if t is None else t, rows, footprint)
 
     def _preset(self, scene):
@@ -544,7 +557,7 @@ class WorkbenchWindow(QMainWindow):
                                 and bool(record["scene"].get("world", {}).get("layout"))
                                 and bool(record["experiment"].get("camera_rig")))
         self.combined.setEnabled(self.review.isEnabled() and self.volumes.isEnabled())
-        self.overlay_file.setEnabled(replaying and not running)
+        self.overlay_file.setEnabled(replaying and record.get("camera") is not None and not running)
         self.back.setVisible(not self.editing)
         self.back.setEnabled(not running)
         self.start.setEnabled(self.editing)
@@ -568,7 +581,13 @@ class WorkbenchWindow(QMainWindow):
         self.alignment.setVisible(self.other is not None)
         self.match.setVisible(self.other is not None)
         self.transport.setVisible(replaying or video)
-        self.image.lens.setVisible(self.editing and not self.options.get("camera_rig"))
+        step = "位姿" if replaying and record["camera"] is None else "帧"
+        self.transport.prev.setText("上一" + step)
+        self.transport.next.setText("下一" + step)
+        self.transport.prev.setToolTip("← 上一" + step)
+        self.transport.next.setToolTip("→ 下一" + step)
+        imaging = self.options["video"]["backend"] != "none" and self.camera is not None
+        self.image.lens.setVisible(self.editing and imaging and not self.options.get("camera_rig"))
         self.image.info.setVisible(video or replaying)
         self.image.source.setVisible(self.other is not None)
         self.image.overlay.setVisible(not video)
@@ -585,18 +604,22 @@ class WorkbenchWindow(QMainWindow):
             self.tip.setText("仅管理本次启动的子进程。进度和检查结果见日志。")
         elif self.editing:
             self.badge.setText("编辑预览")
-            opts = f"种子 {self.seed}   ·   {self.options['video']['fps']:g} Hz"
+            opts = f"种子 {self.seed}"
+            if imaging:
+                opts += f"   ·   {self.options['video']['fps']:g} Hz"
             if rig := self.options.get("camera_rig"):
                 opts += f"   ·   {rig['aircraft_id']} / {rig['rig_hash'][:8]}"
-            action = ("已知轨迹，未运行 EKF 和校准服务", CORRECTION[self.options["correction"]],
+            action = ("已知轨迹，未运行 EKF 和校准服务", _calibration_name(self.options),
                       "固定当前位姿，未运行 EKF 和校准服务")[self.mode.currentIndex()]
             if self.mode.currentIndex() == 1:
                 action = STRATEGY[strategy_key(self.options)] + " · " + action
             name = self.editor.scene["name"] + (" *" if self.editor.dirty else "")
             if layout := self.editor.scene.get("world", {}).get("layout"):
                 name += f"   ·   {len(layout['aisles'])} 廊   ·   修订 {layout['revision']}"
-            lens = rig["rig_id"] if rig else self.camera["name"]
-            backend = self.options["video"]["backend"].upper()
+            lens = self.camera["name"] if imaging else "无图"
+            if rig:
+                lens = rig["rig_id"]
+            backend = self.options["video"]["backend"].upper() if imaging else "仅飞行数据"
             if selection == BATCH:
                 target = f"续跑 {self.resume}" if self.resume else "新批次"
                 self.context.setText(f"{self.batch_plan.name} · {target} · 以计划为准，不使用下方编辑值")
@@ -619,11 +642,13 @@ class WorkbenchWindow(QMainWindow):
                 self.badge.setText("记录回放")
             m = self.record.manifest
             backend = m["experiment"].get("video", {}).get("backend", "opencv")
-            title = f"{backend.upper()} · {_mode_name(m)}"
+            title = ("无图" if backend == "none" else backend.upper()) + " · " + _mode_name(m)
             status = {"complete": "完成", "running": "运行中", "cancelled": "已停止",
                       "interrupted": "异常中断", "failed": "失败"}
             state = status.get(m["status"], m["status"])
-            description = f"{m['scene']['name']} · {state} · {title} · {m['camera']['name']}"
+            description = f"{m['scene']['name']} · {state} · {title}"
+            if m["camera"] is not None:
+                description += f" · {m['camera']['name']}"
             if self.other:
                 description = f"A  {description}      B  {_mode_name(self.other.manifest)}"
             self.context.setText(description)
@@ -632,7 +657,7 @@ class WorkbenchWindow(QMainWindow):
                 hint = "实飞轨迹采用飞控主 EKF 估计。下视画面和投影标注由场景生成，无实测真值。"
             else:
                 hint = "图例为相对真值的 XY 距离，raw 含原点差。点击轨迹、曲线或事件跳转。"
-            self.tip.setText(comparison + hint + " 空格播放或暂停，← → 逐帧。冻结显示时后台实验继续。")
+            self.tip.setText(comparison + hint + f" 空格播放或暂停，← → 逐{step}。冻结显示时后台实验继续。")
         else:
             self.badge.setText("准备实验")
             self.context.setText(str(self.pending))
@@ -740,7 +765,7 @@ class WorkbenchWindow(QMainWindow):
         self.editor.set_scene(scene)
         self.map.fit()
         self.home()
-        if scene.get("world", {}).get("model") == "factory" and not scene.get("layout_hash"):
+        if self.world.camera and scene.get("world", {}).get("model") == "factory" and not scene.get("layout_hash"):
             self.world.mode.setCurrentText("自由")
         return True
 
@@ -812,6 +837,8 @@ class WorkbenchWindow(QMainWindow):
 
     def _preview_camera(self, scene):
         """Honor a navigation instance's own mount and output grid when one is selected."""
+        if self.options["video"]["backend"] == "none" or self.camera is None:
+            return None
         lens = navigation_lenses(self.options)[0] if self.options.get("camera_rig") else scene_camera(scene, self.camera)
         return image_camera(lens, self.options["video"])
 
@@ -823,14 +850,21 @@ class WorkbenchWindow(QMainWindow):
             except FILE_ERRORS as exc:
                 self.warn(f"当前装配无法生成计划，仍显示原航线 · {exc}")
         self.map.set_scene(scene, reset=False)
-        self.controls()
         try:
-            self.renderer = Renderer(scene, self._preview_camera(scene))
+            if self.camera is None and self._default_camera is not None and self.options["video"]["backend"] != "none":
+                self.camera = load_camera(self._default_camera)
+            camera = self._preview_camera(scene)
+            self.renderer = Renderer(scene, camera) if camera is not None else None
+            if camera is None:
+                self.image.clear("已关闭虚拟成像")
+                self.performance.setText("仅飞行数据")
         except FILE_ERRORS as exc:
+            camera = self.camera
             self.renderer = None
             self.image.clear(str(exc))
             self.warn(str(exc))
-        self.world.set_scene(scene, self.renderer.camera if self.renderer else self.camera,
+        self.controls()
+        self.world.set_scene(scene, camera,
                              fit=not self.editor.dirty, rig=self.options.get("camera_rig"),
                              sensors=self.options.get("sensors", "all"))
         if self.world.unreal:
@@ -849,8 +883,9 @@ class WorkbenchWindow(QMainWindow):
         if not self.editing:
             return
         self.world.demo.setChecked(False)
-        camera = self.renderer.camera if self.renderer else self.camera
-        footprint, _ = Projection(pose, camera, self.editor.scene["ground_z"]).footprint()
+        footprint = []
+        if self.world.camera:
+            footprint, _ = Projection(pose, self.world.camera, self.editor.scene["ground_z"]).footprint()
         self.map.display(0., {"truth": {"pose": pose}}, footprint)
         self.world.display(pose, {})
         if self.renderer:
@@ -878,8 +913,11 @@ class WorkbenchWindow(QMainWindow):
         if self.pending is not None:
             return
         self._leave_replay()
+        if self.renderer is None:
+            self._scene_changed(self.editor.scene)
+            return
         self.map.set_scene(self.editor.scene)
-        self.world.set_scene(self.editor.scene, self.renderer.camera if self.renderer else self.camera,
+        self.world.set_scene(self.editor.scene, self.renderer.camera,
                              rig=self.options.get("camera_rig"), sensors=self.options.get("sensors", "all"))
         if self.world.unreal:
             self.world.unreal.bind(self.options)
@@ -890,7 +928,8 @@ class WorkbenchWindow(QMainWindow):
         if not self.record or not self.confirm_replace():
             return
         manifest = self.record.manifest
-        self.camera = load_camera(manifest["camera"])
+        if manifest["camera"] is not None:
+            self.camera = load_camera(manifest["camera"])
         self.options = load_experiment(manifest["experiment"])
         self.rig_pinned = self.options["camera_rig"] is not None
         if "image_camera" not in manifest and not self.options.get("camera_rig"):
@@ -1032,7 +1071,8 @@ class WorkbenchWindow(QMainWindow):
                 options["camera_rig"] = rig
             frozen = record.manifest["scene"]
             scene = load_scene(frozen, rig=rig if options.get("inspection") else None)
-            load_camera(record.manifest["camera"])
+            if options.get("video", {}).get("backend") != "none":
+                load_camera(record.manifest["camera"])
             layout_hash = record.manifest.get("layout_hash", record.manifest["scene"].get("layout_hash"))
             if layout_hash and layout_hash != scene.get("layout_hash"):
                 raise ValueError("记录布局摘要与场地快照不匹配")
@@ -1122,7 +1162,9 @@ class WorkbenchWindow(QMainWindow):
     def _update_record(self, *, full=False):
         """Tail all events, refreshing more expensive static drawings at a lower rate."""
         r = self.record
-        frames = [row["t"] for row in r.streams.get("frames", ())]
+        # Step through measured FDM poses when there is no exposure clock.
+        ticks = r.pose_stream if r.manifest["camera"] is None else "frames"
+        frames = [row["t"] for row in r.streams.get(ticks, ())]
         duration = max([0.] + [rows[-1]["t"] for rows in r.streams.values() if rows])
         if full or self.evidence.events.rowCount() != len(r.streams.get("events", ())):
             self.evidence.set_records(r, self.other)
@@ -1201,7 +1243,8 @@ class WorkbenchWindow(QMainWindow):
         if pose := rows[self.record.pose_stream]:
             manifest = self.record.manifest
             camera = manifest.get("image_camera", manifest["camera"])
-            footprint = Projection(pose["pose"], camera, manifest["scene"]["ground_z"]).footprint()[0]
+            if camera is not None:
+                footprint = Projection(pose["pose"], camera, manifest["scene"]["ground_z"]).footprint()[0]
         self.map.display(t, rows, footprint, other_rows)
         self.world.display(pose["pose"] if pose else None, rows)
         if self.image.source.currentIndex() == 1:
@@ -1254,6 +1297,9 @@ class WorkbenchWindow(QMainWindow):
             else:
                 self.image.recorded(source, frame, results, still=still)
             self._performance(source, frame)
+        elif source is not None and source.manifest["camera"] is None:
+            self.image.clear("已关闭虚拟成像，使用地图、曲线和事件回放")
+            self.performance.setText("仅飞行数据")
         else:
             self.image.clear("B 无对应时刻" if image_t is None else "此时刻无有效图像")
             self.performance.setText("图像缺测")
@@ -1305,6 +1351,8 @@ class WorkbenchWindow(QMainWindow):
             raise ValueError("当前画面仍在读取，请在画面更新后导出")
         target.mkdir(parents=True, exist_ok=False)
         for name, widget in (("workbench", self), ("map", self.map), ("curves", self.trace), ("camera", self.image)):
+            if name == "camera" and self.record and self.record.manifest["camera"] is None and not self.image.picture:
+                continue
             if widget.isVisible() and not widget.grab().save(str(target/f"{name}.png")):
                 raise OSError(f"截图保存失败  {name}")
         if self.image.picture and not self.image.picture.save(str(target/"image.png")):
@@ -1319,7 +1367,8 @@ class WorkbenchWindow(QMainWindow):
                 progress = bool(self.alignment.currentIndex())
                 with (target/"aligned.csv").open("w", encoding="utf-8-sig", newline="") as f:
                     table = csv.writer(f)
-                    table.writerow(["mode", "A_capture_s", "B_aligned_s"])
+                    a_clock = "A_pose_s" if self.record.manifest["camera"] is None else "A_capture_s"
+                    table.writerow(["mode", a_clock, "B_aligned_s"])
                     for t in self.transport.frames:
                         table.writerow(["progress" if progress else "time", t,
                                         aligned_time(self.record, self.other, t, progress)])

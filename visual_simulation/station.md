@@ -15,6 +15,7 @@
 
 | 会话 | 起飞前可选 | 约束 |
 | --- | --- | --- |
+| 无图 | 直线 | 使用 `station --experiment timed` 开启定时校准。指定 `video.backend: none`、`correction: 'off'` 且不开定时则拒绝显式校准点。均不写 Tag 表、不寻码、不录图 |
 | 视觉 | 直线、巡线 | `correction: multi`。普通点不校准，指定校准点按 FIRST / NEXT 处理。可选 refresh 单路对照或 01、03、04 装配，多廊 UE 需要装配 |
 | 原生规划 | 遇障悬停、自主避障、直线对照 | 使用带 `world.lidar` 的场景，关闭校准、寻码和巡线。直线须操作者明确选择，无避障保护 |
 

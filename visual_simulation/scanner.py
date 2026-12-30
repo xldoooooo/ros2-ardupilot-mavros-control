@@ -4,7 +4,7 @@ import math
 
 import numpy as np
 
-from .camera import camera_transform
+from .coordinates import mount_transform
 from .geometry import boxes_at
 
 # Synthetic geometry only. Four circular blade sweeps are bounded by spheres.
@@ -50,15 +50,15 @@ def first_hits(origin, directions, boxes):
 
 def scan(pose, estimate, directions, boxes, mount, rng):
     """Cast from truth, then register local returns with the separate estimated pose."""
-    local, _ = camera_transform([0, 0, 0, *np.radians(mount["rpy_deg"])], np.eye(4))
+    local, _ = mount_transform([0, 0, 0, *np.radians(mount["rpy_deg"])], np.eye(4))
     transform = np.eye(4)
     transform[:3, :3] = local
     transform[:3, 3] = mount["offset"]
-    rotation, origin = camera_transform(pose, transform)
+    rotation, origin = mount_transform(pose, transform)
     distances = first_hits(origin, directions @ rotation.T, boxes)
     keep = (distances <= mount["range_m"]) & np.isfinite(distances)
     ranges = distances[keep] + rng.normal(0, mount["noise_m"], keep.sum())
-    estimated, center = camera_transform(estimate, transform)
+    estimated, center = mount_transform(estimate, transform)
     valid = (ranges > 0) & (ranges <= mount["range_m"])
     local_hits = directions[keep][valid] * ranges[valid, None]
     return (center + local_hits @ estimated.T).astype("<f4")

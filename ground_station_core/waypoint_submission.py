@@ -78,6 +78,16 @@ def validate_route_tags(points: WaypointCollection, tags: dict[int, RouteTag]) -
             raise ValueError(f"Tag {tag_id}：{exc}") from exc
 
 
+def validate_calibration(points: WaypointCollection, mode: str | None, search: bool) -> None:
+    """隔离仿真按本轮能力准入，定时等待不启动视觉服务。"""
+    if not any(p.is_calibration for p in points):
+        return
+    if mode == "off":
+        raise ValueError("本轮仿真已关闭校准，请更换配置或移除校准点")
+    if mode == "timed" and search:
+        raise ValueError("定时校准不支持自动寻码")
+
+
 class SubmissionSettings(NamedTuple):
     """航点提交的三项选择；已锁定值与本地选择仍由确认策略复核。"""
 
@@ -112,6 +122,8 @@ class PreparedWaypoints:
     route_tags: tuple[tuple[int, RouteTag], ...]
     local_coordinates: bool
     navigation_frame: str
+    photo_nos: tuple[str, ...]
+    calibration_mode: str | None
 
     def options(
         self, *, simulation: bool, mode: str, read_route: Callable[[], Route],
@@ -121,14 +133,20 @@ class PreparedWaypoints:
         options = {}
         if self.local_coordinates and self.navigation_frame == "map":
             options["local_coordinates"] = True
-        if self.route_tags and not simulation:
+        if self.calibration_mode == "multi" and any(p.is_calibration for p in self.points):
+            tags = dict(self.route_tags)
+            if not simulation or mode != "simulation" or read_route() != Route(self.points, tags):
+                raise ValueError("仿真航线或标记表已变化，请重新核对")
+            options["route_tags"] = tags
+        elif self.route_tags and not simulation:
             tags = dict(self.route_tags)
             if mode != "hardware" or read_route() != Route(self.points, tags):
                 raise ValueError("航线或实机会话已变化，请重新核对")
             options["route_tags"] = tags
+        if (manual_search is not None and any(p.is_calibration for p in self.points)
+                and self.search != manual_search()):
+            raise ValueError("自动寻码选择已改变，请重新确认")
         if self.search:
-            if manual_search is not None and not manual_search():
-                raise ValueError("自动寻码选择已改变，请重新确认")
             options["tag_search"] = True
         return options
 
@@ -136,29 +154,40 @@ class PreparedWaypoints:
 def prepare_waypoints(
     waypoints, snapshot: VehicleSnapshot, *, strategy: WaypointFlightStrategy, local_coordinates: bool,
     read_search: Callable[[], bool], read_route: Callable[[], Route],
+    photo_nos: tuple[str, ...] = (), calibration_mode: str | None = None,
 ) -> PreparedWaypoints:
     """先校验执行点，再读取寻码和活动航线。返航及不相干的任务不得继承编辑器几何。"""
     points = validate_waypoint_task(
         waypoints, coordinate_frame=snapshot.navigation_frame, strategy=strategy,
         local_coordinates=local_coordinates,
     )
-    search = validate_tag_search(snapshot, points, read_search() and not local_coordinates)
-    route = read_route()
-    tags = route.tags if not local_coordinates and points == route.waypoints else {}
+    requested = read_search() and not local_coordinates
+    validate_calibration(points, calibration_mode, requested)
+    search = validate_tag_search(snapshot, points, requested)
+    tags = {}
+    if not local_coordinates and calibration_mode != "timed":
+        route = read_route()
+        if points == route.waypoints:
+            tags = route.tags
     validate_route_tags(points, tags)
-    return PreparedWaypoints(points, search, tuple(tags.items()), local_coordinates, snapshot.navigation_frame)
+    return PreparedWaypoints(
+        points, search, tuple(tags.items()), local_coordinates, snapshot.navigation_frame, tuple(photo_nos),
+        calibration_mode,
+    )
 
 
 def prepare_inspection(
     plan: ExecutionPlan, snapshot: VehicleSnapshot, *, read_local_route: Callable[[], Route] | None,
+    calibration_mode: str | None = None,
 ) -> ExecutionPlan:
     """03 校验实际执行副本；只有本地巡检读取本地表，适配航线沿用机载缓存。"""
     points = validate_waypoint_task(
         plan.waypoints, coordinate_frame=snapshot.navigation_frame, strategy=plan.strategy,
     )
+    validate_calibration(points, calibration_mode, plan.tag_search)
     search = validate_tag_search(snapshot, points, plan.tag_search)
     tags = {}
-    if read_local_route is not None:
+    if read_local_route is not None and calibration_mode != "timed":
         tags = read_local_route().tags
         validate_route_tags(points, tags)
     return replace(plan, waypoints=points, tag_search=search, route_tags=tuple(tags.items()))

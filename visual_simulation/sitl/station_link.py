@@ -24,7 +24,13 @@ from ground_station_core.models import (
 from ground_station_core.models import (
     WaypointTrackingController as Tracker,
 )
+from ground_station_core.waypoint_submission import (
+    validate_calibration,
+    validate_tag_search,
+    validate_waypoint_task,
+)
 
+from ..experiment import calibration_mode
 from . import STATION_DRIVER, station_packets
 from .isolation import verify_sockets
 
@@ -33,8 +39,9 @@ def strategies(options):
     """Bind the available flight strategies to one explicitly provisioned sensor stack."""
     if options["inspection"] or options["baseline_hold_s"]:
         raise ValueError("ground_station 不能与自动巡检或分段实验同时控制")
+    mode = calibration_mode(options)
     if options["native_planner"]:
-        if options["correction"] != "off" or options["tag_search"]:
+        if mode != "off" or options["tag_search"]:
             raise ValueError("ground_station 原生规划会话不支持校准或自动寻码")
         # A straight run on identical geometry is an explicit operator selection.
         allowed = {
@@ -43,9 +50,11 @@ def strategies(options):
             "straight": Strategy.STRAIGHT,
         }
     else:
-        if options["correction"] != "multi":
-            raise ValueError("ground_station 视觉会话需要 multi 服务，校准与否按航点指定")
-        allowed = {"straight": Strategy.STRAIGHT, "line": Strategy.LINE_FOLLOW}
+        if mode == "single":
+            raise ValueError("ground_station 视觉校准需要 multi 服务，校准与否按航点指定")
+        allowed = {"straight": Strategy.STRAIGHT}
+        if options["video"]["backend"] != "none":
+            allowed["line"] = Strategy.LINE_FOLLOW
     if options["strategy"] not in allowed:
         raise ValueError("ground_station 巡线需要真实视觉适配器，避障和遇障悬停需要原生规划")
     return allowed
@@ -78,6 +87,9 @@ def _ready(mission, profile, snapshot, *, armed=False, search=False):
     """Do not accept a demo CHECK_LINE reply, a missing camera, or stale search capability."""
     manifest = mission.rec.manifest
     strategy = check_profile(profile, strategies(mission.options), snapshot, armed=armed)
+    timed = calibration_mode(mission.options) == "timed"
+    if manifest.get("preflight", {}).get("simulation_calibration", False) != timed:
+        raise ValueError("机载定时校准读回与本轮选择不符")
     if strategy.requires_avoidance:
         lidar = getattr(mission.node, "lidar", None)
         if not manifest.get("planner") or "planner" not in mission.stack.processes or not getattr(lidar, "previous", None):
@@ -95,6 +107,12 @@ def _configure(mission, points, tags, number):
     """Use the simulation service's own save and readback transaction before dispatch."""
     node = mission.node
     required = {p.calibration_tag_id for p in points if p.is_calibration}
+    mode = calibration_mode(mission.options)
+    validate_calibration(points, mode, False)
+    if mode == "timed":
+        if tags:
+            raise ValueError("定时校准不写入 Tag 表")
+        return
     if not required:
         if tags:
             raise ValueError("无校准任务不能修改 Tag 表")
@@ -212,10 +230,6 @@ def _check_layout_path(rec, snapshot, rows, *, search=False):
 
 def _dispatch(mission, command, channel):
     """Keep motion requests on the production ground_station controller. Never dispatch arbitrary RPC."""
-    from ground_station_core.ros_controller import (
-        validate_tag_search,
-        validate_waypoint_task,
-    )
     from ground_station_core.waypoint_io import Waypoint
 
     ctrl, node, rec = mission.ctrl, mission.node, mission.rec
@@ -223,6 +237,9 @@ def _dispatch(mission, command, channel):
         mission.poll_control()
     op = command["op"]
     if op == "inject":
+        if (command["action"] in ("hide_tags", "camera_stop")
+                and mission.options["video"]["backend"] == "none"):
+            raise ValueError("无图仿真未启用相机，不支持视觉扰动")
         if node.feed.ue and command["action"] == "hide_tags":
             raise ValueError("UE 当前不支持飞行中隐藏 Tag，未施加扰动")
         node.feed.schedule.inject(command["action"], command["duration_s"])

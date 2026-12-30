@@ -1613,10 +1613,10 @@ class GroundStationWindow(QMainWindow):
 
     def _inspection_error(self, plan: ExecutionPlan, snapshot: VehicleSnapshot) -> str:
         """每次复核都读当时的标记表；适配航线仅使用机载缓存。"""
-        route = getattr(self.waypoints, "route", None) if self._upstream_route is None else None
+        route = self._editor_route() if self._upstream_route is None else None
         return inspection_error(
             plan, snapshot, simulation=self._connection_mode == "simulation",
-            tags=route.tags if route else {},
+            tags=route.tags if route else {}, calibration_mode=getattr(self._ros, "calibration_mode", None),
         )
 
     def _start_inspection_sequence(
@@ -1649,6 +1649,7 @@ class GroundStationWindow(QMainWindow):
                 raise ValueError(reason)
             plan = prepare_inspection(
                 plan, snapshot, read_local_route=self._editor_route if route is None else None,
+                calibration_mode=getattr(self._ros, "calibration_mode", None),
             )
         except ValueError as exc:
             self._reject_upstream_command(command, str(exc))
@@ -2243,12 +2244,11 @@ class GroundStationWindow(QMainWindow):
         points = panel.waypoints
         if not points:
             return
-        route = getattr(panel, "route", None)
         errors = waypoint_errors(
             points, self._ros.snapshot(), strategy=panel.selected_strategy(),
             generator=panel.selected_reference_generator(), controller=panel.selected_tracking_controller(),
             search=panel.tag_search.isChecked(), simulation=self._connection_mode == "simulation",
-            tags=route.tags if route else {},
+            tags=self._editor_route().tags, calibration_mode=getattr(self._ros, "calibration_mode", None),
         )
         warn_waypoint_errors(errors, show_notice=self._show_notice, message_box=self._message_box)
 
@@ -2584,6 +2584,8 @@ class GroundStationWindow(QMainWindow):
                 values, snapshot, strategy=flight_strategy, local_coordinates=local_coordinates,
                 read_search=lambda: tag_search if upstream else self.waypoints.tag_search.isChecked(),
                 read_route=read_route,
+                photo_nos=tuple(photo_nos) if photo_nos is not None else (),
+                calibration_mode=getattr(client, "calibration_mode", None),
             )
         except ValueError as exc:
             message = f"航点提交被拒绝：{exc}"
@@ -2652,13 +2654,13 @@ class GroundStationWindow(QMainWindow):
             return None
         try:
             coordinate_options = prepared.options(
-                simulation=simulation, mode=self._connection_mode, read_route=self._editor_route,
+                simulation=simulation, mode=self._connection_mode,
+                read_route=read_route if simulation else self._editor_route,
                 manual_search=None if upstream else self.waypoints.tag_search.isChecked,
             )
             coordinate_options.update(session.confirmed_options(snapshot))
             ticket = client.request_waypoints(
-                values, flight_strategy, generator, controller,
-                tuple(photo_nos) if photo_nos is not None else (),
+                values, flight_strategy, generator, controller, prepared.photo_nos,
                 **coordinate_options,
             )
         except ValueError as exc:

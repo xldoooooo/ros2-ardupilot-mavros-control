@@ -99,8 +99,6 @@ def _layout(root, scene, identity):
 
 def _assembly(root, manifest, identity):
     """A named preset cannot stand in for a recorded, resolved calibration."""
-    from .cameras.schema import load_rig, select
-
     cfg = manifest["experiment"]
     stored = _snapshot(root / "camera_rig.json")
     supplied = cfg.get("camera_rig", stored)
@@ -110,6 +108,8 @@ def _assembly(root, manifest, identity):
         manifest.get(k) for k in ("rig_hash", "rig_pipeline", "rig_capture")
     ):
         return
+    from .cameras.schema import load_rig, select
+
     if (not isinstance(supplied, dict) or not supplied.get("rig_hash") or not supplied.get("resolved")
             or manifest.get("camera_rig", "camera_rig.json") != "camera_rig.json"):
         raise ValueError("记录缺少冻结的相机装配，不能使用当前预设替代")
@@ -131,6 +131,22 @@ def _assembly(root, manifest, identity):
 def check_recording(path, manifest):
     """Return portable identity fields plus warnings. Refuse mixed flights and revisions."""
     return recording_inputs(path, manifest)[0]
+
+
+def station_executions(manifest, events):
+    """Match in submission order. A raw controller ticket can recur under a new lease."""
+    executions = manifest.get("executions") or events  # Early recordings only saved the event.
+    if len(executions) != len(events):
+        raise ValueError("清单与时间线的航点提交次数不符")
+    for saved, event in zip(executions, events, strict=True):
+        if saved["ticket"] != event.get("ticket") or any(
+            key in saved and key in event and saved[key] != event[key] for key in ("request", "points")
+        ):
+            raise ValueError("执行副本与提交请求不符")
+        request = saved.get("request", {})
+        if "session" in request and request["session"] != manifest.get("station_id"):
+            raise ValueError("提交请求不属于当前会话")
+    return executions
 
 
 def recording_inputs(path, manifest):
@@ -158,6 +174,10 @@ def recording_inputs(path, manifest):
     elif scene.get("layout_hash"):
         raise ValueError("布局摘要缺少对应的场地快照")
     rig = _assembly(root, manifest, identity)
+    if manifest["experiment"].get("video", {}).get("backend") == "none" and (
+        rig or any(manifest.get(key) is not None for key in ("camera", "image_camera", "calibration"))
+    ):
+        raise ValueError("无图记录与相机快照不符")
     if session := pipeline.get("session_id"):
         identity["session_id"] = session
         binding = {}
