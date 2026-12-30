@@ -101,7 +101,7 @@ V5 和旧版在航点执行区提供一次性「自动寻码」。默认关闭�
 
 ## 构建与维护
 
-飞行接口为 **3.8**，视频仍为 3.2。校准接口包升级到 2.1.0，原校准及 extnav 事务版本仍为 2.0。`ExecuteWaypoints.tag_search_protocol` 缺省为 0。地面端只有在本地消息与机载 `ControlStatus` 均支持协议 1 时才能请求 1。机载同时核对 `CorrectionStatus` 能力。演示等待不支持寻码。旧二进制不保证 DDS 类型兼容。部署须更新两端源码，先停止旧进程，再原生重建消息、控制/修正服务及消费 `ControlStatus` 的 `avoidance_bridge`，不能混用旧可执行程序与新消息动态库：
+飞行接口为 **3.10**，视频仍为 3.2。校准接口包升级到 2.1.0，原校准及 extnav 事务版本仍为 2.0。`ExecuteWaypoints.tag_search_protocol` 缺省为 0。地面端只有在本地消息与机载 `ControlStatus` 均支持协议 1 时才能请求 1。机载同时核对 `CorrectionStatus` 能力。演示等待不支持寻码。旧二进制不保证 DDS 类型兼容。部署须更新两端源码，先停止旧进程，再原生重建消息、控制/修正服务及消费 `ControlStatus` 的 `avoidance_bridge`，不能混用旧可执行程序与新消息动态库：
 
 ```bash
 source /opt/ros/jazzy/setup.bash
