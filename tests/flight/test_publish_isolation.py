@@ -135,6 +135,49 @@ def test_land_does_not_wait_for_cancel_result(slow_notice, calibration_node):
     assert not trigger.with_suffix(".late_attitude").exists()
 
 
+@pytest.mark.parametrize("slow_notice", [("onboard/avoidance_path", 1750)], indirect=True)
+def test_latched_land_retries_during_path_refresh(slow_notice, calibration_node):
+    """A display update in the retry timer must not delay the next safety request."""
+    from guided_interfaces.msg import ControlStatus
+
+    trigger, _, _ = slow_notice
+    h = calibration_node
+    h.policy = "blocked"
+    assert h.execute().accepted
+    h.until(lambda: h.land_calls)
+    assert h.land_calls == ["LAND"]
+    trigger.touch()
+    # The synthetic flight controller acknowledges but stays in GUIDED.
+    h.until(lambda: len(h.land_calls) >= 2)
+    assert h.land_calls[:2] == ["LAND", "LAND"]
+    assert h.status[-1].avoidance_state == ControlStatus.AVOIDANCE_LAND
+    retry = int(trigger.with_suffix(".land_sent").read_text())
+    h.until(trigger.with_suffix(".returned").exists)
+    assert int(trigger.with_suffix(".entered").read_text()) < retry < int(
+        trigger.with_suffix(".returned").read_text())
+    assert not trigger.with_suffix(".late_attitude").exists()
+
+
+@pytest.mark.parametrize("avoidance_node", [{"video_prefix": "/avoidance_executor_double_video"}], indirect=True)
+@pytest.mark.parametrize("slow_notice", [("video/capture", 600)], indirect=True)
+def test_shutdown_drains_accepted_outputs_before_context_shutdown(slow_notice, calibration_node):
+    """SIGTERM must not invalidate the publisher between a pending capture and terminal result."""
+    trigger, _, _ = slow_notice
+    h = calibration_node
+    assert execute(h, [point(calibration=False, inspection=True)]).accepted
+    h.until(lambda: any(r.command == "waypoints" and r.waypoint_index == 1 for r in h.results))
+    trigger.touch()
+    h.until(trigger.with_suffix(".entered").exists)
+    assert not trigger.with_suffix(".returned").exists()
+    h.process.terminate()
+    assert h.process.wait(timeout=10) == 0
+    assert trigger.with_suffix(".returned").exists()
+    sent = [topic for _, topic in _sends(trigger) if topic in
+            ("video/capture", "onboard/avoidance_path", "onboard/command_result")]
+    assert sent[sent.index("video/capture"):] == [
+        "video/capture", "onboard/avoidance_path", "onboard/command_result"]
+
+
 @pytest.mark.parametrize("delay_mode", ["sleep", "busy"])
 def test_attitude_delay_keeps_inputs_fresh(publish_delay_library, tmp_path, monkeypatch, request, delay_mode):
     """A stalled real publish must not fabricate telemetry loss; CPU evidence separates wait/work."""
