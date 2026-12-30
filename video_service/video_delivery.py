@@ -114,10 +114,16 @@ def matches_delivery(metadata, delivery):
 
 def can_bind_recording(current, notice):
     """An unbound fragment needs the exact start carried by the aircraft throughout this recording."""
-    if current.get('mission_sequence') or not notice.get('lease_generation'):
-        return matches_delivery(current, notice)
+    if matches_delivery(current, notice):
+        return True
+    if not notice.get('lease_generation') or not accepts_grant(
+            current, notice.get('source_id'), notice['lease_generation']):
+        return False
+    # A new waypoint submission can replace the previous one within the same recording.
+    previous, incoming = current.get('mission_sequence', 0), notice.get('mission_sequence')
     start = current.get('started_at')
-    return type(start) in (int, float) and start > 0 and start == notice.get('started_at')
+    return (type(start) in (int, float) and start > 0 and start == notice.get('started_at')
+            and type(previous) is int and type(incoming) is int and incoming > previous)
 
 
 class DeliveryLedger:
