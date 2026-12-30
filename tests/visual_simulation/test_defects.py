@@ -261,7 +261,7 @@ def test_flight_scoring_keeps_occluded_miss_and_joins_pose_by_exposure_stamp():
     preview = _tags(record, "precheck", frames, {})
     assert preview["unmatched"] == 1 and preview["detection_rate"] == 0
     # The same JPEG and measured pose must be scored against the table in force
-    # when that frame was delivered, regardless of a later V5 route switch.
+    # when that frame was delivered, regardless of a later ground_station route switch.
     record.manifest["started_ns"] = 0
     record.streams["events"] = [
         {

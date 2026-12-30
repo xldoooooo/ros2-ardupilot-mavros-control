@@ -22,7 +22,7 @@ bash tests/run.sh --tests tests/visual_simulation/test_camera_rig.py
 
 ## 选择后端和更新 04
 
-在 [inspection04](../experiments/inspection04.yaml) 维护巡检策略、校准和相机选择。[inspection04-ue](../experiments/inspection04-ue.yaml) 复用同一任务，指定 UE 装配与光照网格。标准巡检用 `--experiment inspection04 --backend egl` 或 `--experiment inspection04 --backend ue`，无需再填 `--camera-rig`。在 Qt 实验设置选择「04」后切换 EGL 和 UE，也会同时调整下视曝光和光照网格。V5 手动会话只取装配和成像选项。
+在 [inspection04](../experiments/inspection04.yaml) 维护巡检策略、校准和相机选择。[inspection04-ue](../experiments/inspection04-ue.yaml) 复用同一任务，指定 UE 装配与光照网格。标准巡检用 `--experiment inspection04 --backend egl` 或 `--experiment inspection04 --backend ue`，无需再填 `--camera-rig`。在 Qt 实验设置选择「04」后切换 EGL 和 UE，也会同时调整下视曝光和光照网格。ground_station 手动会话只取装配和成像选项。
 
 要对照原曝光，可用 `--experiment inspection04-ue --camera-rig 04`，保留 UE 的 2 档网格。命令行明确传入的装配、导入和编辑过的自定义参数优先，切换后端时请核对每路频率、曝光和装配摘要。设置窗口和预检会显示与标准值的差异。历史回放直接核验随航次保存的完整快照。
 
@@ -36,7 +36,7 @@ bash tests/run.sh --tests tests/visual_simulation/test_camera_rig.py::test_one_m
 
 `04-ue` 和 `04-fixed` 目录里的源文件只保存相对 04 的改动。交给 Windows 独立包、UE 编辑器或其他机器时，使用 `--examples` 或 `--save` 导出的完整文件。检查 `rig_hash` 识别相同生效装配，检查文件 SHA-256 识别同一份交换文件。
 
-在原预设环境的 Qt 或 V5 导入移动后的快照，预检应显示 `gimbal2 · body ΔXYZ (3, 0, 0) mm`。位移按各自父坐标系比较。更换父节点时会显示两端名称。[schema.py](schema.py) 中的 `AIRCRAFT_RIGS` 供 V5 选择，`RIG_PRESETS` 在此基础上包含固定机位，供 Qt、样例生成和 Windows 打包共用。实验专用的曝光与频率变体单独导入。
+在原预设环境的 Qt 或 ground_station 导入移动后的快照，预检应显示 `gimbal2 · body ΔXYZ (3, 0, 0) mm`。位移按各自父坐标系比较。更换父节点时会显示两端名称。[schema.py](schema.py) 中的 `AIRCRAFT_RIGS` 供 ground_station 选择，`RIG_PRESETS` 在此基础上包含固定机位，供 Qt、样例生成和 Windows 打包共用。实验专用的曝光与频率变体单独导入。
 
 ## 异频对照
 

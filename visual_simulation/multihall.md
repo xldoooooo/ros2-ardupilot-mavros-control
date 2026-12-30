@@ -98,4 +98,4 @@ args=(run --mode sitl --scene "$work/layout.json" --camera refresh --experiment 
 | 视觉研究 | `rig_retention: events` 保留下视全部原片、双侧事件原片和全部录像。全量原片验收显式用 `full` |
 | 功能回归 | `rig_retention: checkpoints` 录制全部曝光并保存每个检查点三路原片。录像中普通帧只留索引、摘要、字节数及录像。见[原片保留范围](inspection_media/README.md)，不计入全量原片验收 |
 | 退化与恢复 | 按[退化实验](defects.md)运行相同源姿态和相同闭环路线，分别统计干净、轻度、重度及恢复结果 |
-| 观察窗和手动策略 | [工作台](workbench/README.md)和 [V5](station.md) 分别核验观察与手动派发。V5 手动巡检不提供完整后台业务证据 |
+| 观察窗和手动策略 | [工作台](workbench/README.md)和 [ground_station](station.md) 分别核验观察与手动派发。ground_station 手动巡检不提供完整后台业务证据 |

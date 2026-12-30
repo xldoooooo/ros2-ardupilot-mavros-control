@@ -1,3 +1,3 @@
 #!/usr/bin/env bash
-# V5 地面站沿用公共启动脚本的 ROS 设置、信号转发和退出清理。
-exec bash "$(dirname "${BASH_SOURCE[0]}")/start_ground_all.sh" "$@" --ui v5
+# Keep existing desktop shortcuts and unattended launches on the default station.
+exec bash "$(dirname "${BASH_SOURCE[0]}")/start_ground_station.sh" "$@"

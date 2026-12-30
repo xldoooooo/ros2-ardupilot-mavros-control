@@ -349,7 +349,7 @@ def test_same_gui_switches_from_simulation_domain_to_hardware_domain() -> None:
 def test_simulation_reports_first_failure_before_starting_later_steps(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str,
 ) -> None:
-    """V5 按既有顺序拒绝缺依赖；只有检查通过后才清理旧环境并等待 SITL。"""
+    """ground_station 按既有顺序拒绝缺依赖；只有检查通过后才清理旧环境并等待 SITL。"""
     import ground_station_core.environment as env
 
     ros = _SimulationRos(EventLog())
@@ -378,7 +378,7 @@ def test_simulation_reports_first_failure_before_starting_later_steps(
     initializer._wait_tcp = Mock(return_value=False)
     expected = {
         "sitl": "未找到 sim_vehicle.py，请配置 ArduPilot PATH",
-        "mavproxy": ("未找到 mavproxy.py；请重新执行 scripts/ground/setup_ground_station.sh --ui v5，"
+        "mavproxy": ("未找到 mavproxy.py；请重新执行 scripts/ground/setup_ground_station.sh，"
                      "或设置 GROUND_STATION_MAVPROXY"),
         "probe": "MAVProxy 运行检查失败: bad proxy",
         "apm": f"MAVROS 参数文件不存在: {apm}",
@@ -458,7 +458,7 @@ def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check
     initializer._wait_control_authority = lambda *_args: None
     initializer._wait_local_position = lambda *_args: None
     if retry_rates:
-        # V5 首次配置时 MAVROS 服务还未被发现，重试后就绪。
+        # ground_station 首次配置时 MAVROS 服务还未被发现，重试后就绪。
         ros.wait_for_result = Mock(
             side_effect=[
                 None,  # 尚无终态时继续等同一条命令。

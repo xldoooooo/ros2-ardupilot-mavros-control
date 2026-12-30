@@ -1,4 +1,4 @@
-"""V5 机载服务维护按钮和确认提示。"""
+"""ground_station 机载服务维护按钮和确认提示。"""
 
 from PySide6.QtWidgets import QPushButton
 

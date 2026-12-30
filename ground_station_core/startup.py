@@ -13,9 +13,9 @@ from tempfile import TemporaryDirectory
 from .config import PROJECT_ROOT
 
 
-# 桌面入口 ID 同时用于 Wayland 窗口关联及当前用户的登录自启文件。
+# 窗口、启动菜单和显式命令行选项共用同一名称。沿用无版本号的桌面和自启文件 ID。
+APP_NAME = "ground_station"
 DESKTOP_ID = "ros2-ardupilot-ground-station"
-V5_DESKTOP_ID = f"{DESKTOP_ID}-v5"
 # 使用项目内矢量图标，桌面与 Qt 窗口保持一致。
 ICON_PATH = PROJECT_ROOT / "ground_station_core" / "qt_ui" / "assets" / "ground-station.svg"
 # JSON 属于主机本地偏好，已由 config/ground/*.json 的既有规则忽略。
@@ -64,9 +64,11 @@ def autostart_path() -> Path:
     return config_home / "autostart" / f"{DESKTOP_ID}.desktop"
 
 
-def _desktop_contents() -> str:
+def _desktop_contents(
+    name: str = APP_NAME, launcher: str = "start_ground_station.sh", wm_class: str = APP_NAME
+) -> str:
     """生成与本工作区绑定的桌面入口，交给既有完整启动脚本。"""
-    script = str(PROJECT_ROOT / "scripts" / "ground" / "start_ground_v5.sh")
+    script = str(PROJECT_ROOT / "scripts" / "ground" / launcher)
     # Exec 由桌面规范解析；双引号内四个保留字符须转义，百分号须写成 %% 。
     escaped = script
     for character in ("\\", '"', "`", "$"):
@@ -74,18 +76,28 @@ def _desktop_contents() -> str:
     escaped = escaped.replace("%", "%%")
     return (
         "[Desktop Entry]\nType=Application\nVersion=1.0\n"
-        "Name=ArduPilot 地面站（新版 V5）\nComment=ROS 2 ArduPilot Ground Station\n"
+        f"Name={name}\nComment=ROS 2 ArduPilot Ground Station\n"
         f'Exec=/bin/bash "{escaped}"\nIcon={ICON_PATH}\n'
         "Terminal=false\nCategories=Science;Robotics;\n"
-        f"StartupWMClass={V5_DESKTOP_ID}\nX-GNOME-Autostart-enabled=true\n"
+        f"StartupWMClass={wm_class}\nX-GNOME-Autostart-enabled=true\n"
     )
 
 
-def _old_shortcut(contents: str) -> str:
-    """只用于逐字节识别同一工作区旧安装器生成的入口。"""
-    return (contents.replace("地面站（新版 V5）", "地面站（旧版）")
-            .replace('/start_ground_v5.sh"\n', '/start_ground_all.sh"\n')
-            .replace(f"StartupWMClass={V5_DESKTOP_ID}\n", f"StartupWMClass={DESKTOP_ID}\n"))
+def _versioned_shortcut() -> bytes:
+    """旧版带版本号的独立菜单只在内容完全匹配时才可删除。"""
+    return _desktop_contents(
+        "ArduPilot 地面站（新版 V5）", "start_ground_v5.sh", f"{DESKTOP_ID}-v5"
+    ).encode()
+
+
+def _managed_shortcuts() -> tuple[bytes, ...]:
+    """按完整内容识别本工作区的当前入口和现场已有的三种历史入口。"""
+    return (
+        _desktop_contents().encode(),
+        _desktop_contents("ArduPilot 地面站", "start_ground_all.sh", DESKTOP_ID).encode(),
+        _desktop_contents("ArduPilot 地面站（旧版）", "start_ground_all.sh", DESKTOP_ID).encode(),
+        _versioned_shortcut(),
+    )
 
 
 def _check_shortcut(path: Path, allowed: tuple[bytes, ...]) -> bytes | None:
@@ -103,7 +115,7 @@ def _check_shortcut(path: Path, allowed: tuple[bytes, ...]) -> bytes | None:
 
 
 def _write_shortcut(path: Path, data: bytes, *, previous: bytes | None = None) -> None:
-    """先写完整的临时文件。初装独占创建，只有已确认的旧登录项才可换入。"""
+    """先写完整的临时文件。初装独占创建，只有已确认的旧入口才可换入。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=path.parent) as folder:
         temporary = Path(folder) / path.name
@@ -114,39 +126,36 @@ def _write_shortcut(path: Path, data: bytes, *, previous: bytes | None = None) -
             temporary.replace(path)
 
 
-def _migrate_shortcuts(directory: Path, contents: str) -> None:
-    """安装 V5 成功后移除原菜单；仅替换已启用的原登录项。"""
-    previous = _old_shortcut(contents).encode()
-    menu = directory / f"{DESKTOP_ID}.desktop"
-    for path in (menu, autostart_path()):
-        try:
-            if _check_shortcut(path, (previous, contents.encode())) != previous:
-                continue
-            if path == menu:
-                path.unlink()
-            else:
-                _write_shortcut(path, contents.encode(), previous=previous)
-        except OSError as error:
-            logging.warning("无法更新桌面入口 %s，请检查该文件：%s", path, error)
-
-
 def install_desktop_launcher() -> Path:
-    """安装当前用户的应用菜单入口，无需 sudo 或启动地面站。"""
+    """先安装统一菜单，再更新已启用的登录项并移除本树原样生成的重复菜单。"""
     data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
-    path = data_home / "applications" / f"{V5_DESKTOP_ID}.desktop"
-    contents = _desktop_contents()
-    if _check_shortcut(path, (contents.encode(),)) is None:
-        _write_shortcut(path, contents.encode())
-    _migrate_shortcuts(path.parent, contents)
+    path = data_home / "applications" / f"{DESKTOP_ID}.desktop"
+    allowed = _managed_shortcuts()
+    contents = allowed[0]
+    previous = _check_shortcut(path, allowed)
+    if previous != contents:
+        _write_shortcut(path, contents, previous=previous)
+    login = autostart_path()
+    try:
+        previous = _check_shortcut(login, allowed)
+        if previous is not None and previous != contents:
+            _write_shortcut(login, contents, previous=previous)
+    except OSError as error:
+        logging.warning("无法更新登录自启项：%s", error)
+    duplicate = path.with_name(f"{DESKTOP_ID}-v5.desktop")
+    try:
+        if _check_shortcut(duplicate, (_versioned_shortcut(),)) is not None:
+            duplicate.unlink()
+    except OSError as error:
+        logging.warning("已保留旧菜单：%s", error)
     return path
 
 
 def _login_shortcut() -> tuple[Path, bytes, bytes | None]:
     """界面读取和切换共用同一归属判断，兼容重装前的旧登录项。"""
     path = autostart_path()
-    contents = _desktop_contents()
-    previous = _check_shortcut(path, (contents.encode(), _old_shortcut(contents).encode()))
-    return path, contents.encode(), previous
+    allowed = _managed_shortcuts()
+    return path, allowed[0], _check_shortcut(path, allowed)
 
 
 def login_autostart_enabled() -> bool:

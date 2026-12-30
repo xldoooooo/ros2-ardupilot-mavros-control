@@ -74,7 +74,7 @@ class RoutePreview(QFrame):
         header = QHBoxLayout()
         header.setSpacing(3)
         self._scene = PreviewScene()
-        self._settings = QSettings("ros2-ardupilot-ground-station", "preview-v5")
+        self._settings = QSettings("ros2-ardupilot-ground-station", "preview")
         self.canvas = RouteCanvas()
         self.canvas.before_frame.connect(self._read_poses)
         self.title = QLabel("航线预览")
@@ -144,6 +144,8 @@ class RoutePreview(QFrame):
         menu.addSeparator()
         self.layer_menu = menu.addMenu("图层")
         self.layer_actions = {}
+        # 原图层偏好只读兼容，新选择统一保存到无版本号的配置。
+        previous = QSettings("ros2-ardupilot-ground-station", "preview-v5")
         for key, label in (
             ("grid", "地面网格"), ("plan", "计划连线"), ("history", "实测航迹"),
             ("avoidance", "避障执行路径"), ("obstacles", "仿真障碍物"),
@@ -151,7 +153,8 @@ class RoutePreview(QFrame):
         ):
             action = self.layer_menu.addAction(label)
             action.setCheckable(True)
-            enabled = self._settings.value(f"layers/{key}", self.canvas.layers.get(key, False), type=bool)
+            saved = self._settings if self._settings.contains(f"layers/{key}") else previous
+            enabled = saved.value(f"layers/{key}", self.canvas.layers.get(key, False), type=bool)
             action.setChecked(enabled)
             if key != "tags":
                 self.canvas.set_layer(key, enabled)

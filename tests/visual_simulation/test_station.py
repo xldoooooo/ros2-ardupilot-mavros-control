@@ -1,4 +1,4 @@
-"""Exercise V5 option gates, receipts and operator lifetime with no vehicle or ROS worker."""
+"""Exercise ground_station option gates, receipts and operator lifetime with no vehicle or ROS worker."""
 
 import json
 import socket
@@ -23,6 +23,21 @@ def _snapshot(strategy):
         locked_reference_generator=link.Generator.TRAPEZOIDAL_PROFILE,
         locked_tracking_controller=link.Tracker.TRAJECTORY_PD_DOB, avoidance_ready=True,
     )
+
+
+def test_manual_session_records_default_driver_and_recognizes_previous_runs(tmp_path):
+    from ground_station_core.startup import APP_NAME
+    from visual_simulation.sitl import STATION_DRIVERS
+
+    mission = Mock(options=session.Session(tmp_path).options)
+    mission.node.feed.error = mission.telemetry.error = mission.rec.timeline_error = None
+    mission.ctrl.snapshot.return_value = VehicleSnapshot(armed=False)
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with left, right:
+        right.send(json.dumps({"session": "test", "number": 1, "op": "stop"}).encode())
+        assert link.serve(mission, left.detach(), "test") == ("complete", None)
+    mission.rec.update.assert_called_once_with(station_id="test", driver=APP_NAME, reproduce=None)
+    assert {APP_NAME, "v5"}.issubset(STATION_DRIVERS)
 
 
 def test_observer_clock_belongs_to_one_coherent_draft(tmp_path):

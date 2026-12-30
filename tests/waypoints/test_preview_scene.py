@@ -1,4 +1,4 @@
-"""V5 场景只读订阅和撤销回归。离线测试使用真实消息对象，隔离子进程检验 DDS 退出。"""
+"""ground_station 场景只读订阅和撤销回归。离线测试使用真实消息对象，隔离子进程检验 DDS 退出。"""
 
 from __future__ import annotations
 
@@ -387,6 +387,6 @@ finally:
 """
     subprocess.run(
         [sys.executable, "-c", script], check=True, timeout=15,
-        env={**os.environ, "GROUND_STATION_INTERFACE_PREFIX": "/v5_preview_exit_probe",
+        env={**os.environ, "GROUND_STATION_INTERFACE_PREFIX": "/station_preview_exit_probe",
              "ROS_AUTOMATIC_DISCOVERY_RANGE": "LOCALHOST"},
     )

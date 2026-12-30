@@ -1,4 +1,4 @@
-"""C、D、G1 的回归。真实收件、V5 主窗和投影器仅接收内存报文及替身回执。"""
+"""C、D、G1 的回归。真实收件、ground_station 主窗和投影器仅接收内存报文及替身回执。"""
 
 import asyncio
 import json

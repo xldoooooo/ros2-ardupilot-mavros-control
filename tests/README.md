@@ -57,7 +57,7 @@ bash tests/run.sh --all
 | 专项 | 范围 |
 | --- | --- |
 | `waypoint-gui` | 航点面板编辑、预览交互、执行状态和后端按钮门控 |
-| `ground-gui` | V5 主窗口、启动参数、连接恢复、手动/上位机起飞门控、倒计时和工具页切换 |
+| `ground-gui` | ground_station 主窗口、启动参数、连接恢复、手动/上位机起飞门控、倒计时和工具页切换 |
 | `gui` | `ground-gui` 加摄像头、文件管理、Tag 修正独立窗口；保留相关模态/本机 HTTP 交互 |
 | `configuration` | Python、Shell 与 Odin C++ 档案选择、设备身份与主机设置契约 |
 | `shared-camera` | 巡线与校准的共享采集、掉线重连及像素一致性 |
@@ -75,7 +75,7 @@ bash tests/run.sh --all
 `support/` 保存共享 Qt 替身、DDS 节点 fixture 与 extnav 进程助手，不包含测试。大型 Qt 用例按上述闭环拆开，
 不能再通过导入某个 `test_*.py` 来复用替身，否则可能重复收集或产生跨组依赖。
 
-窗口测试统一使用 V5。[Qt 替身](support/qt.py)隔离各用例的启动偏好。
+窗口测试统一使用 ground_station。[Qt 替身](support/qt.py)隔离各用例的启动偏好。
 离屏外观对照固定日志时间，使用相同主机、字体、PySide6 和逻辑缩放。分两次运行比较十条 `STATION` 的尺寸、控件数量、布局和像素摘要。
 
 ```bash

@@ -233,7 +233,7 @@ def test_unsupported_ue_live_tag_hiding_is_rejected_without_scheduling():
         feed.schedule.inject.assert_called_once_with("camera_stop", 2)
 
 
-def test_dual_aisle_preflight_checks_actual_selection_search_and_v5_edits(tmp_path):
+def test_dual_aisle_preflight_checks_actual_selection_search_and_ground_station_edits(tmp_path):
     layout = default_layout("jiande", 2, bays=2)
     layout["route"]["levels"] = [2]
     scene = layout_scene(layout)

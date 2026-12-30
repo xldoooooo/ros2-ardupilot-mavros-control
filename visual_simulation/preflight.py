@@ -33,7 +33,7 @@ def prepare(mode, scene, camera, experiment, seed, *, manual=False):
         raise ValueError("种子应为非负整数，模式需为 sample、flight 或 sitl")
     opts = load_experiment(experiment)
     if manual and mode != "sitl":
-        raise ValueError("V5 手动控制只适用于隔离 SITL")
+        raise ValueError("ground_station 手动控制只适用于隔离 SITL")
     source = scene
     scene, physical, assumed = resolve_inputs(scene, camera, opts)
     world = scene.get("world", {})
@@ -100,7 +100,7 @@ def describe(spec, *, manual=False, output=None, missing=None):
     site = scene["name"]
     if layout:
         site = f"{layout['layout_id']} r{layout['revision']} · {scene['layout_hash'][:12]}"
-    control = "V5 手动" if manual else "自动实验"
+    control = "ground_station 手动" if manual else "自动实验"
     if spec["mode"] != "sitl":
         control = "记录生成 · 无飞控"
     lines = [f"{site} · {options['video']['backend'].upper()} · {control} · 种子 {spec['seed']}"]

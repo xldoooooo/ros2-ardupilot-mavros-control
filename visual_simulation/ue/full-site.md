@@ -53,7 +53,7 @@ if ($LASTEXITCODE) { throw '场地包校验失败' }
 & $python -B -m pytest -q -p no:cacheprovider 'tests/visual_simulation/test_ue_site_package.py'
 ~~~
 
-[场地清单](../layouts/catalog.yaml) 同时控制工作台、V5 菜单以及允许发布的文件。构建机从 `data/layouts/<publish>.json` 读取模板。带 `source` 的条目可直接使用仓库内的 L1，无须在构建目录另存。若两份文件都存在，工程摘要必须相同。建德的发布文件名仍为 `jiande.json`，核验依据为[建德 04 r2](../layouts/jiande-04.json)，同名旧修订会被拒绝。打包自定义布局见[新增模板](../layouts/README.md#选图与新增模板)。
+[场地清单](../layouts/catalog.yaml) 同时控制工作台、ground_station 菜单以及允许发布的文件。构建机从 `data/layouts/<publish>.json` 读取模板。带 `source` 的条目可直接使用仓库内的 L1，无须在构建目录另存。若两份文件都存在，工程摘要必须相同。建德的发布文件名仍为 `jiande.json`，核验依据为[建德 04 r2](../layouts/jiande-04.json)，同名旧修订会被拒绝。打包自定义布局见[新增模板](../layouts/README.md#选图与新增模板)。
 
 将各条目的绑定文件放在 `data/fields/<fields 中的名称>/` 下。保留 `layout.json`、`scene.json` 和 `organs.bin`。富阳与建德没有配套回放时可以只放这三个文件。`three-clean` 和 `three-04` 使用同一个清洁布局模板，按各自会话独立核账。旧包允许只含 `three-04`。
 

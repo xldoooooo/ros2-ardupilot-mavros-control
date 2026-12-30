@@ -12,7 +12,7 @@ from ..models import VehicleSnapshot
 if TYPE_CHECKING:
     from correction_service.config import TagPose
 
-# 仅给 V5 的 SITL 画布提供示意点，不写入仿真校准服务或飞机配置。
+# 仅给 ground_station 的 SITL 画布提供示意点，不写入仿真校准服务或飞机配置。
 _SIMULATION_TAGS = PROJECT_ROOT / "examples" / "sitl-preview-tags.csv"
 
 # extnav 对有效修正的实际水平参考。任务高度仍是 FCU local。

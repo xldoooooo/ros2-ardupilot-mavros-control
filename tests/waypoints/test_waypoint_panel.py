@@ -27,7 +27,7 @@ from tests.support.qt import _close_window, _operational_snapshot, _window, _win
 
 @pytest.fixture
 def simulation_window(tmp_path: Path):
-    """用仿真替身保留 V5 正常的刷新、编辑及内置预览信号。"""
+    """用仿真替身保留 ground_station 正常的刷新、编辑及内置预览信号。"""
     window, ros = _window(
         _operational_snapshot(armed=False), factory=_window_factory(tmp_path),
     )
@@ -121,7 +121,7 @@ def test_waypoint_limit_follows_csv_replacement_and_clear(simulation_window, tmp
 
 @pytest.mark.parametrize("action", ["edit", "flags", "add", "remove", "replace", "clear"])
 def test_draft_changes_preserve_execution_feedback(simulation_window, action) -> None:
-    """编辑记录走 V5 的航点日志，不能顶掉执行区的校准信息、可靠失败及其原因。"""
+    """编辑记录走 ground_station 的航点日志，不能顶掉执行区的校准信息、可靠失败及其原因。"""
     window, ros = simulation_window
     panel = window.waypoints
     ros.current_snapshot = _operational_snapshot(armed=True)

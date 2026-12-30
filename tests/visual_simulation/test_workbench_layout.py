@@ -1,4 +1,4 @@
-"""Offscreen Qt layout edits, observer state and the V5 route submission boundary."""
+"""Offscreen Qt layout edits, observer state and the ground_station route submission boundary."""
 
 from __future__ import annotations
 
@@ -303,7 +303,7 @@ def test_print_wear_is_not_a_calibration_edit(bench):
     assert "defects" not in editor._items(editor.scene)[0]
 
 
-def test_v5_selector_preserves_valid_map_after_bad_import_and_resolves_the_selected_rig(tmp_path, monkeypatch):
+def test_ground_station_selector_preserves_valid_map_after_bad_import_and_resolves_the_selected_rig(tmp_path, monkeypatch):
     """Stop before the owner handover. No worker, upstream or network may be opened."""
     from PySide6.QtWidgets import QPlainTextEdit
 
@@ -315,7 +315,7 @@ def test_v5_selector_preserves_valid_map_after_bad_import_and_resolves_the_selec
     owner._pending_commands = owner._upstream_sequence = None
     owner.auto_connect_checkbox = QCheckBox()
     source, bad = tmp_path / "private.json", tmp_path / "future.json"
-    custom = dict(load_layout(LAYOUTS / "three.json"), revision=45, layout_id="v5-edit")
+    custom = dict(load_layout(LAYOUTS / "three.json"), revision=45, layout_id="station-edit")
     source.write_text(json.dumps(custom))
     bad.write_text(json.dumps(dict(custom, schema_version=999)))
     assembly = tmp_path / "camera_rig.json"
@@ -348,14 +348,14 @@ def test_v5_selector_preserves_valid_map_after_bad_import_and_resolves_the_selec
         assert scenes.currentData() == str(source) and backend.currentData() == "egl"
         assert rig.isEnabled() and rig.currentData() == "04"
         confirm.click()
-        assert "v5-edit r45" in review.toPlainText() and "8333.333" in review.toPlainText()
+        assert "station-edit r45" in review.toPlainText() and "8333.333" in review.toPlainText()
         count = scenes.count()
         source.write_text(json.dumps(dict(custom, revision=46)))
         imported.click()
         assert "r46" in scenes.currentText() and scenes.count() == count
         assert confirm.text() == "预检"
         confirm.click()
-        assert "v5-edit r46" in review.toPlainText()
+        assert "station-edit r46" in review.toPlainText()
         observer.click()
         assert "启动" in confirm.text() and not dialog.result()
         backend.setCurrentIndex(backend.findData("ue"))
@@ -538,8 +538,8 @@ def test_factory_observer_reconnect_seek_and_gimbal(bench, tmp_path, farm):
         assert not f.read(1)
 
 
-def test_v5_uses_local_waypoint_transport_and_renders_locked_progress(tmp_path):
-    """Use the real V5 buttons and a private socket pair. No simulated flight process starts."""
+def test_ground_station_uses_local_waypoint_transport_and_renders_locked_progress(tmp_path):
+    """Use the real ground_station buttons and a private socket pair. No simulated flight process starts."""
     app = QApplication.instance() or QApplication([])
     visual = Session(tmp_path, LAYOUTS / "two.json")
     station = StationWindow(visual, watch=False)
@@ -579,7 +579,7 @@ def test_v5_uses_local_waypoint_transport_and_renders_locked_progress(tmp_path):
             count = len(panel.waypoints)
             assert command["session"] == visual.id and len(command["points"]) == count
             ticket = command["number"]
-            # The real worker runs set_rates before any V5 requests. Its sequence is different.
+            # The real worker runs set_rates before any ground_station requests. Its sequence is different.
             authority = replace(visual._snapshot, active_mode=FlightMode.WAYPOINT,
                                 active_command_sequence=ticket+1, waypoint_index=4, waypoint_count=count)
             assert station_link._display_snapshot(authority, {})["active_command_sequence"] == 0
@@ -597,7 +597,7 @@ def test_v5_uses_local_waypoint_transport_and_renders_locked_progress(tmp_path):
             _close_window(station)
 
 
-def test_v5_draft_cannot_move_prints_or_flip_opposite_rack_markers(bench, tmp_path):
+def test_ground_station_draft_cannot_move_prints_or_flip_opposite_rack_markers(bench, tmp_path):
     from visual_simulation.render3d import _bounds, _plate_backing, _textures
 
     original = bench.editor.scene

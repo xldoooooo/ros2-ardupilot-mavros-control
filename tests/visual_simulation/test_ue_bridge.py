@@ -97,7 +97,7 @@ def test_hz_observer_never_starts_local_ue_or_changes_live_input(monkeypatch, tm
         link = panel.unreal
         world = panel.scene["world"]
         config = load_experiment("inspection04-ue")
-        link.bind(config, "v5", identity={"session_id": "capture", "run_id": "flight", "local_path": "private"})
+        link.bind(config, "ground_station", identity={"session_id": "capture", "run_id": "flight", "local_path": "private"})
         panel.live_drive = [demonstration(world, i/60) for i in range(3)]
         panel.display(panel.live_drive[0]["pose"], {}, t=0.)
         launches = []

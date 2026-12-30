@@ -273,7 +273,7 @@ function bounds(){
 function model(){
   let s=""
   const station=D.extra.summary?.data
-  if(Array.isArray(station))s+='<h3>V5 实际窗口</h3>'+table(["模式","任务","落地","模拟校准","扫描","规划","轨迹","净空 mm","巡线采纳","寻码阶段","会话"],station.map(r=>tr([
+  if(Array.isArray(station))s+='<h3>ground_station 实际窗口</h3>'+table(["模式","任务","落地","模拟校准","扫描","规划","轨迹","净空 mm","巡线采纳","寻码阶段","会话"],station.map(r=>tr([
     e(r.mode),e(r.status),r.landed==null?"—":r.landed?"是":"否",e(r.sim_cal),e(r.scans),e(r.plans),e(r.trajectories),mm(r.clearance?.clearance_m),e(r.line?.adopted),[e(r.phases?.join(" → ")),"wraptext"],e(r.session)])))
   const shots=D.extra.fidelity?.data?.sorties
   if(shots)s+='<h3>独立航次对照</h3><p class="note">使用各航次主 EKF 的估计运动。未提供外部绝对位置真值，无法据此证明绝对精度。</p>'+table(["分组","文件","航次","制动样本","距离中位 m","时长中位 s","VISP 间隔 P95 / 最大 ms"],shots.map(r=>tr([

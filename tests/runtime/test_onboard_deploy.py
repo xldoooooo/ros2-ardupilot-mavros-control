@@ -20,7 +20,7 @@ DEPLOYMENT_GUIDE = DEPLOY_DIR / "ONBOARD_DEPLOYMENT.md"
 DRONE_START_DIRECTORY = PROJECT_ROOT / "scripts/onboard/components"
 INTEGRATED_START = PROJECT_ROOT / "scripts/onboard/start_onboard_control.sh"
 INTEGRATED_STOP = PROJECT_ROOT / "scripts/onboard/stop_onboard_control.sh"
-GROUND_START = PROJECT_ROOT / "scripts/ground/start_ground_all.sh"
+GROUND_START = PROJECT_ROOT / "scripts/ground/start_ground_station.sh"
 GROUND_SETUP = PROJECT_ROOT / "scripts/ground/setup_ground_station.sh"
 ONBOARD_BUILD = DEPLOY_DIR / "build_onboard_control.sh"
 RUNTIME_HELPERS = PROJECT_ROOT / "scripts/lib/runtime_common.bash"
@@ -540,6 +540,7 @@ def test_onboard_checkout_and_smoke_test_are_hardware_isolated() -> None:
     assert "/ground_station_core/" not in script
     assert "/src/guided_sim/" not in script
     assert "/scripts/ground/start_ground_all.sh" not in script
+    assert "/scripts/ground/start_ground_station.sh" not in script
     assert "sparse-checkout set --no-cone" not in script
 
     assert 'DEFAULT_SMOKE_DOMAIN_ID="231"' in script
@@ -939,7 +940,7 @@ def test_ground_setup_is_checkout_relative_and_never_contacts_hardware() -> None
 
 
 def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None:
-    """用隔离命令替身运行完整安装入口，确认无 RViz 环境仍可安装 V5。"""
+    """用隔离命令替身运行完整安装入口，确认无 RViz 环境仍可安装 ground_station。"""
     def write_script(relative: str, content: str):
         path = tmp_path / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -982,11 +983,11 @@ def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None
             env={"PATH": str(commands), "PROBES": str(probes), "MISSING": missing},
         )
 
-    result = run_setup("--ui", "v5", missing="rviz2")
+    result = run_setup("--ui", "ground_station", missing="rviz2")
     assert result.returncode == 0, result.stderr
     assert probes.read_text().splitlines() == ["tf2_ros"]
     assert "ground_station.py --check-environment" in result.stdout
-    assert "start_ground_v5.sh" in result.stdout
+    assert "start_ground_station.sh" in result.stdout and "v5" not in result.stdout.lower()
     assert run_setup("--ui", "v5", missing="tf2_ros").returncode == 1
     default = run_setup(missing="rviz2")
     assert default.returncode == 0, default.stderr

@@ -1,4 +1,4 @@
-"""V5 航点预检。手动起飞只提示，巡检按实际执行副本在地面拒绝。"""
+"""ground_station 航点预检。手动起飞只提示，巡检按实际执行副本在地面拒绝。"""
 
 from __future__ import annotations
 

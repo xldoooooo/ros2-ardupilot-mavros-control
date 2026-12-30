@@ -1,4 +1,4 @@
-"""V5 离线控件样板。复用生产主题与控件，无连接、控制或设备服务。"""
+"""ground_station 离线控件样板。复用生产主题与控件，无连接、控制或设备服务。"""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ def create_gallery() -> QWidget:
     """可直接操作输入、切换、焦点、禁用态和日志选择的样板。"""
     window = QWidget()
     window.setObjectName("centralRoot")
-    window.setWindowTitle("地面站 V5 · 离线控件样板")
+    window.setWindowTitle("ground_station · 离线控件样板")
     layout = QVBoxLayout(window)
     layout.setSpacing(8)
     # 三种导航栏并排展示，工作区和语义按钮始终共用中性主题。

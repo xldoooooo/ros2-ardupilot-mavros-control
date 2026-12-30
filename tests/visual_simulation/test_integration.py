@@ -49,7 +49,7 @@ def test_station_draft_is_not_a_command(tmp_path):
     assert not s.worker and not s.number and not s.ready
     with pytest.raises(ValueError, match="未就绪"):
         s.request_land()
-    with pytest.raises(ValueError, match="V5"):
+    with pytest.raises(ValueError, match="ground_station"):
         Session(tmp_path, experiment={"inspection": True, "correction": "multi"})
     with pytest.raises(ValueError, match="native_planner"):
         load_experiment({"strategy": "avoid"})
@@ -269,7 +269,7 @@ def test_recovery_cannot_reuse_delayed_pre_outage_image():
     assert _camera_recovery(streams)[0]["fresh"]
 
 
-def test_v5_refuses_busy_owner_and_reopens_original_window(monkeypatch, tmp_path):
+def test_ground_station_refuses_busy_owner_and_reopens_original_window(monkeypatch, tmp_path):
     from tests.support.qt import _close_window, _window
     from visual_simulation import station
 

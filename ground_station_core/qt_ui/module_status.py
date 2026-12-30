@@ -1,4 +1,4 @@
-"""V5 会话标识和模块状态按钮。只读现有快照，颜色与命令门控相互独立。"""
+"""ground_station 会话标识和模块状态按钮。只读现有快照，颜色与命令门控相互独立。"""
 
 from __future__ import annotations
 

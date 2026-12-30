@@ -306,7 +306,7 @@ class Recorder:
         if rig:
             from .experiment import navigation_lenses
 
-            # V5 and batch runs freeze the same independent pair before writing ROS files.
+            # ground_station and batch runs freeze the same independent pair before writing ROS files.
             camera, calibration = navigation_lenses(experiment)
         world = scene.get("world", {})
         layout = world.get("layout")

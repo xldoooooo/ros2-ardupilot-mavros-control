@@ -1,7 +1,7 @@
 <!-- 专项唯一的动态台账。各轮证据保留原基线，不逐份同步状态。 -->
 # 旧链路清理与重构进度
 
-**2026-12-30 · P0 的 01–03 和 P1 主批、1.7 两端及成品登记已合并。05a 已合并，地面站仅保留 V5。共享原片保护已复审合并。[P2 已验收合并](#p2-整体架构验收)，阶段标签 `legacy-cleanup-p2-20261230`。[P3 工作包 08](#p3-权限与保护验收) 已完成隔离验收，标签 `legacy-cleanup-p3-20261230`。[P4 工作包 09](#p4-定位与控制验收) 已完成隔离验收，标签 `legacy-cleanup-p4-20261230`。[P4 后四项修复](#p4-后四项修复)已合并，标签 `legacy-cleanup-postp4-20261230`。[P0 和 P4 补充复审](#p0-和-p4-补充复审)通过，已加 Odin 保护。P5 未开展。** 查[第二批验收](#第二批验收)、[项目路线](legacy-refactoring.md#4-建议工单与先后关系)、[首轮 A–E、0.1–0.8](legacy-cleanup-plan.md)及[第二轮 F/G/K/L/M/R/T](legacy-audit-evidence.md)，复测见[隔离回放](legacy-replays.md)与[测试指南](../tests/README.md)。
+**2026-12-30 · P0 的 01–03 和 P1 主批、1.7 两端及成品登记已合并。05a 已合并，地面站统一为 `ground_station`。共享原片保护已复审合并。[P2 已验收合并](#p2-整体架构验收)，阶段标签 `legacy-cleanup-p2-20261230`。[P3 工作包 08](#p3-权限与保护验收) 已完成隔离验收，标签 `legacy-cleanup-p3-20261230`。[P4 工作包 09](#p4-定位与控制验收) 已完成隔离验收，标签 `legacy-cleanup-p4-20261230`。[P4 后四项修复](#p4-后四项修复)已合并，标签 `legacy-cleanup-postp4-20261230`。[P0 和 P4 补充复审](#p0-和-p4-补充复审)通过，已加 Odin 保护。P5 未开展。** 查[第二批验收](#第二批验收)、[项目路线](legacy-refactoring.md#4-建议工单与先后关系)、[首轮 A–E、0.1–0.8](legacy-cleanup-plan.md)及[第二轮 F/G/K/L/M/R/T](legacy-audit-evidence.md)，复测见[隔离回放](legacy-replays.md)与[测试指南](../tests/README.md)。
 
 ## 基线和接续
 

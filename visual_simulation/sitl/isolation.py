@@ -82,7 +82,7 @@ def _control_lock():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError as exc:
         lock.close()
-        raise RuntimeError("已有 V5 手动会话或自动实验持有控制权，请先结束原会话并等待收尾") from exc
+        raise RuntimeError("已有 ground_station 手动会话或自动实验持有控制权，请先结束原会话并等待收尾") from exc
     return lock
 
 
@@ -162,7 +162,7 @@ class BatchWorkers:
 def spawn(spec, *, control=None, _lease=None):
     """Pass resolved inputs to a worker in private network, IPC, mount and PID namespaces."""
     if control is not None and _lease is not None:
-        raise ValueError("V5 手动控制不能加入自动批次")
+        raise ValueError("ground_station 手动控制不能加入自动批次")
     if "path" in spec and Path(spec["path"]).resolve().is_relative_to("/dev/shm"):
         raise ValueError("隔离 SITL 拥有私有 /dev/shm，记录目录请放在其他路径")
     env = local_env()

@@ -1,4 +1,4 @@
-"""G3、G7 的 V5 确认和回票保护回归，使用内存队列，不启动 ROS 通信线程。"""
+"""G3、G7 的 ground_station 确认和回票保护回归，使用内存队列，不启动 ROS 通信线程。"""
 
 from dataclasses import replace
 from types import SimpleNamespace

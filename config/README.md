@@ -33,9 +33,9 @@
 同时检查视频的 raw、rectified 路径、上传缓存和地面 `public_stream.streams` 映射。
 编号不会隔离 ROS 话题。多机同网前需分别核对各机 `onboard.env`、`correction.env` 和对应地面站实机域。
 
-在 WSL 镜像网络下用 [V5 启动脚本](../scripts/ground/start_ground_v5.sh) 时，若开发终端的 Fast DDS 配置只允许回环，
+在 WSL 镜像网络下用 [ground_station 启动脚本](../scripts/ground/start_ground_station.sh) 时，若开发终端的 Fast DDS 配置只允许回环，
 可在 `host.local.env` 中将 `FASTRTPS_DEFAULT_PROFILES_FILE` 和 `FASTDDS_DEFAULT_PROFILES_FILE` 指向不限定网卡的配置。
-V5 在同一窗口按会话切换实机域（默认 0，SUBNET）和仿真域（231，LOCALHOST）。先终止仿真或断开实机，再切换。
+ground_station 在同一窗口按会话切换实机域（默认 0，SUBNET）和仿真域（231，LOCALHOST）。先终止仿真或断开实机，再切换。
 Wi-Fi 按钮只检测通讯。WSL 下本地仿真使用 `sim_vehicle.py --no-wsl2-network`，避免把 MAVProxy 的输出发往局域网网关。
 
 上位机 WebSocket 地址和编号保存在 `~/.config/ros2-ardupilot-ground-station/upstream.json`，

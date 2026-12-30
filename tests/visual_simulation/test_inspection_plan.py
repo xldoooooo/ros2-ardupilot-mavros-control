@@ -1,4 +1,4 @@
-"""Exercise the frozen multi-aisle plan, edits and V5 safety checks without a controller."""
+"""Exercise the frozen multi-aisle plan, edits and ground_station safety checks without a controller."""
 
 from copy import deepcopy
 from pathlib import Path

@@ -25,7 +25,7 @@ SOURCE_DIRS = {
     "video_service": ".py", "video_service/camera_app": ".py",
     HEADER_DIR: ".hpp", "src/onboard_control/src": (".cpp", ".hpp"),
 }
-# 摘要关注 V5 和共享业务。明细保留所有类，便于检查拆分后写入是否转移。
+# 摘要关注 ground_station 和共享业务。明细保留所有类，便于检查拆分后写入是否转移。
 FOCUS = {
     "GroundStationWindow": "_upstream_sequence",
     "GroundStationRosController": "_running",

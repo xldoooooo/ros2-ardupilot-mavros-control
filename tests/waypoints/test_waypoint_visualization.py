@@ -41,7 +41,7 @@ def test_rviz_config_uses_matching_retained_marker_and_path_topics() -> None:
 
 
 def test_pose_bridge_selects_local_sim_or_aggregated_hardware_pose() -> None:
-    """独立预览默认接本地域 MAVROS，实机可显式传入聚合话题，V5 不再拉起外部预览。"""
+    """独立预览默认接本地域 MAVROS，实机可显式传入聚合话题，ground_station 不再拉起外部预览。"""
     pose_bridge = (
         PROJECT_ROOT / "src" / "guided_sim" / "scripts" / "pose_to_tf.py"
     ).read_text(encoding="utf-8")

@@ -1,4 +1,4 @@
-"""V5 单会话任务状态。窗口提交事件并读取不可变快照，领域层不持有 UI 或通讯对象。"""
+"""ground_station 单会话任务状态。窗口提交事件并读取不可变快照，领域层不持有 UI 或通讯对象。"""
 
 from __future__ import annotations
 

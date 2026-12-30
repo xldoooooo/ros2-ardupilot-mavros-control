@@ -1,15 +1,15 @@
-# V5 隔离仿真的手动策略
+# ground_station 隔离仿真的手动策略
 
-开发机先按[集成说明](integration.md)准备隔离构建。V5 保留实机连接和两个仿真入口。
+开发机先按[集成说明](integration.md)准备隔离构建。ground_station 保留实机连接和两个仿真入口。
 
 - 单击「初始化仿真」启动[轻量业务演示](../docs/simulation-workflow.md)，校准点等待 5 秒，媒体取自样例目录。
-- 在空闲、关闭实机自动连接的 V5 右击「初始化仿真」或顶栏，选「综合仿真 · V5 手动闭环…」。视觉校准使用仿真图像、标记检测和飞控融合。直接运行 `.venv/bin/python -m visual_simulation station --scene fuyang` 也能打开隔离窗口，使用原十点简化场景。完整的自动巡检、录像与 `08` 交付见[后台实验](integration.md#后台跑一轮)。
+- 在空闲、关闭实机自动连接的 ground_station 右击「初始化仿真」或顶栏，选「综合仿真 · ground_station 手动闭环…」。视觉校准使用仿真图像、标记检测和飞控融合。直接运行 `.venv/bin/python -m visual_simulation station --scene fuyang` 也能打开隔离窗口，使用原十点简化场景。完整的自动巡检、录像与 `08` 交付见[后台实验](integration.md#后台跑一轮)。
 
 ## 启动与切换
 
-1. 选择会话能力、场地和科研成像。多廊使用与工作台共用的 [L1 清单](layouts/README.md)，建德 04 默认 r2，保留 r1 对照。可导入自定义布局，旧单廊和原十点入口独立保留。多廊默认 04、EGL 和共享下视采集。切换为本机 UE5 时，标准 04 跟随后端切换曝光。用「导入装配」打开 UE 或 Qt 导出的 `camera_rig.json` 时，V5 保留导入时的装配与曝光，预检显示与标准的差异。要恢复自动曝光预设，在机型中重新选择 04。
+1. 选择会话能力、场地和科研成像。多廊使用与工作台共用的 [L1 清单](layouts/README.md)，建德 04 默认 r2，保留 r1 对照。可导入自定义布局，旧单廊和原十点入口独立保留。多廊默认 04、EGL 和共享下视采集。切换为本机 UE5 时，标准 04 跟随后端切换曝光。用「导入装配」打开 UE 或 Qt 导出的 `camera_rig.json` 时，ground_station 保留导入时的装配与曝光，预检显示与标准的差异。要恢复自动曝光预设，在机型中重新选择 04。
 2. 点「预检」核对场地版本、计划摘要、机型和镜头、控制来源、记录范围、空间估算与资源缺项。更换输入须重新预检，是否自动打开只读工作台可单独选择。取消或预检失败时保留原地面站。点「启动手动闭环」后才停用原上位机，按此次预检快照启动。命令行直接入口先打印预检结果，通过后启动。
-3. 工作进程就绪后等待手动操作。V5 和自动实验共用隔离 SITL 控制锁。更换场地、科研后端或控制方时，先结束当前会话并等待结算与清理。关闭隔离窗口后恢复原界面，上位机需手动重连。
+3. 工作进程就绪后等待手动操作。ground_station 和自动实验共用隔离 SITL 控制锁。更换场地、科研后端或控制方时，先结束当前会话并等待结算与清理。关闭隔离窗口后恢复原界面，上位机需手动重连。
 
 ## 可选组合
 
@@ -18,13 +18,13 @@
 | 视觉 | 直线、巡线 | `correction: multi`。普通点不校准，指定校准点按 FIRST / NEXT 处理。可选 refresh 单路对照或 01、03、04 装配，多廊 UE 需要装配 |
 | 原生规划 | 遇障悬停、自主避障、直线对照 | 使用带 `world.lidar` 的场景，关闭校准、寻码和巡线。直线须操作者明确选择，无避障保护 |
 
-等待自检完成后在 V5 选策略、参考生成器和跟踪器。手动起飞锁定这三项，悬停并取得控制权后再发送 odom 绝对航点。遇障悬停使用连续参考和轨迹 PD+DOB。自主避障用原生规划轨迹，保留梯形参考管理偏航。末点保持后手动降落，确认接地停桨才能改策略再飞。关闭会话重建物理世界。更换视觉与规划后端需新建会话。
+等待自检完成后在 ground_station 选策略、参考生成器和跟踪器。手动起飞锁定这三项，悬停并取得控制权后再发送 odom 绝对航点。遇障悬停使用连续参考和轨迹 PD+DOB。自主避障用原生规划轨迹，保留梯形参考管理偏航。末点保持后手动降落，确认接地停桨才能改策略再飞。关闭会话重建物理世界。更换视觉与规划后端需新建会话。
 
-视觉模式的「启用寻码协议」用于预检。内置 `fuyang` 和 `multi` 入口预检该协议，自定义实验显式设置 `tag_search: true`。只有在 V5 勾选本次自动寻码并发送带校准点的任务才允许寻码，成功提交后复选框清空。默认前方额外净空为 0 m，预览不会扩大搜索范围。标记坐标表取自本轮缓存、航线附表或「仿真选项」指定文件。手工绑定只对当前航线生效，修改航点后撤销。物理标记和算法表分开保存。
+视觉模式的「启用寻码协议」用于预检。内置 `fuyang` 和 `multi` 入口预检该协议，自定义实验显式设置 `tag_search: true`。只有在 ground_station 勾选本次自动寻码并发送带校准点的任务才允许寻码，成功提交后复选框清空。默认前方额外净空为 0 m，预览不会扩大搜索范围。标记坐标表取自本轮缓存、航线附表或「仿真选项」指定文件。手工绑定只对当前航线生效，修改航点后撤销。物理标记和算法表分开保存。
 
 ## 两个复现入口
 
-从仓库根目录生成下视共享采集、巡线重获与自动寻码的 [8.06 m 用例](search/plan.py)。启动后手动选择巡线并勾选自动寻码。这里的 0.6 m 前方额外净空仅适用于此合成场景。加 `--no-watch` 可以只开 V5。
+从仓库根目录生成下视共享采集、巡线重获与自动寻码的 [8.06 m 用例](search/plan.py)。启动后手动选择巡线并勾选自动寻码。这里的 0.6 m 前方额外净空仅适用于此合成场景。加 `--no-watch` 可以只开 ground_station。
 
 ```bash
 .venv/bin/python - <<'PY'
@@ -38,25 +38,27 @@ case = next(c for c in plan(["extra"], repeats=1)["cases"] if c["name"] == "reac
 save_scene(dict(load_scene("tag13"), **case["replace"]), out / "reacquire.yaml")
 options = dict(case["experiment"], strategy="straight", correction="multi",
                shared_camera=True, shared_recording=True)
-(out / "line-v5.yaml").write_text(yaml.safe_dump(options))
+(out / "line-ground_station.yaml").write_text(yaml.safe_dump(options))
 PY
-.venv/bin/python -m visual_simulation station --scene visual_simulation/local/reacquire.yaml --experiment visual_simulation/local/line-v5.yaml
+.venv/bin/python -m visual_simulation station --scene visual_simulation/local/reacquire.yaml --experiment visual_simulation/local/line-ground_station.yaml
 ```
 
 原生规划先按[避障桥](../src/avoidance_bridge/README.md)准备 CPU 规划器。下例在无柱通道中使用真实扫描与规划器检查通路。带柱绕行、临时封堵和持续封堵的自动检查见[避障计划](experiments/avoidance.yaml)。
 
 ```bash
 VISUAL_SIM_AVOIDANCE=1 bash visual_simulation/build_sitl.sh
-printf 'native_planner: true\nstrategy: hover_on_obstacle\n' > visual_simulation/local/plan-v5.yaml
-.venv/bin/python -m visual_simulation station --scene aisle --experiment visual_simulation/local/plan-v5.yaml
+printf 'native_planner: true\nstrategy: hover_on_obstacle\n' > visual_simulation/local/plan-ground_station.yaml
+.venv/bin/python -m visual_simulation station --scene aisle --experiment visual_simulation/local/plan-ground_station.yaml
 ```
 
 ## 复查会话
 
-- [V5](station.py)负责界面与标签绑定，[会话](session.py)调用[共用预检](preflight.py)，传递带会话 ID 和递增序号的请求。只有独占的[隔离工作进程](sitl/station_link.py)使用生产地面控制器，起飞前再次自检，提交前复核端点、策略锁和对应服务。工作台无控制通道。V5 意外断开时停止续租，由机载失联保护处理。
-- 多廊预览计划可在 V5 编辑。实际提交时从最新 odom 位姿检查编辑后的航段、校准点及寻码净空。附带标记表时先检查路径，保存回读期间若起点改变则重新检查。查看 `manifest.json` 的 `executions[].path_preflight` 可核对布局摘要、起点、寻码开关与净空结果。
+新手动会话在 `manifest.json` 中写入 `driver: "ground_station"`，读取历史记录时仍识别原来的驱动名。
+
+- [ground_station](station.py)负责界面与标签绑定，[会话](session.py)调用[共用预检](preflight.py)，传递带会话 ID 和递增序号的请求。只有独占的[隔离工作进程](sitl/station_link.py)使用生产地面控制器，起飞前再次自检，提交前复核端点、策略锁和对应服务。工作台无控制通道。ground_station 意外断开时停止续租，由机载失联保护处理。
+- 多廊预览计划可在 ground_station 编辑。实际提交时从最新 odom 位姿检查编辑后的航段、校准点及寻码净空。附带标记表时先检查路径，保存回读期间若起点改变则重新检查。查看 `manifest.json` 的 `executions[].path_preflight` 可核对布局摘要、起点、寻码开关与净空结果。
 - `draft.json` 与 `view.json` 是同一会话的全量快照，观察窗丢弃旧版本与跨版本组合。多相机状态栏显示各路在途、待写与累计缺失帧数，结束后显示峰值与缺失总数。动态障碍按记录器相对时间刷新。关闭、冻结、重开工作台不改变传感器流或执行任务。
-- 查看 `manifest.json` 的 `executions[].request` 和 `task_results`。每次实际提交另存票据、航点、`profile` 三元组与 `search`。策略值 0、1、2、3 依次表示直线、自主避障、遇障悬停、巡线。`experiment.strategy` 仅表示启动预设。巡线使用情况看 `line_counts.adopted`，自动寻码看时间线 `search` 各阶段，各路帧用[共享采集核对](shared.md)。V5 手动模式不执行上位机媒体业务。
+- 查看 `manifest.json` 的 `executions[].request` 和 `task_results`。每次实际提交另存票据、航点、`profile` 三元组与 `search`。策略值 0、1、2、3 依次表示直线、自主避障、遇障悬停、巡线。`experiment.strategy` 仅表示启动预设。巡线使用情况看 `line_counts.adopted`，自动寻码看时间线 `search` 各阶段，各路帧用[共享采集核对](shared.md)。ground_station 手动模式不执行上位机媒体业务。
 
 主动终止按顺序发送 STOP 并关闭控制套接字的写方向。空闲工作进程仍能读到 STOP，待发的起飞、航点请求若还在等待自检或服务回读，会在真正下发前识别关闭并中止。读方向保留用于接收剩余回执。正在飞行时主动停止的会话保留取消状态与清理记录。异常断联单独记录失联保护。可运行 `bash tests/run.sh --tests tests/visual_simulation/test_station.py` 核对关闭时序、断开保护、预览隔离及不支持的配置。
 

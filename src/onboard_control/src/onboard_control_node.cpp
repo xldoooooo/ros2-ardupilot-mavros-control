@@ -24,9 +24,9 @@ namespace
 
 // 3.10 binds commands, renewals and results to the original control grant.
 constexpr char kInterfaceVersion[] = "3.10";
-// Fixed reliable progress text shared with V5. Only after both dispatch and FCU readback.
+// Fixed reliable progress text shared with ground_station. Only after both dispatch and FCU readback.
 constexpr char kLandConfirmed[] = "飞控已回读 LAND，等待落地和解除武装";
-// State has no RC provenance. V5 also uses “模式被外部切换” to classify interruptions.
+// State has no RC provenance. ground_station also uses “模式被外部切换” to classify interruptions.
 constexpr char kExternalControl[] = "飞控模式被外部切换，本架次交由外部接管，等待飞控确认解除武装";
 constexpr std::size_t kMaximumWaypoints = 256;
 constexpr double kPi = 3.14159265358979323846;

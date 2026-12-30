@@ -30,7 +30,7 @@ test -s /usr/share/GeographicLib/geoids/egm96-5.pgm \
 bash scripts/ground/setup_ground_station.sh
 ```
 
-安装默认使用 V5，无需 RViz2 和 robot_state_publisher。既有脚本中的 `--ui v5` 参数可以保留。
+默认安装 `ground_station`，无需指定界面版本，也无需 RViz2 和 robot_state_publisher。
 
 安装脚本创建 `.venv`、原生构建基础 ROS 包、执行包级测试并安装桌面菜单入口。`correction_native` 使用 Ubuntu 的 `python3-opencv` 和匹配的开发头文件与动态库。`requirements-gui.txt` 限定 MAVProxy 版本，避免其 PyPI OpenCV 依赖覆盖系统绑定。
 
@@ -44,7 +44,7 @@ GitHub 直连不可用时，可在与远端核对过 `main` 的开发机用 `git
 
 ## 启动与验收
 
-在桌面应用菜单选择 V5 或执行 `bash scripts/ground/start_ground_all.sh`。自启入口见[启动与日志](startup-and-logs.md)。
+在桌面应用菜单选择 `ground_station` 或执行 `bash scripts/ground/start_ground_station.sh`。自启入口见[启动与日志](startup-and-logs.md)。
 
 新机在独立验收时可在 `config/host.local.env` 设置 `UPSTREAM_WS_AUTO_CONNECT=0`，待明确上位机地址与设备编号后再启用；实机自动连接在地面站顶栏设置。现场配置和凭据使用本机文件，入口见[配置索引](../config/README.md)。
 

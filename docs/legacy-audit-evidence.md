@@ -1,7 +1,7 @@
 <!-- 第二轮老链路专项证据。与项目级重构路线按编号交叉引用。 -->
 # 旧链路第二轮核验与回归场景
 
-> 历史审查保留原版证据。当前只维护 V5，后续范围和复验结果见[专项进度](legacy-progress.md)。旧窗路径 `legacy/` 可用 `git show legacy-cleanup-baseline-20261229:ground_station_core/qt_ui/legacy/main_window.py` 等命令查看。
+> 历史审查保留原版证据。当前只维护 `ground_station`，后续范围和复验结果见[专项进度](legacy-progress.md)。旧窗路径 `legacy/` 可用 `git show legacy-cleanup-baseline-20261229:ground_station_core/qt_ui/legacy/main_window.py` 等命令查看。
 
 本页保留审查时的观察与行号。后续复现、修复和合并状态以[专项进度](legacy-progress.md)为准。
 

@@ -200,7 +200,7 @@ def main():
     search = paths + sys.path + [
         str(ROOT / ".venv/lib" / version / "site-packages"), "/usr/lib/python3/dist-packages"]
     if args.role == "ground":
-        search.insert(0, str(ROOT))  # The V5 entry script is in the checkout root.
+        search.insert(0, str(ROOT))  # The ground_station entry script is in the checkout root.
     errors = []
     if args.role in {"onboard", "bridge", "full"} and os.getenv("ONBOARD_WORKSPACE"):
         if Path(os.environ["ONBOARD_WORKSPACE"]).resolve() != ROOT:

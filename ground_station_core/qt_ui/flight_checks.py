@@ -1,4 +1,4 @@
-"""V5 顶栏飞行自检。收起时只更新摘要，展开后按异常、等待、通过展示同一帧结果。"""
+"""ground_station 顶栏飞行自检。收起时只更新摘要，展开后按异常、等待、通过展示同一帧结果。"""
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QKeySequence, QShortcut

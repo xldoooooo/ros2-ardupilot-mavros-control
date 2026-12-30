@@ -1,4 +1,4 @@
-"""Simulation-only V5 backend. This process owns no ROS context or hardware transport."""
+"""Simulation-only ground_station backend. This process owns no ROS context or hardware transport."""
 
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ class Session:
 
     def __init__(self, root, scene="fuyang", experiment="fuyang", seed=42):
         self.root = Path(root).resolve()
-        # In V5 this provisions the protocol only. A move always requires the
+        # In ground_station this provisions the protocol only. A move always requires the
         # operator's explicit checkbox for this particular waypoint submission.
         if experiment in ("fuyang", "multi"):
             experiment = dict(experiment_fields(experiment), tag_search=True)
@@ -135,7 +135,7 @@ class Session:
         """Receive display data outside the Qt thread, retaining every command outcome."""
         notified = False
         try:
-            status(LogLevel.INFO, f"V5 手动 · 隔离 SITL 预检 · 等待 EKF 和传感器 · {self.path}")
+            status(LogLevel.INFO, f"ground_station 手动 · 隔离 SITL 预检 · 等待 EKF 和传感器 · {self.path}")
             spec = dict(self.spec, path=str(self.path), station_id=self.id)
             self.channel, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             with peer, self.lock:
@@ -169,7 +169,7 @@ class Session:
                     self.channel.close()
                     self.channel = None
             if self.worker:
-                status(LogLevel.INFO, "V5 手动 · 控制通道已关闭，正在结算本轮仿真记录")
+                status(LogLevel.INFO, "ground_station 手动 · 控制通道已关闭，正在结算本轮仿真记录")
                 self.worker.stdin.close()
                 code = self.worker.wait()
                 # Only a reaped worker can no longer update this manifest.

@@ -1,4 +1,4 @@
-"""冻结 V5 任务交接的可见顺序，只使用内存替身和离屏控件。"""
+"""冻结 ground_station 任务交接的可见顺序，只使用内存替身和离屏控件。"""
 
 from copy import copy
 from dataclasses import replace

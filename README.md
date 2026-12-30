@@ -13,10 +13,10 @@
 
 ```bash
 ./scripts/ground/setup_ground_station.sh
-bash scripts/ground/start_ground_all.sh
+bash scripts/ground/start_ground_station.sh
 ```
 
-地面站使用 V5，也可从应用菜单或 `./scripts/ground/start_ground_v5.sh` 启动。航线预览内嵌在主窗中，地面站和本地 SITL 无需 RViz2。
+默认地面站为 `ground_station`，也可在应用菜单中按此名称启动。航线预览内嵌在主窗中，地面站和本地 SITL 无需 RViz2。
 
 安装脚本建立项目 `.venv`、构建 ROS 包并执行检查。独立媒体服务和本地 SITL 的安装见部署指南；桌面登录自启和自动连接飞机的配置见[启动与日志](docs/startup-and-logs.md)。
 

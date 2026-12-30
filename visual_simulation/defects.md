@@ -101,7 +101,7 @@ env -u DISPLAY -u WAYLAND_DISPLAY "$p" -m visual_simulation batch "$d/plan.yaml"
 
 `plan --only clean line-heavy tag-heavy restored` 可挑选子集。省略 `--only` 时生成 8 个外观对照，跳过仅改物理 ID 的 `wrong-id`。重度码面和错码条件要求原系统因搜索耗尽停止、没有正式校准或融合。重度线段要求同一航段确有丢线并重新采用。批次判据列在 `batch.json`，保护符合预期也保留实际失败状态。复测换新目录，续跑遵循原批次的 `--resume` 规则。
 
-[闭环评分](defect_score.py)读取选中的航次记录，按 `stamp_ns` 对齐原片，按 `sample_ns` 对齐曝光时刻的 FDM。V5 的表切换以原片交付前确认的 `tag_cache` 回读为准。未能配对、局部入画、无目标和误认分列。预检仅有请求 ID 的可见标志。正式检测另有全部已读 ID 和首个解算结果，可核对角点误差、机体位置与方向误差。空样本输出 `null`。
+[闭环评分](defect_score.py)读取选中的航次记录，按 `stamp_ns` 对齐原片，按 `sample_ns` 对齐曝光时刻的 FDM。ground_station 的表切换以原片交付前确认的 `tag_cache` 回读为准。未能配对、局部入画、无目标和误认分列。预检仅有请求 ID 的可见标志。正式检测另有全部已读 ID 和首个解算结果，可核对角点误差、机体位置与方向误差。空样本输出 `null`。
 
 巡线采用率按控制器实际采用数除以已对齐的巡线输入数。`visible_input_rate` 按有几何标注的巡线输入统计含可见中心线的比例，`groups` 中的横向偏差取自 FDM。`losses` 是退出观察的时间，`reacquisitions` 只记同航段、同修订且有明确失线原因的重获。另核对校准应用、融合、相机释放与落地。
 

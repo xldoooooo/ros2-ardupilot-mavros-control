@@ -51,7 +51,7 @@ def _identity(manifest, events):
         "sensor": manifest.get("image_camera"),
         "onboard": {k: preflight.get(k) for k in ("onboard", "parameters", "offset", "installation_rad")},
         "device": manifest.get("egl_device") or manifest.get("ue_device"),
-        # A V5 operator can submit different coordinates on the same frozen map.
+        # A ground_station operator can submit different coordinates on the same frozen map.
         "executions": [
             {"points": e.get("points"), "profile": e.get("profile"), "photo_nos": e.get("photo_nos"),
              "tag_search": e.get("tag_search", False),

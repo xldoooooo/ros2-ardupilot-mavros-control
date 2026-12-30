@@ -305,7 +305,7 @@ source 与 install 的 `2.1.0` 清单，以及新消息/服务字段，避免旧
 Tag 配置区自动读取实际连接的修正服务所用 `tag_pose.csv`，支持增删和编辑
 `tag_id,x,y,z,yaw_deg,size_m`，按数值 ID 升序排列。手动点击“保存并应用”通过
 `/correction_service/configure_tags` 原子写入飞机端文件并更新内存，无需重启；界面显示实际文件路径。
-V5 实机发送[含标记的航线](../docs/tag-waypoint-workflow.md)也使用这个接口，先整表更新机载缓存并核对回执，再提交航点。
+ground_station 实机发送[含标记的航线](../docs/tag-waypoint-workflow.md)也使用这个接口，先整表更新机载缓存并核对回执，再提交航点。
 手动面板若已打开，重新读取可查看最新缓存，未保存草稿会被替换。
 ID 必须唯一非负，坐标/角度必须有限，边长必须为正，至少保留一个 Tag。
 表格沿用主GUI航点列表的主题和整行选择，双击编辑。上方单行填写 X、Y、Z、Yaw、Size，

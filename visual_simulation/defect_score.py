@@ -30,7 +30,7 @@ def _pose_error(pose, tag, mount, measured):
 
 
 def _tables(record):
-    """Follow V5's confirmed table readbacks, leaving mere cache-use notices unchanged."""
+    """Follow ground_station's confirmed table readbacks, leaving mere cache-use notices unchanged."""
     scene = record.manifest["scene"]
     initial = {
         tag["id"]: {"z": scene.get("ground_z", 0.0), **tag} for tag in scene.get("configured_tags", scene["tags"])

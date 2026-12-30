@@ -343,6 +343,7 @@ RULES = {
     "scripts/onboard/components/*": ("runtime", "flight", "video", "correction"),
     "*onboard_control.sh": ("runtime", "flight", "video", "correction"),
     "scripts/onboard/reboot_fcu.sh": ("flight",),
+    "scripts/ground/start_ground_station.sh": ("runtime",),
     "scripts/ground/start_ground_all.sh": ("runtime",),
     "scripts/ground/start_ground_v5.sh": ("runtime",),
     "scripts/ground/setup_ground_station.sh": ("runtime", "video", "correction"),

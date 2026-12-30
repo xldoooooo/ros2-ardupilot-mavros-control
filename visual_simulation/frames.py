@@ -205,7 +205,7 @@ def inputs(recording, max_delta_s=0.020, max_age_s=0.2):
     last = -1
     for row in sorted(recording.streams.get("frames", ()), key=lambda o: o["arrival_ns"]):
         stamp, arrival = row["stamp_ns"], row["arrival_ns"]
-        # Only use a table after V5 has confirmed the service readback.
+        # Only use a table after ground_station has confirmed the service readback.
         while change and arrival >= recording.manifest["started_ns"] + round(change["t"] * 1e9):
             import csv
             import io

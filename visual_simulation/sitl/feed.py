@@ -18,6 +18,7 @@ from ..coordinates import from_sitl
 from ..disturbances import Schedule
 from ..frames import FrameArchive, store_frame
 from ..sensors import Exposures, Odin
+from . import STATION_DRIVERS
 from .clock import SampleClock
 from .tap import HEADER, PACKET_SIZE, burst_reader
 
@@ -60,7 +61,7 @@ class Feed:
             self.renderer = Renderer(rec.manifest["scene"], rec.manifest["image_camera"])
         self.blind = None
         self.occluded = self.camera_stopped = False
-        if (self.cfg["fault"] in ("miss_enroute", "lost_on_stop") or rec.manifest.get("driver") == "v5"
+        if (self.cfg["fault"] in ("miss_enroute", "lost_on_stop") or rec.manifest.get("driver") in STATION_DRIVERS
                 or any(item["action"] == "hide_tags" for item in self.cfg["disturbances"])):
             scene = dict(rec.manifest["scene"], tags=[])
             if scene.get("world", {}).get("layout"):

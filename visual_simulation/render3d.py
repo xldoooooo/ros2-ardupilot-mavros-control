@@ -231,7 +231,7 @@ def _plate_backing(target):
 
 def _textures(scene, lower, upper, folder):
     """Rasterize the same physical ground layers, oversampling each print locally."""
-    # V5 and playback can overlay a different route. Its waypoints must never
+    # ground_station and playback can overlay a different route. Its waypoints must never
     # be interpreted as edits to the frozen L1 survey when drawing textures.
     physical = scene
     if scene.get("layout_hash"):

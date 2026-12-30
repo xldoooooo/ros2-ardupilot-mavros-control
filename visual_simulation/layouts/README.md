@@ -4,9 +4,9 @@ UE 交换文件是 UTF-8 JSON，Qt 和批处理也接受等价 YAML。入口为 
 
 ## 选图与新增模板
 
-工作台、V5 的内置多廊菜单和 Windows 打包均读 [catalog.yaml](catalog.yaml)。菜单从 L1 读取实际修订号。建德 04 的默认项是 [r2](jiande-04.json)，[r1](jiande.json) 仅作对照。Windows 旧菜单保留文件名 `data/layouts/jiande.json`，打包时按清单映射到 `jiande-04.json`，核对布局 ID、修订及完整工程摘要。旧单廊仍走场景 YAML，UE 六米样板仍走独立样板入口。
+工作台、ground_station 的内置多廊菜单和 Windows 打包均读 [catalog.yaml](catalog.yaml)。菜单从 L1 读取实际修订号。建德 04 的默认项是 [r2](jiande-04.json)，[r1](jiande.json) 仅作对照。Windows 旧菜单保留文件名 `data/layouts/jiande.json`，打包时按清单映射到 `jiande-04.json`，核对布局 ID、修订及完整工程摘要。旧单廊仍走场景 YAML，UE 六米样板仍走独立样板入口。
 
-临时方案只需一份 L1。在工作台选择「打开布局或草稿」，V5 选择「导入布局」。UE 可在本地编辑器载入同一 JSON，或用 `Explore.cmd -LayoutFile=<绝对路径>` 预选布局后从菜单启动。自定义布局没有同源器官表和记录时只可做静态探索。要加到常用模板，保存为本目录的 `basil.json`，再向清单添加一行。
+临时方案只需一份 L1。在工作台选择「打开布局或草稿」，ground_station 选择「导入布局」。UE 可在本地编辑器载入同一 JSON，或用 `Explore.cmd -LayoutFile=<绝对路径>` 预选布局后从菜单启动。自定义布局没有同源器官表和记录时只可做静态探索。要加到常用模板，保存为本目录的 `basil.json`，再向清单添加一行。
 
 ```yaml
 - {source: basil, title: 罗勒, publish: new-basil}

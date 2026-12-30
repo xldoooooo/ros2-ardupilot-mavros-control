@@ -66,6 +66,7 @@ from ..navigation_restart import NavigationRestart
 from ..process_manager import CleanupReport
 from ..ros_controller import GroundStationRosController
 from ..startup import (
+    APP_NAME,
     ICON_PATH,
     PREFERENCES_PATH,
     load_preferences,
@@ -234,7 +235,7 @@ class GroundStationWindow(QMainWindow):
             waypoint_running=False,
         )
 
-        self.setWindowTitle("ArduPilot ROS 2 工程地面站")
+        self.setWindowTitle(APP_NAME)
         self.setWindowIcon(QIcon(str(ICON_PATH)))
         self.setObjectName("groundStationWindow")
         self._configure_window_chrome()
@@ -708,7 +709,7 @@ class GroundStationWindow(QMainWindow):
         context.addAction(self.show_log_action)
         context.addAction("恢复默认布局", self._reset_layout)
         if not getattr(self._environment, "simulation_only", False):
-            context.addAction("综合仿真 · V5 手动闭环…", self._inspection_station)
+            context.addAction("综合仿真 · ground_station 手动闭环…", self._inspection_station)
         context.addAction("键盘控制说明", self._show_shortcut_help)
         context.addAction("关于地面站", self._show_about)
 
@@ -838,7 +839,7 @@ class GroundStationWindow(QMainWindow):
         """展示地面站职责边界和接口版本。"""
         self._show_notice(
             "关于地面站",
-            f"ArduPilot ROS 2 工程地面站\n接口 {INTERFACE_VERSION}\n\n"
+            f"{APP_NAME}\nArduPilot ROS 2 地面站\n接口 {INTERFACE_VERSION}\n\n"
             "本界面负责高层任务、状态和日志；100 Hz 飞行控制闭环位于机载服务。",
             QMessageBox.Icon.Information,
         )
@@ -976,7 +977,7 @@ class GroundStationWindow(QMainWindow):
             button = self.operations.simulation_button
             button.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             button.customContextMenuRequested.connect(self._simulation_menu)
-            button.setAccessibleDescription("单击启动轻量仿真，右键选择综合仿真中的 V5 手动闭环")
+            button.setAccessibleDescription("单击启动轻量仿真，右键选择综合仿真中的 ground_station 手动闭环")
         self.operations.hardware_requested.connect(self._initialize_hardware)
         self.operations.communication_test_requested.connect(
             self._test_hardware_communication
@@ -1140,11 +1141,11 @@ class GroundStationWindow(QMainWindow):
         button = self.operations.simulation_button
         menu = QMenu(self)
         menu.addAction("轻量仿真 · 定时校准和样例媒体", self._initialize_simulation)
-        menu.addAction("综合仿真 · V5 手动闭环…", self._inspection_station)
+        menu.addAction("综合仿真 · ground_station 手动闭环…", self._inspection_station)
         menu.exec(button.mapToGlobal(position))
 
     def _inspection_station(self) -> None:
-        """只允许从空闲 V5 切换，关闭外部通讯前先确认本轮设置。"""
+        """只允许从空闲 ground_station 切换，关闭外部通讯前先确认本轮设置。"""
         try:
             from visual_simulation.station import choose_session
 

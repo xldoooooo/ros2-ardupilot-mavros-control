@@ -498,5 +498,5 @@ def load_waypoint_file(path: str | Path) -> WaypointCollection:
     """旧版无标记编辑器，避免打开完整航线后再次导出丢失参数。"""
     route = load_route_file(path)
     if route.tags:
-        raise WaypointImportError("该航线含 Tag 参数，请使用 V5 地面站导入")
+        raise WaypointImportError("该航线含 Tag 参数，请使用 ground_station 导入")
     return route.waypoints

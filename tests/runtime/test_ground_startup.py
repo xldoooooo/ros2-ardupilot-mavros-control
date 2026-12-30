@@ -186,35 +186,69 @@ def test_takeoff_confirmation_rechecks_connection_recovery(tmp_path) -> None:
         _close_window(window)
 
 
+def _previous_entry(name: str) -> str:
+    """独立复现已部署的桌面文件，避免安装器和样本一起变动。"""
+    versioned = name.endswith("（新版 V5）")
+    script = "start_ground_v5.sh" if versioned else "start_ground_all.sh"
+    suffix = "-v5" if versioned else ""
+    return (
+        "[Desktop Entry]\nType=Application\nVersion=1.0\n"
+        f"Name={name}\nComment=ROS 2 ArduPilot Ground Station\n"
+        f'Exec=/bin/bash "{startup.PROJECT_ROOT}/scripts/ground/{script}"\nIcon={startup.ICON_PATH}\n'
+        "Terminal=false\nCategories=Science;Robotics;\n"
+        f"StartupWMClass=ros2-ardupilot-ground-station{suffix}\nX-GNOME-Autostart-enabled=true\n"
+    )
+
+
 def test_desktop_icon_and_login_autostart_use_project_launcher(tmp_path, monkeypatch) -> None:
-    """菜单和登录项均指向 V5，原有自启路径不变。"""
+    """菜单和登录项共用 ground_station，原有自启路径不变。"""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     launcher = startup.install_desktop_launcher()
     assert launcher == startup.install_desktop_launcher()
     assert list(launcher.parent.glob("*.desktop")) == [launcher]
-    assert launcher.name == "ros2-ardupilot-ground-station-v5.desktop"
-    assert startup.autostart_path().name == "ros2-ardupilot-ground-station.desktop"
+    assert launcher.name == startup.autostart_path().name == "ros2-ardupilot-ground-station.desktop"
     startup.set_login_autostart(True)
     contents = startup.autostart_path().read_text(encoding="utf-8")
     assert launcher.read_text(encoding="utf-8") == contents
-    assert "scripts/ground/start_ground_v5.sh" in contents
+    assert "scripts/ground/start_ground_station.sh" in contents
+    assert "Name=ground_station\n" in contents and "v5" not in contents.casefold()
     assert f"Icon={startup.ICON_PATH}" in contents
-    assert f"StartupWMClass={launcher.stem}" in contents
+    assert "StartupWMClass=ground_station\n" in contents
     startup.set_login_autostart(False)
     assert not startup.autostart_path().exists() and launcher.is_file()
 
 
-@pytest.mark.parametrize("case", ["managed", "custom", "other_checkout", "symlink", "hardlink", "no_autostart"])
+@pytest.mark.parametrize("name", [None, "ArduPilot 地面站", "ArduPilot 地面站（旧版）", "ArduPilot 地面站（新版 V5）"])
+def test_installer_merges_previous_menus_and_keeps_login_preference(tmp_path, monkeypatch, name):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    folder = tmp_path / "data/applications"
+    folder.mkdir(parents=True)
+    menu = folder / f"{startup.DESKTOP_ID}.desktop"
+    menu.write_text(_previous_entry("ArduPilot 地面站（旧版）"))
+    (folder / f"{startup.DESKTOP_ID}-v5.desktop").write_text(_previous_entry("ArduPilot 地面站（新版 V5）"))
+    login = startup.autostart_path()
+    if name:
+        login.parent.mkdir(parents=True)
+        login.write_text(_previous_entry(name))
+    assert startup.login_autostart_enabled() == bool(name)
+    assert startup.install_desktop_launcher() == startup.install_desktop_launcher() == menu
+    assert list(folder.glob("*.desktop")) == [menu]
+    assert menu.read_text() == startup._desktop_contents()
+    assert login.exists() == bool(name)
+    if name:
+        assert login.read_bytes() == menu.read_bytes()
+
+
+@pytest.mark.parametrize("case", ["custom", "other_checkout", "symlink", "hardlink"])
 def test_install_recognizes_only_unchanged_shortcuts_from_this_checkout(tmp_path, monkeypatch, case):
     """重装只迁移本树原样生成的自启和菜单，不替用户打开自启。"""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
-    menu = tmp_path / "data/applications/ros2-ardupilot-ground-station.desktop"
+    menu = tmp_path / "data/applications/ros2-ardupilot-ground-station-v5.desktop"
     login = startup.autostart_path()
-    old = startup._desktop_contents().replace("新版 V5", "旧版").replace(
-        "start_ground_v5.sh", "start_ground_all.sh"
-    ).replace("ground-station-v5\n", "ground-station\n")
+    old = _previous_entry("ArduPilot 地面站（新版 V5）")
     if case == "custom":
         old += "Hidden=true\n"
     elif case == "other_checkout":
@@ -222,8 +256,6 @@ def test_install_recognizes_only_unchanged_shortcuts_from_this_checkout(tmp_path
     linked = tmp_path / "linked.desktop"
     linked.write_text(old)
     for path in (menu, login):
-        if case == "no_autostart" and path == login:
-            continue
         path.parent.mkdir(parents=True, exist_ok=True)
         if case == "symlink":
             path.symlink_to(linked)
@@ -234,17 +266,10 @@ def test_install_recognizes_only_unchanged_shortcuts_from_this_checkout(tmp_path
 
     launcher = startup.install_desktop_launcher()
     assert launcher.is_file() and linked.read_text() == old
-    if case in ("managed", "no_autostart"):
-        assert not menu.exists()
-        if case == "managed":
-            assert login.read_bytes() == launcher.read_bytes()
-        else:
-            assert not login.exists()
-    else:
-        for path in (menu, login):
-            assert path.read_text() == old and path.is_symlink() == (case == "symlink")
-            if case == "hardlink":
-                assert path.samefile(linked)
+    for path in (menu, login):
+        assert path.read_text() == old and path.is_symlink() == (case == "symlink")
+        if case == "hardlink":
+            assert path.samefile(linked)
 
 
 @pytest.mark.parametrize("action", ["menu", "enable", "disable"])
@@ -255,12 +280,10 @@ def test_shortcut_conflict_preserves_existing_files(tmp_path, monkeypatch, actio
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     folder = tmp_path / "data/applications"
     folder.mkdir(parents=True)
-    old_menu = folder / f"{startup.DESKTOP_ID}.desktop"
-    old = startup._desktop_contents().replace("新版 V5", "旧版").replace(
-        "start_ground_v5.sh", "start_ground_all.sh"
-    ).replace("ground-station-v5\n", "ground-station\n")
+    old_menu = folder / f"{startup.DESKTOP_ID}-v5.desktop"
+    old = _previous_entry("ArduPilot 地面站（新版 V5）")
     old_menu.write_text(old)
-    target = folder / f"{startup.V5_DESKTOP_ID}.desktop" if action == "menu" else startup.autostart_path()
+    target = folder / f"{startup.DESKTOP_ID}.desktop" if action == "menu" else startup.autostart_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     other = tmp_path / "other.desktop"
     if case != "broken":
@@ -299,6 +322,7 @@ def test_login_checkbox_reflects_the_current_checkout_only(tmp_path, monkeypatch
     before = login.read_bytes()
     window, ros = _startup_window(tmp_path / "prefs.json", _FakeEnvironment())
     try:
+        assert window.windowTitle() == "ground_station"
         box = window.login_autostart_checkbox
         assert box.isChecked() == (case == "managed")
         box.click()
@@ -311,7 +335,7 @@ def test_login_checkbox_reflects_the_current_checkout_only(tmp_path, monkeypatch
         _close_window(window)
 
 
-@pytest.mark.parametrize("launcher", [None, "start_ground_v5.sh"])
+@pytest.mark.parametrize("launcher", [None, "start_ground_v5.sh", "start_ground_all.sh"])
 def test_ui_entry_selects_matching_window_and_theme(tmp_path, launcher) -> None:
     """用替身截取公共脚本参数，独立进程核对主窗和主题，不启动 ROS 或触发退出清理。"""
     qt_args = ["-platform", "offscreen", "-name", "Ground Station"]
@@ -320,10 +344,12 @@ def test_ui_entry_selects_matching_window_and_theme(tmp_path, launcher) -> None:
         directory = tmp_path / "ground scripts"
         directory.mkdir()
         script = shutil.copy(startup.PROJECT_ROOT / "scripts" / "ground" / launcher, directory)
-        (directory / "start_ground_all.sh").write_text('printf "%s\\n" "$@"\n', encoding="utf-8")
+        (directory / "start_ground_station.sh").write_text('printf "%s\\n" "$@"\n', encoding="utf-8")
         args = subprocess.check_output([script, *qt_args], text=True).splitlines()
     ui, remaining = _select_ui(args)
-    assert (ui, remaining) == ("v5", qt_args)
+    assert (ui, remaining) == ("ground_station", qt_args)
+    for alias in ("ground_station", "v5"):
+        assert _select_ui(["--ui", alias, *args]) == (ui, remaining)
     check = """
 from ground_station_core.qt_ui import GroundStationWindow, active_theme
 print(GroundStationWindow.__module__, active_theme.__name__)

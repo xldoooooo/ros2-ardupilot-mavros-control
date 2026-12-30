@@ -4,14 +4,14 @@
 set -Eeuo pipefail
 
 ground_setup_usage() {
-  echo "Usage: scripts/ground/setup_ground_station.sh [--ui v5]"
-  echo "V5 uses the built-in preview."
+  echo "Usage: scripts/ground/setup_ground_station.sh [--ui ground_station]"
+  echo "ground_station uses the built-in preview."
 }
 
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
   ground_setup_usage
   exit 0
-elif (( $# != 0 )) && { (( $# != 2 )) || [[ "$1" != --ui || "$2" != v5 ]]; }; then
+elif (( $# != 0 )) && { (( $# != 2 )) || [[ "$1" != --ui || ( "$2" != ground_station && "$2" != v5 ) ]]; }; then
   ground_setup_usage >&2
   exit 2
 fi
@@ -101,4 +101,4 @@ runtime_source_setup "${project_root}/install/setup.bash"
 
 "${project_root}/.venv/bin/python3" ground_station.py --check-environment
 "${project_root}/.venv/bin/python3" -m ground_station_core.startup
-echo "[ground-setup] setup passed; V5: scripts/ground/start_ground_v5.sh"
+echo "[ground-setup] setup passed. Run scripts/ground/start_ground_station.sh"

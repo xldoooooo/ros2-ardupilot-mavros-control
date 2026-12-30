@@ -35,8 +35,8 @@ bash scripts/ground/setup_ground_station.sh
 ## 启动与验证
 
 ```bash
-bash scripts/ground/start_ground_all.sh --check-environment
-bash scripts/ground/start_ground_all.sh
+bash scripts/ground/start_ground_station.sh --check-environment
+bash scripts/ground/start_ground_station.sh
 ```
 
 先手动初始化本地仿真验证 UI、航点和媒体；上位机仿真见[工作流](simulation-workflow.md)。

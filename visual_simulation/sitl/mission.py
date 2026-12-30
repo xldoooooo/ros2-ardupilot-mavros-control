@@ -13,6 +13,7 @@ import traceback
 from contextlib import contextmanager, suppress
 
 from ..recording import Recorder, write_json
+from . import STATION_DRIVER
 from .isolation import (
     DOMAIN,
     StopRequested,
@@ -602,7 +603,7 @@ def run(spec):
         _check_layout(rec)
         write_configs(rec)
         if station_fd is not None:
-            rec.update(driver="v5", reproduce=None)
+            rec.update(driver=STATION_DRIVER, reproduce=None)
         stack = Stack(rec, ap)
         os.environ.update(ROS_HOME=str(rec.path / "ros"), ROS_LOG_DIR=str(stack.logs))
         rclpy.init(args=[], domain_id=DOMAIN, signal_handler_options=rclpy.SignalHandlerOptions.NO)

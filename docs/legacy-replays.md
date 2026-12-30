@@ -89,7 +89,7 @@ PY
 
 ## 常规检查
 
-当前地面站统一为 V5。先用 `legacy_isolated bash tests/run.sh --changed <基线> --list` 预览，再将 `--list` 改为 `-- -ra --tb=short`。显式缺陷回放和常规组分开记录结果。
+当前地面站统一为 `ground_station`。先用 `legacy_isolated bash tests/run.sh --changed <基线> --list` 预览，再将 `--list` 改为 `-- -ra --tb=short`。显式缺陷回放和常规组分开记录结果。
 
 逐个预览 T1 和协议相关文件，避免多个变更的并集掩盖漏选。检查真实收集时，将预览中首条产品 pytest 命令的路径参数传给 `legacy_isolated bash tests/run.sh --tests <路径...> -- --collect-only -ra`。若收集提前中断，检查跳过原因和本树依赖。涉及巡线的整组收集会导入已有仿真测试，本机用与主工作区相同的 `embreex==4.4.0.post1`。这里只运行合成样本的离线兼容用例，不启动 UE。
 
@@ -105,7 +105,7 @@ do
 done
 ```
 
-定向验证入口、跨模块用例和 V5 窗口，离屏外观对照见[测试说明](../tests/README.md)。
+定向验证入口、跨模块用例和 `ground_station` 窗口，离屏外观对照见[测试说明](../tests/README.md)。
 
 ```bash
 legacy_isolated bash tests/run.sh --tests tests/test_selection.py tests/test_build_native.py \

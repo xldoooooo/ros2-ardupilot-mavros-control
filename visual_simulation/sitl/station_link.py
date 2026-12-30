@@ -1,4 +1,4 @@
-"""One V5 owner in a private SITL namespace, with a fixed JSON command vocabulary.
+"""One ground_station owner in a private SITL namespace, with a fixed JSON command vocabulary.
 
 Only the process owning the socket inherited at launch can submit commands.
 The workbench receives snapshots through files and never inherits this socket.
@@ -24,16 +24,17 @@ from ground_station_core.models import (
     WaypointTrackingController as Tracker,
 )
 
+from . import STATION_DRIVER
 from .isolation import verify_sockets
 
 
 def strategies(options):
     """Bind the available flight strategies to one explicitly provisioned sensor stack."""
     if options["inspection"] or options["baseline_hold_s"]:
-        raise ValueError("V5 不能与自动巡检或分段实验同时控制")
+        raise ValueError("ground_station 不能与自动巡检或分段实验同时控制")
     if options["native_planner"]:
         if options["correction"] != "off" or options["tag_search"]:
-            raise ValueError("V5 原生规划会话不支持校准或自动寻码")
+            raise ValueError("ground_station 原生规划会话不支持校准或自动寻码")
         # A straight run on identical geometry is an explicit operator selection.
         allowed = {
             "hover_on_obstacle": Strategy.HOVER_ON_OBSTACLE,
@@ -42,10 +43,10 @@ def strategies(options):
         }
     else:
         if options["correction"] != "multi":
-            raise ValueError("V5 视觉会话需要 multi 服务，校准与否按航点指定")
+            raise ValueError("ground_station 视觉会话需要 multi 服务，校准与否按航点指定")
         allowed = {"straight": Strategy.STRAIGHT, "line": Strategy.LINE_FOLLOW}
     if options["strategy"] not in allowed:
-        raise ValueError("V5 巡线需要真实视觉适配器，避障和遇障悬停需要原生规划")
+        raise ValueError("ground_station 巡线需要真实视觉适配器，避障和遇障悬停需要原生规划")
     return allowed
 
 
@@ -62,7 +63,7 @@ def check_profile(profile, allowed, snapshot, *, armed=False):
     ):
         raise ValueError("避障须使用连续参考和轨迹跟踪，自主避障仅接受梯形偏航参考")
     if snapshot.navigation_frame != "odom":
-        raise ValueError("V5 隔离会话只支持 odom 绝对坐标")
+        raise ValueError("ground_station 隔离会话只支持 odom 绝对坐标")
     if error := snapshot.strategy_error(strategy):
         raise ValueError(error)
     if armed and (not snapshot.waypoint_configuration_locked or tuple(profile) != (
@@ -175,15 +176,15 @@ def route_rows(points):
 
 
 def _require_owner(channel):
-    """A disconnected V5 may have left requests buffered during a slow service call."""
+    """A disconnected ground_station may have left requests buffered during a slow service call."""
     poll = select.poll()
     poll.register(channel, select.POLLRDHUP)
     if poll.poll(0):
-        raise ConnectionError("V5 已断开，停止投递控制命令")
+        raise ConnectionError("ground_station 已断开，停止投递控制命令")
 
 
 def _check_layout_path(rec, snapshot, rows, *, search=False):
-    """Check actual V5 edits against the frozen room, using the controller's odom pose."""
+    """Check actual ground_station edits against the frozen room, using the controller's odom pose."""
     scene = rec.manifest["scene"]
     if "layout_hash" not in scene:
         return
@@ -198,7 +199,7 @@ def _check_layout_path(rec, snapshot, rows, *, search=False):
 
 
 def _dispatch(mission, command, channel):
-    """Keep motion requests on the production V5 controller. Never dispatch arbitrary RPC."""
+    """Keep motion requests on the production ground_station controller. Never dispatch arbitrary RPC."""
     from ground_station_core.ros_controller import (
         validate_tag_search,
         validate_waypoint_task,
@@ -240,7 +241,7 @@ def _dispatch(mission, command, channel):
         (Waypoint(*p) for p in command["points"]), coordinate_frame="odom", strategy=profile[0],
     )
     if mission.options["native_planner"] and any(p.is_calibration for p in points):
-        raise ValueError("V5 原生规划会话不能提交校准航点")
+        raise ValueError("ground_station 原生规划会话不能提交校准航点")
     search = validate_tag_search(before, points, command["search"])
     verify_sockets(mission.stack.processes, ctrl, node)
     rows = route_rows(points)
@@ -266,7 +267,7 @@ def _dispatch(mission, command, channel):
     execution = {"ticket": ticket, "request": command, "points": rows}
     if checked:
         execution["path_preflight"] = checked
-    rec.event("submitted", "V5 提交执行副本", **execution)
+    rec.event("submitted", "ground_station 提交执行副本", **execution)
     rec.update(executions=[*rec.manifest.get("executions", []), execution])
     return ticket
 
@@ -284,9 +285,9 @@ def serve(mission, fd, session):
     """Return complete telemetry snapshots and ordered receipts, until STOP or parent EOF."""
     ctrl, rec, node = mission.ctrl, mission.rec, mission.node
     if not session:
-        raise ValueError("缺少 V5 会话标识")
+        raise ValueError("缺少 ground_station 会话标识")
     allowed = strategies(mission.options)
-    rec.update(station_id=session, driver="v5", reproduce=None)
+    rec.update(station_id=session, driver=STATION_DRIVER, reproduce=None)
     channel = socket.socket(fileno=fd)
     last = sequence = 0
     tickets = {}
@@ -295,7 +296,7 @@ def serve(mission, fd, session):
     next_frame = 0
     try:
         mission.start()
-        rec.event("ready", "V5 就绪，等待人工操作", station_id=session, strategies=list(allowed))
+        rec.event("ready", "ground_station 就绪，等待人工操作", station_id=session, strategies=list(allowed))
         while True:
             mission.stack.check()
             if error := node.feed.error or mission.telemetry.error or rec.timeline_error:
@@ -303,18 +304,18 @@ def serve(mission, fd, session):
             if select.select([channel], [], [], 0.01)[0]:
                 packet = channel.recv(262144)
                 if not packet:
-                    raise ConnectionError("V5 已断开")
+                    raise ConnectionError("ground_station 已断开")
                 request = json.loads(packet)
                 if request["session"] != session or request["number"] <= last:
                     raise ValueError("会话 ID 或命令序号无效")
                 last = request["number"]
                 if request["op"] == "stop":
-                    rec.event("stop", "V5 主动停止仿真")
+                    rec.event("stop", "ground_station 主动停止仿真")
                     for result in outcomes:
                         if not result["success"]:
                             return "failed", result["message"]
                     if ctrl.snapshot().armed or tickets:
-                        return "cancelled", "V5 在飞行或命令执行中结束会话"
+                        return "cancelled", "ground_station 在飞行或命令执行中结束会话"
                     return "complete", None
                 try:
                     ticket = _dispatch(mission, request, channel)

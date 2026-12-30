@@ -344,7 +344,7 @@ def test_route_shares_tags_and_retains_old_files(tmp_path: Path) -> None:
     assert lines[0].endswith(",tag_x,tag_y,tag_z,tag_yaw_deg,tag_size_m")
     assert lines[2].endswith(",,,,,")
     assert lines[1].split(",")[9:] == lines[3].split(",")[9:]
-    with pytest.raises(WaypointImportError, match="V5"):
+    with pytest.raises(WaypointImportError, match="ground_station"):
         load_waypoint_file(path)
     with pytest.raises(WaypointExportError, match="不完整"):
         save_waypoint_file(path, points, tags={0: RouteTag(x=0.)})

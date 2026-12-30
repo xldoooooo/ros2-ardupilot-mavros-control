@@ -1,4 +1,4 @@
-"""V5 环境工作流的同步与延迟回调基线。仅本地替身，禁用周期刷新。"""
+"""ground_station 环境工作流的同步与延迟回调基线。仅本地替身，禁用周期刷新。"""
 
 from dataclasses import replace
 from types import SimpleNamespace

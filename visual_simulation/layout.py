@@ -78,7 +78,7 @@ def layout_catalog():
 
 
 def layout_choices():
-    """Offer the same local L1 revisions to Qt and V5, independently of UE availability."""
+    """Offer the same local L1 revisions to Qt and ground_station, independently of UE availability."""
     try:
         entries = layout_catalog()
     except (OSError, ValueError, yaml.YAMLError) as exc:

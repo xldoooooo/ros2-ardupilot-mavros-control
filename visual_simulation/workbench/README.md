@@ -1,6 +1,6 @@
 # 综合仿真工作台
 
-在仓库根目录运行 `.venv/bin/python -m visual_simulation workbench`，打开后默认选中「快速仿真」。选场、编辑、切换模式和预检都不会启动飞控。仅在本机软件仿真中使用。地面站有独立的 [V5 手动入口](../station.md)，两种控制端不能同时占用闭环。
+在仓库根目录运行 `.venv/bin/python -m visual_simulation workbench`，打开后默认选中「快速仿真」。选场、编辑、切换模式和预检都不会启动飞控。仅在本机软件仿真中使用。地面站有独立的 [ground_station 手动入口](../station.md)，两种控制端不能同时占用闭环。
 
 ## 四种模式
 
@@ -23,7 +23,7 @@
 
 多路图像的 `#` 显示各相机从零开始的曝光序号。异频相机按源时刻对齐，序号可以不同。本机直接分卷的航次按曝光索引读取记录目录里的 USTAR 原片，逐张核对成员和摘要，无需解包。选择抓拍点时读取单独保存的 JPEG。普通原片转存到[外部卷](../inspection_media/README.md#从离线分包恢复原片)后，选「录像」可按各路 PTS 查看同次曝光的录像。原片缺失会显示提示，查看器不会自行联网。
 
-三维观察、V5 只读预览、云台录像和照片联动回放见[渲染与回放](../rendering.md)。修改场地、镜头或控制入口前，可对照[维护位置和复核实例](../platform-results.md)。
+三维观察、ground_station 只读预览、云台录像和照片联动回放见[渲染与回放](../rendering.md)。修改场地、镜头或控制入口前，可对照[维护位置和复核实例](../platform-results.md)。
 
 ## 快速试用
 
@@ -71,7 +71,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m visual_simulation.workbench.projec
 - 核对[装配约定](../cameras/README.md)时，03 预设的展示部件 `gimbal` 在 −Y，旧科研通道 `gimbal` 通过 `legacy_left` 固定在 +Y。04 左路 `gimbal_left` 接 +Y 的 `gimbal2`，右路 `gimbal_right` 接 −Y 的 `gimbal`。04 枢轴和光心均为仿真估计，不能作为实机标定。
 - 「演示」只播放合成运动。按[观察桥说明](../ue/bridge.md)设置环境变量后可连接 UE。远端观察断开时，工作台会显示原回环端口，可在该端口重连。切换厂房或布局后应核对观察数据版本再连接。回放的暂停、倍速、跳转和冻结只影响显示。
 - 本机启动多廊原生观察窗时使用 `-Mega -LightDownsample=1`，使整厂灯光使用独立的半分辨率光照网格。展示数据仍走 `-Detail -FarmProfile=Live`。观察窗关闭后若进程非零退出，核对最后的 `frames.csv`，不要用发送端进度代替接收帧数。
-- [V5 手动会话](../station.md)的视觉后端也可选择双厂或导入布局。成像与装配选择见 V5 说明。操作员提交的航线单独保存，标线和标记保留原位。该模式关闭上位机媒体业务。
+- [ground_station 手动会话](../station.md)的视觉后端也可选择双厂或导入布局。成像与装配选择见 ground_station 说明。操作员提交的航线单独保存，标线和标记保留原位。该模式关闭上位机媒体业务。
 
 ## 编辑与预览
 
@@ -97,7 +97,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m visual_simulation.workbench.projec
 
 ## 执行航线回放
 
-主记录 A 默认按 `submitted` 时刻切换二维和三维航线。V5 记录按票号取 `manifest.executions` 中的执行副本，旧记录读取事件内的副本。拖回提交前会显示初始场景。地面线、Tag、飞行轨迹与录制图像保持原位。
+主记录 A 默认按 `submitted` 时刻切换二维和三维航线。ground_station 记录按票号取 `manifest.executions` 中的执行副本，旧记录读取事件内的副本。拖回提交前会显示初始场景。地面线、Tag、飞行轨迹与录制图像保持原位。
 
 巡检媒体记录从 `media/route.json` 读取收到的 02 原航线和适配副本，核对会话、03 票号、提交航点与照片号后才显示执行版。点「航点对照」并排核查坐标、航向、照片号、巡检、Tag 和续窗标志。下拉菜单可固定任一版本，选「自动」恢复跟随时间轴。切换版本不修改原始记录和编辑草稿。
 

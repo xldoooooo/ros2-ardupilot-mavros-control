@@ -376,7 +376,7 @@ def _sweep_samples(rows, start, *, landing, search):
 
 
 def check_path(scene, rows, *, start=None, landing=False, search=False):
-    """Run the common five-sphere sweep on a proposed V5 or 02 route without dispatch."""
+    """Run the common five-sphere sweep on a proposed ground_station or 02 route without dispatch."""
     from .factory.contact import swept_clearance
 
     if not 1 <= len(rows) <= MAX_POINTS:

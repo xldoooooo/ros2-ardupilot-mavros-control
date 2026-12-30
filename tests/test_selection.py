@@ -113,6 +113,7 @@ from tests import run
         ("README.md", set()),
         ("scripts/lib/runtime_common.bash", {"runtime", "flight", "video", "correction"}),
         ("scripts/onboard/components/start_link.sh", {"runtime", "flight", "video", "correction"}),
+        ("scripts/ground/start_ground_station.sh", {"runtime"}),
         ("scripts/ground/start_ground_all.sh", {"runtime"}),
         ("scripts/onboard/reboot_fcu.sh", {"flight"}),
         ("project_configuration.py", set(run.GROUPS)),

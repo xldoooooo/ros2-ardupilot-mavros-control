@@ -29,7 +29,7 @@ JAR 是 WebSocket 服务端；上位机/Reqable 与本项目地面站分别作�
 
 ```bash
 java -jar dev/integration/websocket-server-1.0.0.jar
-bash scripts/ground/start_ground_all.sh
+bash scripts/ground/start_ground_station.sh
 ```
 
 测试 URL 为 `ws://127.0.0.1:8581/ws`；生产环境在通讯面板填写实际 `ws://`/`wss://` 地址

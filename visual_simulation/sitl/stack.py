@@ -21,6 +21,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from ..recording import ROOT, sha256
+from . import STATION_DRIVERS
 from .isolation import FCU_URL, check_namespace, workspace
 from .parameters import HOME, REQUIRED, fcu_parameters
 
@@ -179,9 +180,9 @@ class Stack:
         # Ignore configured physical camera workers, even for non-line profiles.
         options = ["-p", "line_follow_worker:=''", "-p", "line_follow_preload:=false"]
         env = self.camera_env()
-        # V5 may choose straight or line at takeoff. Both need a safe virtual
+        # ground_station may choose straight or line at takeoff. Both need a safe virtual
         # worker configured before the onboard process starts.
-        visual_station = self.rec.manifest.get("driver") == "v5" and not experiment["native_planner"]
+        visual_station = self.rec.manifest.get("driver") in STATION_DRIVERS and not experiment["native_planner"]
         if experiment["strategy"] == "line" or visual_station:
             from line_follow.config import load_settings
 

@@ -191,7 +191,7 @@ class MapView(QWidget):
             return
         scene = self.scene.copy()
         if self.layout_data:
-            # Use the resolved print plane only. Hiding a layer or following a V5
+            # Use the resolved print plane only. Hiding a layer or following a ground_station
             # route is a view operation, never a proposed layout revision.
             scene = {k: scene[k] for k in ("ground_z", "background", "tags", "lines", "occluders")}
         if not self.visible_layer("background"):

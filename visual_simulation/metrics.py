@@ -50,7 +50,7 @@ def _legs(r):
     starts = [e["t"] for e in sent]
     routes = [e.get("points", []) for e in sent]
     if executions:
-        # V5 may edit the next route after landing. Missing submission times
+        # ground_station may edit the next route after landing. Missing submission times
         # leave the execution ordinal ambiguous, even if the coordinates agree.
         if [e["ticket"] for e in executions] != [e.get("ticket") for e in sent]:
             return [], [], {}

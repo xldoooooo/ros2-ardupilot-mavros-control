@@ -41,6 +41,33 @@ def preview(tmp_path, monkeypatch):
     app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
+def test_layer_preferences_fall_back_per_key_without_changing_the_old_file(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+
+    def settings(_, name):
+        return QSettings(str(tmp_path / f"{name}.ini"), QSettings.Format.IniFormat)
+
+    monkeypatch.setattr("ground_station_core.qt_ui.route_preview.QSettings", settings)
+    monkeypatch.setattr("ground_station_core.qt_ui.preview_scene.PreviewScene.refresh",
+                        lambda *a, **kw: SceneFrame())
+    old, current = settings("", "preview-v5"), settings("", "preview")
+    old.setValue("layers/grid", False)
+    old.setValue("layers/plan", True)
+    current.setValue("layers/plan", False)
+    widget = RoutePreview()
+    try:
+        assert not widget.layer_actions["grid"].isChecked()
+        assert not widget.layer_actions["plan"].isChecked()
+        widget.layer_actions["grid"].trigger()
+        assert current.value("layers/grid", type=bool)
+        assert not old.value("layers/grid", type=bool)
+    finally:
+        widget.shutdown()
+        widget.close()
+        widget.deleteLater()
+        app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
 def test_camera_gestures_and_selection_do_not_change_route_or_progress(preview):
     route = (Waypoint(0, 0, 1, 0), Waypoint(0, 0, 3, 0), Waypoint(3, 4, 3, 0))
     clicks = []

@@ -1,4 +1,4 @@
-"""V5 活动航线的 Tag 子行。展开只改变显示高度，地图与执行仍使用原航点索引。"""
+"""ground_station 活动航线的 Tag 子行。展开只改变显示高度，地图与执行仍使用原航点索引。"""
 
 from __future__ import annotations
 

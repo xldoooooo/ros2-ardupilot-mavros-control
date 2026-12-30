@@ -1,4 +1,4 @@
-"""V5 组件模板：共享语义颜色、逻辑像素字号、控件高度、圆角与交互状态。"""
+"""ground_station 组件模板：共享语义颜色、逻辑像素字号、控件高度、圆角与交互状态。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication
 
 
-# V5 控件外框统一 28 个逻辑像素，QSS 内容框扣除两侧各一像素的边框。
+# ground_station 控件外框统一 28 个逻辑像素，QSS 内容框扣除两侧各一像素的边框。
 BODY_FONT = 13
 TITLE_FONT = 14
 CONTROL_HEIGHT = 28

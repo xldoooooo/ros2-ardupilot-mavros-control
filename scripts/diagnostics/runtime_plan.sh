@@ -4,7 +4,7 @@ set -euo pipefail
 
 usage() {
   echo 'Usage: bash scripts/diagnostics/runtime_plan.sh ground|onboard|bridge|camera|full [--ros-distro humble|jazzy | --check]'
-  echo 'Run from the checkout root. Ground targets V5. Full selects the existing onboard package set.'
+  echo 'Run from the checkout root. Ground targets ground_station. Full selects the existing onboard package set.'
   echo '--check inspects the current sourced environment without loading setup files or ROS modules.'
   echo 'These plans do not install dependencies, build external workspaces or start services.'
 }
@@ -45,7 +45,7 @@ apt=()
 case "${role}" in
   ground)
     packages=("${INTERFACE_PACKAGES[@]}" guided_sim)
-    # V5 uses its built-in scene. No external preview process is required.
+    # ground_station uses its built-in scene. No external preview process is required.
     runtime=("${GROUND_ROS_PACKAGES[@]}")
     ;;
   onboard)

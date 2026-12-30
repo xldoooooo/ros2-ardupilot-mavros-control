@@ -21,7 +21,7 @@ readonly -a ONBOARD_ROS_PACKAGES=(
   rosidl_default_generators rosidl_default_runtime sensor_msgs std_msgs tf2 tf2_geometry_msgs
   tf2_ros visualization_msgs
 )
-# V5 uses its built-in scene and only needs the transform listener.
+# ground_station uses its built-in scene and only needs the transform listener.
 readonly -a GROUND_ROS_PACKAGES=(tf2_ros)
 
 # Native controller libraries declared by src/onboard_control/package.xml.

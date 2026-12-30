@@ -104,13 +104,13 @@ def _round_routes(saved, inspection, events, label="", first=0.0):
 
 
 def _station_routes(record, events, scene):
-    """Older V5 records contain the full copy only on the submission event."""
+    """Older ground_station records contain the full copy only on the submission event."""
     executions = {item["ticket"]: item["points"] for item in record.manifest.get("executions", [])}
     yield "初始场景", 0.0, scene["waypoints"]
     for event in events:
         ticket = event["ticket"]
         points = executions.pop(ticket) if ticket in executions else event["points"]
-        yield f"V5 执行 #{ticket}", event["t"], points
+        yield f"ground_station 执行 #{ticket}", event["t"], points
     if executions:
         raise ValueError("清单有执行副本但缺少对应的 submitted 时间")
 

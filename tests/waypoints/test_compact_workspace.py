@@ -1,4 +1,4 @@
-"""V5 短屏航点表与固定执行区回归。只注入 Qt 测试替身。"""
+"""ground_station 短屏航点表与固定执行区回归。只注入 Qt 测试替身。"""
 
 from dataclasses import replace
 

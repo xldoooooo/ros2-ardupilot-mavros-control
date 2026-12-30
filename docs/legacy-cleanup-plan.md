@@ -1,7 +1,7 @@
 <!-- 基于 8d4eed5 的旧链路检查与分批验收计划。 -->
 # 老代码专项清理计划
 
-> 历史审查保留原版证据。当前只维护 V5，后续范围和复验结果见[专项进度](legacy-progress.md)。旧窗路径 `legacy/` 可用 `git show legacy-cleanup-baseline-20261229:ground_station_core/qt_ui/legacy/main_window.py` 等命令查看。
+> 历史审查保留原版证据。当前只维护 `ground_station`，后续范围和复验结果见[专项进度](legacy-progress.md)。旧窗路径 `legacy/` 可用 `git show legacy-cleanup-baseline-20261229:ground_station_core/qt_ui/legacy/main_window.py` 等命令查看。
 
 本页保留首轮编号和验证基线。实际实施顺序、提交和验收见[专项进度](legacy-progress.md)。
 

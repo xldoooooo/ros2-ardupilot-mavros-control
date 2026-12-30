@@ -1,4 +1,4 @@
-"""V5 with an isolated simulation backend and a detachable read-only workbench."""
+"""ground_station with an isolated simulation backend and a detachable read-only workbench."""
 
 import json
 import math
@@ -132,7 +132,7 @@ class _Tags(PreviewTags):
 
 
 class StationWindow(GroundStationWindow):
-    """Keep the real V5 editor, flight controls, gating, submission and task feedback."""
+    """Keep the real ground_station editor, flight controls, gating, submission and task feedback."""
 
     def __init__(self, session, watch=True):
         self.session = session
@@ -146,7 +146,7 @@ class StationWindow(GroundStationWindow):
             startup_preferences_path=session.root / "station.json",
         )
         imaging = session.options["video"]["backend"].upper()
-        self.setWindowTitle(f"综合仿真 · V5 手动 · {imaging} · 上位机关闭")
+        self.setWindowTitle(f"综合仿真 · ground_station 手动 · {imaging} · 上位机关闭")
         self._auto_connect_timer.stop()
         self.auto_connect_checkbox.hide()
         self.login_autostart_checkbox.hide()
@@ -393,7 +393,7 @@ def run(root, scene, experiment, seed, watch):
     missing = resources(session.spec)
     print(session.summary(missing), flush=True)
     if missing:
-        raise ValueError("V5 预检未通过 · " + " · ".join(missing))
+        raise ValueError("ground_station 预检未通过 · " + " · ".join(missing))
     app = QApplication.instance() or QApplication([])
     apply_theme(app)
     window = StationWindow(session, watch)
@@ -537,7 +537,7 @@ def _manual_options(profile, *, native, imaging, rig, search, shared):
 
 
 def choose_session(owner):
-    """Preflight one frozen manual session before leaving an idle V5 window."""
+    """Preflight one frozen manual session before leaving an idle ground_station window."""
     def idle():
         snapshot = owner._ros.snapshot()
         return not (
@@ -558,7 +558,7 @@ def choose_session(owner):
     if not idle():
         raise ValueError("请先停止已有会话、关闭实机自动连接")
     dialog = QDialog(owner)
-    dialog.setWindowTitle("综合仿真 · V5 手动闭环")
+    dialog.setWindowTitle("综合仿真 · ground_station 手动闭环")
     dialog.setMinimumWidth(540)
     layout = QFormLayout(dialog)
     scenes, profiles, backend = QComboBox(), QComboBox(), QComboBox()

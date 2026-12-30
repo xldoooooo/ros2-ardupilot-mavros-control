@@ -1,4 +1,4 @@
-"""V5 详细状态中的 Odin 原始读数。复用只读预览线程，不接入任务坐标转换或控制。"""
+"""ground_station 详细状态中的 Odin 原始读数。复用只读预览线程，不接入任务坐标转换或控制。"""
 
 from __future__ import annotations
 

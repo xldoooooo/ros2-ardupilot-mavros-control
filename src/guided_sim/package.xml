@@ -17,7 +17,7 @@
   <exec_depend>nav_msgs</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>rclpy</exec_depend>
-  <!-- 独立运行 visualize.launch.py 前请自行准备 robot_state_publisher 和 rviz2。V5 使用内置预览。 -->
+  <!-- 独立运行 visualize.launch.py 前请自行准备 robot_state_publisher 和 rviz2。ground_station 使用内置预览。 -->
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>std_msgs</exec_depend>
   <exec_depend>tf2_geometry_msgs</exec_depend>
