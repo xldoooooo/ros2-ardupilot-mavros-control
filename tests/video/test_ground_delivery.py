@@ -188,7 +188,10 @@ def test_rebinding_during_decode_survives_publication(tmp_path, binding):
 
     def update_during_decode(command, record_id, timeout):
         if command[0] == 'ffmpeg':
-            media.session(dict(notice(mission=9, action='update'), **binding))
+            update = dict(notice(mission=9, action='update'), **binding)
+            if binding:  # Real aircraft carry the exact recording start through every update.
+                update['started_at'] = unbound['started_at']
+            media.session(update)
             assert media.store.get(record_id)['metadata']['mission_sequence'] == 9
         return run(command, record_id, timeout)
 
@@ -414,6 +417,71 @@ def test_failure_stops_retry_and_processing_across_restart(tmp_path, cause):
         media.session(payload)
         assert not media.sessions
         assert ('uav002', 'session-one') in media.store.stopped_sessions
+    finally:
+        close(media)
+
+
+@pytest.mark.integration
+def test_delayed_video_processing_cannot_release_another_grants_original(tmp_path):
+    """The new notice can arrive before an older decode, history batch or upload finishes."""
+    media = ground(tmp_path)
+    try:
+        current = dict(notice(), lease_generation=42)
+        older = dict(notice(), lease_generation=41)
+        media.session(dict(current, upload_records=[dict(
+            id='old', session_id='session-one', kind='video', state='failed', metadata=older,
+        )]))
+        record = live_record(media, tmp_path, older)
+        assert media.store.get(record)['metadata']['lease_generation'] == 41
+        media._finalize_uploaded_videos()
+        assert media.delivery_status('uav002', 'session-one')['state'] == 'fallback'
+        selected = live_record(media, tmp_path, current, number=2)
+        assert wait_delivery(media, 'ready')['record_id'] == selected
+    finally:
+        close(media)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('closed', [False, True])
+def test_same_session_name_cannot_rebind_an_older_unbound_recording(tmp_path, closed):
+    """A real start notice comes before the task and cannot authenticate an older file."""
+    media = ground(tmp_path)
+    current = dict(aircraft_id='uav002', session_id='session-one', action='start',
+                   mission_sequence=0, source_id='onboard-flight', started_at=time.time())
+    older = dict(current, started_at=current['started_at'] - 80)
+    try:
+        if closed:
+            media.session(dict(older, action='end'))
+        record = live_record(media, tmp_path, older)
+    finally:
+        close(media)
+    media = ground(tmp_path)
+    try:
+        media.session(current)
+        media.session(dict(current, source_id='delivery-gui', mission_sequence=8, lease_generation=42, action='end'))
+        media._finalize_uploaded_videos()
+        assert not media.store.get(record)['metadata'].get('lease_generation')
+        decision = media.delivery_status('uav002', 'session-one')
+        assert decision.get('lease_generation') != 42 or decision['state'] != 'ready'
+    finally:
+        close(media)
+
+
+@pytest.mark.parametrize('previous', [{}, {'lease_generation': 41}])
+def test_catalog_without_closed_session_cannot_lend_older_video_to_new_grant(tmp_path, previous):
+    """A recording can survive a receiver restart before the terminal catalog is written."""
+    media = ground(tmp_path)
+    historical = dict(notice(), **previous)
+    try:
+        record = media.store.create_record('uav002', 'session-one', metadata=historical)
+    finally:
+        close(media)
+    media = ground(tmp_path)
+    try:
+        media.session(dict(notice(action='start'), lease_generation=42))
+        assert media.store.get(record)['metadata'] == historical
+        assert 'uav002' not in media.sessions
+        assert media.delivery_status('uav002', 'session-one').get('lease_generation', 0) != 42
     finally:
         close(media)
 

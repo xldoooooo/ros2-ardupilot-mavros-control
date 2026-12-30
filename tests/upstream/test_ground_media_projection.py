@@ -240,6 +240,24 @@ def test_authoritative_delivery_waits_for_selected_merged_record() -> None:
     assert sent[-1]["data"]["videoPath"] == "/refresh/session/merged.mkv"
 
 
+def test_real_catalog_requires_its_own_grant_and_selected_session_before_08() -> None:
+    """旧服务会保留录像扩展字段，实际交付决定却没有代次，不能只看片段。"""
+    sent = []
+    projector = _projector(sent)
+    projector.begin_mission(8, "inspection", (), source_id="gui-one", lease_generation=42)
+    _complete(projector)
+    video = _record("video", lease_generation=42)
+    decision = _record("delivery", record_id=video["id"], lease_generation=42)
+    policy = {"kind": "delivery_policy", "delivery_timeout_seconds": 600}
+    for other in ((), (_record("delivery", state="waiting"),), (_record("delivery", state="failed"),),
+                  (dict(decision, session_id="other"),), (dict(decision, aircraft_id="other"),),
+                  (dict(decision, record_id="different"),), (dict(decision, state="waiting"),)):
+        projector.observe_ground_media((video, policy, *other))
+        assert [msg["uavStatus"] for msg in sent] == ["07"]
+    projector.observe_ground_media((video, policy, decision))
+    assert [msg["uavStatus"] for msg in sent] == ["07", "08"]
+
+
 def test_failed_delivery_sends_failure_and_releases_next_mission() -> None:
     """明确失败发0D并释放后轮；晚到视频或图片不能复活失败轮。"""
     sent, failures = [], []

@@ -39,8 +39,8 @@ from video_service.archive_jobs import ArchiveJobs
 from video_service.recording_session import RecordingFragment, RecordingSession
 from video_service.stream_processes import StreamProcesses, relay_group_exists
 from video_service.video_delivery import (
-    DeliveryChoice, DeliveryLedger, UploadHistory, accepts_grant, choose_live, choose_rebuilt,
-    mission_fields, recording_pending,
+    DeliveryChoice, DeliveryLedger, UploadHistory, can_bind_recording, choose_live, choose_rebuilt,
+    matches_delivery, mission_fields, recording_pending,
 )
 
 # A landed inspection must finish video delivery within this configurable interval.
@@ -266,22 +266,24 @@ class GroundMedia:
             if self.stop.is_set():
                 return
             payload = self._history.take_notice(aircraft, payload)
-            if payload.get('mission_sequence') and not accepts_grant(
-                    self._ledger.status(key), payload.get('source_id'), payload.get('lease_generation', 0)):
-                logging.warning('忽略另一持权期的录像通知：%s/%s', aircraft, session_id)
-                return
+            videos = []
+            if payload.get('mission_sequence'):
+                # A crash can leave a durable video without a closed-session catalog entry.
+                videos = [r for r in self.store.records() if r['kind'] == 'video'
+                          and (r['aircraft_id'], r['session_id']) == key]
+                known = self._ledger.status(key)
+                if ((known.get('session_id') and not can_bind_recording(known, payload))
+                        or any(not can_bind_recording(r['metadata'], payload) for r in videos)):
+                    logging.warning('忽略与已有录像任务身份冲突的通知：%s/%s', aircraft, session_id)
+                    return
             failure = self._ledger.receive(key, payload)
             if failure:
                 self.fail_delivery(failure)
                 return
             binding = mission_fields(self._ledger.status(key))
-            if payload.get('mission_sequence') and payload.get('source_id'):
-                for record in self.store.records():
-                    if (record['aircraft_id'], record['session_id']) == key and record['kind'] == 'video':
-                        metadata = dict(record['metadata'])
-                        metadata.update(binding)
-                        self.store.update(record['id'], metadata=metadata)
-            elif binding:
+            if binding:
+                for record in videos:
+                    self.store.update(record['id'], metadata={**record['metadata'], **binding})
                 # A durable session_start may arrive after a live notice has bound the task.
                 payload = {**payload, **binding}
             if self._ledger.ended(key):
@@ -558,6 +560,8 @@ class GroundMedia:
                 return False
             # A binding can arrive after detaching the fragment, even during the decode.
             delivery = self._ledger.status(identity)
+            if delivery.get('mission_sequence') and not can_bind_recording(metadata, delivery):
+                raise ValueError('延迟处理的录像不属于当前任务，已保留原片')
             metadata.update(mission_fields(delivery))
             self.store.register_processed(prepared, aircraft, session, metadata, record_id=record_id, prepared=True)
             return True
@@ -631,7 +635,8 @@ class GroundMedia:
                     self.fail_delivery(dict(delivery, error='落地后视频交付等待超时，停止自动上传和处理'))
                     continue
                 videos = [row for row in records if row['kind'] == 'video'
-                          and (row['aircraft_id'], row['session_id']) == identity]
+                          and (row['aircraft_id'], row['session_id']) == identity
+                          and matches_delivery(row['metadata'], delivery)]
                 choice = self._delivery_choice(delivery, videos)
                 if choice.action == 'complete':
                     self._complete_delivery(delivery, choice.record)
@@ -666,7 +671,7 @@ class GroundMedia:
             return choose_rebuilt(rebuilt, ready)
         originals = [row for row in videos if row['variant'] == 'original'
                      and row.get('original_path') and Path(row['original_path']).is_file()]
-        return self._history.original_choice((aircraft, session_id), originals)
+        return self._history.original_choice((aircraft, session_id), originals, delivery)
 
     def _complete_delivery(self, delivery, record):
         """Freeze the selected recording after its configured FTP destination is ready."""
