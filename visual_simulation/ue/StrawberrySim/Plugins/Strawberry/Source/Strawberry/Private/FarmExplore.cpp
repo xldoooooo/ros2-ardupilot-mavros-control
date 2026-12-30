@@ -1233,6 +1233,9 @@ void FFarmExplore::Update(float Delta)
     if (CheckMode == TEXT("site")) return CheckSite();
     if (Page != EFarmPage::World)
     {
+        // The live view behind the dimmers still renders while movement is paused.
+        if (Site && bLoaded && Farm.Observer && Site->Lights.GuardsTurns())
+            Site->Lights.UpdateSampling(*Farm.Observer->GetCameraComponent());
         if (bLoaded && bHoldVelocity)
         {
             Farm.SettleMotion();

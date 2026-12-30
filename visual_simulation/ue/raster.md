@@ -142,7 +142,7 @@ foreach ($id in 'raster','rasterN','hardware','hardwareN') {
 
 实显须处于交互桌面并记录前台焦点。高 DPI 屏在每轮独立 UserDir 的 `Saved/Config/Windows/Engine.ini` 中设 `[/Script/Engine.UserInterfaceSettings]` 下的 `bAllowHighDpiWhenUnattended=True`，核对 `explore-views.csv`。跟飞用 `-FarmBenchmark=follow -BenchFrom=8`。同机位另开离屏进程，去掉 `-Window -Measure`，指定相同的起点、短时长、`-BenchCaptureFPS=60 -FarmGrowthAudit`。计时不要混入读回。开发版分项耗时用 `-Capture -FarmTiming`，查 `passes.csv` 的 FarmOrdinal 与路线 ordinal 加一对齐。最高档茂盛度 1 的短段保留独立统计，原 64 秒验收口径不变。
 
-带缓存的包用 `ExploreHardwareNanite.cmd` 启动，等同 `ExploreHardware.cmd -FarmNanitePlants -ExploreGrid32 -FarmAsyncBuild -SiteMotionBatch=1`。保留用户保存的画质和布局。UE 5.9 在实例数改变时会重建整批动态光追几何。每批只放一个需独立形变的植株簇，限制反复重建造成的显存峰值。静止批次、形变范围与位移阈值不变。需对照原分批时，从原光追入口带前三个参数启动。
+带缓存的包用 `ExploreHardwareNanite.cmd` 启动，等同 `ExploreHardware.cmd -FarmNanitePlants -ExploreGrid32 -FarmAsyncBuild -SiteMotionBatch=1 -FarmAdaptiveLighting`。保留用户保存的画质和布局。UE 5.9 在实例数改变时会重建整批动态光追几何。每批只放一个需独立形变的植株簇，限制反复重建造成的显存峰值。静止批次、形变范围与位移阈值不变。需对照原分批时，从原光追入口带前三个参数启动。
 
 单独加 `-ExploreGrid32` 可细化命中点光源网格，无需计时，不改探针间距、光线采样数和反射分辨率。Windows 展示计时另可单独试 `-ExploreAsyncLumen`、`-ExploreSortTraceTiles`、`-ExploreTraceGroup16`、`-ExploreAsyncLightSamples` 或 `-ExploreReflectionTiles4`。在 `explore-cvars.csv` 核实工作队列与分组，结合 GPU 总耗时判断收益。
 
@@ -225,6 +225,16 @@ foreach ($id in 'raster','rasterN','hardware','hardwareN') {
 - `-FarmSSR` 强制使用屏幕空间反射。`-NoReflections` 关闭反射模式。`-NoFarmProbes` 在原先选用局部探针的档位禁用探针。
 - 在富阳标准回放的离屏 `-ExploreCheck -SiteCheck` 运行中加入 `-LightingJourney -RetryRendererCheck`、`-FarmRaster -noraytracing` 和独立的 `-UserDir`，可检查取消重建后查看说明、取消退出、重选原模式和恢复暂停视角。此项向已载入的场地注入待核验状态，跨进程重启另在桌面验证。
 - 在 04 六米样板离屏 `-Explore -ExploreDefaults -ExploreCheck -SiteCheck -Airframe=04 -DensityLegacy -SpotCheck -SpotParent=gimbal2 -SpotPass` 中，只开第三层单侧架灯。从固定槽板机位拍摄第 230 至 300 帧，每帧显示一次再以每帧显示两次复跑，另含停桨、起桨、远离与回跳。按 `spotlight.csv` 的 `side-*` 事件和文件序号核对 221 张图。另起一进程加 `-NoFarmShadow` 作为配对对照。`-SpotPass` 与 `-SpotPulse` 互斥。
+
+### R96 富阳硬件光追浏览
+
+在 `ExploreHardwareNanite.cmd` 后加 `-NoFarmAdaptiveLighting` 可单独回退本次照明优化。普通光追、光栅、外部观察、建德和科研路径维持原设置。仅本地富阳展示且所有候选植株均加载 Nanite 时，`FarmSite` 才开启自适应采样。关闭场地会还原原先的控制台变量。比较两组时关闭 R95 的独立试验开关。
+
+静稳时将每帧辐射缓存探针更新预算由 150 调至 32，近距遮蔽按每轴二分之一采样并重建。主画面、反射和 MegaLights 直射采样保持原样。相邻帧转角超过水平视角的 1% 时，近距遮蔽恢复原生，最后一次触发后再保持四帧。每次灯路亮度变化从当帧起恢复两项原始采样四帧，连续调光会延长保护。全部灯路关闭期间持续使用原采样，以免间接光消退过慢。复亮后重新计四帧。在调光菜单暂停移动时仍更新计数。
+
+复测用同一个 Win64 程序与场地。沿用 R95 的 `run.ps1`、独立用户目录和数据路径，在 `-Options` 中传入 `-Explore -ExploreDefaults -ExploreTiming -ExploreViewTrace -FarmHardware -FarmNanitePlants -ExploreGrid32 -FarmAsyncBuild -SiteMotionBatch=1 -FarmAdaptiveLighting -Site=fuyang -SiteMaximum -Airframe=04 -BenchVigor=1 -Bench4K -ResX=3840 -ResY=2160 -ForceRes -BenchScale=100 -BenchFrom=0 -BenchDuration=64`，分别配 `-FarmBenchmark=free` 或 `-FarmBenchmark=follow`。关闭组只加 `-NoFarmAdaptiveLighting`。
+
+用 `-Window -Measure` 核同进程 PresentMon 的冷、热两轮。分项另跑离屏。检查启用组 `benchmark.csv` 的 `probe_updates`、`ao_scale` 和 `circuit_mean`。复测关灯与复亮时改用 free 的 31 至 36 秒段并加 `-BenchTimedPulse`。动态画面按 R95 的定帧方法独立取图。
 
 ### 生成独立包
 

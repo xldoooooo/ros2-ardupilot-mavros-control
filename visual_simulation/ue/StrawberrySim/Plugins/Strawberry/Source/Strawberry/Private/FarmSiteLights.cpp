@@ -10,6 +10,7 @@
 #include "FarmMode.h"
 #include "FarmProfile.h"
 #include "FarmSitePlan.h"
+#include "Camera/CameraComponent.h"
 #include "Components/ExponentialHeightFogComponent.h"
 #include "Components/RectLightComponent.h"
 #include "Dom/JsonObject.h"
@@ -312,6 +313,11 @@ struct FPool
     uint64 FullRateUntil = 0;
     bool bTurning = false;
     bool bRecoverAO = false;
+    bool bGuardAO = false;
+    TOptional<FQuat> PreviousLook;
+    uint64 GuardUntil = 0;
+    bool bViewerBudget = false;
+    int32 PreviousBudget = 0, PreviousAO = 0;
 
     void SetSampling(bool Recovering)
     {
@@ -319,7 +325,7 @@ struct FPool
         // settings. The renderer's independent histories stay enabled.
         if (SampleGrid) SampleGrid->Set(Recovering ? 0 : StableGrid, ECVF_SetByCode);
         if (SampleCount) SampleCount->Set(Recovering ? 4 : 2, ECVF_SetByCode);
-        if (ProbeBudget) ProbeBudget->Set(Recovering ? 150 : StableBudget, ECVF_SetByCode);
+        if (ProbeBudget) ProbeBudget->Set(Recovering ? FMath::Max(150, StableBudget) : StableBudget, ECVF_SetByCode);
         if (OcclusionGrid) OcclusionGrid->Set(Recovering || bTurning ? 1 : 2, ECVF_SetByCode);
         UE_LOG(LogFarm, Display, TEXT("FarmLightRecovery frame=%llu grid=%d probes=%d ao=%d spp=%d"), uint64(GFrameCounter),
                SampleGrid ? SampleGrid->GetInt() : -1, ProbeBudget ? ProbeBudget->GetInt() : -1,
@@ -690,8 +696,9 @@ bool FFarmSiteLights::Open(AActor& Owner, const FFarmMap& Map)
                 Pool.ProbeBudget = Console.FindConsoleVariable(TEXT("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget"));
         }
     }
-    if (S->Pool.bRecoverAO || (FarmTraceTrial(TEXT("FarmGuardAO")) &&
-        FarmTraceTrial(TEXT("FarmAOReuse")) && !FarmTransferTrial()))
+    S->Pool.bGuardAO = FarmTraceTrial(TEXT("FarmGuardAO")) &&
+        FarmTraceTrial(TEXT("FarmAOReuse")) && !FarmTransferTrial();
+    if (S->Pool.bRecoverAO || S->Pool.bGuardAO)
     {
         S->Pool.OcclusionGrid = IConsoleManager::Get().FindConsoleVariable(
             TEXT("r.Lumen.ScreenProbeGather.ShortRangeAO.DownsampleFactor"));
@@ -835,6 +842,43 @@ void FFarmSiteLights::Reset()
             if (C.Value != C.Initial) State->Pool.Drive(C,C.Initial);
 }
 
+void FFarmSiteLights::EnableAdaptiveSampling()
+{
+    // Only the local Fuyang viewer with fully loaded Nanite plants calls this.
+    const TCHAR* Launch = FCommandLine::Get();
+    if (!State || !FParse::Param(Launch, TEXT("FarmAdaptiveLighting")) ||
+        FParse::Param(Launch, TEXT("NoFarmAdaptiveLighting")) || !FParse::Param(Launch, TEXT("FarmHardware")) ||
+        FarmTransferTrial() || FarmTraceTrial(TEXT("FarmLightRecovery")) || FarmTraceTrial(TEXT("FarmAOReuse"))) return;
+    auto& Console = IConsoleManager::Get();
+    auto* Budget = Console.FindConsoleVariable(TEXT("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget"));
+    auto* AO = Console.FindConsoleVariable(TEXT("r.Lumen.ScreenProbeGather.ShortRangeAO.DownsampleFactor"));
+    if (!Budget || !AO) return;
+    auto& Pool = State->Pool;
+    Pool.bViewerBudget = true;
+    Pool.ProbeBudget = Budget;
+    Pool.OcclusionGrid = AO;
+    Pool.PreviousBudget = Budget->GetInt();
+    Pool.PreviousAO = AO->GetInt();
+    Pool.bGuardAO = Pool.bRecoverAO = true;
+    Pool.RecoveryFrames = 4;
+    int32 Requested;
+    Pool.StableBudget = FParse::Value(Launch, TEXT("ExploreProbeUpdates="), Requested) &&
+        Requested >= 8 && Requested <= 350 ? Requested : 32;
+    Pool.SetSampling(false);
+}
+
+bool FFarmSiteLights::GuardsTurns() const
+{
+    return State && State->Pool.bGuardAO;
+}
+
+void FFarmSiteLights::ResetTurnHistory()
+{
+    if (!State) return;
+    State->Pool.PreviousLook.Reset();
+    State->Pool.GuardUntil = 0;
+}
+
 void FFarmSiteLights::SetTurnGuard(bool Turning)
 {
     if (!State || !State->Pool.OcclusionGrid || State->Pool.bTurning == Turning) return;
@@ -849,6 +893,11 @@ void FFarmSiteLights::Close()
     if (!State) return;
     SetTurnGuard(false);
     if (State->Pool.FullRateUntil) State->Pool.SetSampling(false);
+    if (State->Pool.bViewerBudget)
+    {
+        State->Pool.ProbeBudget->Set(State->Pool.PreviousBudget, ECVF_SetByCode);
+        State->Pool.OcclusionGrid->Set(State->Pool.PreviousAO, ECVF_SetByCode);
+    }
     if (State->Pool.Raster) State->Pool.Raster->Close();
     for (auto& Weak : State->Pool.All) if (auto* Light = Weak.Get()) Light->DestroyComponent();
     if (auto* Fog = State->Pool.Fog.Get()) Fog->DestroyComponent();
@@ -953,11 +1002,32 @@ bool FFarmSiteLights::FState::Verify(FFarmSiteLights& Site)
     return Pass && Outputs();
 }
 
+void FFarmSiteLights::UpdateSampling(const UCameraComponent& Lens)
+{
+    if (!State) return;
+    auto& S = *State;
+    // Residual indirect light remains visible on dark shelves if the cache
+    // falls back to its steady update budget during a blackout. The next
+    // dimmer change starts a fresh recovery window in Drive.
+    if (S.Pool.FullRateUntil && GFrameCounter >= S.Pool.FullRateUntil &&
+        (!S.Pool.bViewerBudget || Level(INDEX_NONE, INDEX_NONE) > 0.f))
+        S.Pool.SetSampling(false);
+    if (S.Pool.bGuardAO)
+    {
+        // A turn in place exposes pixels even if the eye position is unchanged.
+        const FQuat Now = Lens.GetComponentQuat();
+        if (S.Pool.PreviousLook.IsSet() &&
+            S.Pool.PreviousLook->AngularDistance(Now) > FMath::DegreesToRadians(.01 * Lens.FieldOfView))
+            S.Pool.GuardUntil = GFrameCounter + 5; // current frame and four stable frames
+        S.Pool.PreviousLook = Now;
+        SetTurnGuard(GFrameCounter < S.Pool.GuardUntil);
+    }
+}
+
 void FFarmSiteLights::Update(const FVector& Eye, TConstArrayView<FVector> Others)
 {
     if (!State || !State->Good || !State->Pool.Owner.IsValid() || Eye.ContainsNaN()) return;
     auto& S = *State;
-    if (S.Pool.FullRateUntil && GFrameCounter >= S.Pool.FullRateUntil) S.Pool.SetSampling(false);
     bool Same = S.Eyes.Num() == Others.Num()+1 && S.Eyes[0] == Eye;
     for (int32 I = 0; Same && I < Others.Num(); ++I) Same = S.Eyes[I+1] == Others[I];
     if (Same) return;

@@ -1044,6 +1044,8 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     }
     if (!FFarmMarkings::Build(*Root, Map, DataRoot, Error) ||
         !Ambient.Open(*Root, Binding.Flowers, Map.Seed, Map.Display.Bees, Map.Display.Petals)) return false;
+    if (bHardwareCrops && NanitePlants && Candidates > 0 && Loaded == Candidates && Map.Farm == TEXT("fuyang"))
+        Lights.EnableAdaptiveSampling();
     // This only filters primary draws. Off-camera instances stay in the ray tracing scene.
     if (((Raster && !bHardwareCrops) || (bHardwareCrops && FParse::Param(FarmArguments(), TEXT("FarmHardwareOcclusion")))) &&
         !FParse::Param(FarmArguments(), TEXT("NoFarmOcclusion")))
@@ -1412,6 +1414,7 @@ void FFarmSite::Update(AFarmMode& Owner, const FVector& Eye, TConstArrayView<FVe
         Owner.Stop(false);
         return;
     }
+    Lights.UpdateSampling(*Lens);
     Lights.Update(Eye, Cameras);
     if (Raster)
     {

@@ -29,9 +29,6 @@ public:
     FIntPoint Size = FIntPoint(1920, 1080);
     bool bFull = false, bOffscreen = false, bPulse = false;
     bool bTimedPulse = false, bDark = false;
-    bool bGuardAO = false;
-    FQuat PreviousLook = FQuat::Identity;
-    uint64 GuardUntil = 0;
     bool bStarted = false, bReady = false, bHot = false;
     enum class EStage { Warmup, Run, Drain, Finish };
     EStage Stage = EStage::Warmup;
@@ -133,7 +130,6 @@ bool FFarmExplore::PrepareBenchmark()
     B.bPulse = FParse::Param(Cmd, TEXT("BenchLightPulse"));
     if (B.bPulse && (B.Images < 18 || B.bFull)) return false;
     B.bTimedPulse = FParse::Param(Cmd, TEXT("BenchTimedPulse"));
-    B.bGuardAO = FarmTraceTrial(TEXT("FarmGuardAO")) && FarmTraceTrial(TEXT("FarmAOReuse")) && !FarmTransferTrial();
     if (B.bTimedPulse && (B.CaptureFPS || B.bFull || B.Duration < 4.)) return false;
     CheckMode = TEXT("benchmark");
     Selected[0] = Scene == TEXT("jiande") ? 2 : 1;
@@ -227,7 +223,7 @@ void FFarmExplore::UpdateBenchmark()
                 TEXT("session,seed,airframe,width,height,quality,scale,cap,ordinal,route_s,offscreen,capture_fps,")
                 TEXT("body_x_cm,body_y_cm,body_z_cm,rpm1,phase1,hfov_deg,focus_cm,exposure_ev,shutter_s,spot,")
                 TEXT("shown_x_cm,shown_y_cm,shown_z_cm,body_fraction");
-        if (B.bTimedPulse || B.bPulse || B.bGuardAO)
+        if (B.bTimedPulse || B.bPulse || Site->Lights.GuardsTurns())
             B.Csv += TEXT(",circuit_mean,direct_grid,probe_updates,ao_scale,direct_spp");
         B.Csv += TEXT("\n");
         B.Csv.Reserve(8 * 1024 * 1024);
@@ -275,7 +271,11 @@ void FFarmExplore::UpdateBenchmark()
     }
     const double Target = B.SourceStart + Time;
     const int32 Next = Algo::UpperBoundBy(Farm.Replay, Target, &FFarmFrame::Time) - 1;
-    if (Warm && !B.Tick) Farm.LastIndex = INDEX_NONE; // Rewind invalidates the previous take's motion.
+    if (Warm && !B.Tick)
+    {
+        Farm.LastIndex = INDEX_NONE; // Rewind invalidates the previous take's motion.
+        Site->Lights.ResetTurnHistory();
+    }
     const bool Changed = Next != Farm.Step || Farm.LastIndex == INDEX_NONE;
     if (Changed)
     {
@@ -305,17 +305,6 @@ void FFarmExplore::UpdateBenchmark()
         Site->Update(Farm, Shot.Eye, {});
     }
     if (Farm.bFinished) return;
-    if (B.bGuardAO)
-    {
-        // A rapid pan exposes strips with no valid occlusion history. Base
-        // the decision on the displayed lens, independent of replay rate.
-        const FQuat Now = Lens->GetComponentQuat();
-        if (Warm && !B.Tick) B.GuardUntil = 0;
-        else if (B.PreviousLook.AngularDistance(Now) > FMath::DegreesToRadians(.01 * Lens->FieldOfView))
-            B.GuardUntil = GFrameCounter + 5; // current frame and four stable frames
-        B.PreviousLook = Now;
-        Site->Lights.SetTurnGuard(GFrameCounter < B.GuardUntil);
-    }
     if (Events) Record(TEXT("frame"));
     const FVector P = Farm.Observer->GetActorLocation();
     const FRotator R = Farm.Observer->GetActorRotation();
@@ -341,7 +330,7 @@ void FFarmExplore::UpdateBenchmark()
         Time, int32(B.bOffscreen), B.CaptureFPS, State.Position.X, State.Position.Y, State.Position.Z,
         State.RPM.X, State.Phase.X, Lens->FieldOfView, Post.DepthOfFieldFocalDistance, Post.AutoExposureBias,
         Farm.ShutterSeconds, int32(Spot), Shown.X, Shown.Y, Shown.Z, BodyFraction);
-    if (B.bTimedPulse || B.bPulse || B.bGuardAO)
+    if (B.bTimedPulse || B.bPulse || Site->Lights.GuardsTurns())
     {
         static auto* Grid = IConsoleManager::Get().FindConsoleVariable(TEXT("r.MegaLights.DownsampleMode"));
         static auto* TraceBudget = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget"));

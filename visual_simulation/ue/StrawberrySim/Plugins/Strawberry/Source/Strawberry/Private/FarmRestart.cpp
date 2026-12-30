@@ -347,7 +347,8 @@ void FFarmExplore::RestartRenderer()
     if (Width > 0 && Height > 0) Args += FString::Printf(TEXT(" -ResX=%d -ResY=%d"), Width, Height);
     if (Spotlight.bOn) Args += TEXT(" -FarmSpot");
     for (const TCHAR* Flag : {TEXT("ExploreTiming"), TEXT("ExploreViewTrace"), TEXT("SaveToUserDir"),
-                              TEXT("ForceRes"), TEXT("FarmNanitePlants")})
+                              TEXT("ForceRes"), TEXT("FarmNanitePlants"), TEXT("FarmAdaptiveLighting"),
+                              TEXT("NoFarmAdaptiveLighting")})
         if (FParse::Param(Cmd,Flag)) Args += FString(TEXT(" -")) + Flag;
     int32 X, Y;
     if (FParse::Value(Cmd,TEXT("WinX="),X) && FParse::Value(Cmd,TEXT("WinY="),Y))
