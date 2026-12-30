@@ -155,6 +155,21 @@ def test_idle_deadline_misses_do_not_spam_warn_but_active_control_still_warns() 
     assert "累计 6 次" in controller_events[0].message
 
 
+def test_odin_warning_is_visible_once_and_can_clear_while_ready() -> None:
+    """软告警不改变定位就绪状态，变化和恢复各记录一次。"""
+    events = EventLog()
+    ready = VehicleSnapshot(onboard_available=True, navigation_ready=True)
+    warning = VehicleSnapshot(
+        onboard_available=True, navigation_ready=True, navigation_detail="Odin 告警：原始位姿跳变",
+    )
+    log_status_transitions(events, ready, warning)
+    log_status_transitions(events, warning, warning)
+    log_status_transitions(events, warning, ready)
+    notices = [event for event in events.snapshot() if event.source == "navigation"]
+    assert [event.level for event in notices] == [LogLevel.WARN, LogLevel.INFO]
+    assert warning.navigation_detail in notices[0].message
+
+
 def test_status_store_maps_remote_mode_and_lease_owner(monkeypatch) -> None:
     """GUI 展示必须来自机载聚合状态，而不是本地猜测。"""
     monotonic_now = [100.0]
@@ -271,6 +286,15 @@ def test_status_store_maps_remote_mode_and_lease_owner(monkeypatch) -> None:
     assert [(t, stamp) for t, stamp, _ in store.preview_samples(0)] == [
         (100.0, 7_000_000_000), (100.1, 7_100_000_000),
     ]
+    # Five-second windows include their left boundary without pruning recorder history.
+    monotonic_now[0] = 105.
+    expired = store.snapshot()
+    assert abs(expired.status_rate_hz - 10.) < 1e-9
+    assert not expired.onboard_available and not expired.control_authority
+    assert snapshot.control_authority and store.preview_samples(100.)[0][2].control_authority
+    monotonic_now[0] = 105.01
+    assert store.snapshot().status_rate_hz == 0.
+    assert store.observation() == (status_count, receive_times)
     assert len(store.preview_samples(100.0)) == 1
     assert not store.preview_samples(100.1)
     store.set_endpoint_conflict(True)

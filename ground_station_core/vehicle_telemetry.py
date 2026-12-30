@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from bisect import bisect_left
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -217,8 +218,9 @@ class VehicleTelemetry:
             snapshot = replace(snapshot, control_authority=False)
         stamp = getattr(getattr(message, "header", None), "stamp", None)
         stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec if stamp else 0
-        received_at = time.monotonic()
         with self._lock:
+            # 锁内取时，保证并发回调按写入顺序排列，供刷新时二分查找。
+            received_at = time.monotonic()
             self._snapshot = snapshot
             self._last_status_time = received_at
             self._status_count += 1
@@ -326,22 +328,17 @@ class VehicleTelemetry:
             snapshot = self._snapshot
             last_status_time = self._last_status_time
             calibration = self._calibration
-            status_times = tuple(self._status_times)
-        now = time.monotonic()
+            now = time.monotonic()
+            # 五秒频率只需要首尾和数量。保留完整历史给 observation()。
+            first = bisect_left(self._status_times, now - 5.0)
+            count = len(self._status_times) - first
+            span = last_status_time - self._status_times[first] if count >= 2 else 0.0
         status_age = max(0.0, now - last_status_time) if last_status_time else 0.0
-        recent_times = tuple(
-            received_at
-            for received_at in status_times
-            if received_at >= now - 5.0
-        )
-        status_rate = 0.0
-        if len(recent_times) >= 2 and recent_times[-1] > recent_times[0]:
-            status_rate = (len(recent_times) - 1) / (
-                recent_times[-1] - recent_times[0]
-            )
+        status_rate = (count - 1) / span if span > 0.0 else 0.0
         config, error = calibration.at(now)
-        snapshot = replace(
-            snapshot,
+        # 冻结快照的实例字段均为构造参数。复制一份再合并读时状态，避免逐字段反射和超时后二次构造。
+        values = vars(snapshot).copy()
+        values.update(
             control_authority=self._authorized(snapshot),
             status_rate_hz=status_rate,
             status_age_seconds=status_age,
@@ -350,8 +347,7 @@ class VehicleTelemetry:
             calibration_config=config,
         )
         if snapshot.onboard_available and status_age > self._STATUS_STALE_SECONDS:
-            return replace(
-                snapshot,
+            values.update(
                 onboard_available=False,
                 connected=False,
                 armed=False,
@@ -365,7 +361,7 @@ class VehicleTelemetry:
                 line_follow_detail="",
                 navigation_ready=False,
             )
-        return snapshot
+        return VehicleSnapshot(**values)
 
 
 class StatusMonitor:
@@ -433,7 +429,7 @@ def log_status_transitions(
         != (current.navigation_frame, current.navigation_ready, current.navigation_detail)
     ):
         message = f"任务坐标系 {current.navigation_frame} · {current.navigation_detail or ('定位已就绪' if current.navigation_ready else '定位未就绪')}"
-        if current.navigation_ready:
+        if current.navigation_ready and not current.navigation_detail.startswith("Odin 告警"):
             events.info("navigation", message)
         else:
             events.warn("navigation", message)
