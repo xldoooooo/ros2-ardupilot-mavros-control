@@ -1,7 +1,7 @@
 """Exercise pilot handover against the production node with isolated FCU doubles."""
 
 import pytest
-from guided_interfaces.msg import ControlStatus
+from guided_interfaces.msg import CommandResult, ControlStatus
 from guided_interfaces.srv import AcquireControl, FlightCommand
 
 from tests.support.avoidance_node import avoidance_node
@@ -101,3 +101,62 @@ def test_external_mode_precedes_a_later_map_loss(navigation_node, mode):
     assert h.status[-1].armed and not h.arm_calls and not h.mode_calls
     assert h.status[-1].control_mode == ControlStatus.MODE_IDLE
     assert len(h.attitudes) == checkpoint
+
+
+def test_external_control_requires_connected_disarm(navigation_node):
+    """Neither the link's offline defaults nor an active lease end pilot control."""
+    h = navigation_node
+    h.state.armed = True
+    h.until(lambda: h.status[-1].armed)
+    assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    h.until(lambda: h.attitudes and h.status[-1].controller_active)
+    h.state.mode = "LOITER"
+    h.until(lambda: h.status[-1].autopilot_mode == "LOITER" and not h.status[-1].controller_active)
+    checkpoint = len(h.attitudes)
+    h.state.connected = h.state.armed = False
+    h.until(lambda: not h.status[-1].fcu_connected and not h.status[-1].armed)
+    h.state.mode = "GUIDED"
+    h.state.connected = h.state.armed = True
+    h.until(lambda: h.status[-1].fcu_connected and h.status[-1].armed
+            and h.status[-1].thrust_mode_verified)
+    assert h.status[-1].lease_active
+    for command in (FlightCommand.Request.COMMAND_HOVER, FlightCommand.Request.COMMAND_CANCEL,
+                    FlightCommand.Request.COMMAND_LAND, FlightCommand.Request.COMMAND_TAKEOFF):
+        response = h.command(command)
+        assert not response.accepted and "接管" in response.message
+    response = h.execute_navigation()
+    assert not response.accepted and "接管" in response.message
+    h.spin(.3)
+    assert not h.mode_calls and not h.arm_calls and len(h.attitudes) == checkpoint
+    assert not h.status[-1].controller_active and "接管" in h.status[-1].failsafe_reason
+
+    # The first confirmed disarm can follow the offline default without another falling edge.
+    h.state.connected = h.state.armed = False
+    h.until(lambda: not h.status[-1].fcu_connected and not h.status[-1].armed)
+    h.state.connected = True
+    h.until(lambda: h.status[-1].fcu_connected and h.status[-1].on_ground
+            and h.status[-1].thrust_mode_verified)
+    assert not h.status[-1].failsafe_reason
+    h.state.armed = True
+    h.until(lambda: h.status[-1].armed)
+    assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    h.until(lambda: len(h.attitudes) > checkpoint)
+
+
+def test_takeover_retires_pending_land_and_inhibits_latched_retries(navigation_node):
+    """The fixture ACKs LAND without changing mode. No retry may cross handover."""
+    h = navigation_node
+    h.state.armed = True
+    h.until(lambda: h.status[-1].armed)
+    h.policy = "blocked"
+    assert h.execute().accepted
+    h.until(lambda: h.mode_calls == ["LAND"] and h.status[-1].control_mode == ControlStatus.MODE_LAND)
+    ticket = h.status[-1].active_command_sequence
+    h.state.mode = "LOITER"
+    h.until(lambda: h.status[-1].autopilot_mode == "LOITER")
+    h.state.mode = "GUIDED"
+    h.spin(1.5)
+    assert h.mode_calls == ["LAND"] and not h.arm_calls
+    assert h.status[-1].control_mode == ControlStatus.MODE_IDLE
+    assert [r.status for r in h.results if r.sequence == ticket and r.command == "failsafe_land"
+            and r.final] == [CommandResult.STATUS_CANCELLED]
