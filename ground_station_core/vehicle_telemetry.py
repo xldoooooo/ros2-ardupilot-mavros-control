@@ -53,9 +53,10 @@ class VehicleTelemetry:
 
     _STATUS_STALE_SECONDS = 2.5
 
-    def __init__(self, source_id: str) -> None:
+    def __init__(self, source_id: str, client_instance: int = 0) -> None:
         """创建权威快照及用于链路诊断的有界接收统计。"""
         self._source_id = source_id
+        self._client_instance = client_instance
         self._lock = threading.RLock()
         self._snapshot = VehicleSnapshot()
         self._calibration = _CalibrationReading()
@@ -69,6 +70,7 @@ class VehicleTelemetry:
 
     def _decode(self, message, mode, endpoint_conflict, line_interfaces_valid, tag_search_valid) -> VehicleSnapshot:
         """在锁外复制 ROS 值，不保留订阅对象或修改接收统计。"""
+        generation = int(getattr(message, "lease_generation", 0))
         task_position = getattr(message, "task_position", message.position)
         task_velocity = getattr(message, "task_velocity", message.velocity)
         return VehicleSnapshot(
@@ -153,10 +155,15 @@ class VehicleTelemetry:
             avoidance_detail=str(getattr(message, "avoidance_detail", "")),
             lease_owner=message.lease_owner,
             lease_active=message.lease_active,
+            lease_generation=generation,
             control_authority=(
                 not endpoint_conflict
+                and message.interface_version == INTERFACE_VERSION
                 and message.lease_active
                 and message.lease_owner == self._source_id
+                and generation != 0
+                and self._client_instance != 0
+                and getattr(message, "lease_client_instance", 0) == self._client_instance
             ),
             active_command_sequence=message.active_command_sequence,
             waypoint_index=message.waypoint_index,
@@ -286,6 +293,11 @@ class VehicleTelemetry:
         """返回累计状态数与近期接收时刻，供纯订阅链路检测计算频率/间隔。"""
         with self._lock:
             return self._status_count, tuple(self._status_times)
+
+    def captured_grant(self) -> int:
+        """只绑定输入时最后确认的持权期。发送前仍须以新鲜快照复核。"""
+        with self._lock:
+            return self._snapshot.lease_generation if self._snapshot.control_authority else 0
 
     def snapshot(self) -> VehicleSnapshot:
         """返回快照；状态话题超时后不继续显示虚假的连接或控制权。"""

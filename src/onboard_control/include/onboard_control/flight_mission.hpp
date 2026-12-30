@@ -73,11 +73,11 @@ public:
     return true;
   }
 
-  /** Existing asynchronous replies identify a running task by source and sequence. */
+  /** A restarted client may reuse both its source and ticket. Keep the original grant. */
   bool matches(const CommandIdentity & reply) const
   {
     return task_ != ActiveTask::kNone && command_.source == reply.source &&
-           command_.sequence == reply.sequence;
+           command_.sequence == reply.sequence && command_.lease_generation == reply.lease_generation;
   }
 
   bool blocks_motion() const {return task_ == ActiveTask::kTakeoff || task_ == ActiveTask::kLand;}

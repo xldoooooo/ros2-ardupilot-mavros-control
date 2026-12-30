@@ -2289,7 +2289,7 @@ def test_route_upload_waits_for_real_cache_and_live_status(correction_node, monk
     controller.enable_control()
     controller._state._snapshot = VehicleSnapshot(
         interface_version=ros_controller.INTERFACE_VERSION, onboard_available=True,
-        connected=True, armed=True, control_authority=True, lease_owner="test-route",
+        connected=True, armed=True, control_authority=True, lease_generation=41, lease_owner="test-route",
         lease_active=True, active_mode=FlightMode.HOVER, local_position_valid=True,
         thrust_mode_verified=True,
     )

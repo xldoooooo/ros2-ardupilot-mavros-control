@@ -25,6 +25,7 @@ class WaypointSession:
     station: tuple[str, str] | None = None
     # 老客户端没有连接代次；真实客户端首次启动前的代次 0 仍须保留。
     connection_generation: int | None = None
+    lease_generation: int | None = None
 
     def confirmed_options(self, snapshot: VehicleSnapshot | None = None) -> dict:
         """只传递实机确认时的值，独立仿真仍沿用原调用方式。"""
@@ -32,6 +33,8 @@ class WaypointSession:
         if self.mode != "simulation":
             if self.connection_generation is not None:
                 options["confirmed_generation"] = self.connection_generation
+            if self.lease_generation is not None:
+                options["confirmed_lease_generation"] = self.lease_generation
             if snapshot is not None:
                 options["confirmed_navigation"] = (snapshot.navigation_frame, snapshot.navigation_map)
         return options
@@ -43,7 +46,8 @@ class WaypointSession:
         if not same_client or self != session:
             return "连接会话已改变"
         if (not snapshot.control_authority or snapshot.lease_owner != previous.lease_owner
-                or snapshot.lease_active != previous.lease_active):
+                or snapshot.lease_active != previous.lease_active
+                or snapshot.lease_generation != previous.lease_generation):
             return "控制权已改变"
         if (snapshot.navigation_frame != previous.navigation_frame
                 or snapshot.navigation_map != previous.navigation_map):

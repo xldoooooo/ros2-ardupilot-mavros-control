@@ -22,8 +22,8 @@ namespace onboard_control
 namespace
 {
 
-// 3.9 reports the onboard preflight evidence independently of connection state.
-constexpr char kInterfaceVersion[] = "3.9";
+// 3.10 binds commands, renewals and results to the original control grant.
+constexpr char kInterfaceVersion[] = "3.10";
 // Fixed reliable progress text shared with V5. Only after both dispatch and FCU readback.
 constexpr char kLandConfirmed[] = "飞控已回读 LAND，等待落地和解除武装";
 // State has no RC provenance. V5 also uses “模式被外部切换” to classify interruptions.
@@ -276,7 +276,8 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
   {
     throw std::invalid_argument("控制增益或航点参考生成参数非法");
   }
-  authority_ = Authority(max_clock_skew_seconds);
+  // Do not reuse the first wire grant after an onboard process restart.
+  authority_ = Authority(max_clock_skew_seconds, std::uniform_int_distribution<std::uint64_t>{}(random));
   waypoint_task_ = Mission(
     {waypoint_start_retry_interval_seconds_, waypoint_start_failure_limit_},
     {waypoint_arrival_retry_interval_seconds_, waypoint_arrival_failure_limit_});
@@ -658,7 +659,8 @@ void OnboardControlNode::on_acquire_control(
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   const auto decision = authority_.request(
-    {request->source_id, request->sequence, request->lease_duration_ms}, request->release,
+    {request->source_id, request->sequence, request->lease_duration_ms, request->lease_generation},
+    {request->release, request->client_instance, request->cancel_acquire_sequence},
     [&request] {return rclcpp::Time(request->stamp).nanoseconds();},
     [this](double seconds) {warn_clock_jump(seconds);});
   response->granted = decision.granted;
@@ -667,6 +669,7 @@ void OnboardControlNode::on_acquire_control(
     if (decision.granted) {set_status_message(response->message);}
   }
   response->owner = authority_.owner();
+  response->lease_generation = decision.granted && !request->release ? authority_.generation() : 0;
   response->lease_remaining_ms = authority_.remaining_ms();
   RCLCPP_INFO(get_logger(), "控制权 source=%s seq=%lu owner=%s term=%lu active=%d result=%s",
     request->source_id.c_str(), request->sequence, response->owner.c_str(),
@@ -684,7 +687,7 @@ void OnboardControlNode::on_heartbeat(
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   const bool recovering = !authority_.active() && authority_.owner() == message->source_id;
   const bool accepted = authority_.heartbeat(
-    {message->source_id, message->sequence, message->lease_duration_ms},
+    {message->source_id, message->sequence, message->lease_duration_ms, message->lease_generation},
     [&message] {return rclcpp::Time(message->header.stamp).nanoseconds();},
     [this](double seconds) {warn_clock_jump(seconds);});
   if (recovering) {
@@ -700,7 +703,7 @@ void OnboardControlNode::on_motion_intent(
 {
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  CommandIdentity command{message->source_id, message->sequence, "motion", authority_.generation()};
+  CommandIdentity command{message->source_id, message->sequence, "motion", message->lease_generation};
   if (avoidance_land_latched_) {
     publish_result(command, guided_interfaces::msg::CommandResult::STATUS_REJECTED, true,
       "避障等待超时，LAND已锁存，必须实际落地并解除武装后才能接受运动");
@@ -708,7 +711,7 @@ void OnboardControlNode::on_motion_intent(
   }
   std::string reason;
   if (!authorize_command(
-      message->header.stamp, {message->source_id, message->sequence, message->ttl_ms}, reason))
+      message->header.stamp, {message->source_id, message->sequence, message->ttl_ms, message->lease_generation}, reason))
   {
     publish_result(
       command, guided_interfaces::msg::CommandResult::STATUS_REJECTED, true, reason);
@@ -774,7 +777,7 @@ void OnboardControlNode::on_flight_command(
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   std::string reason;
   if (!authorize_command(
-      request->stamp, {request->source_id, request->sequence, request->ttl_ms}, reason))
+      request->stamp, {request->source_id, request->sequence, request->ttl_ms, request->lease_generation}, reason))
   {
     response->message = reason;
     return;
@@ -937,7 +940,7 @@ void OnboardControlNode::on_execute_waypoints(
     return;
   }
   if (!authorize_command(
-      request->stamp, {request->source_id, request->sequence, request->ttl_ms}, reason))
+      request->stamp, {request->source_id, request->sequence, request->ttl_ms, request->lease_generation}, reason))
   {
     response->message = reason;
     return;
@@ -2131,6 +2134,8 @@ void OnboardControlNode::fill_control_status(
   message.active_tracking_controller = static_cast<std::uint8_t>(active_tracking_controller_);
   message.reference_phase = static_cast<std::uint8_t>(segment_.phase());
   message.lease_owner = authority_.owner();
+  message.lease_client_instance = authority_.client_instance();
+  message.lease_generation = authority_.owner().empty() ? 0 : authority_.generation();
   message.lease_active = authority_.active();
   message.lease_remaining_ms = authority_.remaining_ms();
   message.active_command_sequence = flight_.command().sequence;
@@ -2235,6 +2240,7 @@ void OnboardControlNode::publish_result(
   guided_interfaces::msg::CommandResult result;
   result.header.stamp = get_clock()->now();
   result.source_id = command.source;
+  result.lease_generation = command.lease_generation;
   result.sequence = command.sequence;
   result.command = command.name;
   result.status = status;

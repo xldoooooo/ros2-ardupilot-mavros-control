@@ -47,7 +47,7 @@ def test_external_takeover_ends_map_timer(navigation_node):
     assert h.status[-1].lease_active and h.status[-1].armed and not h.status[-1].navigation_ready
     assert h.status[-1].autopilot_mode == "LOITER" and not h.arm_calls
     assert not h.mode_calls, h.status[-1].failsafe_reason
-    telemetry = VehicleTelemetry("avoidance-test")
+    telemetry = VehicleTelemetry("avoidance-test", h.client_instance)
     telemetry.update(h.status[-1])
     snapshot = telemetry.snapshot()
     assert interruption_reason(snapshot, "waypoints") == ("外部接管", snapshot.failsafe_reason)
@@ -173,7 +173,8 @@ def test_external_control_requires_connected_disarm(navigation_node):
     response = h.execute_navigation()
     assert not response.accepted and "接管" in response.message
     h.sequence += 1
-    motion = MotionIntent(source_id="avoidance-test", sequence=h.sequence, ttl_ms=3000)
+    motion = MotionIntent(source_id="avoidance-test", sequence=h.sequence, ttl_ms=3000,
+                          lease_generation=h.lease_generation)
     motion.header.stamp = h.node.get_clock().now().to_msg()
     motion.velocity_delta.x = .1
     h.motion.publish(motion)

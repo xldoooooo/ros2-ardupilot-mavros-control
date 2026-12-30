@@ -268,7 +268,7 @@ def test_motion_integrates_each_control_sample_and_hover_reanchors(avoidance_nod
 
     def move(x, y, z, yaw_rate):
         h.sequence += 1
-        message = MotionIntent(source_id="avoidance-test", sequence=h.sequence, ttl_ms=3000)
+        message = MotionIntent(lease_generation=h.lease_generation, source_id="avoidance-test", sequence=h.sequence, ttl_ms=3000)
         message.header.stamp = h.node.get_clock().now().to_msg()
         message.velocity_delta.x, message.velocity_delta.y, message.velocity_delta.z = x, y, z
         message.yaw_rate_delta = yaw_rate

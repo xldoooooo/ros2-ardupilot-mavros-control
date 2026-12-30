@@ -6,3 +6,5 @@ uint64 sequence
 uint32 ttl_ms
 geometry_msgs/Vector3 velocity_delta
 float64 yaw_rate_delta
+# 绑定机载签发的连续持权代次，释放或租约到期后失效。
+uint64 lease_generation

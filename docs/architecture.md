@@ -69,7 +69,7 @@ FPGA 模块是可移除的另一后端，内部仍包含 CPU 处理，真实求�
 | 边界 | 协议 / 核心接口 | 内容 |
 | --- | --- | --- |
 | 上位机 ↔ 地面站 | WebSocket；[协议说明](websocket/上位机-WebSocket%20对接.md) | 高层业务命令、状态和巡检回执 |
-| 地面站 ↔ 机载控制器 | ROS 2；[guided_interfaces](../src/guided_interfaces/) 飞行接口 3.9 | `AcquireControl`、`FlightCommand`、`ExecuteWaypoints`、`ControlHeartbeat`、`ControlStatus` |
+| 地面站 ↔ 机载控制器 | ROS 2；[guided_interfaces](../src/guided_interfaces/) 飞行接口 3.10 | `AcquireControl`、`FlightCommand`、`ExecuteWaypoints`、`ControlHeartbeat`、`ControlStatus` |
 | 控制器 ↔ 避障桥 | ROS 2；`AvoidanceRequest` / `AvoidanceResult` | 带任务身份的请求、轨迹段、规划状态与运动限额 |
 | 避障桥 ↔ 规划后端 | 外部 `path_planning` 接口 | `SetGoal`、`PlanMotion`、`PlanResult`；CPU / FPGA 使用不同命名空间 |
 | 修正调用方 ↔ 修正服务 ↔ extnav | ROS 2；[correction_interfaces](../src/correction_interfaces/) 2.0 | 资源所有权、采样/清窗/停止、候选应用、修正及最终样本身份 |
@@ -77,6 +77,11 @@ FPGA 模块是可移除的另一后端，内部仍包含 CPU 处理，真实求�
 | MAVROS ↔ FCU | MAVLink；实机串口、SITL 网络连接 | 遥测、参数、离散命令、外部导航观测及控制输出 |
 | FPGA 进程 ↔ 板卡 | UDP | 板卡身份、求解请求和结果；不传飞行控制命令 |
 | 飞机 ↔ 地面媒体 ↔ 外部客户端 | RTSP、HTTP、rsync/SSH、FTP | 视频流、媒体文件、事件通知、入库确认和交付路径 |
+
+飞行接口 3.10 按一次连续持权识别命令。地面客户端启动时生成非零 `client_instance`，同名重启可从自己的第一张票开始。首次申请用 `lease_generation=0`，机载端在授权响应和状态中给出非零代次。`ControlStatus` 的来源名、实例号、版本和有效持权状态均匹配后，地面端才可发送命令。
+
+- 连续续租保留代次。释放后再申请、过期后重新授权或用有效心跳恢复均换代。机载进程启动时随机化代次起点。心跳和主动释放须指向原代次。申请未获回执时只能用 `cancel_acquire_sequence` 撤销对应申请。
+- 运动、飞行、航点、导航和原点请求携带原持权代次。地面端从确认和入队开始绑定，等待 Tag 核验期间也不换代。机载端先核对代次，再消耗飞行序号。可靠回执按原票、来源、命令和代次归并，旧任务终态仍可返回原票。
 
 机载有四个独立 systemd 服务。飞控服务监督 `MAVROS + Odin + extnav + onboard_control` 四组件；避障服务监督规划器、桥及后端管理器；视频、Tag 修正分别独立运行。独立服务的进程故障不通过 systemd 依赖停止飞控，但控制器会按任务需要处理定位、规划或校准不可用的状态。
 

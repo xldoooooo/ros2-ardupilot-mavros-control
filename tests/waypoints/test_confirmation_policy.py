@@ -65,6 +65,7 @@ def test_session_identity_precedes_authority_and_payload(intent, change):
     ({"control_authority": False}, "控制权已改变"),
     ({"lease_owner": "other"}, "控制权已改变"),
     ({"lease_active": False}, "控制权已改变"),
+    ({"lease_generation": 42}, "控制权已改变"),
     ({"navigation_frame": "map"}, "导航坐标系或地图已改变"),
     ({"navigation_map": "zone"}, "导航坐标系或地图已改变"),
     ({"active_mode": FlightMode.LAND}, "当前飞行任务已改变"),

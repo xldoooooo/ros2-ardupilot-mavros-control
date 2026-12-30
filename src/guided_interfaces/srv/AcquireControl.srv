@@ -5,8 +5,16 @@ string source_id
 uint64 sequence
 uint32 lease_duration_ms
 bool release
+# 非零客户端实例号，进程重启重新生成，独立于可配置的来源名。
+uint64 client_instance
+# 首次申请填 0，主动续租和释放须回传已授予的代次。
+uint64 lease_generation
+# 申请尚未收到回执时，释放可仅指向该次申请序号，不能撤销其他持权期。
+uint64 cancel_acquire_sequence
 ---
 bool granted
 string owner
 uint32 lease_remaining_ms
 string message
+# 成功获取时返回非零值。续租保留，断期后的新授权更换。
+uint64 lease_generation

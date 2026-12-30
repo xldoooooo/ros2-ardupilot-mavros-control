@@ -2267,6 +2267,7 @@ class GroundStationWindow(QMainWindow):
             self._connection_mode, self._environment_active,
             (station.url, station.client_no) if station else None,
             getattr(self._ros, "connection_generation", None),
+            getattr(self._ros, "lease_generation", None),
         )
 
     def _cancel_waypoint_confirmation(self, reason: str) -> None:

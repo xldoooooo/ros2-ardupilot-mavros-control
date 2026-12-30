@@ -71,7 +71,7 @@ def _blocked(snapshot: VehicleSnapshot, lease: ControlLease) -> str:
         return f"接口版本不兼容：期望 {INTERFACE_VERSION}，收到 {snapshot.interface_version or '--'}"
     if not lease.enabled:
         return "客户端尚未启用控制会话"
-    if not snapshot.control_authority:
+    if not snapshot.control_authority or not snapshot.lease_generation:
         return f"地面站未持有控制权（当前持有者: {snapshot.lease_owner or '无'}）"
     return ""
 
@@ -143,6 +143,10 @@ class CommandTransport:
             self._queue_waits[command.name].append((time.monotonic() - command.queued_at) * 1000)
         verified = False
         if self._tags.active:
+            # 不能让前一持权期的迟到命令抢占新航线。
+            if command is not None and command.lease_generation != self._read_snapshot().lease_generation:
+                self._results.record(command.ticket, command.name, False, "持权代次已改变，旧命令已取消")
+                command = None
             command, verified = self._tags.next_command(
                 command, hardware=self._hardware, enabled=self._lease.enabled,
                 waypoint_client=self._ports.waypoints.client, read_snapshot=self._read_snapshot,
@@ -153,6 +157,9 @@ class CommandTransport:
         snapshot = self._read_snapshot()
         if reason := _blocked(snapshot, self._lease):
             self._results.record(command.ticket, command.name, False, reason)
+            return
+        if command.lease_generation != snapshot.lease_generation:
+            self._results.record(command.ticket, command.name, False, "持权代次已改变，旧命令已取消")
             return
         try:
             self._send(command, snapshot, verified)

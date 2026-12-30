@@ -204,6 +204,7 @@ class VehicleSnapshot:
     avoidance_detail: str = ""
     lease_owner: str = ""
     lease_active: bool = False
+    lease_generation: int = 0
     control_authority: bool = False
     active_command_sequence: int = 0
     waypoint_index: int = 0
@@ -287,6 +288,8 @@ class CommandRequest:
     connection_generation: int = 0
     # 仅测量本地排队，网络时间戳仍由发送端现场取得。
     queued_at: float | None = None
+    # 用户最初发起命令时的持权代次，发送时不得替换。
+    lease_generation: int = 0
 
 
 @dataclass(frozen=True)

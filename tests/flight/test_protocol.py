@@ -28,12 +28,12 @@ def test_protocol_version_is_synchronized_across_deployments() -> None:
         for package in ("guided_interfaces", "onboard_control", "guided_sim")
     }
 
-    assert INTERFACE_VERSION == "3.9"
-    assert package_versions == {"3.9.0"}
+    assert INTERFACE_VERSION == "3.10"
+    assert package_versions == {"3.10.0"}
 
 
 def test_ground_waypoint_codes_match_protocol() -> None:
-    """按 3.9 协议约定核对地面枚举和能力号，防止两端同步误改。"""
+    """按 3.10 协议约定核对地面枚举和能力号，防止两端同步误改。"""
     assert WaypointFlightStrategy.__members__ == {
         "STRAIGHT": 0, "AVOID": 1, "HOVER_ON_OBSTACLE": 2, "LINE_FOLLOW": 3,
     }
@@ -103,3 +103,32 @@ def test_waypoint_configuration_matches_generated_types(interface: str) -> None:
                      "minimum_takeoff_z", "maximum_takeoff_z"):
             assert source_types[name] == "float64" and loaded_types[name] == "double", name
         assert source_types["guid_options"] == loaded_types["guid_options"] == "int64"
+
+
+@pytest.mark.parametrize("interface", [
+    "AcquireControl", "ControlStatus", "ControlHeartbeat", "FlightCommand", "ExecuteWaypoints",
+    "MotionIntent", "SetGpsOrigin", "SetNavigationMode", "CommandResult",
+])
+def test_lease_generation_is_explicit_on_the_wire(interface):
+    """命令、续租、释放与回执都要使用机载签发的代次。"""
+    from guided_interfaces import msg, srv
+    from rosidl_adapter.parser import parse_message_file, parse_service_file
+
+    root = PROJECT_ROOT / "src" / "guided_interfaces"
+    fields = ["lease_generation"]
+    if interface in ("ControlHeartbeat", "ControlStatus", "CommandResult", "MotionIntent"):
+        source = parse_message_file("guided_interfaces", root / "msg" / f"{interface}.msg")
+        generated = getattr(msg, interface)
+        if interface == "ControlStatus":
+            fields.append("lease_client_instance")
+    else:
+        service = parse_service_file("guided_interfaces", root / "srv" / f"{interface}.srv")
+        source, generated = service.request, getattr(srv, interface).Request
+        if interface == "AcquireControl":
+            fields.extend(("client_instance", "cancel_acquire_sequence"))
+            assert {f.name: str(f.type) for f in service.response.fields}["lease_generation"] == "uint64"
+            assert srv.AcquireControl.Response.get_fields_and_field_types()["lease_generation"] == "uint64"
+    declared = {f.name: str(f.type) for f in source.fields}
+    for field in fields:
+        assert declared[field] == generated.get_fields_and_field_types()[field] == "uint64"
+        assert getattr(generated(), field) == 0

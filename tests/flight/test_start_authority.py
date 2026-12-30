@@ -25,6 +25,17 @@ def _lease(h, *, release=False, source="avoidance-test", duration=3000):
     assert response.owner == ("" if release else source)
 
 
+def _reboot_while_starting(h):
+    """Feed both sides of a clock rollback without waiting for the start to terminate."""
+    clock = h.node.create_publisher(TimesyncStatus, h.mavros + "/timesync_status", 10)
+    h.until(lambda: clock.get_subscription_count())
+    # The best-effort sensor subscription may miss a single sample around DDS discovery.
+    for start in (90_000_000_000, 2_000_000_000):
+        for sample in range(4):
+            clock.publish(TimesyncStatus(remote_timestamp_ns=start + sample * 50_000_000))
+            h.spin(.05)
+
+
 @pytest.mark.parametrize("avoidance_node", [{"control_frequency": 20., "status_frequency": 40.}], indirect=True)
 @pytest.mark.parametrize("change", ["renew", "reacquire", "peer", "hold"])
 def test_motion_deltas_belong_to_one_uninterrupted_grant(avoidance_node, change):
@@ -37,7 +48,7 @@ def test_motion_deltas_belong_to_one_uninterrupted_grant(avoidance_node, change)
     def move(source, x, y):
         """Send one delta with an independent sequence and wait for the accepted ticket."""
         h.sequence += 1
-        delta = MotionIntent(source_id=source, sequence=h.sequence, ttl_ms=3000)
+        delta = MotionIntent(lease_generation=h.lease_generation, source_id=source, sequence=h.sequence, ttl_ms=3000)
         delta.header.stamp = h.node.get_clock().now().to_msg()
         delta.velocity_delta.x, delta.velocity_delta.y = x, y
         h.motion.publish(delta)
@@ -106,12 +117,7 @@ def test_guided_reply_cannot_borrow_a_later_grant(avoidance_node, change):
             h.until(lambda: h.status[-1].fcu_connected and h.status[-1].thrust_mode_verified)
     elif change == "rebooted":
         # MAVROS can stay connected while the underlying FCU boot clock resets.
-        clock = h.node.create_publisher(TimesyncStatus, h.mavros + "/timesync_status", 10)
-        h.until(lambda: clock.get_subscription_count())
-        clock.publish(TimesyncStatus(remote_timestamp_ns=90_000_000_000))
-        h.spin(.1)
-        clock.publish(TimesyncStatus(remote_timestamp_ns=2_000_000_000))
-        h.spin(.3)
+        _reboot_while_starting(h)
         h.until(lambda: h.status[-1].thrust_mode_verified)
     _lease(h, source="peer" if change == "peer" else "avoidance-test")
     gate.set_result(True)
@@ -121,6 +127,8 @@ def test_guided_reply_cannot_borrow_a_later_grant(avoidance_node, change):
     assert calls == (["GUIDED", ("arm", True)] if change == "renew" else ["GUIDED"])
     finals = [r for r in h.results if r.sequence == ticket and r.final]
     assert len(finals) == 1
+    if change == "rebooted":
+        assert "飞控会话中断" in finals[0].message
     assert finals[0].status in (CommandResult.STATUS_CANCELLED, CommandResult.STATUS_FAILED)
     assert h.status[-1].waypoint_count == 0 and not h.status[-1].waypoint_configuration_locked
 
@@ -172,18 +180,15 @@ def test_release_during_arm_cannot_start_climb_after_reacquisition(avoidance_nod
             h.until(lambda: not h.status[-1].fcu_connected and h.status[-1].armed)
             h.state.connected = True
         else:
-            clock = h.node.create_publisher(TimesyncStatus, h.mavros + "/timesync_status", 10)
-            h.until(lambda: clock.get_subscription_count())
-            clock.publish(TimesyncStatus(remote_timestamp_ns=90_000_000_000))
-            h.spin(.1)
-            clock.publish(TimesyncStatus(remote_timestamp_ns=2_000_000_000))
-            h.spin(.3)
+            _reboot_while_starting(h)
         h.until(lambda: h.status[-1].fcu_connected and h.status[-1].thrust_mode_verified)
     gate.set_result(True)
     h.state.armed = True
     h.until(lambda: h.status[-1].armed and h.status[-1].lease_active)
     h.spin(.5)
     assert calls == [("arm", True)]
+    if change == "armed-reboot":
+        assert any(r.sequence == takeoff.sequence and r.final and "飞控会话中断" in r.message for r in h.results)
     assert [r.status for r in h.results if r.sequence == takeoff.sequence and r.final] == [
         CommandResult.STATUS_CANCELLED]
 

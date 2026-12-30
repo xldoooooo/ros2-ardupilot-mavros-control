@@ -69,7 +69,7 @@ def test_priority_parameter_requests_are_bounded_and_reset_on_disconnect(tmp_pat
             if enabled:
                 assert until(lease_client.service_is_ready)
                 future = lease_client.call_async(AcquireControl.Request(
-                    stamp=node.get_clock().now().to_msg(), source_id='fixture',
+                    stamp=node.get_clock().now().to_msg(), source_id='fixture', client_instance=12,
                     sequence=1, lease_duration_ms=5000))
                 assert until(future.done) and future.result().granted
                 assert until(lambda: statuses[-1].lease_active)

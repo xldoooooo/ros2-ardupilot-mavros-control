@@ -138,3 +138,7 @@ float64 mot_thst_hover
 # 当前任务坐标系内允许的起飞目标区间。
 float64 minimum_takeoff_z
 float64 maximum_takeoff_z
+
+# 与 lease_owner 一起标识客户端实例和本次连续持权，未持权时只认 lease_active。
+uint64 lease_client_instance
+uint64 lease_generation
