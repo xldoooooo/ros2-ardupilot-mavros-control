@@ -41,6 +41,24 @@ TEST(FlightOutputQueue, SaturationProtectsCapturesFinalResultsAndLatestStopInOrd
   keep(Kind::Progress, 32);
   for (std::size_t i = 0; i < Queue::kPathLimit; ++i) {keep(Kind::Path, 33 + i);}
   EXPECT_EQ(queue.superseded(), 5032u);
+  auto frame = [&](std::size_t ticket, double z) {
+      EXPECT_TRUE(queue.submit(Kind::Frame, ticket,
+        [&, ticket] {delivered.push_back(ticket);}, {0., 0., z}));
+    };
+  frame(50, .05);
+  offered.push_back(50);
+  frame(51, .051);  // Only the ninth distinct origin can displace this intermediate frame.
+  frame(52, .052);  // A one-shot change survives thousands of refreshes for another origin.
+  offered.push_back(52);
+  for (std::size_t i = 0; i < 5000; ++i) {frame(10'000 + i, .053);}
+  offered.push_back(14'999);
+  EXPECT_EQ(queue.superseded(), 5032u + 4999u);
+  EXPECT_EQ(queue.failures(), 0u);
+  for (std::size_t i = 3; i < Queue::kFrameLimit; ++i) {
+    frame(60 + i, .06 + i * .001);
+    offered.push_back(60 + i);
+  }
+  EXPECT_EQ(queue.failures(), 1u);
   for (std::size_t i = 1; i < Queue::kEvents - Queue::kReserve; ++i) {
     keep(Kind::Motion, 100 + i);
   }
@@ -52,10 +70,10 @@ TEST(FlightOutputQueue, SaturationProtectsCapturesFinalResultsAndLatestStopInOrd
   EXPECT_FALSE(enqueue(Kind::Capture, 2032));
   EXPECT_TRUE(enqueue(Kind::Video, 3000));  // START is replaced only at the hard limit.
   keep(Kind::Video, 3001);  // STOP
-  EXPECT_EQ(queue.failures(), 5u);
+  EXPECT_EQ(queue.failures(), 6u);
   resume.set_value();
   queue.stop();
-  EXPECT_EQ(queue.failures(), 5u);
+  EXPECT_EQ(queue.failures(), 6u);
   EXPECT_EQ(delivered.size(), Queue::kLimit);
   EXPECT_EQ(delivered, offered);
 }
