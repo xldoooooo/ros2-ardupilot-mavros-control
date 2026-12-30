@@ -72,9 +72,13 @@ class OnboardVideoNode(Node):
         for message in (VideoCapture, VideoCaptureResult, CommandResult, ControlStatus):
             fields = message.get_fields_and_field_types()
             field = "active_command_lease_generation" if message is ControlStatus else "lease_generation"
-            if (fields.get(field) != "uint64"
-                    or message is ControlStatus and fields.get("active_command_source_id") != "string"):
+            if fields.get(field) != "uint64":
                 raise RuntimeError("请重建 guided_interfaces，视频服务无法识别航点任务持权代次")
+            if message is ControlStatus and (
+                fields.get("active_command_source_id") != "string"
+                or fields.get("lease_grant_sequence") != "uint64"
+            ):
+                raise RuntimeError("请重建 guided_interfaces，视频服务需要完整的 3.10 飞行状态接口")
         super().__init__("video_service_node", context=context)
         self._settings: OnboardVideoSettings | None = None
         self._configuration_error = ""
