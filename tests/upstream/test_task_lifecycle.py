@@ -127,12 +127,18 @@ def test_simulated_abnormal_return_keeps_one_grant_through_clear(granted, change
     ]
 
 
-def test_inspection_cannot_change_grant_before_takeoff_prompt(granted):
+@pytest.mark.parametrize("change", ["new_grant", "superseded", "unconfirmed"])
+def test_inspection_cannot_change_grant_before_takeoff_prompt(granted, change):
     """03 已经接手任务，界面锁定和待机通知也不能让它借到新的起飞授权。"""
     window, ros, service, queue = granted
     window._handle_upstream_command(_command("02"))
+    if change == "unconfirmed":
+        ros.lease_generation = 0
+        ros.current_snapshot = replace(ros.current_snapshot, lease_generation=0)
 
     def handover():
+        if change == "superseded":
+            window._abort_upstream_sequence("已接管")
         ros.lease_generation = 42
         ros.current_snapshot = replace(ros.current_snapshot, lease_generation=42)
 
