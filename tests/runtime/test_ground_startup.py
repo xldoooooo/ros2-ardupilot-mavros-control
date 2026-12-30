@@ -215,6 +215,11 @@ def test_desktop_icon_and_login_autostart_use_project_launcher(tmp_path, monkeyp
     assert "Name=ground_station\n" in contents and "v5" not in contents.casefold()
     assert f"Icon={startup.ICON_PATH}" in contents
     assert "StartupWMClass=ground_station\n" in contents
+    default, action = contents.split("[Desktop Action IsolatedSimulation]")
+    assert "--isolated-simulation" not in default and "Actions=IsolatedSimulation;" in default
+    assert action.endswith('start_ground_station.sh" --isolated-simulation\n')
+    launcher.write_text(default.split("Actions=")[0], encoding="utf-8")
+    assert startup.install_desktop_launcher().read_text() == contents
     startup.set_login_autostart(False)
     assert not startup.autostart_path().exists() and launcher.is_file()
 

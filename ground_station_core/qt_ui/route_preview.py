@@ -27,11 +27,13 @@ from PySide6.QtWidgets import (
 from ..models import VehicleSnapshot
 from ..waypoint_io import Waypoint
 from .odin_readout import OdinReading
-from .preview_scene import PREVIEW_DOMAINS, PreviewScene, task_attitude
+from .preview_scene import PREVIEW_DOMAINS, PreviewScene, SceneFrame, task_attitude
 from .preview_tags import PreviewTags
 from .route_canvas import RouteCanvas
 from .theme import CONTROL_HEIGHT
 from .widgets import ElidedLabel
+
+PoseSource = Callable[[float], tuple[tuple[float, int, VehicleSnapshot], ...]]
 
 
 class _TagTable(QTableWidget):
@@ -60,7 +62,8 @@ class RoutePreview(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         self.tags = PreviewTags()
         self._session = None
-        self.pose_source: Callable[[float], tuple[tuple[float, int, VehicleSnapshot], ...]] | None = None
+        self.pose_source: PoseSource | None = None
+        self._isolated = False
         self._last_received = 0.0
         self._manual = False
         self._short = False
@@ -74,8 +77,8 @@ class RoutePreview(QFrame):
         header = QHBoxLayout()
         header.setSpacing(3)
         self._scene = PreviewScene()
-        self._settings = QSettings("ros2-ardupilot-ground-station", "preview")
         self.canvas = RouteCanvas()
+        self._layer_defaults = self.canvas.layers.copy()
         self.canvas.before_frame.connect(self._read_poses)
         self.title = QLabel("航线预览")
         self.title.setObjectName("cardTitle")
@@ -108,6 +111,7 @@ class RoutePreview(QFrame):
         self.more_button.setAccessibleName("更多预览选项")
         self.more_button.setToolTip("视角、图层、标记表与操作说明")
         self.menu = self._build_menu()
+        self._load_layers()
         self.more_button.clicked.connect(self._show_menu)
         header.addWidget(self.more_button)
         layout.addLayout(header)
@@ -122,6 +126,32 @@ class RoutePreview(QFrame):
         self.tag_layer.toggled.connect(self._refresh_text)
         self.canvas.point_clicked.connect(self._pick_point)
         self.canvas.tag_clicked.connect(self._pick_tag)
+        self._refresh_tags()
+        self._update_controls()
+
+    def bind_source(self, pose_source: PoseSource | None, *, scene=None, tags: PreviewTags | None = None) -> None:
+        """替换整组只读来源。相同通信域和地图也可能是新会话，不能复用上一次游标或订阅。"""
+        if (scene is None) != (tags is None):
+            raise ValueError("隔离预览需要同时绑定本地场景和标记表")
+        if self._closed:
+            return
+        self.menu.close()
+        self._session = None
+        self._last_received = 0.0
+        self.canvas.set_pose(None)
+        self._scene.close()
+        self.tags.close()
+        self.pose_source = pose_source
+        self._isolated = scene is not None
+        self._scene = scene if self._isolated else PreviewScene()
+        self.tags = tags if tags is not None else PreviewTags()
+        self._show_scene(None)
+        self._load_layers()
+        # 展开详情会请求标记表，不能用旧来源的展开状态触发新连接。
+        self.details_action.setChecked(False)
+        # 航点草稿归编辑器所有，任务进度和单独点选的标记只属于旧来源。
+        self.set_progress(0, -1)
+        self._select(self.canvas.selected)
         self._refresh_tags()
         self._update_controls()
 
@@ -144,8 +174,6 @@ class RoutePreview(QFrame):
         menu.addSeparator()
         self.layer_menu = menu.addMenu("图层")
         self.layer_actions = {}
-        # 原图层偏好只读兼容，新选择统一保存到无版本号的配置。
-        previous = QSettings("ros2-ardupilot-ground-station", "preview-v5")
         for key, label in (
             ("grid", "地面网格"), ("plan", "计划连线"), ("history", "实测航迹"),
             ("avoidance", "避障执行路径"), ("obstacles", "仿真障碍物"),
@@ -153,11 +181,6 @@ class RoutePreview(QFrame):
         ):
             action = self.layer_menu.addAction(label)
             action.setCheckable(True)
-            saved = self._settings if self._settings.contains(f"layers/{key}") else previous
-            enabled = saved.value(f"layers/{key}", self.canvas.layers.get(key, False), type=bool)
-            action.setChecked(enabled)
-            if key != "tags":
-                self.canvas.set_layer(key, enabled)
             action.toggled.connect(lambda value, name=key: self._set_layer(name, value))
             self.layer_actions[key] = action
         self.tag_layer = self.layer_actions["tags"]
@@ -184,6 +207,20 @@ class RoutePreview(QFrame):
         pos = self.more_button.rect().bottomRight()
         pos.setX(pos.x() - self.menu.sizeHint().width() + 1)
         self.menu.popup(self.more_button.mapToGlobal(pos))
+
+    def _load_layers(self) -> None:
+        """隔离仿真独立保存。只有默认预览兼容原 v5 图层，切换本身不写设置。"""
+        name = "preview-simulation" if self._isolated else "preview"
+        self._settings = QSettings("ros2-ardupilot-ground-station", name)
+        previous = None if self._isolated else QSettings("ros2-ardupilot-ground-station", "preview-v5")
+        for key, action in self.layer_actions.items():
+            field = f"layers/{key}"
+            saved = previous if previous is not None and not self._settings.contains(field) else self._settings
+            enabled = saved.value(field, self._layer_defaults[key], type=bool)
+            with QSignalBlocker(action):
+                action.setChecked(enabled)
+            if key != "tags":
+                self.canvas.set_layer(key, enabled)
 
     def _set_layer(self, key: str, enabled: bool) -> None:
         if key != "tags":
@@ -528,14 +565,17 @@ class RoutePreview(QFrame):
 
     def _read_poses(self) -> None:
         """按渲染节奏读取，不跨会话、坐标系或失效区间补画。"""
-        if not self.pose_source or self._closed or not self._session:
+        session = self._session
+        if not self.pose_source or self._closed or not session or session[0] not in PREVIEW_DOMAINS:
             return
         samples = self.pose_source(self._last_received)
+        if session is not self._session:
+            return
         if not self._last_received:
             samples = samples[-1:]
         for received, stamp_ns, sample in samples:
             self._last_received = received
-            if (sample.navigation_frame, sample.navigation_map) != self._session[2:]:
+            if (sample.navigation_frame, sample.navigation_map) != session[2:]:
                 self.canvas.set_pose(None)
                 continue
             pose = self._pose(sample)
@@ -543,6 +583,18 @@ class RoutePreview(QFrame):
                 self.canvas.set_pose(None)
             else:
                 self.canvas.set_pose(*pose, smooth=sample.armed, received=received, stamp_ns=stamp_ns)
+
+    def _show_scene(self, frame: SceneFrame | None) -> None:
+        """场景和对应告警同步更新，切换来源时一并清除。"""
+        self.canvas.set_scene(frame)
+        reason = frame.reason if frame is not None else ""
+        if reason != self.scene_status.text():
+            self.title.setToolTip(reason)
+            self.more_button.setText("更多 ! ▾" if reason else "更多 ▾")
+            self.more_button.setToolTip(reason or "视角、图层、标记表与操作说明")
+            self.scene_status.setText(reason)
+            self.scene_status.setVisible(bool(reason))
+            self._arrange_details()
 
     def update_snapshot(
         self, snapshot: VehicleSnapshot, connection_mode: str = "none", domain_id: int | None = None,
@@ -553,6 +605,8 @@ class RoutePreview(QFrame):
             return
         # 环境切换期间，界面模式可能比 ROS context 晚一帧更新。不能混画两个域。
         if domain_id is not None and domain_id != PREVIEW_DOMAINS.get(connection_mode):
+            connection_mode = "none"
+        if self._isolated and (connection_mode != "simulation" or domain_id is None):
             connection_mode = "none"
         table, reason = self.tags.table, self.tags.reason
         session = (connection_mode, domain_id, snapshot.navigation_frame, snapshot.navigation_map)
@@ -570,20 +624,16 @@ class RoutePreview(QFrame):
             self._last_received = 0.0
             self.canvas.set_pose(*pose, smooth=snapshot.armed)
         else:
+            current = self._session
             self._read_poses()
+            if current is not self._session:
+                return
             if not self._last_received:
                 self.canvas.set_pose(*pose)
-        frame = self._scene.refresh(
+        frame = None if self._isolated and connection_mode == "none" else self._scene.refresh(
             snapshot, connection_mode, domain_id, cloud=self.layer_actions["cloud"].isChecked(), odin=odin,
         )
-        self.canvas.set_scene(frame)
-        if frame.reason != self.scene_status.text():
-            self.title.setToolTip(frame.reason)
-            self.more_button.setText("更多 ! ▾" if frame.reason else "更多 ▾")
-            self.more_button.setToolTip(frame.reason or "视角、图层、标记表与操作说明")
-            self.scene_status.setText(frame.reason)
-            self.scene_status.setVisible(bool(frame.reason))
-            self._arrange_details()
+        self._show_scene(frame)
         self._update_controls()
         if self.tag_layer.isChecked() or self.details_action.isChecked():
             self.tags.refresh(snapshot, connection_mode, domain_id)
@@ -594,11 +644,12 @@ class RoutePreview(QFrame):
             self._refresh_tags()
         elif reason != self.tags.reason:
             self._refresh_text()
-        return self._scene.odin
+        return self._scene.odin if frame is not None else None
 
     def shutdown(self) -> None:
         """仅释放本地只读客户端，不影响独立校准服务或正在执行的校准。"""
         self._closed = True
+        self._session = self.pose_source = None
         self.canvas.set_pose(None)
         self._scene.close()
         self.tags.close()

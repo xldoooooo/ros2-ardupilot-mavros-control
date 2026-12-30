@@ -298,9 +298,11 @@ def test_ground_station_refuses_busy_owner_and_reopens_original_window(monkeypat
         child = owner._inspection_window
         assert child.isVisible() and not owner.isEnabled() and len(started) == 1
         assert not child.session.number and not child.session.worker
-        assert owner._upstream.calls[-1][0] == "stop"
+        assert owner._upstream.calls[-1] == ("mode", "offline")
         child._on_shutdown_done(child.finalize_process_exit())
         assert owner.isVisible() and owner.isEnabled() and owner._inspection_window is None
+        assert owner._upstream.calls[-1] == ("mode", "normal")
+        assert not any(name == "stop" for name, _ in owner._upstream.calls)
     finally:
         _close_window(owner)
 

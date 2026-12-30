@@ -5,11 +5,22 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 
 from .config import INTERFACE_VERSION
 from .models import FlightMode, VehicleSnapshot
+from .upstream.sequence import StationTask
+
+
+@dataclass(eq=False)
+class StationSource:
+    """每个客户端保留独立的命令、抓拍游标，切回旧实例不会重放已消费的事件。"""
+
+    client: object
+    environment: object
+    task: StationTask = field(default_factory=StationTask)
+    capture_cursor: int = 0
 
 
 def can_prepare_hardware(snapshot: VehicleSnapshot) -> bool:
@@ -71,10 +82,35 @@ class ConnectionState:
 class ConnectionWorkflow:
     """同一会话的操作与恢复记录；时钟按事件读取，保留同步完成及嵌套回调顺序。"""
 
-    def __init__(self, *, clock: Callable[[], float], retry_interval: float):
+    def __init__(self, *, clock: Callable[[], float], retry_interval: float, source: StationSource | None = None):
         self._clock = clock
         self._retry_interval = retry_interval
         self._state = ConnectionState()
+        self.source = source
+        self.operation = object()
+
+    def bind_source(self, source: StationSource, bind_preview: Callable, **preview) -> None:
+        """只能在空闲时一次更换控制、环境和预览，撤销上次工作线程的回调。"""
+        if self._state.active or self._state.locked:
+            raise RuntimeError("请先结束当前会话并等待清理")
+        self.operation = object()
+        bind_preview(getattr(source.client, "preview_samples", None), **preview)
+        self.source = source
+
+    def switch_error(self, snapshot: VehicleSnapshot, *, pending: bool, confirming: bool) -> str:
+        """打开设置前及确认后重读。状态不明时保留当前连接与应急操作。"""
+        if self._state.locked or self._state.maintenance or pending:
+            return "连接、维护或任务尚未完成，请先等待或明确断开"
+        if confirming:
+            return "请先完成当前确认或倒计时"
+        if snapshot.armed or snapshot.controller_active or snapshot.active_mode is not FlightMode.IDLE:
+            return "当前飞行尚未结束，不能切换到仿真"
+        has_session = self._state.active or self._state.mode != "none" or snapshot.connected or snapshot.onboard_available
+        if has_session and (not snapshot.onboard_available or not snapshot.connected or not snapshot.on_ground
+                            or snapshot.endpoint_conflict or snapshot.interface_version != INTERFACE_VERSION
+                            or snapshot.reboot_in_progress or snapshot.origin_pending or snapshot.calibration_active):
+            return "无法确认当前飞行器已安全落地并空闲，请检查连接或明确断开"
+        return ""
 
     @property
     def state(self) -> ConnectionState:
@@ -122,10 +158,12 @@ class ConnectionWorkflow:
 
     def setup_started(self, mode: str) -> None:
         """先锁定入口，再投影启动进度或调用后端；后端允许同步完成。"""
+        self.operation = object()
         self._state = replace(self._state, pending_mode=mode, busy=True)
 
     def setup_declined(self, *, maintenance: bool = False) -> None:
         """保留原区别：完整启动未排队只解除互锁，维护还撤销待定模式。"""
+        self.operation = object()
         if maintenance:
             self._state = replace(self._state, busy=False, maintenance=False, pending_mode="none")
         else:
@@ -156,6 +194,7 @@ class ConnectionWorkflow:
             yield SetupEffect.SESSION_ENDED
 
     def communication_started(self) -> None:
+        self.operation = object()
         self._state = replace(self._state, communication_busy=True, cancel_pending=False)
 
     def cancellation_requested(self) -> None:
@@ -169,6 +208,7 @@ class ConnectionWorkflow:
         return cancelled
 
     def cleanup_started(self) -> None:
+        self.operation = object()
         self._state = replace(self._state, busy=True)
 
     def cleanup_finished(self) -> None:

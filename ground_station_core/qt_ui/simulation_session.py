@@ -1,0 +1,401 @@
+"""原窗口的隔离仿真选择、编辑器草稿和会话切换。普通启动不加载仿真依赖。"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from PySide6.QtCore import QSignalBlocker
+from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMenu, QPushButton
+
+from ..config import MAX_WAYPOINT_COUNT, PROJECT_ROOT
+from ..connection_workflow import StationSource
+from ..event_log import LogLevel
+from ..models import WaypointReferenceGenerator, WaypointTrackingController
+from ..waypoint_io import RouteTag, normalize_waypoint
+
+
+@dataclass
+class _Draft:
+    """保留未完成的表格，不把实机缓存写入仿真偏好。"""
+
+    points: tuple
+    tags: dict
+    altitude: float
+    strategy: int
+    generator: int
+    tracker: int
+    controls: tuple[int, int, int]
+
+    @classmethod
+    def current(cls, window):
+        panel, ops = window.waypoints, window.operations
+        return cls(
+            panel.waypoints, dict(panel.table.tags), ops.takeoff_altitude(),
+            panel.strategy_combo.currentIndex(), panel.reference_combo.currentIndex(),
+            panel.tracking_combo.currentIndex(),
+            (ops.coordinate_mode_combo.currentIndex(), ops.left_sensitivity_combo.currentIndex(),
+             ops.right_sensitivity_combo.currentIndex()),
+        )
+
+    @classmethod
+    def simulation(cls, session, saved):
+        """场地切换不沿用别处的航线。草稿只能修改编辑器，不能启用会话未声明的能力。"""
+        cfg = session.options
+        if saved is None:
+            points = session.initial_points()
+            return cls(
+                points, {}, points[0].z if points else 1.2, session.strategies[cfg["strategy"]].value,
+                WaypointReferenceGenerator[cfg["generator"].upper()].value,
+                WaypointTrackingController[cfg["tracker"].upper()].value, (0, 0, 0),
+            )
+        draft = cls(**saved)
+        if not isinstance(draft.points, (list, tuple)) or len(draft.points) > MAX_WAYPOINT_COUNT:
+            raise ValueError("航点列表无效")
+        draft.points = tuple(normalize_waypoint(point) for point in draft.points)
+        draft.tags = {int(key): RouteTag(*values) for key, values in draft.tags.items()}
+        if (draft.strategy not in session.strategies.values()
+                or draft.generator not in range(4) or draft.tracker not in range(2)
+                or not 0.1 <= draft.altitude <= 50 or len(draft.controls) != 3):
+            raise ValueError("飞行设置与本轮能力不符")
+        return draft
+
+    def apply(self, window, name):
+        panel, ops = window.waypoints, window.operations
+        ops.takeoff_altitude_input.setValue(self.altitude)
+        for combo, value in zip(
+            (ops.coordinate_mode_combo, ops.left_sensitivity_combo, ops.right_sensitivity_combo,
+             panel.strategy_combo, panel.reference_combo, panel.tracking_combo),
+            (*self.controls, self.strategy, self.generator, self.tracker), strict=True,
+        ):
+            if type(value) is int and 0 <= value < combo.count():
+                combo.setCurrentIndex(value)
+        window.workspace.clear_business()
+        panel.replace_waypoints(self.points, name, tags=self.tags)
+        window.preview.canvas.fit_new_route()
+
+
+class IsolatedSimulation:
+    """在原飞行页切换隔离执行器。任务编排及所有飞行意图仍走原窗口。"""
+
+    def __init__(self, window, root: Path, preferences: Path, only: bool):
+        self.window, self.root, self.preferences = window, root, preferences
+        self.only = self.auto_paused = only
+        self.selecting = False
+        self.pending = self.session = self.last_record = None
+        self.options = {}
+        self._drafts = {}
+        self._loaded = False
+
+    @property
+    def active(self):
+        return self.session is not None
+
+    @property
+    def restricted(self):
+        return self.only or self.active or self.pending is not None
+
+    @property
+    def blocks_commands(self):
+        return self.pending is not None or (
+            self.restricted and (not self.active or not self.options.get("business"))
+        )
+
+    @property
+    def label(self):
+        site = {"fuyang": "富阳", "standard": "标准", "tag13": "13 米"}[self.options["scene"]]
+        return f"隔离 · {site}"
+
+    def install(self, context):
+        """复用现有仿真菜单与会话按钮槽，窄屏不增宽顶栏。"""
+        w = self.window
+        self._title = w.windowTitle()
+        self.launch = context.addAction("隔离仿真 · 在本窗口启动…", self.choose)
+        self.replay = context.addAction("回放上次隔离仿真", lambda: self._replay())
+        self.replay.setEnabled(False)
+        self.open_record = context.addAction("打开隔离仿真记录…", self._open_record)
+        self.info = QPushButton("仿真详情")
+        self.info.setProperty("compact", True)
+        self.info.setFixedHeight(w.operations.hardware_slot.height())
+        menu = QMenu(self.info)
+        self.detail_lines = [menu.addAction("") for _ in range(3)]
+        for action in self.detail_lines:
+            action.setEnabled(False)
+        menu.addSeparator()
+        menu.addAction(self.replay)
+        menu.addAction(self.open_record)
+        self.info.setMenu(menu)
+        self.badge = QLabel()
+        self.badge.setObjectName("simulationMode")
+        self.badge.hide()
+        w.nav_left.layout().addWidget(self.badge)
+        w.operations.hardware_slot.addWidget(self.info)
+        if self.only:
+            w.operations.simulation_button.setText("隔离仿真")
+        w.operations.simulation_button.setToolTip("右击选择隔离仿真，或回放上次记录")
+
+    def _warn(self, message):
+        self.window._events.warn("simulation", message)
+        self.window.activity_banner.set_message(message, LogLevel.WARN)
+
+    def _load(self):
+        if self._loaded:
+            return
+        self._loaded = True
+        try:
+            data = json.loads(self.preferences.read_text(encoding="utf-8"))
+            if not isinstance(data["options"], dict) or not isinstance(data["drafts"], dict):
+                raise TypeError("设置不是有效的字典")
+            self.options, self._drafts = data["options"], data["drafts"]
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self._warn(f"隔离仿真偏好读取失败，请重新选择 · {exc}")
+
+    def save(self):
+        """业务航线的编号归属本轮 02，不能另存为下一轮手动草稿。"""
+        if not self.active:
+            return
+        w = self.window
+        if w._upstream_route is None and not w._upstream_route_error:
+            self._drafts[self.options["scene"]] = asdict(_Draft.current(w))
+        try:
+            data = json.dumps({"options": self.options, "drafts": self._drafts}, allow_nan=False)
+            self.preferences.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.preferences.with_suffix(".json.tmp")
+            temporary.write_text(data + "\n", encoding="utf-8")
+            temporary.replace(self.preferences)
+        except (OSError, ValueError) as exc:
+            self._warn(f"仿真偏好仅本次有效 · {exc}")
+
+    def can_switch(self):
+        w = self.window
+        if self.active or self.pending or w._shutting_down:
+            return False
+        reason = w._workflow.switch_error(
+            w._ros.snapshot(),
+            pending=bool(w._pending_commands or w._waypoint_running or w._upstream_sequence
+                         or w._navigation_restart.target or w._backend_switch_target
+                         or w._cleanup_thread or getattr(w._environment, "busy", False)),
+            confirming=bool(w._takeoff_confirming or w._waypoint_confirmation or w._upstream_countdown
+                            or QApplication.activeModalWidget()),
+        )
+        if reason:
+            self._warn(reason)
+        return not reason
+
+    def choose(self):
+        """只读预检与实际切换分离。确认过程中掉线、起飞或换会话均使本次选择失效。"""
+        if self.selecting or not self.can_switch():
+            return
+        self.selecting = True
+        w = self.window
+        operation = w._workflow.operation
+        try:
+            from visual_simulation.station_settings import select_session
+
+            self._load()
+            choice = select_session(w, self.root, self.options)
+            if not choice or operation is not w._workflow.operation or not self.can_switch():
+                return
+            if (w._environment_active or w._ros.ready) and not w._confirm_action(
+                "切换至隔离仿真", "即将释放当前连接，停止实机自动连接并关闭设备工具页。",
+            ):
+                return
+            if operation is not w._workflow.operation or not self.can_switch():
+                return
+            self._switch(*choice)
+        except Exception as exc:  # noqa: BLE001 - 仿真是可选模块，故障不得影响实机入口。
+            self._warn(f"无法启动隔离仿真 · {exc}")
+        finally:
+            self.selecting = False
+
+    def _switch(self, session, options):
+        """准备所有本地对象后，先关闭旧入口和订阅，再异步清理旧控制端。"""
+        from visual_simulation.sitl.parameters import HOME
+        from visual_simulation.station import _LocalScene, _Tags
+
+        w = self.window
+        try:
+            draft = _Draft.simulation(session, self._drafts.get(options["scene"]))
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as exc:
+            self._warn(f"仿真草稿不可用，载入场地航线 · {exc}")
+            draft = _Draft.simulation(session, None)
+        preview = {"scene": _LocalScene(session, w.preview.layer_actions["cloud"]), "tags": _Tags(session)}
+        self._original = _Draft.current(w)
+        self._origin = w.operations.origin()
+        self._precision = w.operations.takeoff_altitude_input.decimals()
+        self._tooltips = {item: item.toolTip() for item in (
+            w.waypoints.tag_search, w.waypoints.backend_combo, w.operations.origin_summary,
+        )}
+        self._detached = {k for k, action in w._detached_actions.items() if action.isChecked()}
+        # 先校验上位机可安全离线，避免模块缺失时只切走半套环境。
+        w._upstream.set_session_mode("offline")
+        self.pending = session, options, draft, preview, HOME[:3]
+        self.auto_paused = True
+        w._auto_connect_timer.stop()
+        w._dispose_tools()
+        if w._environment_active or w._ros.ready:
+            w._clean_source("正在清理原连接，随后启动隔离仿真…")
+        else:
+            w._finish_task_session("即将切换到隔离仿真", "旧会话已结束")
+            self.after_cleanup()
+
+    def after_cleanup(self, report=None):
+        """清理失败保持空闲，不启动第二套飞控。"""
+        w = self.window
+        session, options, draft, preview, origin = self.pending
+        self.pending = None
+        if report is not None and not report.success:
+            self._resume()
+            return False
+        try:
+            w._workflow.bind_source(StationSource(session, session), w.preview.bind_source, **preview)
+            self.session, self.options = session, options
+            w._page_buttons["flight"].actions()[0].setChecked(True)
+            w._show_flight()
+            w.operations.takeoff_altitude_input.setDecimals(2)
+            with QSignalBlocker(w.operations):
+                w.operations.set_origin(origin)
+            w.operations.origin_summary.setText(
+                f"SITL Home · 纬度 {origin[0]:.7f}  经度 {origin[1]:.7f}  高度 {origin[2]:.1f} m"
+            )
+            w.operations.origin_summary.setToolTip("仿真 Home 由本轮 SITL 参数固定")
+            self._strategies(session.strategies.values())
+            draft.apply(w, session.scene["name"])
+            self._set_details()
+            self.save()
+            w._start_simulation()
+        except Exception as exc:  # noqa: BLE001 - 旧环境已断开，失败后仅恢复空闲界面。
+            self._warn(f"隔离仿真启动失败 · {exc}")
+            if self.active:
+                w._clean_source("初始化异常，正在清理本轮隔离仿真…")
+            else:
+                self._resume()
+                w._refresh()
+        return True
+
+    def _strategies(self, supported=None):
+        panel = self.window.waypoints
+        for i in range(panel.strategy_combo.count()):
+            enabled = supported is None or panel.strategy_combo.itemData(i) in supported
+            item = panel.strategy_combo.model().item(i)
+            item.setEnabled(enabled)
+            item.setToolTip("" if enabled else "本轮未启用对应的视觉或规划能力")
+
+    def _set_details(self):
+        session = self.session
+        mode = {"multi": "视觉多码", "timed": "定时 5 秒", "off": "校准关闭"}[session.calibration_mode]
+        sensor = "无图" if session.options["video"]["backend"] == "none" else "下视 OpenCV"
+        media = "离线手动" if self.blocks_commands else (
+            "上位机 · 样例媒体" if self.options["media_source"] == "sample" else "上位机 · 媒体关闭"
+        )
+        title = f"{self.label} · {sensor} · {mode} · {media}"
+        self.window.setWindowTitle(f"{self._title} · {title}")
+        self.detail_lines[0].setText(title)
+        self.detail_lines[1].setText("仅私有回环 · 域 231 · Odin 外部定位")
+        self.detail_lines[2].setText("飞行策略 · " + " / ".join(s.label for s in session.strategies.values()))
+        self.badge.setText(f"{sensor} · {mode} · " + ("离线" if self.blocks_commands else "上位机"))
+        self.badge.setToolTip(title)
+        self.window.auto_connect_checkbox.hide()
+        self.window.login_autostart_checkbox.hide()
+        self.badge.show()
+        self.info.setToolTip(title)
+
+    def _resume(self):
+        w = self.window
+        if not self.only:
+            w._upstream.set_session_mode("normal")
+            w._auto_connect_timer.start()
+            if w.auto_connect_checkbox.isChecked():
+                w.auto_connect_checkbox.setToolTip("实机自动连接已暂停。重新勾选后恢复。")
+
+    def leave(self, error=""):
+        """保留回放路径和仿真草稿，切回空闲的原客户端并保持自动连接暂停。"""
+        w, session = self.window, self.session
+        self.save()
+        if session.path and (session.path / "manifest.json").is_file():
+            self.last_record = session.path
+            self.replay.setEnabled(True)
+            self.replay.setToolTip(str(self.last_record))
+            w._events.info("simulation", f"仿真归档 · {session.terminal or '未完成'} · {self.last_record}")
+        w._dispose_tools()
+        w._workflow.bind_source(w._primary, w.preview.bind_source)
+        w.setWindowTitle(self._title)
+        self._strategies()
+        w.operations.takeoff_altitude_input.setDecimals(self._precision)
+        with QSignalBlocker(w.operations):
+            w.operations.set_origin(self._origin)
+        self._original.apply(w, "原窗口草稿")
+        for item, hint in self._tooltips.items():
+            item.setToolTip(hint)
+        for key, button in w._page_buttons.items():
+            button.actions()[int(key in self._detached)].setChecked(True)
+            button.setEnabled(True)
+        self.session = None
+        self.badge.hide()
+        w.auto_connect_checkbox.show()
+        w.login_autostart_checkbox.show()
+        w.auto_connect_checkbox.setEnabled(not self.only)
+        w.login_autostart_checkbox.setEnabled(not self.only)
+        self._resume()
+        if "flight" in self._detached:
+            w._show_flight()
+        if error:
+            self._warn(error)
+
+    def page_available(self, key):
+        """工具的直接调用和菜单使用同一准入条件。"""
+        return not self.restricted or key == "flight" or (key == "upstream" and not self.blocks_commands)
+
+    def refresh(self):
+        """在常规可用性计算后约束硬件专属入口，保留终止、悬停和降落操作。"""
+        if not hasattr(self, "launch"):
+            return
+        w = self.window
+        self.launch.setEnabled(not (self.active or self.pending or self.selecting
+                                    or w._workflow.state.locked or w._shutting_down))
+        if not self.restricted:
+            return
+        ops = w.operations
+        w.auto_connect_checkbox.setEnabled(False)
+        w.login_autostart_checkbox.setEnabled(False)
+        ops.hardware_button.setEnabled(False)
+        ops.communication_test_button.setEnabled(False)
+        ops.origin_settings_button.setEnabled(False)
+        for key, button in w._page_buttons.items():
+            if not self.page_available(key):
+                button.setEnabled(False)
+                button.set_status("unknown", "隔离仿真未启用该服务，禁止连接现场设备")
+        if self.active:
+            ops.hardware_slot.setCurrentWidget(self.info)
+            panel = w.waypoints
+            panel.tag_search.setEnabled(False)
+            panel.tag_search.setToolTip("本轮未启用自动寻码")
+            panel.backend_combo.setEnabled(False)
+            panel.backend_combo.setToolTip("本轮未启用规划器或 FPGA")
+
+    def _open_record(self):
+        folder = QFileDialog.getExistingDirectory(self.window, "选择含 manifest.json 的记录", str(self.root))
+        if folder:
+            self._replay(Path(folder))
+
+    def _replay(self, folder=None):
+        """独立进程只读取已结算记录，不继承控制套接字。"""
+        path = folder or self.last_record
+        if not path or not (path / "manifest.json").is_file():
+            self._warn("所选目录没有仿真记录")
+            return
+        if self.active and self.session.path and path.resolve() == self.session.path.resolve():
+            self._warn("本轮仍在写入，请终止会话并等待归档后再回放")
+            return
+        try:
+            subprocess.Popen(
+                [sys.executable, "-m", "visual_simulation", "workbench", "--record", str(path)],
+                cwd=PROJECT_ROOT, stdin=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            self._warn(f"启动回放失败 · {exc}")

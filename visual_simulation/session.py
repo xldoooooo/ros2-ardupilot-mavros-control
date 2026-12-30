@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import select
 import socket
 import subprocess
@@ -24,6 +25,7 @@ from ground_station_core.models import (
     WaypointTrackingController,
 )
 from ground_station_core.process_manager import CleanupReport
+from ground_station_core.waypoint_io import Waypoint
 from ground_station_core.waypoint_submission import validate_calibration
 
 from .capacity import capture_line, check_storage, session_storage
@@ -92,6 +94,17 @@ class Session:
         self.error = self.terminal = self.capture = ""
         self.truth = None
         self.elapsed = 0.0
+
+    def initial_points(self):
+        """Translate the frozen scene once for both ground station editors."""
+        return tuple(
+            Waypoint(
+                point["x"], point["y"], point["z"], math.radians(point.get("yaw_deg", 0)),
+                point.get("inspection", False), point.get("tag_id") is not None,
+                point.get("tag_id") or 0, point.get("continue_window", False),
+            )
+            for point in self.scene["waypoints"]
+        )
 
     @property
     def ready(self):

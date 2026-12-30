@@ -137,13 +137,16 @@ def main() -> None:
     sys.path.insert(0, str(Path(__file__).resolve().parent / "correction_service"))
     from ground_station_core.qt_ui import GroundStationWindow, active_theme
 
+    isolated = "--isolated-simulation" in qt_arguments
+    if isolated:
+        qt_arguments.remove("--isolated-simulation")
     application = QApplication([sys.argv[0], *qt_arguments])
     application.setApplicationName(name)
     application.setOrganizationName("ros2-ardupilot-mavros-control")
     application.setDesktopFileName(DESKTOP_ID)
     application.setWindowIcon(QIcon(str(ICON_PATH)))
     active_theme.apply_theme(application)
-    window = GroundStationWindow()
+    window = GroundStationWindow(isolated_start=isolated)
     print(f"[GS] {name} 已启动", flush=True)
     # 高缩放笔记本按可用逻辑尺寸启动，避免右侧降落按钮落在桌面外。
     window.resize(window.size().boundedTo(window.screen().availableGeometry().size()))

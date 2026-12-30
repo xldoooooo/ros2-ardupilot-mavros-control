@@ -10,7 +10,11 @@ from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from ground_station_core.config import HARDWARE_DOMAIN_ID, PROJECT_ROOT, SIMULATION_DOMAIN_ID
+from ground_station_core.config import (
+    HARDWARE_DOMAIN_ID,
+    PROJECT_ROOT,
+    SIMULATION_DOMAIN_ID,
+)
 from ground_station_core.models import VehicleSnapshot
 from ground_station_core.qt_ui import preview_tags, route_canvas
 from ground_station_core.qt_ui.preview_scene import SceneFrame
@@ -26,7 +30,7 @@ def preview(tmp_path, monkeypatch):
     apply_theme(app)
     monkeypatch.setattr(
         "ground_station_core.qt_ui.route_preview.QSettings",
-        lambda *_: QSettings(str(tmp_path / "layers.ini"), QSettings.Format.IniFormat),
+        lambda _, name: QSettings(str(tmp_path / f"{name}.ini"), QSettings.Format.IniFormat),
     )
     monkeypatch.setattr("ground_station_core.qt_ui.preview_scene.PreviewScene.refresh",
                         lambda *a, **kw: SceneFrame())
@@ -333,6 +337,95 @@ _REPLY = {
     "service_instance_id": "id", "window_revision": 4, "accepted": True,
     "csv": "tag_id,x,y,z,yaw_deg,size_m\n7,3,4,500,90,0.2\n8,1,2,2,0,0.3\n",
 }
+
+
+def _local_sources(frame=None):
+    """隔离场景只消费本地数据。测试中不得创建宿主订阅。"""
+    scene = Mock(odin=None)
+    scene.refresh.return_value = frame or SceneFrame()
+    tags = preview_tags.PreviewTags()
+    tags.refresh = Mock()
+    return {"scene": scene, "tags": tags}
+
+
+@pytest.mark.parametrize(("width", "height"), [(320, 158), (610, 540)])
+def test_rebind_clears_pose_overlay_and_pending_tags_even_in_same_domain(preview, client, width, height):
+    preview.resize(width, height)
+    sample = replace(_SAMPLE, armed=True, task_position=(1., 2., 1.), task_yaw=.1)
+    preview.update_snapshot(sample, "hardware", HARDWARE_DOMAIN_ID)
+    old_reader = preview._scene
+    subscriber = old_reader._subscriber = Mock()
+    reply = client.request_tags.call_args.kwargs["callback"]
+    reply(_REPLY, "")
+    preview.update_snapshot(sample, "hardware", HARDWARE_DOMAIN_ID)
+    assert preview.canvas.tags
+    preview.follow_action.trigger()
+    frame = SceneFrame(cloud=((1., 2., 3.),), reason="旧点云")
+    local = _local_sources(frame)
+    poses = Mock(return_value=((20., 2, sample),))
+    preview.bind_source(poses, **local)
+    subscriber.stopping.set.assert_called_once()
+    assert not preview.canvas.tags and not preview.canvas.following and not preview.canvas.trace
+    reply(_REPLY, "")  # 旧会话撤销后仍可能收到同一实例和版本的响应。
+    preview.update_snapshot(sample, "simulation", SIMULATION_DOMAIN_ID)
+    poses.assert_called_once_with(0.)
+    assert preview.canvas.scene == frame and preview.scene_status.text() == frame.reason
+    assert not preview.tags.table and preview._last_received == 20.
+    preview.set_progress(1, 1)
+    preview.details_action.setChecked(True)
+
+    other = replace(sample, task_position=(4., 5., 1.))
+    second = Mock(return_value=((1., 2, other),))
+    preview.bind_source(second, **_local_sources())
+    local["scene"].close.assert_called_once()
+    assert not preview.canvas.trace and preview.canvas.pose is None
+    assert preview.canvas.scene is None and not preview.scene_status.text()
+    assert not preview.details_action.isChecked() and preview.details.isHidden()
+    assert not preview.canvas._samples and not preview.canvas._motion.isActive()
+    assert (preview.canvas.completed, preview.canvas.current) == (0, -1)
+    preview.update_snapshot(other, "simulation", SIMULATION_DOMAIN_ID)
+    second.assert_called_once_with(0.)
+    assert list(preview.canvas.trace) == [other.task_position]
+    preview.update_snapshot(sample, "hardware", HARDWARE_DOMAIN_ID)
+    assert not preview.canvas.trace and preview.canvas.scene is None
+    second.assert_called_once_with(0.)
+    preview.bind_source(None)
+    assert isinstance(preview._scene, type(old_reader)) and preview._scene is not old_reader
+    assert type(preview.tags) is preview_tags.PreviewTags and not preview.tags.table
+    client.request_tags.assert_called_once()
+
+
+def test_rebind_while_polling_cannot_replay_a_previous_sample(preview):
+    old = replace(_SAMPLE, armed=True, task_position=(4., 0., 1.), task_yaw=0.)
+    current = replace(old, task_position=(0., 0., 1.))
+
+    def switch(_after):
+        preview.bind_source(None, **_local_sources())
+        preview.update_snapshot(current, "simulation", SIMULATION_DOMAIN_ID)
+        return ((20., 2, old),)
+
+    preview.bind_source(switch, **_local_sources())
+    preview.update_snapshot(old, "simulation", SIMULATION_DOMAIN_ID)
+    assert list(preview.canvas.trace) == [current.task_position] and preview._last_received == 0.
+
+
+def test_isolated_layers_do_not_inherit_or_overwrite_hardware(preview, tmp_path):
+    preview.layer_actions["grid"].trigger()
+    hardware = preview._settings
+    previous = QSettings(str(tmp_path / "preview-v5.ini"), QSettings.Format.IniFormat)
+    previous.setValue("layers/plan", False)
+    preview.bind_source(None, **_local_sources())
+    assert preview.canvas.layers["grid"] and preview.canvas.layers["plan"]
+    preview.layer_actions["cloud"].trigger()
+    preview.tag_layer.trigger()
+    assert hardware.allKeys() == ["layers/grid"]
+    preview.bind_source(None)
+    assert not preview.canvas.layers["grid"] and not preview.canvas.layers["plan"]
+    assert not preview.canvas.layers["cloud"] and preview.tag_layer.isChecked()
+    with pytest.raises(ValueError, match="同时绑定"):
+        preview.bind_source(None, scene=Mock())
+    preview.bind_source(None, **_local_sources())
+    assert preview.canvas.layers["cloud"] and not preview.tag_layer.isChecked()
 
 
 def test_reverse_lookup_unlinked_and_multiple_points_with_same_tag(preview, client):

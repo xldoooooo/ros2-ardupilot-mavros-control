@@ -48,6 +48,7 @@ bash visual_simulation/build_sitl.sh --source
 
 第一步将本机源码构建到新的 `visual_simulation/local/stack-*`，成功后才切换 `local/stack`。有 Git 时省略 `--source` 使用 HEAD，也可指定版本。无 Git 的部署目录默认使用本地源码。第二步只读核对宿主及所选隔离栈的接口、Python 模块、机载程序、原生 extnav 桥、ArduCopter 与默认参数，无需启动 ROS 图。可用 `VISUAL_SIM_STACK` 选择已构建目录，`ARDUPILOT_ROOT` 直接指定 ArduPilot 根目录。Linux 需允许非特权用户创建私有命名空间，详见[仿真依赖](../visual_simulation/README.md#按需安装)。
 
+- 更新本工作区原样生成的应用菜单可执行 `.venv/bin/python -m ground_station_core.startup`。右击图标选择「隔离仿真」，或直接运行 `bash scripts/ground/start_ground_station.sh --isolated-simulation`。用法见[原窗口启动](../visual_simulation/station.md#在原窗口启动)。默认菜单与登录自启仍按原配置启动。
 - 集中媒体接收、HTTP/FTP 与 RTSP 由独立的 `ground-media.service` 提供。运行 `bash video_service/deploy/install_ground_media.sh` 安装并启动。核对新生成的 `config/ground/media.json` 的媒体根与 `public_host`。GPU 准备和实际解码验收见[地面视频部署](../video_service/deploy/GROUND_VIDEO_DEPLOYMENT.md)。
 - 本地仿真需要桌面地面站之外的 [ArduPilot SITL](https://ardupilot.org/dev/docs/setting-up-sitl-on-linux.html)。按上游说明安装依赖并在目标机运行 `./waf configure --board sitl`、`./waf copter`。地面站会查找 `~/ardupilot`、项目同级 `ardupilot` 等目录下的 `Tools/autotest/sim_vehicle.py`，也可在 `config/host.local.env` 指定 `GROUND_STATION_SIM_VEHICLE`。若按上游说明使用独立虚拟环境，可同时用 `GROUND_STATION_MAVPROXY` 指向该环境的 `bin/mavproxy.py`，使仿真使用同一 Python 环境。
 - 仅旧避障演示需要另装独立 CPU 规划器。按[避障构建入口](../src/avoidance_bridge/README.md#构建与启动)准备项目同级 `dyn_small_obs_avoidance-ros2` 后，执行 `bash src/onboard_control/deploy/build_avoidance.sh`。仿真媒体样例目录见[仿真巡检说明](simulation-workflow.md#媒体与配置)。

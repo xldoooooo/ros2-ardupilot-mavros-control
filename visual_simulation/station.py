@@ -34,7 +34,7 @@ from ground_station_core.qt_ui.preview_tags import PreviewTags
 from ground_station_core.qt_ui.theme import apply_theme
 from ground_station_core.upstream.journal import RawFrameJournal
 from ground_station_core.upstream.models import UpstreamConnectionSnapshot
-from ground_station_core.waypoint_io import Route, RouteTag, Waypoint
+from ground_station_core.waypoint_io import Route, RouteTag
 
 from .experiment import experiment_fields, inspection04_imaging
 from .layout import LAYOUTS, layout_choices, load_layout
@@ -196,8 +196,8 @@ class StationWindow(GroundStationWindow):
                                    f"布局摘要 {session.scene['layout_hash']}\n"
                                    "手动会话 · 上位机媒体业务已关闭")
             self.nav_left.layout().addWidget(self.survey)
-        self.preview._scene = _LocalScene(session, truth)
-        self.preview.tags = _Tags(session)
+        self.preview.bind_source(session.preview_samples, scene=_LocalScene(session, truth), tags=_Tags(session))
+        truth.setChecked(self.preview.layer_actions["cloud"].isChecked())
         truth.toggled.connect(self.preview.layer_actions["cloud"].setChecked)
         panel = self.waypoints
         for index in range(panel.strategy_combo.count()):
@@ -218,22 +218,7 @@ class StationWindow(GroundStationWindow):
         rows = session.scene["waypoints"]
         if rows:
             self.operations.takeoff_altitude_input.setValue(rows[0]["z"])
-        panel.replace_waypoints(
-            tuple(
-                Waypoint(
-                    p["x"],
-                    p["y"],
-                    p["z"],
-                    math.radians(p.get("yaw_deg", 0)),
-                    p.get("inspection", False),
-                    p.get("tag_id") is not None,
-                    p.get("tag_id") or 0,
-                    p.get("continue_window", False),
-                )
-                for p in rows
-            ),
-            session.scene["name"],
-        )
+        panel.replace_waypoints(session.initial_points(), session.scene["name"])
         self._timer.timeout.connect(self._observe)
         self._observe()
 
@@ -247,7 +232,7 @@ class StationWindow(GroundStationWindow):
                 self.owner.activity_banner.set_message(f"隔离仿真失败 · {self.session.error}", LogLevel.ERROR)
             else:
                 self.owner.activity_banner.set_message("已退出隔离仿真，上位机连接保持关闭", LogLevel.INFO)
-            self.owner._upstream.start()
+            self.owner._upstream.set_session_mode("normal")
             self.owner._inspection_window = None
         super()._on_shutdown_done(report)
 
@@ -748,13 +733,12 @@ def choose_session(owner):
         return
     if not idle():
         raise ValueError("预检后地面站状态已改变，请先结束当前会话")
-    if not owner._upstream.stop():
-        raise RuntimeError("上位机或轻量媒体尚未停止")
+    owner._upstream.set_session_mode("offline")
     try:
         owner._dispose_tools()
         child = StationWindow(session, watch_on_ready)
     except Exception:
-        owner._upstream.start()
+        owner._upstream.set_session_mode("normal")
         raise
     owner._auto_connect_timer.stop()
     owner._timer.stop()

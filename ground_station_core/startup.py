@@ -68,7 +68,8 @@ def autostart_path() -> Path:
 
 
 def _desktop_contents(
-    name: str = APP_NAME, launcher: str = "start_ground_station.sh", wm_class: str = APP_NAME
+    name: str = APP_NAME, launcher: str = "start_ground_station.sh", wm_class: str = APP_NAME,
+    *, simulation_action: bool = True,
 ) -> str:
     """生成与本工作区绑定的桌面入口，交给既有完整启动脚本。"""
     script = str(PROJECT_ROOT / "scripts" / "ground" / launcher)
@@ -77,12 +78,20 @@ def _desktop_contents(
     for character in ("\\", '"', "`", "$"):
         escaped = escaped.replace(character, "\\" + character)
     escaped = escaped.replace("%", "%%")
-    return (
+    entry = (
         "[Desktop Entry]\nType=Application\nVersion=1.0\n"
         f"Name={name}\nComment=ROS 2 ArduPilot Ground Station\n"
         f'Exec=/bin/bash "{escaped}"\nIcon={ICON_PATH}\n'
         "Terminal=false\nCategories=Science;Robotics;\n"
         f"StartupWMClass={wm_class}\nX-GNOME-Autostart-enabled=true\n"
+    )
+    if launcher != "start_ground_station.sh" or not simulation_action:
+        return entry
+    # 默认启动和登录自启仍使用原入口，显式选择后才禁用现场连接。
+    return entry + (
+        "Actions=IsolatedSimulation;\n\n[Desktop Action IsolatedSimulation]\n"
+        "Name=隔离仿真\n"
+        f'Exec=/bin/bash "{escaped}" --isolated-simulation\n'
     )
 
 
@@ -94,9 +103,10 @@ def _versioned_shortcut() -> bytes:
 
 
 def _managed_shortcuts() -> tuple[bytes, ...]:
-    """按完整内容识别本工作区的当前入口和现场已有的三种历史入口。"""
+    """按完整内容识别本工作区的当前入口和现场已有的历史入口。"""
     return (
         _desktop_contents().encode(),
+        _desktop_contents(simulation_action=False).encode(),
         _desktop_contents("ArduPilot 地面站", "start_ground_all.sh", DESKTOP_ID).encode(),
         _desktop_contents("ArduPilot 地面站（旧版）", "start_ground_all.sh", DESKTOP_ID).encode(),
         _versioned_shortcut(),

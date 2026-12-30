@@ -1,0 +1,171 @@
+"""原窗口切换用离线客户端替身，覆盖身份、草稿、工具页和自动连接。"""
+
+import json
+import sys
+from dataclasses import replace
+from unittest.mock import Mock
+
+import pytest
+from PySide6.QtCore import QSignalBlocker
+from PySide6.QtWidgets import QWidget
+
+from ground_station_core.models import CommandResult
+from ground_station_core.process_manager import CleanupReport
+from ground_station_core.waypoint_io import RouteTag, Waypoint
+from tests.support.qt import (
+    _close_window,
+    _operational_snapshot,
+    _wait_for,
+    _window,
+    _window_factory,
+)
+from visual_simulation import station_settings
+from visual_simulation.session import Session
+
+
+@pytest.fixture
+def station(tmp_path, monkeypatch):
+    window, old = _window(_operational_snapshot(armed=False), factory=_window_factory(tmp_path))
+    window._timer.stop()
+    window._auto_connect_timer.stop()
+    window._connection_mode = "hardware"
+    window._environment_active = True
+    window._upstream.set_session_mode = Mock()
+    monkeypatch.setattr(window, "_confirm_action", lambda *_args, **_options: True)
+    try:
+        yield window, old
+    finally:
+        _close_window(window)
+
+
+def _session(tmp_path, monkeypatch, launch):
+    """仅使用真实客户端的配置、编辑器及本地状态，绝不启动仿真进程。"""
+    session = Session(tmp_path, experiment="timed")
+    monkeypatch.setattr(session, "initialize_simulation", launch)
+    monkeypatch.setattr(session, "cleanup", lambda: CleanupReport())
+    select = Mock(return_value=(session, {"scene": "fuyang", "calibration": "timed", "business": False,
+                                         "media_source": "sample", "seed": 42}))
+    monkeypatch.setattr(station_settings, "select_session", select)
+    return session, select
+
+
+@pytest.mark.parametrize("change", [
+    {"armed": True}, {"on_ground": False}, {"onboard_available": False},
+    {"connected": False}, {"endpoint_conflict": True}, {"origin_pending": True},
+])
+def test_unknown_or_flying_aircraft_keeps_its_control_and_disconnect(station, monkeypatch, change):
+    w, old = station
+    old.current_snapshot = replace(old.snapshot(), **change)
+    w._refresh()
+    dialog = Mock(side_effect=AssertionError("禁止切换"))
+    monkeypatch.setattr(station_settings, "select_session", dialog)
+    w._simulation.choose()
+    dialog.assert_not_called()
+    assert w._ros is old and w._environment.cleanup_calls == 0
+    assert w.operations.disconnect_hardware_button.isEnabled()
+    w._upstream.set_session_mode.assert_not_called()
+
+
+def test_failed_setup_import_and_state_change_during_selection_preserve_old_binding(station, tmp_path, monkeypatch):
+    w, old = station
+    backend = w._environment
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "visual_simulation.station_settings", None)
+        w._simulation.choose()
+        assert "无法启动隔离仿真" in w.activity_banner.message_label.text()
+    launch = Mock()
+    session, select = _session(tmp_path, monkeypatch, launch)
+    select.side_effect = ValueError("容量不足")
+    w._simulation.choose()
+    assert "容量不足" in w.activity_banner.message_label.text()
+
+    def changed(*_args, **_kwargs):
+        old.current_snapshot = replace(old.snapshot(), armed=True)
+        return session, select.return_value[1]
+
+    select.side_effect = changed
+    w._simulation.choose()
+    assert w._ros is old and w._environment is backend and not backend.cleanup_calls
+    assert not launch.called and not w._simulation.active
+    w._upstream.set_session_mode.assert_not_called()
+
+
+def test_original_station_switch_and_reopen_are_scoped_to_client(station, tmp_path, monkeypatch):
+    w, old = station
+    backend = w._environment
+    w._workflow.source.capture_cursor = 126
+    old.results.append(CommandResult(55, 1, "hover", True, "旧结果"))
+    with QSignalBlocker(w.auto_connect_checkbox):
+        w.auto_connect_checkbox.setChecked(True)
+    w._save_startup_preferences()
+    saved = (tmp_path / "startup.json").read_bytes()
+    w.operations.takeoff_altitude_input.setValue(2.3)
+    hardware, simulated = Waypoint(1., 2., 2.3, 0., False, True, 0), Waypoint(0., 0., 1.2, 0., True, True, 2)
+    w.waypoints.replace_waypoints((hardware,), "原航线", tags={0: RouteTag(1, 2, 0, 0, .2)})
+    original, origin = w.waypoints.route, w.operations.origin()
+    monkeypatch.setattr(w, "_create_tool", lambda key: QWidget())
+    w._detached_actions["camera"].setChecked(True)
+    w._show_page("camera")
+    assert w._page_views["camera"].isWindow()
+    old_done = w._post(w._on_environment_done)
+    for n in range(2):
+        launch = Mock(return_value=True)
+        session, select = _session(tmp_path, monkeypatch, launch)
+        w._simulation.choose()
+        _wait_for(lambda current=session: w._ros is current)
+        assert w.isVisible() and not w.workspace.isWindow()
+        assert not w._tool_pages and "camera" not in w._page_views
+        assert w._simulation.active and w._environment is session and w._workflow_busy
+        assert w._last_result_sequence == 0 and w._workflow.source.capture_cursor == 0
+        assert w.preview.pose_source.__self__ is session and w.operations.origin() != origin
+        assert not w.auto_connect_checkbox.isEnabled() and w.operations.stop_simulation_button.isEnabled()
+        for key in ("camera", "files", "correction", "upstream"):
+            w._show_page(key)
+            assert not w._page_buttons[key].isEnabled() and key not in w._tool_pages
+        w._test_hardware_communication()
+        w._initialize_hardware()
+        w._auto_connect_hardware()
+        w._simulation.choose()
+        select.assert_called_once()
+        launch.assert_called_once()
+        old_done(True, "晚到的首次连接结果")
+        assert w._workflow_busy and not w._environment_active
+        done = launch.call_args.args[1]
+        if n == 0:
+            done(True, "模拟就绪")
+            assert w._connection_mode == "simulation"
+            assert w.waypoints.waypoints != (hardware,)
+            w.waypoints.replace_waypoints((simulated,), "仿真", tags={2: RouteTag(0, 0, 0, 0, .15)})
+            w.operations.takeoff_altitude_input.setValue(1.2)
+            session.results_after = lambda cursor: [CommandResult(1, 1, "hover", True, "新结果")] if not cursor else []
+            w._consume_results()
+            assert w._last_result_sequence == 1
+        else:
+            assert w.waypoints.waypoints == (simulated,) and w.operations.takeoff_altitude() == 1.2
+            assert set(w.waypoints.route.tags) == {2}
+        w._stop_simulation()
+        _wait_for(lambda: w._ros is old)
+        old_done = done
+        old_done(True, "已取消会话迟到")
+        w._auto_connect_hardware()
+        assert w._connection_mode == "none" and backend.mode == "none"
+        assert w._last_result_sequence == 55 and w._workflow.source.capture_cursor == 126
+        assert w.waypoints.route == original and w.operations.origin() == origin
+        assert w.operations.takeoff_altitude() == 2.3 and w.auto_connect_checkbox.isChecked()
+        assert (tmp_path / "startup.json").read_bytes() == saved
+        assert w._simulation.auto_paused and not old.calls and not backend.communication_tests
+    data = json.loads((tmp_path / "isolated-simulation.json").read_text())
+    assert data["drafts"]["fuyang"]["points"] == [list(simulated)]
+    assert not any(name == "stop" for name, _ in w._upstream.calls)
+
+
+def test_setup_failure_after_cleanup_stays_idle(station, tmp_path, monkeypatch):
+    w, old = station
+    backend = w._environment
+    launch = Mock(return_value=False)
+    _session(tmp_path, monkeypatch, launch)
+    w._simulation.choose()
+    _wait_for(lambda: launch.called)
+    assert w._ros is old and not w._environment_active and not w._workflow_busy
+    assert backend.cleanup_calls == 1 and backend.mode == "none"
+    assert w.isVisible() and not old.calls and not w._simulation.active

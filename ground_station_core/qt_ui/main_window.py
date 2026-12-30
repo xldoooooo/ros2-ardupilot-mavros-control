@@ -52,7 +52,7 @@ from ..config import (
     MAX_WAYPOINT_COUNT,
     PROJECT_ROOT,
 )
-from ..connection_workflow import AutomaticAction, ConnectionWorkflow, SetupEffect
+from ..connection_workflow import AutomaticAction, ConnectionWorkflow, SetupEffect, StationSource
 from ..environment import EnvironmentInitializer
 from ..event_log import EventLog, LogLevel
 from ..models import (
@@ -118,6 +118,7 @@ from .operations_panel import OperationsPanel
 from .raw_frame_panel import RawFramePanel, UpstreamActivity
 from .route_workspace import RouteWorkspace
 from .navigation_restart import make_restart_onboard_button, restart_prompt
+from .simulation_session import IsolatedSimulation
 from .state import UiAvailability, derive_availability, takeoff_voltage_reason
 from .upstream_panel import UpstreamCommunicationPanel
 from .waypoint_preflight import warn_waypoint_errors
@@ -137,10 +138,7 @@ from .widgets import (
 class _ThreadBridge(QObject):
     """把 Python/ROS 工作线程的纯数据安全投递回 Qt 主线程。"""
 
-    environment_status = Signal(object, str)
-    environment_done = Signal(bool, str)
-    communication_done = Signal(bool, str)
-    cleanup_done = Signal(object)
+    environment_event = Signal(object, object, tuple)
     shutdown_done = Signal(object)
     upstream_command = Signal(object)
 
@@ -172,6 +170,8 @@ class GroundStationWindow(QMainWindow):
         environment: EnvironmentInitializer | None = None,
         upstream_service: UpstreamCommunicationService | None = None,
         auto_start: bool = False,
+        isolated_start: bool = False,
+        simulation_root: Path | None = None,
         startup_preferences_path: Path = PREFERENCES_PATH,
         parent: QWidget | None = None,
     ) -> None:
@@ -181,15 +181,23 @@ class GroundStationWindow(QMainWindow):
         self._events = event_log or inferred_log or EventLog(
             log_path=PROJECT_ROOT / "log" / "ground_station.log"
         )
-        self._ros = ros_controller or GroundStationRosController(event_log=self._events)
-        self._environment = environment or EnvironmentInitializer(
-            self._ros, event_log=self._events
+        client = ros_controller or GroundStationRosController(event_log=self._events)
+        self._primary = StationSource(client, environment or EnvironmentInitializer(client, event_log=self._events))
+        self._workflow = ConnectionWorkflow(
+            clock=lambda: time.monotonic(), retry_interval=self._AUTO_CONNECT_INTERVAL_MS / 1000,
+            source=self._primary,
+        )
+        self._simulation = IsolatedSimulation(
+            self, simulation_root or PROJECT_ROOT / "visual_simulation/local/station",
+            startup_preferences_path.with_name("isolated-simulation.json"), isolated_start,
         )
         self._bridge = _ThreadBridge(self)
         self._upstream = upstream_service or UpstreamCommunicationService(
             event_log=self._events,
             on_command=self._bridge.upstream_command.emit,
         )
+        if isolated_start:
+            self._upstream.set_session_mode("offline")
         self._upstream_panel: UpstreamCommunicationPanel | None = None
         self._startup_preferences_path = startup_preferences_path
         try:
@@ -197,14 +205,10 @@ class GroundStationWindow(QMainWindow):
         except (OSError, ValueError, TypeError) as exc:
             self._startup_preferences = {}
             self._events.warn("startup", f"读取启动偏好失败，使用手动连接：{exc}")
-        self._workflow = ConnectionWorkflow(
-            clock=lambda: time.monotonic(), retry_interval=self._AUTO_CONNECT_INTERVAL_MS / 1000,
-        )
         self._navigation_restart = NavigationRestart()
         self._last_navigation_notice: object = None
         self._backend_switch_target: str | None = None
         self._backend_switch_started = 0.0
-        self._task = StationTask()
         self._waypoint_confirmation: _WaypointPrompt | None = None
         # 实机提醒和确认都会进入嵌套事件循环，此时还没有可互锁的起飞票。
         self._takeoff_confirming = False
@@ -213,7 +217,6 @@ class GroundStationWindow(QMainWindow):
         self._hardware_low_power_notice_latched = False
         self._low_voltage_takeoff_blocked = False
         self._hardware_abnormal_notice_latched = False
-        self._last_video_result_sequence = 0
         self._last_ros_error = ""
         self._connection_note = ""
         self._cleanup_thread: threading.Thread | None = None
@@ -258,7 +261,8 @@ class GroundStationWindow(QMainWindow):
 
         # 插件启动失败不得影响 ROS、仿真或原有本地操作入口。
         try:
-            self._upstream.start()
+            if not isolated_start:
+                self._upstream.start()
         except Exception as exc:
             self._events.warn("upstream", f"上位机通讯模块启动失败：{exc}")
 
@@ -269,7 +273,8 @@ class GroundStationWindow(QMainWindow):
         self._auto_connect_timer = QTimer(self)
         self._auto_connect_timer.setInterval(self._AUTO_CONNECT_INTERVAL_MS)
         self._auto_connect_timer.timeout.connect(self._auto_connect_hardware)
-        self._auto_connect_timer.start()
+        if not isolated_start:
+            self._auto_connect_timer.start()
         self._events.info("ui", "Qt 地面站界面已创建")
         self._events.info(
             "startup",
@@ -282,11 +287,25 @@ class GroundStationWindow(QMainWindow):
         if self._detached_actions["flight"].isChecked():
             QTimer.singleShot(0, self, self._show_flight)
         # 默认保持手动连接；启用自动连接后复用正式实机工作流。
-        if auto_start:
+        if isolated_start:
+            QTimer.singleShot(0, self, self._simulation.choose)
+        elif auto_start:
             QTimer.singleShot(0, self._start_ros)
         QTimer.singleShot(0, self, self._auto_connect_hardware)
 
     # 手动仿真入口与导航面板继续按原名称读取会话；既有离屏替身只需绑定模式和有效性。
+    @property
+    def _ros(self):
+        return self._workflow.source.client
+
+    @property
+    def _environment(self):
+        return self._workflow.source.environment
+
+    @property
+    def _task(self) -> StationTask:
+        return self._workflow.source.task
+
     @property
     def _environment_active(self) -> bool:
         return self._workflow.state.active
@@ -718,7 +737,9 @@ class GroundStationWindow(QMainWindow):
         context.addAction(self.show_log_action)
         context.addAction("恢复默认布局", self._reset_layout)
         if not getattr(self._environment, "simulation_only", False):
-            context.addAction("综合仿真 · ground_station 手动闭环…", self._inspection_station)
+            self._simulation.install(context)
+            if not self._simulation.only:
+                context.addAction("综合仿真 · ground_station 手动闭环…", self._inspection_station)
         context.addAction("键盘控制说明", self._show_shortcut_help)
         context.addAction("关于地面站", self._show_about)
 
@@ -938,6 +959,9 @@ class GroundStationWindow(QMainWindow):
         """每页只创建一次，独立显示时保留当前主窗页面和日志。"""
         if self._shutting_down:
             return
+        if not self._simulation.page_available(key):
+            self._page_buttons[key].setChecked(False)
+            return
         if key not in self._page_views:
             try:
                 page = self._create_tool(key)
@@ -1041,14 +1065,22 @@ class GroundStationWindow(QMainWindow):
 
     def _dispose_tools(self) -> None:
         """只释放本窗口创建的客户端，不停止设备服务或取消独立任务。"""
-        for key, view in self._page_views.items():
-            if view.isWindow():
-                self._dock_page(key)
+        if self._active_page in self._tool_pages:
+            self._leave_embedded_page()
+        if self._page_views["flight"].isWindow():
+            self._dock_page("flight")
         for key, page in self._tool_pages.items():
+            view = self._page_views.pop(key)
+            if view.isWindow():
+                view.removeEventFilter(self)
+                view.hide()
+            self._page_buttons[key].setChecked(False)
             try:
                 page.close()
             except Exception as exc:
                 self._events.warn("ui", f"关闭{self._page_buttons[key].text()}失败：{exc}")
+            self._page_layout.removeWidget(view)
+            view.deleteLater()
         self._tool_pages.clear()
         self._upstream_panel = None
 
@@ -1059,7 +1091,7 @@ class GroundStationWindow(QMainWindow):
             button = self.operations.simulation_button
             button.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             button.customContextMenuRequested.connect(self._simulation_menu)
-            button.setAccessibleDescription("单击启动轻量仿真，右键选择综合仿真中的 ground_station 手动闭环")
+            button.setAccessibleDescription("单击启动轻量仿真，右键选择原窗口隔离仿真或综合仿真")
         self.operations.hardware_requested.connect(self._initialize_hardware)
         self.operations.communication_test_requested.connect(
             self._test_hardware_communication
@@ -1083,10 +1115,7 @@ class GroundStationWindow(QMainWindow):
         self.waypoints.export_file_requested.connect(self._choose_waypoint_export_file)
         self.waypoints.files_dropped.connect(self._import_dropped_waypoint_files)
         self.waypoints.waypoints_changed.connect(self._on_waypoints_changed)
-        self._bridge.environment_status.connect(self._on_environment_status)
-        self._bridge.environment_done.connect(self._on_environment_done)
-        self._bridge.communication_done.connect(self._on_communication_done)
-        self._bridge.cleanup_done.connect(self._on_cleanup_done)
+        self._bridge.environment_event.connect(self._on_environment_event)
         self._bridge.shutdown_done.connect(self._on_shutdown_done)
         self._bridge.upstream_command.connect(self._handle_upstream_command)
 
@@ -1136,6 +1165,8 @@ class GroundStationWindow(QMainWindow):
 
     def _start_ros(self) -> None:
         """显式请求时创建 ROS 客户端；单纯打开窗口不会加入远端 DDS 图。"""
+        if self._simulation.restricted or self._simulation.selecting:
+            return
         if self._shutting_down:
             return
         try:
@@ -1162,6 +1193,8 @@ class GroundStationWindow(QMainWindow):
 
     def _save_startup_preferences(self, _origin: object = None) -> None:
         """保存自动连接、原点和页面偏好，写盘失败只告警。"""
+        if self._simulation.restricted:
+            return
         try:
             save_preferences(
                 self.auto_connect_checkbox.isChecked(),
@@ -1176,6 +1209,10 @@ class GroundStationWindow(QMainWindow):
 
     def _set_auto_connect_hardware(self, enabled: bool) -> None:
         """保存用户选择，并在开启后从正式实机连接入口开始尝试。"""
+        if self._simulation.restricted or self._simulation.selecting:
+            return
+        self._simulation.auto_paused = False
+        self._auto_connect_timer.start()
         self._save_startup_preferences()
         self._workflow.preference_changed()
         self._events.info(
@@ -1193,24 +1230,27 @@ class GroundStationWindow(QMainWindow):
 
     def _auto_connect_hardware(self) -> None:
         """补齐首次/失败连接与未解锁时的重启维护，不发送任何飞行动作。"""
+        if self._simulation.restricted or self._simulation.selecting:
+            return
         if (
             self._shutting_down
             or self._workflow.state.locked
             or self._navigation_restart.target is not None
             or bool(getattr(self._environment, "busy", False))
-            or (self._cleanup_thread is not None and self._cleanup_thread.is_alive())
+            or self._cleanup_thread is not None
             or self._pending_commands
             or self._upstream_sequence is not None
         ):
             return
         action = self._workflow.automatic_action(
-            read_snapshot=self._ros.snapshot, enabled=self.auto_connect_checkbox.isChecked,
+            read_snapshot=self._ros.snapshot,
+            enabled=lambda: not self._simulation.auto_paused and self.auto_connect_checkbox.isChecked(),
         )
         if action is AutomaticAction.MAINTAIN:
             self._events.info("startup", "已持有实机控制权，检查消息频率和 GPS 原点")
             self._begin_environment_workflow("hardware", "正在补齐实机消息频率与原点…")
             started = self._environment.maintain_hardware_connection(
-                self.operations.origin(), self._queue_environment_status, self._queue_environment_done,
+                self.operations.origin(), self._post(self._on_environment_status), self._post(self._on_environment_done),
             )
             if not started:
                 self._workflow.setup_declined(maintenance=True)
@@ -1223,12 +1263,19 @@ class GroundStationWindow(QMainWindow):
         """按需加载开发机仿真工作台，普通启动不依赖视觉平台。"""
         button = self.operations.simulation_button
         menu = QMenu(self)
-        menu.addAction("轻量仿真 · 定时校准和样例媒体", self._initialize_simulation)
-        menu.addAction("综合仿真 · ground_station 手动闭环…", self._inspection_station)
+        if not self._simulation.only:
+            menu.addAction("轻量仿真 · 定时校准和样例媒体", self._initialize_simulation)
+        menu.addAction(self._simulation.launch)
+        menu.addAction(self._simulation.replay)
+        menu.addAction(self._simulation.open_record)
+        if not self._simulation.only:
+            menu.addAction("综合仿真 · ground_station 手动闭环…", self._inspection_station)
         menu.exec(button.mapToGlobal(position))
 
     def _inspection_station(self) -> None:
         """只允许从空闲 ground_station 切换，关闭外部通讯前先确认本轮设置。"""
+        if self._simulation.restricted or self._simulation.selecting:
+            return
         try:
             from visual_simulation.station import choose_session
 
@@ -1238,23 +1285,38 @@ class GroundStationWindow(QMainWindow):
 
     def _initialize_simulation(self) -> None:
         """选择本地仿真工作流；SITL 使用自身 Home，不写 GUI 缓存原点。"""
+        if self._simulation.only:
+            self._simulation.choose()
+            return
+        if self._simulation.restricted or self._simulation.selecting or self._shutting_down:
+            return
         if self._environment_active and not self._confirm_action(
             "切换为本地仿真",
             "当前环境将断开并释放控制权，本项目启动的本地进程会被清理。"
             "确认切换到本地 SITL 仿真吗？",
         ):
             return
-        self._events.info("operator", "操作者请求启动本地完整仿真")
+        if self._environment_active and not self._simulation.can_switch():
+            return
+        self._start_simulation()
+
+    def _start_simulation(self) -> None:
+        """启动当前绑定的唯一仿真后端，失败时不调用其他启动器。"""
+        self._events.info("operator", "操作者请求启动本地仿真")
         self._begin_environment_workflow("simulation", "正在启动本地仿真环境…")
         started = self._environment.initialize_simulation(
-            self._queue_environment_status, self._queue_environment_done
+            self._post(self._on_environment_status), self._post(self._on_environment_done)
         )
         if not started:
             self._workflow.setup_declined()
+            if self._simulation.active:
+                self._simulation.leave("仿真初始化未能排队")
             self._refresh()
 
     def _initialize_hardware(self) -> None:
         """确认实机连接及自动维护风险，起飞另行自检和确认。"""
+        if self._simulation.restricted or self._simulation.selecting:
+            return
         origin = self.operations.origin()
         message = (
             "即将连接可能对应真实飞行器的机载服务并申请控制租约。\n\n"
@@ -1270,9 +1332,11 @@ class GroundStationWindow(QMainWindow):
 
     def _connect_hardware_workflow(self) -> None:
         """人工和自动连接共用同一实机会话入口。"""
+        if self._simulation.restricted or self._simulation.selecting:
+            return
         self._begin_environment_workflow("hardware", "正在连接实机机载服务…")
         started = self._environment.initialize_hardware(
-            self._queue_environment_status, self._queue_environment_done
+            self._post(self._on_environment_status), self._post(self._on_environment_done)
         )
         if not started:
             self._workflow.setup_declined()
@@ -1280,6 +1344,8 @@ class GroundStationWindow(QMainWindow):
 
     def _test_hardware_communication(self) -> None:
         """启动纯订阅检测；检测期间同一按钮切换为显式终止入口。"""
+        if self._simulation.restricted or self._simulation.selecting:
+            return
         if self._communication_busy:
             self._cancel_hardware_communication_test()
             return
@@ -1292,8 +1358,8 @@ class GroundStationWindow(QMainWindow):
         )
         self._refresh()
         started = self._environment.test_hardware_communication(
-            self._queue_environment_status,
-            self._queue_communication_done,
+            self._post(self._on_environment_status),
+            self._post(self._on_communication_done),
         )
         if not started:
             self._workflow.communication_ended()
@@ -1322,17 +1388,18 @@ class GroundStationWindow(QMainWindow):
         self.activity_banner.set_message(message, LogLevel.INFO, state="busy")
         self._refresh()
 
-    def _queue_environment_status(self, level: LogLevel, message: str) -> None:
-        """供环境工作线程调用的 Qt 信号桥。"""
-        self._bridge.environment_status.emit(level, message)
+    def _post(self, callback):
+        """创建工作线程前冻结本次操作身份，投递至主线程后再次比对。"""
+        operation = self._workflow.operation
 
-    def _queue_environment_done(self, success: bool, message: str) -> None:
-        """供环境工作线程投递最终状态。"""
-        self._bridge.environment_done.emit(success, message)
+        def post(*args):
+            self._bridge.environment_event.emit(operation, callback, args)
 
-    def _queue_communication_done(self, success: bool, message: str) -> None:
-        """供通讯检测线程投递结果，不复用会建立会话的完成信号。"""
-        self._bridge.communication_done.emit(success, message)
+        return post
+
+    def _on_environment_event(self, operation, callback, args):
+        if operation is self._workflow.operation and not self._shutting_down:
+            callback(*args)
 
     def _on_environment_status(self, level: LogLevel, message: str) -> None:
         """在主线程显示源端已经标级的环境进度。"""
@@ -1358,6 +1425,8 @@ class GroundStationWindow(QMainWindow):
                 level = LogLevel.WARN
             elif effect is SetupEffect.SESSION_ENDED:
                 self._finish_task_session("飞行环境中断", message)
+        if not success and self._simulation.active:
+            self._simulation.leave(message)
         self.activity_banner.set_message(message, level)
         self._refresh()
         if connected:
@@ -1383,7 +1452,7 @@ class GroundStationWindow(QMainWindow):
             kind="simulation",
             title="终止仿真",
             progress="正在释放控制权并终止本地仿真进程…",
-            confirm_body=(
+            confirm_body="确认释放控制权、终止本轮隔离仿真并归档吗？" if self._simulation.active else (
                 "确认终止本项目启动的本地 SITL、MAVROS、仿真机载节点与避障演示吗？"
                 "控制租约将被释放。"
             ),
@@ -1411,10 +1480,11 @@ class GroundStationWindow(QMainWindow):
         confirm_body: str,
     ) -> None:
         """后台统一释放租约，并仅终止本机受管仿真进程。"""
-        if self._cleanup_thread is not None and self._cleanup_thread.is_alive():
+        if self._cleanup_thread is not None:
             return
         if not self._workflow.state.can_disconnect(kind):
             return
+        operation = self._workflow.operation
         snapshot = self._ros.snapshot()
         risk = (
             "飞行器当前已武装。断开会释放控制租约，机载端将按失联策略"
@@ -1428,19 +1498,31 @@ class GroundStationWindow(QMainWindow):
             critical=snapshot.armed,
         ):
             return
+        if operation is not self._workflow.operation or self._shutting_down:
+            return
         self._events.warn("operator", f"操作者确认：{title}")
         if kind == "hardware":
             self.auto_connect_checkbox.setChecked(False)
+        self._clean_source(progress)
+
+    def _clean_source(self, progress: str) -> None:
+        """清理指定的旧客户端，结束前保留读方向以收取终态。"""
         self._workflow.cleanup_started()
+        self._cancel_waypoint_confirmation(progress)
+        if self._upstream_countdown is not None:
+            self._upstream_countdown.reject()
+            self._upstream_countdown = None
+        environment = self._environment
+        done = self._post(self._on_cleanup_done)
         self.activity_banner.set_message(progress, LogLevel.WARN, state="busy")
 
         def worker() -> None:
             try:
-                report = self._environment.cleanup()
+                report = environment.cleanup()
             except Exception as exc:
                 report = CleanupReport(errors=(str(exc),))
                 self._events.error("environment", f"清理线程异常：{exc}")
-            self._bridge.cleanup_done.emit(report)
+            done(report)
 
         self._cleanup_thread = threading.Thread(
             target=worker, name="ground-station-qt-cleanup", daemon=True
@@ -1464,7 +1546,13 @@ class GroundStationWindow(QMainWindow):
         """显示可审计清理结果并恢复环境入口。"""
         self._workflow.cleanup_finished()
         self._connection_note = ""
+        self._cleanup_thread = None
         self._finish_task_session("地面站已断开", "飞行会话清理")
+        if self._simulation.pending is not None:
+            if self._simulation.after_cleanup(report):
+                return
+        elif self._simulation.active:
+            self._simulation.leave()
         self._hardware_low_power_notice_latched = False
         self._hardware_abnormal_notice_latched = False
         if report.success:
@@ -1483,6 +1571,8 @@ class GroundStationWindow(QMainWindow):
 
     def _handle_upstream_command(self, command: UpstreamCommand | RejectedRoute) -> None:
         """在 Qt 主线程按当前活动会话把已映射动作交给原有操作入口。"""
+        if self._simulation.blocks_commands or self._shutting_down or self._cleanup_thread is not None:
+            return
         if isinstance(command, RejectedRoute):
             if (self._environment_active and self._connection_mode in {"simulation", "hardware"}
                     and command.origin.flight_type == int(self._connection_mode == "simulation")):
@@ -2871,7 +2961,7 @@ class GroundStationWindow(QMainWindow):
             self._workflow.state.locked
             or self._navigation_restart.target is not None
             or self._backend_switch_target is not None
-            or (self._cleanup_thread is not None and self._cleanup_thread.is_alive())
+            or self._cleanup_thread is not None
             or bool(getattr(self._environment, "busy", False))
         )
         # 03 已拥有完整航点副本，编辑器的空表或下轮草稿不参与本轮提交许可。
@@ -2925,9 +3015,7 @@ class GroundStationWindow(QMainWindow):
                 LogLevel.WARN, state="warning",
             )
 
-        cleanup_active = (
-            self._cleanup_thread is not None and self._cleanup_thread.is_alive()
-        )
+        cleanup_active = self._cleanup_thread is not None
         self._availability = self._flight_availability(snapshot)
         self._check_waypoint_confirmation(snapshot, self._availability)
         self.reboot_fcu_button.setEnabled(self._can_reboot_fcu(snapshot, self._availability))
@@ -2942,6 +3030,8 @@ class GroundStationWindow(QMainWindow):
             self._events.warn("takeoff", voltage_reason)
         self._low_voltage_takeoff_blocked = bool(voltage_reason)
         render_key = (
+            self._workflow.operation,
+            self._simulation.restricted,
             self._availability,
             route_locked,
             self._shutting_down,
@@ -2976,6 +3066,7 @@ class GroundStationWindow(QMainWindow):
         self._refresh_navigation(snapshot)
         self.preflight.refresh(snapshot, self._availability, connection_note=self._connection_note)
         self._refresh_avoidance_backend(snapshot)
+        self._simulation.refresh()
         self._drive_upstream_sequence(snapshot)
         self._handle_vehicle_abnormal(
             snapshot, upstream_connected=upstream_connected
@@ -3134,13 +3225,13 @@ class GroundStationWindow(QMainWindow):
         if not callable(results_after) or not callable(observe_capture):
             return
         try:
-            events = results_after(self._last_video_result_sequence)
+            events = results_after(self._workflow.source.capture_cursor)
         except Exception as exc:
             self._events.warn("upstream", f"读取视频截图结果失败：{exc}")
             return
         for event in events:
-            self._last_video_result_sequence = max(
-                self._last_video_result_sequence,
+            self._workflow.source.capture_cursor = max(
+                self._workflow.source.capture_cursor,
                 int(getattr(event, "event_sequence", 0)),
             )
             try:
@@ -3378,6 +3469,8 @@ class GroundStationWindow(QMainWindow):
             "hardware": "已连实机",
         }
         label = names[self._connection_mode]
+        if self._simulation.active:
+            label = self._simulation.label
         if self._connection_mode == "hardware":
             if not snapshot.onboard_available:
                 label = "实机失联"
@@ -3387,7 +3480,7 @@ class GroundStationWindow(QMainWindow):
             label = "检测中"
         elif self._workflow.state.pending_mode != "none" and self._workflow_busy and not self._hardware_maintenance_active:
             label = "仿真启动中" if self._workflow.state.pending_mode == "simulation" else "实机连接中"
-        elif self._cleanup_thread is not None and self._cleanup_thread.is_alive():
+        elif self._cleanup_thread is not None:
             label = "清理中"
         if set_text_if_changed(self.connection_label, label):
             # QMenuBar 缓存角部尺寸，文字变化时重新分配菜单空间。
@@ -3556,6 +3649,7 @@ class GroundStationWindow(QMainWindow):
         if self._shutting_down:
             return
         self._shutting_down = True
+        self._simulation.save()
         self.preview.shutdown()
         self._page_area.setEnabled(False)
         for view in self._page_views.values():
@@ -3607,6 +3701,7 @@ class GroundStationWindow(QMainWindow):
             window.finalize_process_exit()
         self._dispose_tools()
         if not self._shutting_down:
+            self._simulation.save()
             self.preview.shutdown()
             self._shutting_down = True
             self._events.warn(

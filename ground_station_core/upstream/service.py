@@ -128,6 +128,7 @@ class UpstreamCommunicationService:
         self._state_lock = threading.RLock()
         self._coordinate_frame = "odom"
         self._connection_mode = ""
+        self._session_mode = "normal"
         self._url = configured_url.strip()
         self._client_no = configured_client.strip()
         self._desired_connected = bool(auto_connect)
@@ -182,6 +183,34 @@ class UpstreamCommunicationService:
         """返回当前机库判定和巡检待机延时策略。"""
         return self._projector.standby_policy
 
+    def set_session_mode(self, mode: str) -> None:
+        """选择常规、离线手动、样例巡检或关闭媒体的仿真会话，保留旧轮待交付结果。"""
+        if mode not in {"normal", "offline", "sample", "off"}:
+            raise ValueError(f"不支持的上位机会话模式：{mode}")
+        with self._state_lock:
+            if self._session_mode == mode:
+                return
+            self._session_mode = mode
+            # 只有新客户端的权威快照能重新开启收件。切换不调用退出专用的 close。
+            self._connection_mode = ""
+            self._simulation_media.stop()
+            if mode != "normal":
+                self._media_reader.pause()
+                self._media_warning = None
+                self._media_failures = 0
+                self._media_updated = 0.0
+            elif self._thread is not None and self._thread.is_alive() and not self._stopping:
+                self._media_reader.start()
+            if mode == "offline":
+                self._desired_connected = False
+                self._connected = False
+                self._connection_failures = 0
+                self._state = "已断开"
+                self._detail = "可手动连接上位机"
+                self._revision += 1
+        if mode == "offline":
+            self._signal_loop()
+
     def start(self) -> None:
         """启动专用线程；默认连接失败不会阻塞或关闭地面站。"""
         with self._state_lock:
@@ -196,7 +225,12 @@ class UpstreamCommunicationService:
                 daemon=True,
             )
             self._thread.start()
-        self._media_reader.start()
+            if self._session_mode == "normal":
+                self._media_reader.start()
+                self._events.info("upstream", "生产环境媒体路径由地面媒体目录独立更新")
+            if self._session_mode == "offline":
+                self._events.info("upstream", "离线仿真已禁用上位机连接与媒体服务")
+                return
         self._events.info("upstream", "上位机通讯模块已随地面站启动")
         policy = self.standby_policy
         self._events.info(
@@ -207,13 +241,13 @@ class UpstreamCommunicationService:
             f"Z<{policy.z_tolerance_meters:.2f} m，"
             f"巡检后延时 {policy.inspection_delay_seconds:.1f} s",
         )
-        self._events.info("upstream", "生产环境媒体路径由地面媒体目录独立更新")
 
     def connect(self, url: str, client_no: str) -> None:
         """应用面板配置并请求连接；可在地面站会话外独立执行。"""
-        self._validate_configuration(url, client_no)
-        self.save_configuration(url, client_no)
         with self._state_lock:
+            if self._session_mode == "offline":
+                raise ValueError("离线仿真期间不能连接上位机")
+            self.save_configuration(url, client_no)
             self._url = url.strip()
             self._client_no = client_no.strip()
             self._desired_connected = True
@@ -301,13 +335,14 @@ class UpstreamCommunicationService:
         with self._state_lock:
             # 目录每秒轮询。多轮无新结果时撤销绿色提示，不影响媒体交付。
             stale = self._media_updated and time.monotonic() - self._media_updated > 10
+            offline = self._session_mode == "offline"
             return UpstreamConnectionSnapshot(
                 url=self._url,
                 client_no=self._client_no,
                 desired_connected=self._desired_connected,
                 connected=self._connected,
-                state=self._state,
-                detail=self._detail,
+                state="离线仿真" if offline else self._state,
+                detail="结束离线仿真后可手动连接上位机" if offline else self._detail,
                 connection_failures=self._connection_failures,
                 media_error="媒体目录状态过期" if stale else self._media_warning,
                 media_failures=self._media_failures,
@@ -393,6 +428,8 @@ class UpstreamCommunicationService:
 
     def report_waypoints_staged(self, command_id: str = "", *, origin: CommandOrigin | None = None) -> bool:
         """转发 GUI 成功替换航点的 02 事件。"""
+        if self._session_mode == "offline":
+            return False
         return self._projector.report_waypoints_staged(command_id, origin=origin)
 
     def begin_mission(
@@ -409,6 +446,10 @@ class UpstreamCommunicationService:
         origin: CommandOrigin | None = None,
     ) -> None:
         """绑定原始航点类型与可靠 ticket，避免普通点被当成巡检点。"""
+        if self._session_mode == "offline":
+            return
+        if self._session_mode == "off" and kind == "inspection":
+            raise ValueError("本轮仿真已关闭巡检媒体")
         self._projector.begin_mission(
             ticket, kind, point_indexes, source_id=source_id, lease_generation=lease_generation,
             aircraft_id=aircraft_id,
@@ -417,6 +458,8 @@ class UpstreamCommunicationService:
 
     def begin_landing(self, ticket: int, command_id: str = "", *, origin: CommandOrigin | None = None) -> None:
         """绑定由上位机触发的降落与本地可靠命令 ticket。"""
+        if self._session_mode == "offline":
+            return
         self._projector.begin_landing(ticket, command_id, origin=origin or self._current_origin())
 
     def observe_vehicle(
@@ -428,12 +471,19 @@ class UpstreamCommunicationService:
     ) -> bool:
         """投影权威快照；仅在 WebSocket 在线时开放低电量动作触发。"""
         with self._state_lock:
+            mode = self._session_mode
+            if mode == "offline":
+                return False
+            if mode != "normal" and connection_mode != "simulation":
+                self._connection_mode = ""
+                self._simulation_media.stop()
+                return False
             self._coordinate_frame = snapshot.navigation_frame
             self._connection_mode = connection_mode if snapshot.connected and snapshot.onboard_available else ""
-        if connection_mode == "simulation" and snapshot.armed and not snapshot.on_ground:
-            self._simulation_media.start()
-        else:
-            self._simulation_media.stop()
+            if mode != "off" and connection_mode == "simulation" and snapshot.armed and not snapshot.on_ground:
+                self._simulation_media.start()
+            else:
+                self._simulation_media.stop()
         low_power_return_required = self._projector.observe_vehicle(
             snapshot, connection_mode, can_takeoff=can_takeoff
         )
@@ -443,21 +493,26 @@ class UpstreamCommunicationService:
 
     def observe_result(self, result: CommandResult) -> None:
         """由 GUI 消费同一可靠结果，生成无重复的任务状态。"""
-        self._projector.observe_result(result)
+        if self._session_mode != "offline":
+            self._projector.observe_result(result)
 
     def observe_video_status(self, snapshot: VideoServiceSnapshot) -> None:
         """提供机载运行状态；机载路径不作为生产环境下载入口。"""
-        self._projector.observe_video_status(snapshot)
+        if self._session_mode != "offline":
+            self._projector.observe_video_status(snapshot)
 
     def observe_video_capture(self, event: VideoCaptureEvent) -> None:
         """关联逐条抓拍结果，下载路径随后由地面处理结果提供。"""
-        self._projector.observe_video_capture(event)
+        if self._session_mode != "offline":
+            self._projector.observe_video_capture(event)
 
     def _observe_ground_media(
         self, records: tuple[dict[str, Any], ...], error: str
     ) -> None:
         """后台消费地面媒体快照，日志仅记录故障变化及恢复。"""
         with self._state_lock:
+            if self._session_mode != "normal":
+                return
             previous = self._media_warning
             self._media_warning = error
             self._media_updated = time.monotonic()
@@ -622,6 +677,10 @@ class UpstreamCommunicationService:
         handshake_completed: asyncio.Event,
     ) -> None:
         """完成 SYSTEM/SUB_ACK 握手，再运行单读单写任务。"""
+        with self._state_lock:
+            if not self._desired_connected or (url, client_no) != (self._url, self._client_no):
+                return
+            revision = self._revision
         # 延迟导入保证依赖缺失时原地面站仍能 100% 启动和退出。
         import websockets
 
@@ -645,6 +704,8 @@ class UpstreamCommunicationService:
             system = decode_object(raw)
             if system.get("type") != "SYSTEM":
                 raise UpstreamProtocolError("WebSocket 首帧不是 SYSTEM")
+            if self._revision != revision:
+                return
             await self._send_json(websocket, subscribe_envelope(client_no))
             while True:
                 raw = await asyncio.wait_for(
@@ -660,18 +721,22 @@ class UpstreamCommunicationService:
                     raise UpstreamProtocolError(
                         f"订阅控制主题失败：{message.get('msg', '未知错误')}"
                     )
-            self._set_state(
-                "已连接",
-                f"已订阅 {command_topic(client_no)}",
-                connected=True,
-            )
+            # 断开或切换离线模式可能与 SUB_ACK 同时到达，不能恢复旧会话。
+            with self._state_lock:
+                if self._revision != revision:
+                    return
+                self._set_state(
+                    "已连接",
+                    f"已订阅 {command_topic(client_no)}",
+                    connected=True,
+                )
             self._projector.connection_restored()
             handshake_completed.set()
             self._events.info("upstream", f"已连接上位机并订阅无人机 {client_no}")
             with self._state_lock:
                 self._last_connection_warning = ""
-            reader = asyncio.create_task(self._reader(websocket, client_no, url))
-            writer = asyncio.create_task(self._writer(websocket, url, client_no))
+            reader = asyncio.create_task(self._reader(websocket, client_no, url, revision))
+            writer = asyncio.create_task(self._writer(websocket, url, client_no, revision))
             done, pending = await asyncio.wait(
                 (reader, writer), return_when=asyncio.FIRST_COMPLETED
             )
@@ -706,10 +771,14 @@ class UpstreamCommunicationService:
             self._seen_commands.add(key)
             return False
 
-    async def _reader(self, websocket: Any, client_no: str, url: str | None = None) -> None:
+    async def _reader(
+        self, websocket: Any, client_no: str, url: str | None = None, revision: int | None = None
+    ) -> None:
         """作为唯一 recv 消费者解析 BROADCAST 并投递已映射命令。"""
         with self._state_lock:
             station_url = url or self._url
+            if revision is None:
+                revision = self._revision
         async for raw in websocket:
             self._record_rx(raw)
             try:
@@ -720,6 +789,8 @@ class UpstreamCommunicationService:
                         continue
                     data = envelope.get("data")
                     with self._state_lock:
+                        if self._session_mode == "offline" or revision != self._revision:
+                            return
                         if (station_url, client_no) != (self._url, self._client_no):
                             continue
                         coordinate_frame = self._coordinate_frame
@@ -779,7 +850,7 @@ class UpstreamCommunicationService:
                 self._events.warn("upstream", f"拒绝无效上位机报文：{exc}")
 
     async def _writer(
-        self, websocket: Any, url: str | None = None, client_no: str | None = None
+        self, websocket: Any, url: str | None = None, client_no: str | None = None, revision: int | None = None
     ) -> None:
         """事件发送成功才出列表；失败或取消时留给同地址同编号的新连接。"""
         queue = self._outbound
@@ -788,8 +859,12 @@ class UpstreamCommunicationService:
         with self._state_lock:
             destination = url or self._url
             topic = status_topic(client_no or self._client_no)
+            if revision is None:
+                revision = self._revision
         while True:
             with self._state_lock:
+                if self._session_mode == "offline" or revision != self._revision:
+                    return
                 pending = next((item for item in self._pending_events
                                 if item[0] == destination and item[1]["topic"] == topic), None)
             if pending is not None:
@@ -800,7 +875,7 @@ class UpstreamCommunicationService:
                         self._save_terminals()
                 continue
             envelope = await queue.get()
-            if envelope:
+            if envelope and revision == self._revision:
                 await self._send_json(websocket, envelope)
 
     async def _send_json(self, websocket: Any, payload: Mapping[str, Any]) -> None:
@@ -842,7 +917,9 @@ class UpstreamCommunicationService:
             loop = self._loop
             wake_event = self._wake_event
         if loop is not None and wake_event is not None and not loop.is_closed():
-            loop.call_soon_threadsafe(wake_event.set)
+            # 退出时事件循环可能恰在检查后关闭，此时已无需唤醒。
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(wake_event.set)
 
     def _set_state(self, state: str, detail: str, *, connected: bool) -> None:
         """原子更新面板状态，不在网络线程触碰任何 Qt 对象。"""

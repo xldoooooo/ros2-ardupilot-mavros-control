@@ -258,6 +258,9 @@ class _FakeUpstreamService:
     def start(self) -> None:
         self.calls.append(("start", None))
 
+    def set_session_mode(self, mode: str) -> None:
+        self.calls.append(("mode", mode))
+
     def stop(self, timeout: float = 3.0) -> bool:
         self.calls.append(("stop", timeout))
         return True

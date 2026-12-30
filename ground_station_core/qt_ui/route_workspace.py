@@ -217,6 +217,16 @@ class RouteWorkspace(QWidget):
         self._progress = (0, -1, "")
         self._refresh_route()
 
+    def clear_business(self) -> None:
+        """切换客户端时移除原站点的 02、03 对照及照片映射。"""
+        self.notice.hide()
+        for card in (self.original, self.execution):
+            card.route = None
+            card.table.populate(())
+            card.origin.clear()
+            card.mapping.clear()
+        self.show_page(0)
+
     def receive(self, command, route: AdaptedRoute) -> None:
         """只记录已经通过原流程的结果，绝不在切页时重跑适配。"""
         received = datetime.now().astimezone().strftime("%H:%M:%S")

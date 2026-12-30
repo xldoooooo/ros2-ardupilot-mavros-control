@@ -53,6 +53,8 @@ class GroundMediaReader:
         self._timeout = timeout
         self._stop = threading.Event()
         self._wake = threading.Event()
+        # 模式切换不等待 HTTP 超时。重新启用后也不能接收上一轮尚在途的目录。
+        self._poll_session: object | None = object()
         self._thread: threading.Thread | None = None
         self._pending_lock = threading.Lock()
         self._pending_failures: dict[tuple[str, ...], dict[str, Any]] = {}
@@ -115,7 +117,7 @@ class GroundMediaReader:
         with self._pending_lock:
             pending = tuple(self._pending_failures.items())
         for key, payload in pending:
-            if self._stop.is_set():
+            if self._stop.is_set() or self._poll_session is None:
                 break
             try:
                 request = Request(
@@ -147,14 +149,23 @@ class GroundMediaReader:
             warnings.append(f"保存媒体失败通知失败：{exc}")
 
     def start(self) -> None:
-        """启动幂等的后台目录读取。"""
+        """启动或恢复后台目录读取，始终只有一个轮询线程。"""
+        if self._poll_session is None:
+            self._poll_session = object()
+            self._wake.set()
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop.clear()
+        self._wake.clear()
         self._thread = threading.Thread(
             target=self._run, name="ground-media-reader", daemon=True
         )
         self._thread.start()
+
+    def pause(self) -> None:
+        """暂停现场请求，保留尚未确认的媒体交付通知。"""
+        self._poll_session = None
+        self._wake.set()
 
     def stop(self, timeout: float = 2.0) -> bool:
         """唤醒轮询等待并限时结束线程。"""
@@ -180,16 +191,23 @@ class GroundMediaReader:
 
     def _poll(self) -> None:
         """轮询前先持久化失败，断网只重试终态通知而不恢复媒体处理。"""
-        while not self._stop.is_set():
+        while True:
+            self._wake.clear()
+            if self._stop.is_set():
+                return
             records: tuple[dict[str, Any], ...] = ()
             warnings: list[str] = []
             self._save_pending(warnings)
+            session = self._poll_session
+            if session is None:
+                self._wake.wait()
+                continue
             try:
                 api_url = media_api_url(self._config_path)
                 warnings.extend(self._flush_failures(api_url))
-                if self._stop.is_set():
-                    return
                 self._save_pending(warnings)
+                if self._stop.is_set() or self._poll_session is not session:
+                    continue
                 with urlopen(api_url + "/api/media", timeout=self._timeout) as response:
                     payload = json.load(response)
                 values = payload.get("records")
@@ -208,8 +226,7 @@ class GroundMediaReader:
                     warnings.append(str(payload["error"]))
             except Exception as exc:  # noqa: BLE001 - 媒体功能独立降级。
                 warnings.append(str(exc))
-            if self._stop.is_set():
-                return
+            if self._stop.is_set() or self._poll_session is not session:
+                continue
             self._on_snapshot(records, "；".join(dict.fromkeys(warnings)))
             self._wake.wait(self._interval)
-            self._wake.clear()

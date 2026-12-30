@@ -332,7 +332,7 @@ def test_identical_client_fields_do_not_resume_a_replaced_connection(manual_wind
     window, ros = manual_window
 
     def confirm(*_args, **_kwargs):
-        window._ros = copy(ros)
+        window._workflow.source.client = copy(ros)
         return True
 
     window._confirm_action = confirm
@@ -341,7 +341,7 @@ def test_identical_client_fields_do_not_resume_a_replaced_connection(manual_wind
         assert not ros.calls and not window._ros.calls
         assert "连接会话已改变" in window.activity_banner.message_label.text()
     finally:
-        window._ros = ros
+        window._workflow.source.client = ros
 
 
 def test_initial_list_mismatch_wins_over_configuration_before_dialog(manual_window):

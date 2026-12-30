@@ -76,7 +76,7 @@ def test_inspection_never_renews_the_grant_between_steps(granted, mode, change):
         if change == "reconnect":
             ros.connection_generation += 1
         if change == "client":
-            window._ros = copy(ros)
+            window._workflow.source.client = copy(ros)
         if change == "session":
             ros.id = "another-simulation"
         window._ros.current_snapshot = replace(_operational_snapshot(armed=True), lease_generation=ros.lease_generation)
