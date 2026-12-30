@@ -179,7 +179,8 @@ def test_cross_device_copy_allows_notices_and_rechecks_delivery(tmp_path, outcom
 
 
 @pytest.mark.integration
-def test_rebinding_during_decode_survives_publication(tmp_path):
+@pytest.mark.parametrize('binding', [{}, {'lease_generation': 42}])
+def test_rebinding_during_decode_survives_publication(tmp_path, binding):
     """A recording snapshot may predate a valid mission notice received during decoding."""
     media = ground(tmp_path)
     unbound = dict(notice(mission=0), source_id='onboard-flight')
@@ -187,7 +188,7 @@ def test_rebinding_during_decode_survives_publication(tmp_path):
 
     def update_during_decode(command, record_id, timeout):
         if command[0] == 'ffmpeg':
-            media.session(notice(mission=9, action='update'))
+            media.session(dict(notice(mission=9, action='update'), **binding))
             assert media.store.get(record_id)['metadata']['mission_sequence'] == 9
         return run(command, record_id, timeout)
 
@@ -200,6 +201,10 @@ def test_rebinding_during_decode_survives_publication(tmp_path):
         assert record['metadata']['mission_sequence'] == 9
         assert record['metadata']['source_id'] == 'delivery-gui'
         assert record['metadata']['duration'] > 0 and record['state'] == 'incomplete'
+        inventory = media.inventory()
+        published = next(item for item in inventory['records'] if item['id'] == record_id)
+        for value in (record['metadata'], published, inventory['deliveries'][0]):
+            assert value.get('lease_generation', 0) == binding.get('lease_generation', 0)
     finally:
         close(media)
 
@@ -409,6 +414,35 @@ def test_failure_stops_retry_and_processing_across_restart(tmp_path, cause):
         media.session(payload)
         assert not media.sessions
         assert ('uav002', 'session-one') in media.store.stopped_sessions
+    finally:
+        close(media)
+
+
+def test_late_failure_cannot_stop_or_claim_a_different_grant(tmp_path):
+    """Restart with two earlier failures and then receive a third owner's same ticket."""
+    media = ground(tmp_path)
+    failure = dict(source_id='delivery-gui', mission_sequence=8, error='legacy')
+    try:
+        media.fail_delivery(failure)
+        media.fail_delivery(dict(failure, lease_generation=41, error='previous'))
+    finally:
+        close(media)
+    media = ground(tmp_path)
+    current = dict(notice('new', action='start'), lease_generation=42)
+    try:
+        media.session(current)
+        media.session(dict(notice('new', mission=0, action='start'), source_id='onboard-flight'))
+        assert media.sessions['uav002'].metadata['mission_sequence'] == 8
+        assert media.delivery_status('uav002', 'new')['lease_generation'] == 42
+        with pytest.raises(ValueError, match='任务'):
+            media.fail_delivery(dict(failure, aircraft_id='uav002', session_id='new', lease_generation=41))
+        media.session(dict(notice('old'), lease_generation=41))
+        media.session(notice('archive'))
+        assert media.delivery_status('uav002', 'old')['error'] == 'previous'
+        assert media.delivery_status('uav002', 'archive')['error'] == 'legacy'
+        assert ('uav002', 'new') not in media.store.stopped_sessions
+        media.fail_delivery(dict(failure, lease_generation=42, error='current'))
+        assert media.delivery_status('uav002', 'new')['error'] == 'current'
     finally:
         close(media)
 

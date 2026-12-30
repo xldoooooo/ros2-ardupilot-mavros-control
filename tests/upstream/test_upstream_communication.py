@@ -377,7 +377,7 @@ def test_status_projector_matches_gui_progress_and_telemetry_rules() -> None:
     projector.observe_video_status(
         VideoServiceSnapshot(
             service_available=True,
-            interface_version="3.2",
+            interface_version="3.3",
             running=False,
             state="stopped",
             video_directory="/home/share",
@@ -486,7 +486,7 @@ def test_status_projector_never_reports_unfinalized_recording_as_video_path() ->
     projector.observe_video_status(
         VideoServiceSnapshot(
             service_available=True,
-            interface_version="3.2",
+            interface_version="3.3",
             running=True,
             state="running",
             image_directory="/home/share/jpg",
@@ -526,9 +526,9 @@ def _land_progress(
 ) -> CommandResult:
     """从实际可靠消息读取入口产生一条非终态回执。"""
     results = CommandResults(EventLog())
-    results.submitted(CommandRequest(ticket, "land"), source)
+    results.submitted(CommandRequest(ticket, "land", lease_generation=41), source)
     results.ingest(SimpleNamespace(
-        sequence=ticket, command="land", source_id=source, message=message, final=False,
+        sequence=ticket, command="land", source_id=source, lease_generation=41, message=message, final=False,
     ), True)
     return results.results_after(0)[0]
 

@@ -402,6 +402,7 @@ class UpstreamCommunicationService:
         point_indexes: tuple[int, ...],
         *,
         source_id: str = "",
+        lease_generation: int = 0,
         aircraft_id: str = "",
         command_id: str = "",
         waypoints: WaypointCollection | None = None,
@@ -409,7 +410,8 @@ class UpstreamCommunicationService:
     ) -> None:
         """绑定原始航点类型与可靠 ticket，避免普通点被当成巡检点。"""
         self._projector.begin_mission(
-            ticket, kind, point_indexes, source_id=source_id, aircraft_id=aircraft_id,
+            ticket, kind, point_indexes, source_id=source_id, lease_generation=lease_generation,
+            aircraft_id=aircraft_id,
             command_id=command_id, waypoints=waypoints, origin=origin or self._current_origin(),
         )
 

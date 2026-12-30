@@ -92,7 +92,9 @@ class RosConnection:
             if kind is AcquireControl.Request:
                 required.extend(("client_instance", "cancel_acquire_sequence"))
             elif kind is ControlStatus:
-                required.append("lease_client_instance")
+                required.extend(("lease_client_instance", "active_command_lease_generation"))
+                if fields.get("active_command_source_id") != "string":
+                    raise RuntimeError("请重建 guided_interfaces，ControlStatus 缺少任务来源字段")
             for field in required:
                 if fields.get(field) != "uint64":
                     raise RuntimeError(f"请重建 guided_interfaces，缺少 {kind.__name__}.{field} 持权字段")
@@ -179,16 +181,14 @@ class RosConnection:
                     durability=rclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL,
                 ),
             ),
-            node.create_subscription(
-                VideoCaptureResult,
-                "/video_service/capture_result",
-                video.add_capture,
-                rclpy.qos.QoSProfile(
-                    depth=256,
-                    reliability=rclpy.qos.ReliabilityPolicy.RELIABLE,
-                ),
-            ),
         )
+        if VideoCaptureResult.get_fields_and_field_types().get("lease_generation") == "uint64":
+            self._subscriptions += (node.create_subscription(
+                VideoCaptureResult, "/video_service/capture_result", video.add_capture,
+                rclpy.qos.QoSProfile(depth=256, reliability=rclpy.qos.ReliabilityPolicy.RELIABLE),
+            ),)
+        else:
+            self._events.warn("video", "已停用抓拍回执，需重建 guided_interfaces 以识别任务持权代次")
         if hardware:
             self._subscribe_calibration_config(node, status_qos, telemetry)
 

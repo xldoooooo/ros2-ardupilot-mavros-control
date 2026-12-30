@@ -107,7 +107,7 @@ def test_waypoint_configuration_matches_generated_types(interface: str) -> None:
 
 @pytest.mark.parametrize("interface", [
     "AcquireControl", "ControlStatus", "ControlHeartbeat", "FlightCommand", "ExecuteWaypoints",
-    "MotionIntent", "SetGpsOrigin", "SetNavigationMode", "CommandResult",
+    "MotionIntent", "SetGpsOrigin", "SetNavigationMode", "CommandResult", "VideoCapture", "VideoCaptureResult",
 ])
 def test_lease_generation_is_explicit_on_the_wire(interface):
     """命令、续租、释放与回执都要使用机载签发的代次。"""
@@ -116,11 +116,14 @@ def test_lease_generation_is_explicit_on_the_wire(interface):
 
     root = PROJECT_ROOT / "src" / "guided_interfaces"
     fields = ["lease_generation"]
-    if interface in ("ControlHeartbeat", "ControlStatus", "CommandResult", "MotionIntent"):
+    if interface in ("ControlHeartbeat", "ControlStatus", "CommandResult", "MotionIntent",
+                     "VideoCapture", "VideoCaptureResult"):
         source = parse_message_file("guided_interfaces", root / "msg" / f"{interface}.msg")
         generated = getattr(msg, interface)
         if interface == "ControlStatus":
-            fields.append("lease_client_instance")
+            fields.extend(("lease_client_instance", "active_command_lease_generation"))
+            assert {f.name: str(f.type) for f in source.fields}["active_command_source_id"] == "string"
+            assert generated.get_fields_and_field_types()["active_command_source_id"] == "string"
     else:
         service = parse_service_file("guided_interfaces", root / "srv" / f"{interface}.srv")
         source, generated = service.request, getattr(srv, interface).Request

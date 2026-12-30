@@ -166,6 +166,8 @@ class VehicleTelemetry:
                 and getattr(message, "lease_client_instance", 0) == self._client_instance
             ),
             active_command_sequence=message.active_command_sequence,
+            active_command_source_id=str(getattr(message, "active_command_source_id", "")),
+            active_command_lease_generation=int(getattr(message, "active_command_lease_generation", 0)),
             waypoint_index=message.waypoint_index,
             waypoint_count=message.waypoint_count,
             waypoint_arrival_failure_count=message.waypoint_arrival_failure_count,

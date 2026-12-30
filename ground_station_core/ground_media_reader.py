@@ -69,7 +69,7 @@ class GroundMediaReader:
     def _failure_key(value: Mapping[str, Any]) -> tuple[str, ...]:
         """同机同票也可能分属不同航次，旧通知没有会话号时保留原匹配范围。"""
         return tuple(str(value.get(name, "")) for name in (
-            "aircraft_id", "session_id", "source_id", "mission_sequence"
+            "aircraft_id", "session_id", "source_id", "lease_generation", "mission_sequence"
         ))
 
     def fail_delivery(self, payload: Mapping[str, Any]) -> None:

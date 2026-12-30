@@ -41,6 +41,7 @@ class _MissionState:
     origin: CommandOrigin
     waypoints: WaypointCollection | None = None
     source_id: str = ""
+    lease_generation: int = 0
     aircraft_id: str = ""
     command_id: str = ""
     simulated_photos: dict[int, str] = field(default_factory=dict)
@@ -147,6 +148,7 @@ class UpstreamStatusProjector:
         point_indexes: tuple[int, ...],
         *,
         source_id: str = "",
+        lease_generation: int = 0,
         aircraft_id: str = "",
         command_id: str = "",
         waypoints: WaypointCollection | None = None,
@@ -163,6 +165,7 @@ class UpstreamStatusProjector:
                 point_indexes=tuple(point_indexes),
                 waypoints=points,
                 source_id=source_id,
+                lease_generation=lease_generation,
                 aircraft_id=aircraft_id,
                 origin=origin or CommandOrigin("", self._client_no(), self._flight_type),
                 command_id=command_id,
@@ -360,6 +363,7 @@ class UpstreamStatusProjector:
             mission = next((item for item in missions if (
                 item is not None and item.kind == "inspection"
                 and event.mission_sequence == item.ticket
+                and event.lease_generation == item.lease_generation
                 and (not item.source_id or event.source_id == item.source_id)
                 and 1 <= event.waypoint_index <= len(item.point_indexes)
                 and (item.waypoints is None or item.waypoints[event.waypoint_index - 1].is_inspection)
@@ -413,7 +417,8 @@ class UpstreamStatusProjector:
     def _observe_mission(self, snapshot: VehicleSnapshot) -> None:
         """按机载 current-target 索引计算已完成格数，与 GUI 采用同一规则。"""
         mission = self._mission
-        if mission is None:
+        if (mission is None or snapshot.active_command_lease_generation != mission.lease_generation
+                or (mission.lease_generation and snapshot.active_command_source_id != mission.source_id)):
             return
         if (
             snapshot.active_mode is FlightMode.WAYPOINT
@@ -455,9 +460,13 @@ class UpstreamStatusProjector:
             if not isinstance(metadata, Mapping):
                 continue
             sequence = record.get("mission_sequence", metadata.get("mission_sequence"))
+            # 旧目录无代次，只能匹配旧任务。双处标注不一致时也不得借用。
+            generation = record.get("lease_generation", metadata.get("lease_generation", 0))
             if (
                 str(metadata.get("source_id", "")) == mission.source_id
                 and str(sequence) == str(mission.ticket)
+                and str(generation) == str(mission.lease_generation)
+                and str(metadata.get("lease_generation", generation)) == str(generation)
                 and (not mission.aircraft_id or record.get("aircraft_id") == mission.aircraft_id)
             ):
                 records.append(record)
@@ -692,6 +701,8 @@ class UpstreamStatusProjector:
                     "aircraft_id": mission.aircraft_id, "source_id": mission.source_id,
                     "mission_sequence": mission.ticket, "error": reason,
                 }
+                if mission.lease_generation:
+                    payload["lease_generation"] = mission.lease_generation
                 session_id = str(delivery.get("session_id") or video.get("session_id") or "")
                 if session_id:
                     payload["session_id"] = session_id

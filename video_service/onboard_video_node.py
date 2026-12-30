@@ -46,11 +46,17 @@ from video_service.camera_app.onboard_config import OnboardVideoSettings, load_o
 from video_service.onboard_media import OnboardMedia
 
 # 独立媒体协议版本，与飞行接口分开维护。
-VIDEO_INTERFACE_VERSION = "3.2"
+VIDEO_INTERFACE_VERSION = "3.3"
 # 独立视频节点的固定 ROS 接口前缀。
 VIDEO_PREFIX = "/video_service"
 # 所有入口共享同一 Linux 抽象地址，异常退出也不留下锁文件。
 _VIDEO_INSTANCE = b"\0ros2-ardupilot-onboard-video"
+
+
+def _stamp_ns(message) -> int:
+    """只比较机载发布的任务与本机录像时间，不使用面板的跨机时钟。"""
+    stamp = message.header.stamp
+    return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
 
 
 class OnboardVideoNode(Node):
@@ -62,6 +68,13 @@ class OnboardVideoNode(Node):
         controller: CameraController | None = None,
         context: Any | None = None,
     ) -> None:
+        # 旧生成物可能静默丢弃新增字段，不能用当前持权补全原任务。
+        for message in (VideoCapture, VideoCaptureResult, CommandResult, ControlStatus):
+            fields = message.get_fields_and_field_types()
+            field = "active_command_lease_generation" if message is ControlStatus else "lease_generation"
+            if (fields.get(field) != "uint64"
+                    or message is ControlStatus and fields.get("active_command_source_id") != "string"):
+                raise RuntimeError("请重建 guided_interfaces，视频服务无法识别航点任务持权代次")
         super().__init__("video_service_node", context=context)
         self._settings: OnboardVideoSettings | None = None
         self._configuration_error = ""
@@ -86,7 +99,10 @@ class OnboardVideoNode(Node):
         self._media = None
         if controller is None and self._settings and self._settings.media:
             try:
-                self._media = OnboardMedia(self._controller, self._settings.media, config_dir().name)
+                self._media = OnboardMedia(
+                    self._controller, self._settings.media, config_dir().name,
+                    clock_ns=lambda: self.get_clock().now().nanoseconds,
+                )
             except (OSError, ValueError, KeyError) as exc:
                 self._configuration_error = f"媒体传输初始化失败：{exc}"
         self._shutdown = threading.Event()
@@ -95,8 +111,8 @@ class OnboardVideoNode(Node):
         self._last_state_sequence: dict[str, int] = {}
         # 每个面板进程以首条命令建立发送端本地时间基准，绝不比较两机绝对墙钟。
         self._state_clock_anchors: dict[str, tuple[int, int]] = {}
-        self._seen_capture_keys: set[tuple[str, int, int]] = set()
-        self._seen_capture_order: deque[tuple[str, int, int]] = deque(maxlen=1024)
+        self._seen_capture_keys: set[tuple[str, int, int, int]] = set()
+        self._seen_capture_order: deque[tuple[str, int, int, int]] = deque(maxlen=1024)
 
         transient_status = QoSProfile(
             depth=1,
@@ -160,15 +176,21 @@ class OnboardVideoNode(Node):
     def _on_flight_status(self, message: ControlStatus) -> None:
         """视频服务中途启动时，从只读任务状态恢复当前媒体归属。"""
         if self._media and message.control_mode == ControlStatus.MODE_WAYPOINT:
-            self._media.update_mission(message.lease_owner, message.active_command_sequence)
+            self._media.update_mission(
+                message.active_command_source_id, message.active_command_sequence,
+                message.active_command_lease_generation, stamp_ns=_stamp_ns(message),
+            )
 
     def _on_mission_result(self, message: CommandResult) -> None:
         """只读可靠任务结果，关联巡检归属并记录实际降落时刻。"""
         if self._media and message.command == "waypoints" and message.status == CommandResult.STATUS_RUNNING:
-            self._media.update_mission(message.source_id, message.sequence)
+            self._media.update_mission(
+                message.source_id, message.sequence, message.lease_generation, stamp_ns=_stamp_ns(message),
+            )
         if (self._media and message.command == "land" and message.final
                 and message.status == CommandResult.STATUS_SUCCEEDED):
-            self._media.mark_landed()
+            self._media.mark_landed(source_id=message.source_id, lease_generation=message.lease_generation,
+                                    stamp_ns=_stamp_ns(message))
 
     def _on_control(self, message: VideoControl) -> None:
         """回调只排队最新期望状态，不执行设备或外部进程 I/O。"""
@@ -243,7 +265,7 @@ class OnboardVideoNode(Node):
     def _on_capture(self, message: VideoCapture) -> None:
         """每条截图命令独立排队；队列满也逐条发布明确失败结果。"""
         # 飞控节点重启后抓拍计数从零开始，新任务不能被上一轮计数去重。
-        key = (str(message.source_id), int(message.mission_sequence), int(message.sequence))
+        key = (message.source_id, message.lease_generation, message.mission_sequence, message.sequence)
         if key in self._seen_capture_keys:
             return
         if len(self._seen_capture_order) == self._seen_capture_order.maxlen:
@@ -306,13 +328,23 @@ class OnboardVideoNode(Node):
             try:
                 # 取图期间控制线程可以停机或重开，归档只能使用取图前的会话。
                 options = dict(kind=kind, photo_no=str(command.photo_no))
+                mission = None
+                if kind != "manual":
+                    mission = (command.source_id, command.mission_sequence, command.lease_generation)
+                    if not all(mission) or _stamp_ns(command) <= 0:
+                        raise ValueError("航点抓拍缺少来源、任务票号、持权代次或到点时间")
+                elif command.mission_sequence or command.lease_generation:
+                    raise ValueError("手动抓拍不能指定航点任务")
                 if self._media:
-                    session, options['recording_id'] = self._media.capture_session(owner)
+                    session, options['recording_id'] = self._media.capture_session(
+                        owner, mission=mission, stamp_ns=_stamp_ns(command),
+                    )
                 result = self._controller.request_snapshot(**options)
                 if self._media:
                     self._media.capture(result['path'], {
                         'source_id': str(command.source_id), 'sequence': int(command.sequence),
                         'mission_sequence': int(command.mission_sequence),
+                        'lease_generation': int(command.lease_generation),
                         'waypoint_index': int(command.waypoint_index), 'photo_no': str(command.photo_no),
                     }, session=session)
             except (CameraServiceError, OSError, ValueError) as exc:
@@ -339,12 +371,13 @@ class OnboardVideoNode(Node):
         result.success = bool(success)
         result.kind = command.kind
         result.mission_sequence = command.mission_sequence
+        result.lease_generation = command.lease_generation
         result.waypoint_index = command.waypoint_index
         result.photo_no = command.photo_no
         result.path = path
         result.message = message
         self._capture_result_publisher.publish(result)
-        detail = (f"抓拍结果：source={command.source_id} mission={command.mission_sequence} "
+        detail = (f"抓拍结果：source={command.source_id} grant={command.lease_generation} mission={command.mission_sequence} "
                   f"capture={command.sequence} waypoint={command.waypoint_index} "
                   f"photoNo={command.photo_no} success={success} detail={message}")
         if success:

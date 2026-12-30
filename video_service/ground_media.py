@@ -39,7 +39,7 @@ from video_service.archive_jobs import ArchiveJobs
 from video_service.recording_session import RecordingFragment, RecordingSession
 from video_service.stream_processes import StreamProcesses, relay_group_exists
 from video_service.video_delivery import (
-    DeliveryChoice, DeliveryLedger, UploadHistory, choose_live, choose_rebuilt, recording_pending,
+    DeliveryChoice, DeliveryLedger, UploadHistory, choose_live, choose_rebuilt, mission_fields, recording_pending,
 )
 
 # A landed inspection must finish video delivery within this configurable interval.
@@ -269,12 +269,16 @@ class GroundMedia:
             if failure:
                 self.fail_delivery(failure)
                 return
+            binding = mission_fields(self._ledger.status(key))
             if payload.get('mission_sequence') and payload.get('source_id'):
                 for record in self.store.records():
                     if (record['aircraft_id'], record['session_id']) == key and record['kind'] == 'video':
                         metadata = dict(record['metadata'])
-                        metadata.update(source_id=payload['source_id'], mission_sequence=payload['mission_sequence'])
+                        metadata.update(binding)
                         self.store.update(record['id'], metadata=metadata)
+            elif binding:
+                # A durable session_start may arrive after a live notice has bound the task.
+                payload = {**payload, **binding}
             if self._ledger.ended(key):
                 self._retry_fragments(key)
                 self._save_sessions()
@@ -549,8 +553,7 @@ class GroundMedia:
                 return False
             # A binding can arrive after detaching the fragment, even during the decode.
             delivery = self._ledger.status(identity)
-            if delivery.get('mission_sequence'):
-                metadata.update(source_id=delivery['source_id'], mission_sequence=delivery['mission_sequence'])
+            metadata.update(mission_fields(delivery))
             self.store.register_processed(prepared, aircraft, session, metadata, record_id=record_id, prepared=True)
             return True
 
@@ -798,6 +801,7 @@ class GroundMedia:
                     record['missing_reason'] = f"机载原片状态：{original['state']}"
             record.update({key: record['metadata'].get(key, '') for key in
                            ('mission_sequence', 'waypoint_index', 'photo_no', 'source_id')})
+            record['lease_generation'] = record['metadata'].get('lease_generation', 0)
             relative = self.store.public_url(record)
             if record.get('path') and not relative and record['state'] in {'ready', 'incomplete'}:
                 record.update(state='missing', error='地面处理文件缺失，下载暂不可用')
