@@ -483,7 +483,8 @@ private:
   double avoidance_resume_seconds_{0.4};  // CHECK_LINE stopped/clear window; PLAN joins immediately.
   double avoidance_join_position_tolerance_{0.08}, avoidance_join_velocity_tolerance_{0.08};
   bool avoidance_land_latched_{false};  // 超时LAND只在地面且解除武装后清除。
-  SteadyTime avoidance_last_land_attempt_{};
+  // 接管即撤销本次重试，独立于等待落地证据的任务闭锁。
+  std::optional<SteadyTime> avoidance_last_land_attempt_;
   // Every LAND path shares one in-flight request. Only avoidance may retry it.
   std::optional<std::int64_t> avoidance_land_service_request_;
   std::uint64_t avoidance_land_request_generation_{0};

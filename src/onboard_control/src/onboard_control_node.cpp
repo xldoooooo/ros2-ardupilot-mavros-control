@@ -492,6 +492,7 @@ void OnboardControlNode::on_fcu_state(
   if (flight_.observe_control_mode(state.connected, state.armed, state.mode)) {
     navigation_.end_hold();
     link_loss_started_.reset();
+    avoidance_last_land_attempt_.reset();
     if (flight_.task() == ActiveTask::kLand) {
       finish_land(guided_interfaces::msg::CommandResult::STATUS_CANCELLED,
         "飞控已由外部接管，降落结果未确认");
@@ -1499,7 +1500,10 @@ void OnboardControlNode::update_land_confirmation()
   const bool ground = fresh_on_ground(SteadyClock::now());
   const bool pending = flight_.task() == ActiveTask::kLand;
   const bool touchdown = ground && (!pending || flight_.after_land_request(fcu_.landing().received));
-  if (touchdown) {avoidance_land_latched_ = false;}
+  if (touchdown) {
+    avoidance_land_latched_ = false;
+    avoidance_last_land_attempt_.reset();
+  }
   if (!pending) {return;}
   if (!state.connected) {
     finish_land(Result::STATUS_FAILED, "飞控连接中断，降落结果未知");
