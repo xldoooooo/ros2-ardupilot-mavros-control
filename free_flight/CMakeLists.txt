@@ -1,0 +1,18 @@
+# Standalone trajectory library and ground preview bindings. No ROS dependencies.
+cmake_minimum_required(VERSION 3.16)
+project(free_flight LANGUAGES CXX)
+find_package(Eigen3 REQUIRED)
+add_library(free_flight STATIC trajectory.cpp)
+target_compile_features(free_flight PUBLIC cxx_std_17)
+target_include_directories(free_flight PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(free_flight PUBLIC Eigen3::Eigen)
+set_target_properties(free_flight PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+option(FREE_FLIGHT_PYTHON "Build offline preview bindings" ON)
+if(FREE_FLIGHT_PYTHON)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter Development.Module)
+  find_package(pybind11 CONFIG REQUIRED)
+  pybind11_add_module(_native NO_EXTRAS bindings.cpp)
+  target_link_libraries(_native PRIVATE free_flight)
+  set_target_properties(_native PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+endif()

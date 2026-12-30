@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -337,7 +338,7 @@ class WaypointPanel(QWidget):
         hide_table = short and (parameters or self._tools_visible)
         if self.table.isHidden() != hide_table:
             self.table.setHidden(hide_table)
-        for control in (self.editor_card.title_label, self.editor_card.help_icon,
+        for control in (self.editor_card.title_label, self.editor_card.help_icon, self.free_flight_button,
                         self.coordinates_row, self.controls_row):
             if control.isHidden() == self._tools_visible:
                 control.setVisible(self._tools_visible)
@@ -364,6 +365,23 @@ class WaypointPanel(QWidget):
         if self.parameters.isVisible():
             self.editor_scroll.ensureWidgetVisible(self.parameters, 0, 0)
 
+    def _open_free_flight(self) -> None:
+        """只传坐标副本。缺少本机扩展时保留原航点编辑和执行功能。"""
+        try:
+            from .free_flight_preview import FreeFlightPreview
+        except ImportError as exc:
+            QMessageBox.warning(
+                self, "自由飞行预览不可用",
+                f"请在项目根目录运行 bash scripts/ground/build_free_flight.sh\n{exc}",
+            )
+            return
+        window = self.findChild(FreeFlightPreview)
+        if window is None:
+            window = FreeFlightPreview(self.waypoints, self)
+        window.showNormal()
+        window.raise_()
+        window.activateWindow()
+
     def _build_editor_card(self) -> Card:
         """创建航点输入与可伸缩表格：仅中间列表随面板高度变长。"""
         card = Card(
@@ -380,6 +398,11 @@ class WaypointPanel(QWidget):
         self.source_label.setObjectName("mutedLabel")
         card.title_row.addWidget(self.source_label)
         self._source = "本地"
+        self.free_flight_button = self._button("自由飞行预览", "neutral", "freeFlightPreview")
+        self.free_flight_button.setProperty("compact", True)
+        self.free_flight_button.setToolTip("在独立窗口预览当前航点的副本，不下发任务")
+        self.free_flight_button.clicked.connect(self._open_free_flight)
+        card.title_row.addWidget(self.free_flight_button)
         self.expand_button = self._button("展开全表", "neutral", "expandRoute")
         self.expand_button.setProperty("compact", True)
         self.expand_button.hide()

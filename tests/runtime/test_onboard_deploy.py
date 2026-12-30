@@ -949,6 +949,8 @@ def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None
         return path
 
     setup = write_script("scripts/ground/setup_ground_station.sh", GROUND_SETUP.read_text())
+    preview_build = "scripts/ground/build_free_flight.sh"
+    write_script(preview_build, (PROJECT_ROOT / preview_build).read_text())
     write_script("scripts/lib/runtime_common.bash", """
         runtime_source_environment_file() { :; }
         runtime_detect_ros_setup() { echo fake; }

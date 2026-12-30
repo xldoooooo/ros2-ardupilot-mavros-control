@@ -11,6 +11,7 @@ GROUND = ("runtime", "flight", "waypoints", "upstream", "ui")
 COMMAND_TRANSPORT = ("flight", "waypoints", "runtime", "upstream", "route-upload")
 # 面板和主窗口行为只验证实际界面调用链，不附带原生控制/媒体传输套件。
 WAYPOINT_GUI = (
+    "tests/waypoints/test_free_flight.py",
     "tests/waypoints/test_route_preview.py",
     "tests/waypoints/test_preview_scene.py",
     "tests/waypoints/test_world_canvas.py",
@@ -185,6 +186,10 @@ RULES = {
     "ground_station_core/qt_ui/flight_checks.py": ("ground-gui",),
     "ground_station_core/qt_ui/state.py": ("ground-gui",),
     "ground_station_core/qt_ui/waypoint_panel.py": ("waypoint-gui",),
+    "free_flight/*": ("waypoint-gui",),
+    "scripts/ground/build_free_flight.sh": ("waypoint-gui",),
+    "ground_station_core/free_flight.py": ("waypoint-gui",),
+    "ground_station_core/qt_ui/free_flight_*.py": ("waypoint-gui",),
     "ground_station_core/qt_ui/waypoint_preflight.py": ("ground-gui", "waypoint-gui"),
     "ground_station_core/qt_ui/tag_search.py": ("waypoint-gui", "ground-gui"),
     "ground_station_core/qt_ui/route_tag_table.py": ("waypoint-gui",),

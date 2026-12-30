@@ -10,7 +10,7 @@
 ```bash
 sudo apt update
 sudo apt install -y git build-essential cmake pkg-config \
-  python3-colcon-common-extensions python3-venv python3-pytest \
+  python3-colcon-common-extensions python3-venv python3-dev python3-pytest \
   python3-opencv python3-numpy python3-yaml \
   libopencv-dev libpcl-dev libusb-1.0-0-dev libssl-dev libyaml-cpp-dev \
   libeigen3-dev nlohmann-json3-dev pybind11-dev libxcb-cursor0 \
@@ -33,6 +33,7 @@ bash scripts/ground/setup_ground_station.sh
 默认安装 `ground_station`，无需指定界面版本，也无需 RViz2 和 robot_state_publisher。
 
 安装脚本创建 `.venv`、原生构建基础 ROS 包、执行包级测试并安装桌面菜单入口。`correction_native` 使用 Ubuntu 的 `python3-opencv` 和匹配的开发头文件与动态库。`requirements-gui.txt` 限定 MAVProxy 版本，避免其 PyPI OpenCV 依赖覆盖系统绑定。
+地面站安装同时构建[自由飞行离线预览](free-flight.md)的 C++ 扩展。已有地面站可单独运行 `bash scripts/ground/build_free_flight.sh` 后重开，机载端无需安装。
 
 GitHub 直连不可用时，可在与远端核对过 `main` 的开发机用 `git bundle create project.bundle main` 生成源码包，在目标用 `git clone -b main project.bundle <项目目录>` 安装，并把 `origin` 改回项目的 GitHub URL。构建仍在目标机执行。
 

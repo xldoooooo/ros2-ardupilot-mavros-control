@@ -33,6 +33,7 @@ runtime_source_setup "${ros_setup}"
 source "${project_root}/scripts/lib/build_dependencies.bash"
 build_ensure_control_dependencies
 build_ensure_correction_dependencies
+build_ensure_apt_packages python3-dev
 
 # PySide6 requires the cursor library when using X11 or XWayland.
 if [[ "$(dpkg-query -W -f='${Status}' libxcb-cursor0 2>/dev/null || true)" != 'install ok installed' ]]; then
@@ -85,6 +86,7 @@ if [[ ! -x "${project_root}/.venv/bin/python3" ]]; then
   python3 -m venv --system-site-packages "${project_root}/.venv"
 fi
 "${project_root}/.venv/bin/python3" -m pip install -r requirements-gui.txt
+./scripts/ground/build_free_flight.sh
 # GPU drivers are host-specific; the relay can run with its software fallback.
 echo "[ground-setup] GPU video driver setup: video_service/deploy/GROUND_VIDEO_DEPLOYMENT.md"
 
