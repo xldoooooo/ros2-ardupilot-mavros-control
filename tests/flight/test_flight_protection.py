@@ -302,7 +302,8 @@ def test_f5_overdue_heartbeat_cannot_renew_lease(avoidance_node, release):
     if release:
         request.release, request.sequence = True, 102
         assert h.call(h.lease, request).granted
-    delayed = ControlHeartbeat(source_id=request.source_id, sequence=request.sequence + 1, lease_duration_ms=1500)
+    delayed = ControlHeartbeat(source_id=request.source_id, sequence=request.sequence + 1,
+                               lease_generation=request.lease_generation, lease_duration_ms=1500)
     delayed.header.stamp = h.node.get_clock().now().to_msg()
     h.until(lambda: not h.status[-1].lease_active)
     h.spin(.25)

@@ -37,7 +37,7 @@ def test_motion_deltas_belong_to_one_uninterrupted_grant(avoidance_node, change)
     def move(source, x, y):
         """Send one delta with an independent sequence and wait for the accepted ticket."""
         h.sequence += 1
-        delta = MotionIntent(source_id=source, sequence=h.sequence, ttl_ms=3000)
+        delta = MotionIntent(lease_generation=h.lease_generation, source_id=source, sequence=h.sequence, ttl_ms=3000)
         delta.header.stamp = h.node.get_clock().now().to_msg()
         delta.velocity_delta.x, delta.velocity_delta.y = x, y
         h.motion.publish(delta)

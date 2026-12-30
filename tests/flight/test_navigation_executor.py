@@ -323,6 +323,8 @@ def test_recovered_lease_starts_a_new_outage_hold(navigation_node):
             and h.status[-1].control_mode == ControlStatus.MODE_FAILSAFE_HOLD)
     h.leased = True
     h.until(lambda: h.status[-1].lease_active)
+    assert h.status[-1].lease_generation != h.lease_generation
+    h.lease_generation = h.status[-1].lease_generation
     h.spin(1.)  # Recovery outlasts the first outage's original LAND deadline.
     assert "LAND" not in h.mode_calls
     h.leased = False

@@ -111,7 +111,8 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
             pubs["param/event"].publish(hover)
         if lease_active:
             sequence += 1
-            hb = ControlHeartbeat(source_id="reboot-test", sequence=sequence, lease_duration_ms=3000)
+            hb = ControlHeartbeat(source_id="reboot-test", sequence=sequence, lease_duration_ms=3000,
+                                  lease_generation=lease_generation)
             hb.header.stamp = node.get_clock().now().to_msg()
             heartbeats.publish(hb)
     node.create_timer(0.05, tick)
@@ -129,6 +130,10 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
         sequence += 1
         req = typ.Request(source_id="reboot-test", sequence=sequence)
         req.stamp = node.get_clock().now().to_msg()
+        if typ is AcquireControl:
+            req.client_instance = 27
+        else:
+            req.lease_generation = lease_generation
         return req
     def reboot():
         req = request(FlightCommand)
@@ -148,6 +153,8 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
             future = lease.call_async(req)
             until(future.done)
             assert future.result().granted
+            lease_generation = future.result().lease_generation
+            assert lease_generation
             lease_active = True
             saved = GeoPointStamped()
             saved.position.latitude = 30.0

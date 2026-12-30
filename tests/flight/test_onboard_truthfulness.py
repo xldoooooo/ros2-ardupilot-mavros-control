@@ -241,7 +241,7 @@ def test_onboard_reports_telemetry_and_confirms_origin_and_land() -> None:
         assert interval_requests == [
             (32, 100.), (31, 100.), (105, 100.), (1, 1.), (33, 5.), (245, 2.), (83, 50.),
         ]
-        assert measured.interface_version == "3.8"
+        assert measured.interface_version == "3.9"
         assert measured.line_follow_protocol == 1
         assert measured.tag_search_protocol == 0  # 本夹具没有校准服务，不能宣告寻码可用。
         assert measured.waypoint_arrival_failure_count == 0
@@ -271,19 +271,20 @@ def test_onboard_reports_telemetry_and_confirms_origin_and_land() -> None:
 
         # 初始绝对墙钟故意快 7 天；租约必须以地面本地时间建立相对基准。
         sender_offset_seconds = 7 * 24 * 60 * 60
-        lease = AcquireControl.Request()
+        lease = AcquireControl.Request(client_instance=81)
         lease.stamp = sender_stamp(sender_offset_seconds)
         lease.source_id = "truth-gcs"
         lease.sequence = 1
         lease.lease_duration_ms = 5000
-        assert call(lease_client, lease).granted
+        grant = call(lease_client, lease)
+        assert grant.granted and grant.lease_generation
 
         # 模拟地面站墙钟被重新校准到慢 11 天；有序心跳应重建基准而不中断租约。
         assert spin_until(
             lambda: node.count_subscribers("/truth_onboard/heartbeat") == 1
         )
         sender_offset_seconds = -11 * 24 * 60 * 60
-        heartbeat = ControlHeartbeat()
+        heartbeat = ControlHeartbeat(lease_generation=grant.lease_generation)
         heartbeat.header.stamp = sender_stamp(sender_offset_seconds)
         heartbeat.source_id = "truth-gcs"
         heartbeat.sequence = 2
@@ -293,7 +294,7 @@ def test_onboard_reports_telemetry_and_confirms_origin_and_land() -> None:
             executor.spin_once(timeout_sec=0.05)
             time.sleep(0.03)
 
-        origin = SetGpsOrigin.Request()
+        origin = SetGpsOrigin.Request(lease_generation=grant.lease_generation)
         origin.stamp = sender_stamp(sender_offset_seconds)
         origin.source_id = "truth-gcs"
         origin.sequence = 1
@@ -342,7 +343,7 @@ def test_onboard_reports_telemetry_and_confirms_origin_and_land() -> None:
         # 同一 FCU 会话中重复连接时，ArduPilot 不保证再次广播未变化原点。
         # 已有匹配回读必须幂等成功，并且不发送无意义的第二轮写请求。
         first_request_count = len(origin_requests)
-        repeated_origin = SetGpsOrigin.Request()
+        repeated_origin = SetGpsOrigin.Request(lease_generation=grant.lease_generation)
         repeated_origin.stamp = sender_stamp(sender_offset_seconds)
         repeated_origin.source_id = "truth-gcs"
         repeated_origin.sequence = 2
@@ -361,7 +362,7 @@ def test_onboard_reports_telemetry_and_confirms_origin_and_land() -> None:
         )
         assert len(origin_requests) == first_request_count
 
-        land = FlightCommand.Request()
+        land = FlightCommand.Request(lease_generation=grant.lease_generation)
         land.stamp = sender_stamp(sender_offset_seconds)
         land.source_id = "truth-gcs"
         land.sequence = 3
@@ -378,7 +379,7 @@ def test_onboard_reports_telemetry_and_confirms_origin_and_land() -> None:
         )
 
         # 相对基准不等于取消 TTL：同一来源中故意回退 30 秒的命令仍须拒绝。
-        stale = FlightCommand.Request()
+        stale = FlightCommand.Request(lease_generation=grant.lease_generation)
         stale.stamp = sender_stamp(sender_offset_seconds - 30)
         stale.source_id = "truth-gcs"
         stale.sequence = 4

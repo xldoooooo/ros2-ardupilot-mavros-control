@@ -14,6 +14,7 @@ def test_lease_arbitration_keeps_source_history_across_release(avoidance_node):
     h.leased = False
     other = h.request(AcquireControl)
     other.source_id, other.sequence, other.lease_duration_ms = "alternate", 1, 299
+    other.lease_generation = 0
     denied = h.call(h.lease, other)
     assert not denied.granted and denied.message == "租约时长超出允许范围"
     other.lease_duration_ms = 5000
@@ -28,7 +29,8 @@ def test_lease_arbitration_keeps_source_history_across_release(avoidance_node):
     for request in (release, other):
         denied = h.call(h.lease, request)
         assert not denied.granted and denied.message == "租约请求序号重复或乱序"
-    restarted = AcquireControl.Request(source_id=release.source_id, stamp=release.stamp, lease_duration_ms=1500)
+    restarted = AcquireControl.Request(source_id=release.source_id, stamp=release.stamp,
+                                       client_instance=release.client_instance, lease_duration_ms=1500)
     for sequence in (1, 2):
         restarted.sequence = sequence
         denied = h.call(h.lease, restarted)
@@ -79,9 +81,9 @@ def test_sender_clock_and_command_sequence_are_shared_by_all_flight_inputs(avoid
     for client, service in ((h.flight, FlightCommand), (h.waypoints, ExecuteWaypoints),
                             (origin, SetGpsOrigin), (navigation, SetNavigationMode)):
         duplicate = service.Request(stamp=lease.stamp, source_id=lease.source_id,
-                                    sequence=flight.sequence, ttl_ms=3000)
+                                    sequence=flight.sequence, ttl_ms=3000, lease_generation=h.lease_generation)
         denied(client, duplicate, "命令序号重复或乱序")
-    motion = MotionIntent(source_id=lease.source_id, sequence=flight.sequence, ttl_ms=3000)
+    motion = MotionIntent(source_id=lease.source_id, sequence=flight.sequence, ttl_ms=3000, lease_generation=h.lease_generation)
     motion.header.stamp = lease.stamp
     h.motion.publish(motion)
     h.until(lambda: h.results)
@@ -115,7 +117,7 @@ def test_lease_boundary_for_first_delivery(avoidance_node, handover):
         """Flight tickets and lease sequences have independent counters on a real client."""
         return FlightCommand.Request(
             source_id="avoidance-test", sequence=1, command=FlightCommand.Request.COMMAND_HOVER,
-            ttl_ms=1500, stamp=stamp,
+            ttl_ms=1500, stamp=stamp, lease_generation=h.lease_generation,
         )
 
     command = None if handover == "clock-step" else make_hover()
@@ -128,10 +130,97 @@ def test_lease_boundary_for_first_delivery(avoidance_node, handover):
         lease(source="peer" if handover == "peer" else "avoidance-test")
     h.spin(1.55 if handover == "expired" else .06)
     if handover == "clock-step":
-        # The existing wire format cannot tell a ~140 ms clock step from a delayed request.
+        # Same source, stamp and ticket. Only the new grant distinguishes this sender clock step.
         command = make_hover()
     reply = h.call(h.flight, command)
     h.spin(.18)
     print("first-delivery", handover, command.sequence, reply.accepted, reply.message,
           h.status[-1].lease_owner, h.status[-1].control_mode, "attitudes", len(h.attitudes))
     assert reply.accepted == (handover in ("renew", "clock-step"))
+    if handover == "reacquire":
+        assert command.lease_generation != h.lease_generation
+        assert reply.message == "命令与当前持权代次不符"
+        assert not h.attitudes
+        # A stale packet cannot consume even the new owner's first flight ticket.
+        assert h.call(h.flight, make_hover()).accepted
+
+
+def test_every_flight_channel_rejects_previous_term_before_spending_ticket(avoidance_node):
+    """One old ticket cannot cancel, replace, steer or maintain the next owner's flight."""
+    from guided_interfaces.msg import CommandResult, MotionIntent
+    from guided_interfaces.srv import AcquireControl, ExecuteWaypoints, FlightCommand, SetGpsOrigin, SetNavigationMode
+
+    h = avoidance_node
+    h.leased = False
+    prefix = h.flight.srv_name.rsplit("/", 1)[0]
+    origin = h.node.create_client(SetGpsOrigin, prefix + "/set_gps_origin")
+    navigation = h.node.create_client(SetNavigationMode, prefix + "/set_navigation_mode")
+    h.until(lambda: origin.service_is_ready() and navigation.service_is_ready()
+            and h.motion.get_subscription_count())
+    old = h.lease_generation
+    stamp = h.node.get_clock().now().to_msg()
+    for release in (True, False):
+        lease = h.request(AcquireControl)
+        lease.release, lease.lease_duration_ms = release, 3000
+        assert h.call(h.lease, lease).granted
+    assert h.lease_generation and h.lease_generation != old
+
+    for generation in (old, 0):
+        kwargs = dict(source_id="avoidance-test", sequence=1, ttl_ms=3000, lease_generation=generation)
+        for client, service in ((h.flight, FlightCommand), (h.waypoints, ExecuteWaypoints),
+                                (origin, SetGpsOrigin), (navigation, SetNavigationMode)):
+            command = service.Request(stamp=stamp, **kwargs)
+            if service is FlightCommand:
+                command.command = command.COMMAND_LAND
+            reply = h.call(client, command)
+            assert not reply.accepted and reply.message == "命令与当前持权代次不符"
+        motion = MotionIntent(**kwargs)
+        motion.header.stamp = stamp
+        h.motion.publish(motion)
+        h.until(lambda: any(r.command == "motion" and r.lease_generation == generation for r in h.results))
+        result = h.results[-1]
+        assert result.status == CommandResult.STATUS_REJECTED and result.final
+        assert result.sequence == 1 and result.message == "命令与当前持权代次不符"
+    assert not h.attitudes
+    current = h.request(FlightCommand)
+    current.command, current.ttl_ms, current.sequence = current.COMMAND_HOVER, 3000, 1
+    assert h.call(h.flight, current).accepted
+    h.until(lambda: any(r.command == "hover" and r.lease_generation == h.lease_generation and r.final
+                        and r.status == CommandResult.STATUS_SUCCEEDED for r in h.results))
+
+
+def test_restarted_client_with_same_name_cannot_borrow_previous_grant(avoidance_node):
+    """A rebooted ground process has a new instance and its own two sequence histories."""
+    from guided_interfaces.msg import ControlHeartbeat
+    from guided_interfaces.srv import AcquireControl, FlightCommand
+
+    h = avoidance_node
+    h.leased = False
+    first = h.request(FlightCommand)
+    first.command, first.ttl_ms = first.COMMAND_HOVER, 3000
+    assert h.call(h.flight, first).accepted
+    old = h.lease_generation
+    late_release = h.request(AcquireControl)
+    late_release.release, late_release.lease_duration_ms, late_release.sequence = True, 3000, 999
+    h.until(lambda: h.heartbeat.get_subscription_count())
+    restarted = AcquireControl.Request(source_id=first.source_id, client_instance=811,
+                                       stamp=first.stamp, sequence=1, lease_duration_ms=1500)
+    assert not h.call(h.lease, restarted).granted
+    release = h.request(AcquireControl)
+    release.release, release.lease_duration_ms = True, 3000
+    assert h.call(h.lease, release).granted
+    restarted.sequence = 2
+    assert h.call(h.lease, restarted).granted
+    current = h.lease_generation
+    h.until(lambda: h.status[-1].lease_active and h.status[-1].lease_generation == current)
+    assert current != old and h.status[-1].lease_client_instance == restarted.client_instance
+    stale = ControlHeartbeat(source_id=first.source_id, sequence=998, lease_generation=old, lease_duration_ms=5000)
+    stale.header.stamp = first.stamp
+    h.heartbeat.publish(stale)
+    assert not h.call(h.lease, late_release).granted
+    h.spin(.2)
+    status = h.status[-1]
+    assert status.lease_generation == current and 0 < status.lease_remaining_ms <= 1500
+    command = h.request(FlightCommand)
+    command.sequence, command.command, command.ttl_ms = 1, first.COMMAND_HOVER, 3000
+    assert h.call(h.flight, command).accepted
