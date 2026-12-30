@@ -280,7 +280,9 @@ def test_status_recovery_detaches_the_retry_before_reacquisition(monkeypatch):
     assert release.release and release.lease_generation == 43 and not release.cancel_acquire_sequence
 
 
-@pytest.mark.parametrize("outcome", ["refused", "lost", "old_status", "granted", "granted_old_status"])
+@pytest.mark.parametrize("outcome", [
+    "refused", "lost", "old_status", "earlier_recovery", "granted", "granted_old_status",
+])
 def test_release_after_grant_hint_expires_before_the_idle_snapshot(monkeypatch, outcome):
     """The 1 s grant hint expires before a pre-grant status ages out at 2.5 s."""
     now = 20.
@@ -309,6 +311,10 @@ def test_release_after_grant_hint_expires_before_the_idle_snapshot(monkeypatch, 
         # An old active status proves nothing about the replacement.
         idle = replace(idle, control_authority=True, lease_active=True,
                        lease_generation=41, lease_grant_sequence=1)
+    elif outcome == "earlier_recovery":
+        # Heartbeat 2 recovered a new term, but cannot account for pending application 3.
+        idle = replace(idle, control_authority=True, lease_active=True,
+                       lease_generation=42, lease_grant_sequence=2)
     with ThreadPoolExecutor(max_workers=1) as worker:
         result = worker.submit(lease.release, True, lambda: idle, 1.)
         assert lease._release_requested.wait(.5)
@@ -317,8 +323,9 @@ def test_release_after_grant_hint_expires_before_the_idle_snapshot(monkeypatch, 
         lease.update(endpoints, state, lambda: idle)
         request, reply = requests[-1]
         assert request.release and not result.done()
-        assert request.lease_generation == (42 if outcome.startswith("granted") else 41)
-        assert request.cancel_acquire_sequence == (3 if outcome in ("lost", "old_status") else 0)
+        recovered = outcome == "earlier_recovery"
+        assert request.lease_generation == (42 if recovered or outcome.startswith("granted") else 41)
+        assert request.cancel_acquire_sequence == (3 if recovered or outcome in ("lost", "old_status") else 0)
         reply.set_result(SimpleNamespace(granted=True))
         lease.update(endpoints, state, lambda: idle)
         assert result.result(timeout=.5)
@@ -425,14 +432,19 @@ def test_denied_reenable_cannot_acknowledge_an_old_withdrawal(monkeypatch, still
         assert result.result(timeout=.5) is still_owned
 
 
-def test_sent_withdrawal_fences_cached_and_delayed_status_before_its_reply():
+def test_sent_withdrawal_fences_cached_and_delayed_status_before_its_reply(monkeypatch):
     """A still-owning server cannot make a released term eligible for heartbeats or commands."""
     from guided_interfaces.msg import ControlStatus
     from ground_station_core.ros_controller import GroundStationRosController
 
+    now = 20.
+    monkeypatch.setattr("ground_station_core.control_lease.time", SimpleNamespace(monotonic=lambda: now))
     client = GroundStationRosController(source_id="test")
-    lease, state, requests = client._lease, LeaseProgress(), []
-    endpoints = _endpoints(requests)
+    lease, state, requests, beats = client._lease, LeaseProgress(), [], []
+    endpoints = replace(
+        _endpoints(requests), heartbeat_type=lambda: SimpleNamespace(header=SimpleNamespace()),
+        heartbeat_publisher=SimpleNamespace(publish=beats.append),
+    )
     lease.enable()
     status = ControlStatus(
         interface_version=INTERFACE_VERSION, lease_owner="test", lease_active=True,
@@ -457,6 +469,11 @@ def test_sent_withdrawal_fences_cached_and_delayed_status_before_its_reply():
     status.lease_grant_sequence = 3
     client._state.update(status)
     assert client.snapshot().control_authority and client.lease_generation == 53
+    lease.update(endpoints, state, client.snapshot)
+    now += 1.2
     status.lease_generation, status.lease_grant_sequence = 830, 1
     client._state.update(status)
     assert not client.snapshot().control_authority and client.lease_generation == 0
+    lease.update(endpoints, state, client.snapshot)
+    assert [(beat.sequence, beat.lease_generation) for beat in beats] == [(4, 53), (5, 53)]
+    assert len(requests) == 2
