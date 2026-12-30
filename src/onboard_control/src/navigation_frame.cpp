@@ -178,6 +178,9 @@ bool OnboardControlNode::navigation_ready(
 /** Retarget ordinary corrections or brake locally after localization failure. */
 void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt_seconds)
 {
+  // After an airborne restart this process only observes until a command takes control.
+  // An incomplete map must not create a flight task while FCU parameters are still arriving.
+  if (!flight_.engaged() && flight_.task() == ActiveTask::kNone) {return;}
   std::string reason;
   bool ready = navigation_ready(now, reason, true);
   if (ready && navigation_.frame() == "map" && flight_.task() == ActiveTask::kWaypoint &&
