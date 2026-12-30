@@ -43,7 +43,6 @@ public:
   FlightMode mode() const {return mode_;}
   std::uint8_t mode_code() const {return static_cast<std::uint8_t>(mode_);}
   bool engaged() const {return engaged_;}
-  bool has_online_state() const {return control_ != Control::kUnknown;}
   bool external_control() const {return control_ == Control::kExternal;}
   bool fcu_landing() const {return control_ == Control::kLanding;}
 
@@ -62,8 +61,7 @@ public:
       control_ = Control::kLanding;
       return false;
     }
-    // On a mid-air restart, GUIDED alone cannot exclude a previous pilot takeover.
-    if (mode == "GUIDED" && control_ == Control::kGuided) {return false;}
+    if (mode == "GUIDED" && !fcu_landing()) {return false;}
     control_ = Control::kExternal;
     idle();
     return true;
@@ -232,8 +230,8 @@ private:
   ActiveTask task_{ActiveTask::kNone};
   FlightMode mode_{FlightMode::kIdle};
   bool engaged_{};
-  enum class Control {kUnknown, kGuided, kLanding, kExternal};
-  Control control_{Control::kUnknown};  // Independent of task cancellation, leases and reconnects.
+  enum class Control {kGuided, kLanding, kExternal};
+  Control control_{Control::kGuided};  // Independent of task cancellation, leases and reconnects.
   Time started_{}, height_wait_started_{};
   Time land_requested_{};  // Unlike the timeout clock, ACKs cannot renew the evidence boundary.
   bool land_sent_{}, land_observed_{};
