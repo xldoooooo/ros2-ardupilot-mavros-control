@@ -203,3 +203,73 @@ def test_navigation_restart_boundaries(restart_clock, elapsed, failed, recovered
             assert window.activity_banner.message_label.text() == expected
     finally:
         _close_window(window)
+
+
+@pytest.mark.parametrize("operation", ["flight-controller", "onboard", "switch"])
+@pytest.mark.parametrize("handover", ["unchanged", "confirmation", "before-call"])
+def test_maintenance_confirmation_cannot_borrow_a_later_grant(tmp_path, operation, handover):
+    """Keep the same name and connection. Change only the grant before or after UI revalidation."""
+    from builtin_interfaces.msg import Time
+    from guided_interfaces.srv import FlightCommand, SetNavigationMode
+
+    from ground_station_core.command_transport import CommandEndpoints, ServiceEndpoint
+
+    idle = replace(_operational_snapshot(armed=False), on_ground=True, lease_generation=41)
+    window, ros = _window(idle, factory=_window_factory(tmp_path))
+    try:
+        window._timer.stop()
+        window._environment_active, window._connection_mode = True, "hardware"
+        client = GroundStationRosController(source_id=ros.source_id)
+        client.enable_control()
+        client._state._snapshot = idle
+        ros.connection_generation, ros.lease_generation = client.connection_generation, 41
+        ros.results_after, ros.wait_for_result = client.results_after, client.wait_for_result
+        method = "request_reboot_fcu" if operation == "flight-controller" else "request_navigation_mode"
+        confirmations, tickets, sent = [], [], []
+
+        def reacquire():
+            ros.current_snapshot = client._state._snapshot = replace(idle, lease_generation=42)
+            ros.lease_generation = 42
+
+        def confirm(*args, **kwargs):
+            confirmations.append(args[0])
+            if handover == "confirmation":
+                reacquire()
+            return True
+
+        def submit(*args, **kwargs):
+            if handover == "before-call":
+                reacquire()
+            tickets.append(getattr(client, method)(*args, **kwargs))
+            return tickets[-1]
+
+        window._confirm_action = confirm
+        setattr(ros, method, submit)
+        window._refresh()
+        if operation == "flight-controller":
+            window._reboot_fcu()
+        else:
+            window.navigation_switch.setChecked(operation == "switch")
+            window._request_navigation_restart(same_mode=operation == "onboard")
+
+        assert len(confirmations) == 1
+        service = SimpleNamespace(service_is_ready=lambda: True, call_async=sent.append)
+        clock = SimpleNamespace(now=lambda: SimpleNamespace(to_msg=Time))
+        client._command_transport(CommandEndpoints(
+            node=SimpleNamespace(get_clock=lambda: clock), flight=ServiceEndpoint(service, FlightCommand.Request),
+            navigation=ServiceEndpoint(service, SetNavigationMode.Request),
+        )).send_one()
+        assert [r.lease_generation for r in sent] == ([41] if handover == "unchanged" else [])
+        if handover == "confirmation":
+            assert not tickets and not window._pending_commands and window._navigation_restart.target is None
+        elif handover == "before-call":
+            result = client.wait_for_result(tickets[0], 0)
+            assert result.final and not result.success and "持权" in result.message
+            window._refresh()
+            assert not window._pending_commands and window._navigation_restart.target is None
+        elif operation == "flight-controller":
+            assert sent[0].command == FlightCommand.Request.COMMAND_REBOOT_FCU
+        else:
+            assert sent[0].mode == ("map" if operation == "switch" else "odom")
+    finally:
+        _close_window(window)

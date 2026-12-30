@@ -1969,7 +1969,8 @@ class GroundStationWindow(QMainWindow):
         """重启与模式切换各自保留确认前后的刷新时机与门控。"""
         if same_mode:
             self._refresh()
-        snapshot = self._ros.snapshot()
+        client = self._ros
+        snapshot = client.snapshot()
         if same_mode:
             target = snapshot.navigation_frame
             allowed = self._can_restart_onboard
@@ -1979,6 +1980,7 @@ class GroundStationWindow(QMainWindow):
             allowed = self._can_switch_navigation
         if not allowed(snapshot):
             return
+        session = self._waypoint_session(snapshot=snapshot)
         prompt = restart_prompt(target, same_mode=same_mode)
         confirmed = self._confirm_action(*prompt, critical=True) if same_mode else self._confirm_action(*prompt)
         if not confirmed:
@@ -1986,14 +1988,15 @@ class GroundStationWindow(QMainWindow):
         if same_mode:
             self._refresh()
         snapshot = self._ros.snapshot()
-        if not allowed(snapshot) or (same_mode and snapshot.navigation_frame != target):
+        if (client is not self._ros or session != self._waypoint_session(snapshot=snapshot)
+                or not allowed(snapshot) or (same_mode and snapshot.navigation_frame != target)):
             return
         self._navigation_restart.start(target, same_mode=same_mode)
         action = "重启机载服务" if same_mode else f"切换到 {target}"
         message = f"正在{action}，等待机载连接和控制权恢复…"
         self._events.warn("navigation", message)
         self.activity_banner.set_message(message, LogLevel.WARN, state="busy")
-        self._task.queued("navigation_mode", self._ros.request_navigation_mode(target))
+        self._task.queued("navigation_mode", client.request_navigation_mode(target, **session.confirmed_options()))
         self._refresh()
 
     def _refresh_navigation_restart(self, snapshot: VehicleSnapshot) -> None:
@@ -2063,10 +2066,12 @@ class GroundStationWindow(QMainWindow):
 
     def _reboot_fcu(self) -> None:
         """默认取消的危险操作确认；确认期间状态变化必须重新门控。"""
-        snapshot = self._ros.snapshot()
+        client = self._ros
+        snapshot = client.snapshot()
         if not self._can_reboot_fcu(snapshot, self._flight_availability(snapshot)):
             self._refresh()
             return
+        session = self._waypoint_session(snapshot=snapshot)
         if not self._confirm_action(
             "重启机载飞控",
             "将热重启飞机飞控，控制链路会暂时中断。\n"
@@ -2075,13 +2080,14 @@ class GroundStationWindow(QMainWindow):
         ):
             return
         snapshot = self._ros.snapshot()
-        if not self._can_reboot_fcu(snapshot, self._flight_availability(snapshot)):
+        if (client is not self._ros or session != self._waypoint_session(snapshot=snapshot)
+                or not self._can_reboot_fcu(snapshot, self._flight_availability(snapshot))):
             self._refresh()
             return
         self.activity_banner.set_message(
             "正在重启机载飞控，等待恢复确认…", LogLevel.INFO, state="busy"
         )
-        self._task.queued("reboot_fcu", self._ros.request_reboot_fcu())
+        self._task.queued("reboot_fcu", client.request_reboot_fcu(**session.confirmed_options()))
         self._refresh()
 
     def _takeoff_preflight_allowed(self, snapshot: VehicleSnapshot, owner: FlightSequence | None) -> bool:
@@ -2259,15 +2265,21 @@ class GroundStationWindow(QMainWindow):
             self.waypoints.selected_tracking_controller(),
         )
 
-    def _waypoint_session(self, *, upstream: bool = False) -> WaypointSession:
-        """读取当前连接身份，按原约定保留未提供 domain_id 时的空值。"""
+    def _waypoint_session(
+        self, *, upstream: bool = False, snapshot: VehicleSnapshot | None = None,
+    ) -> WaypointSession:
+        """已有操作门控快照时沿用它的持权代次，防止确认和实际调用之间借用新授权。"""
         station = self._upstream.snapshot() if upstream else None
+        grant = getattr(self._ros, "lease_generation", None)
+        if snapshot is not None and (grant is not None or snapshot.lease_generation):
+            # 未持权的 0 也须保留，不能在调用时补用新授权。
+            grant = snapshot.lease_generation if snapshot.control_authority else 0
         return WaypointSession(
             self._ros.source_id, getattr(self._ros, "domain_id", None),
             self._connection_mode, self._environment_active,
             (station.url, station.client_no) if station else None,
             getattr(self._ros, "connection_generation", None),
-            getattr(self._ros, "lease_generation", None),
+            grant,
         )
 
     def _cancel_waypoint_confirmation(self, reason: str) -> None:
