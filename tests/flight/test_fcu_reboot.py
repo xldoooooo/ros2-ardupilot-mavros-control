@@ -261,3 +261,64 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
             executor.shutdown()
             node.destroy_node()
             rclpy.shutdown(context=context)
+
+
+@pytest.mark.parametrize("version, grant, expected", [("3.9", 41, 1), ("3.10", 0, 1), ("3.10", 41, 0)])
+def test_reboot_client_binds_lease_and_result_to_one_command(monkeypatch, version, grant, expected):
+    """Drive the CLI through in-memory calls only. A late result must not close this reboot."""
+    import runpy
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+
+    import rclpy
+    from builtin_interfaces.msg import Time
+    from guided_interfaces.msg import ControlStatus, CommandResult
+    from guided_interfaces.srv import AcquireControl, FlightCommand
+
+    callbacks, requests, beats = {}, [], []
+    node = Mock()
+    node.get_clock.return_value.now.return_value.to_msg.return_value = Time(sec=5)
+    node.count_publishers.return_value = 1
+    node.create_subscription.side_effect = lambda kind, topic, cb, qos: callbacks.update({kind: cb})
+    node.create_timer.side_effect = lambda period, cb: callbacks.update(heartbeat=cb)
+    node.create_publisher.return_value.publish.side_effect = beats.append
+
+    def send(request):
+        """All successful requests return immediately. The command still needs its real terminal."""
+        requests.append(request)
+        response = Future()
+        if isinstance(request, AcquireControl.Request):
+            response.set_result(AcquireControl.Response(granted=True, lease_generation=0 if request.release else grant))
+        else:
+            assert request.command == FlightCommand.Request.COMMAND_REBOOT_FCU
+            response.set_result(FlightCommand.Response(accepted=True))
+        return response
+
+    def spin(_node, timeout_sec):
+        """Report a wrong generation, then a wrong ticket, then the actual terminal."""
+        if not requests:
+            callbacks[ControlStatus](ControlStatus(interface_version=version, control_mode=ControlStatus.MODE_IDLE,
+                                                  fcu_connected=True, on_ground=True))
+            return
+        callbacks["heartbeat"]()
+        assert len(beats) <= 3
+        command = requests[1]
+        callbacks[CommandResult](CommandResult(
+            source_id=command.source_id, command="reboot_fcu", final=True,
+            sequence=command.sequence + int(len(beats) == 2), lease_generation=grant - int(len(beats) == 1),
+            status=CommandResult.STATUS_SUCCEEDED if len(beats) == 3 else CommandResult.STATUS_FAILED,
+        ))
+
+    node.create_client.return_value.call_async.side_effect = send
+    for name in ("init", "shutdown", "spin_until_future_complete"):
+        monkeypatch.setattr(rclpy, name, Mock())
+    monkeypatch.setattr(rclpy, "create_node", lambda name: node)
+    monkeypatch.setattr(rclpy, "spin_once", spin)
+    path = Path(__file__).resolve().parents[2] / "src/onboard_control/scripts/reboot_fcu_client.py"
+    assert runpy.run_path(str(path))["main"]() == expected
+    if expected:
+        assert len(requests) == (1 if version == "3.10" else 0) and not beats
+    else:
+        assert [r.lease_generation for r in requests] == [0, grant, grant] and requests[-1].release
+        assert requests[0].client_instance == requests[-1].client_instance != 0
+        assert [r.lease_generation for r in beats] == [grant] * 3
