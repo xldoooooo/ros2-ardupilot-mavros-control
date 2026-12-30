@@ -20,6 +20,7 @@ def main() -> int:
     instance = uuid.uuid4().int >> 64
     generation = 0
     sequence = 0
+    reboot_ticket = None
     status = None
     final = None
     lease_owned = False
@@ -43,7 +44,7 @@ def main() -> int:
     def on_result(message):
         nonlocal final
         if (message.source_id == source and message.command == "reboot_fcu"
-                and message.lease_generation == generation):
+                and message.sequence == reboot_ticket and message.lease_generation == generation):
             print(message.message, flush=True)
             if message.final:
                 final = message.status == CommandResult.STATUS_SUCCEEDED
@@ -88,13 +89,16 @@ def main() -> int:
         request = envelope(AcquireControl.Request())
         request.lease_duration_ms = 3000
         reply = wait_future(lease.call_async(request))
-        if not reply.granted or not reply.lease_generation:
+        if not reply.granted:
             raise RuntimeError(reply.message)
+        if not reply.lease_generation:
+            raise RuntimeError("机载未返回有效持权代次")
         generation = reply.lease_generation
         lease_owned = True
         request = envelope(FlightCommand.Request())
         request.ttl_ms = 3000
         request.command = FlightCommand.Request.COMMAND_REBOOT_FCU
+        reboot_ticket = request.sequence
         reply = wait_future(flight.call_async(request))
         if not reply.accepted:
             raise RuntimeError(reply.message)
