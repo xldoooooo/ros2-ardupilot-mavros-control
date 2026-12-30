@@ -56,11 +56,17 @@ class LeaseProgress:
     def confirm_grant(self, generation: int, hint_deadline: float = 0.0) -> None:
         """新授权结束本轮申请。重复看到旧代次不能确认另一次在途申请。"""
         if generation != self.last_confirmed_grant:
-            self.superseded_grant = self.last_confirmed_grant
+            self.retire_grant()
             self.last_confirmed_grant = generation
             self.acquire_sequence = 0
         self.grant_generation = generation
         self.grant_hint_deadline = hint_deadline
+
+    def retire_grant(self) -> None:
+        """收到释放确认或新授权才淘汰上次确认的代次。"""
+        if self.last_confirmed_grant:
+            self.superseded_grant = self.last_confirmed_grant
+            self.last_confirmed_grant = 0
 
     def clear_grant_hint(self) -> None:
         """丢弃仅在本次连接生效的短暂确认。"""
@@ -186,6 +192,7 @@ class ControlLease:
             try:
                 response = release_future.result()
                 if response and response.granted:
+                    state.retire_grant()
                     self._finish_release()
                 else:
                     reason = response.message if response else "无响应"
@@ -252,7 +259,6 @@ class ControlLease:
                 state.release_future = client.call_async(request)
                 # 下一次启用必须发起独立申请，不能重用已送出的撤单目标。
                 state.acquire_sequence = 0
-                state.last_confirmed_grant = 0
                 state.release_generation = generation
             except Exception as exc:
                 self._finish_release(f"控制租约释放发送失败：{exc}")

@@ -315,3 +315,26 @@ def test_release_after_grant_hint_expires_before_the_idle_snapshot(monkeypatch, 
         reply.set_result(SimpleNamespace(granted=True))
         lease.update(endpoints, state, lambda: idle)
         assert result.result(timeout=.5)
+
+
+@pytest.mark.parametrize("acknowledged", [False, True])
+def test_previous_status_cannot_override_the_next_grant_on_reenable(acknowledged):
+    """One ROS connection can outlive an acknowledged or timed-out release."""
+    lease, state, requests = ControlLease("test", EventLog()), LeaseProgress(), []
+    state.last_heartbeat = float("inf")  # No heartbeat publisher for this service-only exchange.
+    endpoints = _endpoints(requests)
+    idle = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION)
+    old = replace(idle, control_authority=True, lease_active=True, lease_generation=41)
+    lease.enable()
+    assert not lease.release(True, lambda: old, timeout=0)
+    lease.update(endpoints, state, lambda: old)
+    if acknowledged:
+        requests[0][1].set_result(SimpleNamespace(granted=True))
+        lease.update(endpoints, state, lambda: old)
+    lease.enable()
+    lease.update(endpoints, state, lambda: idle)
+    requests[1][1].set_result(SimpleNamespace(granted=True, lease_generation=42))
+    lease.update(endpoints, state, lambda: idle)
+    assert not lease.release(True, lambda: old, timeout=0)
+    lease.update(endpoints, state, lambda: old)
+    assert [r.lease_generation for r, _ in requests] == [41, 0, 42]
