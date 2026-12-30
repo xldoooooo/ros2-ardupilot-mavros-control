@@ -29,6 +29,29 @@ def test_airborne_restart_allows_explicit_control_after_online_guided(avoidance_
     h.until(lambda: h.attitudes and h.status[-1].controller_active)
 
 
+@pytest.mark.parametrize("avoidance_node", [{"initially_connected": False}], indirect=True)
+def test_offline_origin_without_a_deferred_ground_check_cannot_write(avoidance_node):
+    """An immediate write must not share the guarded origin's cold-start exception."""
+    from geographic_msgs.msg import GeoPointStamped
+    from guided_interfaces.srv import SetGpsOrigin
+
+    h = avoidance_node
+    writes = []
+    sink = h.node.create_subscription(GeoPointStamped, h.mavros + "/global_position/set_gp_origin",
+                                      writes.append, 10)
+    client = h.node.create_client(SetGpsOrigin, h.flight.srv_name.rsplit("/", 1)[0] + "/set_gps_origin")
+    h.state.armed = False
+    h.until(lambda: not h.status[-1].armed and client.service_is_ready() and sink.get_publisher_count())
+    assert not h.status[-1].fcu_connected and h.status[-1].origin_height_tolerance_m == 0.
+    request = h.request(SetGpsOrigin)
+    request.ttl_ms = 3000
+    request.origin.latitude, request.origin.longitude = 30., 120.
+    response = h.call(client, request)
+    assert not response.accepted and "在线" in response.message
+    h.spin(.2)
+    assert not writes and not h.status[-1].origin_pending
+
+
 def test_external_takeover_ends_map_timer(navigation_node):
     """Do not switch mode after yielding to external LOITER."""
     h = navigation_node
