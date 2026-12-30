@@ -36,6 +36,105 @@ def stage_times(text, field):
     return [float(v) for v in re.search(field + r"=\(([^)]+)\)", line)[1].split(",")]
 
 
+@pytest.fixture
+def slow_notice(publish_delay_library, tmp_path, monkeypatch, request):
+    """Trace the fictitious child's outgoing calls, including those on other threads."""
+    topic, duration = request.param
+    trigger = tmp_path / "trigger"
+    monkeypatch.setenv("LD_PRELOAD", str(publish_delay_library))
+    monkeypatch.setenv("ONBOARD_TEST_TRIGGER", str(trigger))
+    monkeypatch.setenv("ONBOARD_TEST_TOPIC", "/avoidance_executor_double_" + topic)
+    monkeypatch.setenv("ONBOARD_TEST_DELAY_MS", str(duration))
+    monkeypatch.setenv("ONBOARD_TEST_TRACE_SENDS", "1")
+    return trigger, topic, duration
+
+
+def _sends(trigger):
+    """Read RCL completion times, independent of delivery order between topics."""
+    rows = trigger.with_suffix(".sends").read_text().splitlines()
+    out = []
+    for line in rows:
+        stamp, topic, rc = line.split()
+        assert rc == "0", line
+        out.append((int(stamp), topic.removeprefix("/avoidance_executor_double_")))
+    return out
+
+
+@pytest.mark.parametrize("avoidance_node", [{"video_prefix": "/avoidance_executor_double_video"}], indirect=True)
+@pytest.mark.parametrize("slow_notice", [
+    ("video/capture", 200), ("onboard/command_result", 200),
+    ("onboard/avoidance_path", 200), ("video/control", 200),
+], indirect=True)
+def test_reliable_stall_keeps_attitudes_and_arrival_order(slow_notice, calibration_node):
+    """The same arrival must issue its capture, clear and terminal exactly once, even on a slow write."""
+    from guided_interfaces.msg import CommandResult, VideoCapture
+    from mavros_msgs.msg import ExtendedState
+
+    trigger, delayed, duration = slow_notice
+    h = calibration_node
+    sub = h.node.create_subscription(VideoCapture, "/avoidance_executor_double_video/capture",
+                                     h.captures.append, 10)
+    try:
+        h.until(lambda: sub.get_publisher_count() == 1)
+        assert execute(h, [point(calibration=False, inspection=True)]).accepted
+        h.until(lambda: any(r.command == "waypoints" and r.waypoint_index == 1 for r in h.results))
+        trigger.touch()
+        if delayed == "video/control":
+            # One ground edge requests a recording stop. The next synthetic sample resumes recording.
+            h.pubs["extended_state"].publish(ExtendedState(landed_state=ExtendedState.LANDED_STATE_ON_GROUND))
+        h.until(lambda: trigger.with_suffix(".returned").exists() and h.captures
+                and any(r.final and r.command == "waypoints" for r in h.results))
+        final, = (r for r in h.results if r.command == "waypoints" and r.final)
+        capture, = h.captures
+        assert final.status == CommandResult.STATUS_SUCCEEDED and not h.land_calls
+        assert (capture.source_id, capture.mission_sequence, capture.waypoint_index) == (
+            final.source_id, final.sequence, 1)
+        begin, end = (int(trigger.with_suffix(s).read_text()) for s in (".entered", ".returned"))
+        sends = _sends(trigger)
+        attitudes = [t for t, topic in sends if topic.endswith("/attitude") and begin < t < end]
+        bounds = [begin, *attitudes, end]
+        gap = max(b - a for a, b in zip(bounds, bounds[1:])) / 1.e6
+        print(f"{delayed}: {len(attitudes)} attitudes during {duration} ms, longest gap {gap:.3f} ms")
+        assert end - begin >= duration * 1_000_000
+        # At 100 Hz a 200 ms stall spans 20 ticks. Neither half may lose all setpoints.
+        assert gap < duration / 2
+        notices = [topic for _, topic in sends if topic in
+                   ("video/capture", "onboard/avoidance_path", "onboard/command_result", "video/control")]
+        start = notices.index("video/capture")
+        assert notices[start:start+3] == ["video/capture", "onboard/avoidance_path", "onboard/command_result"]
+        assert notices.count("video/capture") == notices.count("onboard/command_result") == 1
+        if delayed == "video/control":
+            assert notices.count("video/control") == 2
+    finally:
+        h.node.destroy_subscription(sub)
+
+
+@pytest.mark.parametrize("slow_notice", [("onboard/command_result", 600)], indirect=True)
+def test_land_does_not_wait_for_cancel_result(slow_notice, calibration_node):
+    """Hold the cancelled ticket's result while checking actual LAND submission and no later output."""
+    from guided_interfaces.msg import CommandResult, ControlStatus
+    from guided_interfaces.srv import FlightCommand
+
+    trigger, _, _ = slow_notice
+    h = calibration_node
+    assert h.execute(strategy=ControlStatus.STRATEGY_STRAIGHT).accepted
+    h.until(lambda: h.attitudes and any(r.command == "waypoints" and r.waypoint_index == 1
+                                      for r in h.results))
+    before = len(h.results)
+    trigger.touch()
+    assert h.command(FlightCommand.Request.COMMAND_LAND).accepted
+    h.until(lambda: trigger.with_suffix(".returned").exists() and len(h.results) >= before + 3)
+    assert h.land_calls == ["LAND"]
+    assert [(r.command, r.status, r.final) for r in h.results[before:]] == [
+        ("waypoints", CommandResult.STATUS_CANCELLED, True),
+        ("land", CommandResult.STATUS_RUNNING, False),
+        ("land", CommandResult.STATUS_RUNNING, False),
+    ]
+    sent = int(trigger.with_suffix(".land_sent").read_text())
+    assert sent < int(trigger.with_suffix(".returned").read_text())
+    assert not trigger.with_suffix(".late_attitude").exists()
+
+
 @pytest.mark.parametrize("delay_mode", ["sleep", "busy"])
 def test_attitude_delay_keeps_inputs_fresh(publish_delay_library, tmp_path, monkeypatch, request, delay_mode):
     """A stalled real publish must not fabricate telemetry loss; CPU evidence separates wait/work."""

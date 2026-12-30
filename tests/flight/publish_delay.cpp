@@ -24,6 +24,18 @@ void mark(const char * root, const char * suffix)
   }
 }
 
+/** Observe successful and failed native sends even if the DDS subscriber is descheduled. */
+void trace_send(const char * root, const char * topic, rcl_ret_t result)
+{
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch();
+  const std::string path = std::string(root) + ".sends";
+  if (auto * file = std::fopen(path.c_str(), "a")) {
+    std::fprintf(file, "%lld %s %d\n", static_cast<long long>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(stamp).count()), topic, result);
+    std::fclose(file);
+  }
+}
+
 /** Delay only a selected fictitious publisher in an explicitly isolated test domain. */
 extern "C" rcl_ret_t rcl_publish(
   const rcl_publisher_t * publisher, const void * message,
@@ -44,13 +56,15 @@ extern "C" rcl_ret_t rcl_publish(
     std::strcmp(topic, "/mavros/local_position/pose") == 0 ||
     std::strcmp(topic, "/avoidance_executor_double_onboard/tracking_sample") == 0 ||
     std::strcmp(topic, "/avoidance_executor_double_video/capture") == 0 ||
+    std::strcmp(topic, "/avoidance_executor_double_video/control") == 0 ||
+    std::strcmp(topic, "/avoidance_executor_double_onboard/avoidance_path") == 0 ||
     std::strcmp(topic, "/avoidance_executor_double_onboard/command_result") == 0 ||
     std::strcmp(topic, "/avoidance_executor_double_onboard/status") == 0);
-  if (trigger && selected && isolation && domain && permitted &&
-    std::strcmp(isolation, "LOCALHOST") == 0 && std::atoi(domain) >= 150 &&
-    std::strcmp(topic, selected) == 0 && access(trigger, F_OK) == 0 &&
-    !injected.exchange(true, std::memory_order_relaxed))
-  {
+  const bool enabled = trigger && selected && isolation && domain && permitted &&
+    std::strcmp(isolation, "LOCALHOST") == 0 && std::atoi(domain) >= 150;
+  const bool delay_here = enabled && std::strcmp(topic, selected) == 0 && access(trigger, F_OK) == 0 &&
+    !injected.exchange(true, std::memory_order_relaxed);
+  if (delay_here) {
     mark(trigger, ".entered");
     const auto delay = std::chrono::milliseconds(std::atoi(std::getenv("ONBOARD_TEST_DELAY_MS")));
     const char * mode = std::getenv("ONBOARD_TEST_DELAY_MODE");
@@ -60,9 +74,6 @@ extern "C" rcl_ret_t rcl_publish(
     } else {
       std::this_thread::sleep_for(delay);
     }
-    const auto result = original(publisher, message, allocation);
-    mark(trigger, ".returned");
-    return result;
   }
   if (trigger && topic &&
     std::strcmp(topic, "/avoidance_executor_double_mavros/setpoint_raw/attitude") == 0 &&
@@ -70,7 +81,12 @@ extern "C" rcl_ret_t rcl_publish(
   {
     mark(trigger, ".late_attitude");
   }
-  return original(publisher, message, allocation);
+  const auto result = original(publisher, message, allocation);
+  if (enabled && std::getenv("ONBOARD_TEST_TRACE_SENDS") && access(trigger, F_OK) == 0) {
+    trace_send(trigger, topic, result);
+  }
+  if (delay_here) {mark(trigger, ".returned");}
+  return result;
 }
 
 /** Observe the native SetMode send boundary, avoiding cross-topic receiver scheduling ambiguity. */
