@@ -265,6 +265,7 @@ foreach ($id in 'raster','rasterN','hardware','hardwareN') {
 |`-FarmFluxTransport`|保留每路的反射路径能量和正负三轴入射余弦。按像素法线和漫反射色求回光。|
 |`-FarmSurfaceDirect`|仅整套混合照明。对地面和四周墙面按灯具矩形做八点积分，查表替换固定漫反射直射项。高光继续实时计算。无人机和形变植株作用范围内恢复实时直接光计算。|
 |`-FarmAllCircuits`|两组均可用。按各受光单元的有效灯路存储，不再只保留最大的十二项。仅在调光或初次载入时将系数乘以实时功率。|
+|`-FarmFlightShadow`|仅保留实时直射且启用六向回光和 `-FarmCanopyReturn` 时有效。省去旧回光用的植株投影，保留动态机身、旋翼投影与 MegaLights 光追阴影。|
 
 `-FarmBounces=1` 至 `4` 控制漫反射次数，默认 2。`-FarmPathScale=1` 至 `8` 控制每段灯的路径数倍率，默认 1。复测用不同批号、相同的测试 `-UserDir`，通过 `FarmTransfer bake` 和 `hit` 核对首次生成与复用。测量时按完整组跑一次，再逐项停用对比。布局、几何、花果、植株和求解参数参与缓存键，功率与相机不参与。
 

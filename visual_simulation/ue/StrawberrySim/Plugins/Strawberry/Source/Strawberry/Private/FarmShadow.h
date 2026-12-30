@@ -42,7 +42,7 @@ public:
     void Close();
 
     void Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFarmShadowParameters& Out,
-                TConstArrayView<FVector4f> Power = {}, bool Direct = true) const;
+                TConstArrayView<FVector4f> Power = {}, bool Direct = true, bool AircraftOnly = false) const;
 
 private:
     struct FState;

@@ -125,6 +125,7 @@ struct FFarmRaster::FRenderState
     bool bAngular = false;
     bool bSparse = false;
     bool bCanopyReturn = false;
+    bool bAircraftOnly = false;
     bool bKeepStaticAO = false;
     bool bFloorReturn = false;
     bool bLineEnergy = false;
@@ -177,6 +178,9 @@ void FFarmRaster::Install(TSharedRef<FFarmTransfer> Data, FLinearColor Rack, FLi
                               !FParse::Param(Cmd, TEXT("NoFarmContact")),
                               !FParse::Param(Cmd, TEXT("NoFarmGlints")));
     State->bCanopyReturn = BounceOnly && State->Factors.Y > 0 && FarmTraceTrial(TEXT("FarmCanopyReturn"));
+    // Path 6 samples the directional field directly. The legacy canopy
+    // aperture is unused, but the moving airframe still occludes the return.
+    State->bAircraftOnly = State->bAngular && State->bCanopyReturn && FarmTraceTrial(TEXT("FarmFlightShadow"));
     State->bKeepStaticAO = FarmTransferTrial() && FarmTraceTrial(TEXT("FarmStaticAO"));
     State->bFloorReturn = FarmTransferTrial() && FarmTraceTrial(TEXT("FarmFloorReturn"));
     State->bLineEnergy = FarmTraceTrial(TEXT("FarmCircuitCache")) && FarmTraceTrial(TEXT("FarmLineEnergy"));
@@ -517,7 +521,7 @@ void FFarmRaster::PostRenderBasePassDeferred_RenderThread(FRDGBuilder& Graph, FS
         PS->FarmMovingXY = Shadow.MovingBounds_RenderThread();
         PS->FarmMaxPath = R.MaxPath;
     }
-    Shadow.Render(Graph, View, PS->Shadows, R.Power, R.Factors.X > 0 || R.bCanopyReturn);
+    Shadow.Render(Graph, View, PS->Shadows, R.Power, R.Factors.X > 0 || R.bCanopyReturn, R.bAircraftOnly);
     RDG_EVENT_SCOPE_STAT(Graph, FarmLighting, "FarmLighting");
     PS->View = View.ViewUniformBuffer;
     PS->SceneTextures = CreateSceneTextureUniformBuffer(Graph, View,

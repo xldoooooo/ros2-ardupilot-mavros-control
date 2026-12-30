@@ -831,7 +831,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FFarmShadowPass, )
 END_SHADER_PARAMETER_STRUCT()
 
 void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFarmShadowParameters& Out,
-                         TConstArrayView<FVector4f> Power, bool Direct) const
+                         TConstArrayView<FVector4f> Power, bool Direct, bool AircraftOnly) const
 {
     using namespace FarmShadow;
     const auto& Frame = State->Current;
@@ -843,7 +843,7 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
     FReachList Reach;
     const bool Clip = State->ClipTubes && !View.bIsSceneCapture;
     const bool Lit = Direct && FindReceivers(Frame, Power, Reach, Clip ? &View.ViewFrustum : nullptr, State->CanopyOnly);
-    const bool Reuse = State->Scroll && !View.bIsSceneCapture && Lit && Frame.Motion && Frame.Indices;
+    const bool Reuse = State->Scroll && !View.bIsSceneCapture && Lit && !AircraftOnly && Frame.Motion && Frame.Indices;
     FScroll Scroll;
     Scroll.Partial = State->Partial;
     Scroll.StaticOnly = State->StaticOnly;
@@ -853,6 +853,7 @@ void FFarmShadow::Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFar
         // Include the projected receiver below each patch, even if the
         // originating leaf is outside the view. Keep slack for WPO and PCF.
         const bool Crop = C.Instance.Address.W == 0;
+        if (Crop && AircraftOnly) continue;
         const bool AtRest = Crop && C.Instance.Address.X < 0;
         const int32 Window = int32(C.Instance.Address.Z);
         bool Center = true, Front = false, Back = false, Ledge = false, Sky = false;
