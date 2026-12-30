@@ -216,6 +216,8 @@ def test_unrelated_http_decision_never_releases_the_new_original(tmp_path, stale
         service.queue._cleanup()
         assert source.exists() and service.queue.records()[0]['state'] == 'held'
         assert '任务' in service.error
+        with pytest.raises(ValueError, match='任务'):
+            service.queue.set_delivery('now', 'ready')
         with patch.object(media, 'delivery_status', return_value=dict(task, state='ready')):
             service._poll_delivery()
         assert service.queue.records()[0]['state'] == 'retained'

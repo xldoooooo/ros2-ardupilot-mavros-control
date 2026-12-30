@@ -418,6 +418,25 @@ def test_failure_stops_retry_and_processing_across_restart(tmp_path, cause):
         close(media)
 
 
+@pytest.mark.parametrize('previous', [{}, {'lease_generation': 41}])
+def test_catalog_without_closed_session_cannot_lend_older_video_to_new_grant(tmp_path, previous):
+    """A recording can survive a receiver restart before the terminal catalog is written."""
+    media = ground(tmp_path)
+    historical = dict(notice(), **previous)
+    try:
+        record = media.store.create_record('uav002', 'session-one', metadata=historical)
+    finally:
+        close(media)
+    media = ground(tmp_path)
+    try:
+        media.session(dict(notice(action='start'), lease_generation=42))
+        assert media.store.get(record)['metadata'] == historical
+        assert 'uav002' not in media.sessions
+        assert media.delivery_status('uav002', 'session-one').get('lease_generation', 0) != 42
+    finally:
+        close(media)
+
+
 def test_late_failure_cannot_stop_or_claim_a_different_grant(tmp_path):
     """Restart with two earlier failures and then receive a third owner's same ticket."""
     media = ground(tmp_path)
