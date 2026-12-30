@@ -43,7 +43,8 @@ public:
   FlightMode mode() const {return mode_;}
   std::uint8_t mode_code() const {return static_cast<std::uint8_t>(mode_);}
   bool engaged() const {return engaged_;}
-  bool external_control() const {return external_control_;}
+  bool external_control() const {return control_ == Control::kExternal;}
+  bool fcu_landing() const {return control_ == Control::kLanding;}
 
   /** Yield once on an unexpected armed mode. A disconnected State cannot end
    * the pilot's sortie, even when its default value says armed=false. */
@@ -51,14 +52,17 @@ public:
   {
     if (!connected) {return false;}
     if (!armed) {
-      external_control_ = false;
+      control_ = Control::kGuided;
       return false;
     }
-    if (external_control_) {return false;}
-    const bool landing = task_ == ActiveTask::kLand;
-    if (landing && mode == "LAND") {return false;}
-    if (mode == "GUIDED" && !(landing && land_observed_)) {return false;}
-    external_control_ = true;
+    if (external_control()) {return false;}
+    // Changing tickets must not erase an observed LAND or certify a new ticket's readback.
+    if (mode == "LAND" && (fcu_landing() || task_ == ActiveTask::kLand)) {
+      control_ = Control::kLanding;
+      return false;
+    }
+    if (mode == "GUIDED" && !fcu_landing()) {return false;}
+    control_ = Control::kExternal;
     idle();
     return true;
   }
@@ -226,7 +230,8 @@ private:
   ActiveTask task_{ActiveTask::kNone};
   FlightMode mode_{FlightMode::kIdle};
   bool engaged_{};
-  bool external_control_{};  // Independent of task cancellation, leases and reconnects.
+  enum class Control {kGuided, kLanding, kExternal};
+  Control control_{Control::kGuided};  // Independent of task cancellation, leases and reconnects.
   Time started_{}, height_wait_started_{};
   Time land_requested_{};  // Unlike the timeout clock, ACKs cannot renew the evidence boundary.
   bool land_sent_{}, land_observed_{};

@@ -789,6 +789,10 @@ void OnboardControlNode::on_flight_command(
       break;
     case FlightCommand::Request::COMMAND_TAKEOFF: {
       command.name = "takeoff";
+      if (flight_.fcu_landing()) {
+        response->message = "飞控已进入 LAND，拒绝切回 GUIDED 起飞";
+        return;
+      }
       if (!ground_origin_ready(reason)) {
         response->message = "拒绝起飞：" + reason;
         return;
@@ -930,6 +934,10 @@ void OnboardControlNode::on_execute_waypoints(
       request->stamp, {request->source_id, request->sequence, request->ttl_ms}, reason))
   {
     response->message = reason;
+    return;
+  }
+  if (flight_.fcu_landing()) {
+    response->message = "飞控已进入 LAND，拒绝切回 GUIDED 执行航点";
     return;
   }
   if (!fcu_.state().connected || !measurements_.pose().valid) {
@@ -1637,7 +1645,8 @@ void OnboardControlNode::control_tick()
   if (diagnostic_period_ms_ >= kDiagnosticSlowMs) {record_control_diagnostic("control_gap", false, now);}
 
   if (flight_.external_control()) {return;}
-  navigation_tick(now, dt_seconds);
+  // A cancelled LAND ticket can leave the FCU descending. Do not re-enter a map hold.
+  if (!flight_.fcu_landing()) {navigation_tick(now, dt_seconds);}
   enforce_safety(now);
 
   if (flight_.task() == ActiveTask::kTakeoff) {
