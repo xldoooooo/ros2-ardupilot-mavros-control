@@ -100,6 +100,7 @@ class UpstreamStatusProjector:
         self._standby_reported = False
         self._generic_state_notice_logged = False
         self._media_records: tuple[Mapping[str, Any], ...] = ()
+        self._has_delivery_policy = False
         self._has_failed_images = False
         self._media_error = ""
         self._video_error = ""
@@ -329,9 +330,11 @@ class UpstreamStatusProjector:
             self._media_records = records
             # 可读目录中的全局告警也可能来自其他航次，由通信服务单独报告。
             self._media_error = "" if records else error
+            self._has_delivery_policy = False
             self._has_failed_images = False
             for record in records:
                 if record.get("kind") == "delivery_policy":
+                    self._has_delivery_policy = True
                     try:
                         seconds = float(record.get("delivery_timeout_seconds", 600.0))
                         self._delivery_timeout_seconds = (
@@ -667,11 +670,17 @@ class UpstreamStatusProjector:
         records = self._mission_records(mission)
         videos = [r for r in records if r.get("kind") == "video"]
         delivery = next((r for r in records if r.get("kind") == "delivery"), {})
-        if delivery:
-            # 媒体中心完成整轮片段校验/合并前，不可抢先交付某个已就绪片段。
+        authoritative = self._has_delivery_policy and mission.lease_generation != 0
+        if delivery or authoritative:
+            # 旧服务可透传片段元数据却丢失交付代次，不能用该片段代替本轮交付决定。
             videos = [record for record in videos if (
                 delivery.get("state") == "ready"
                 and record.get("id") == delivery.get("record_id")
+                and (not authoritative or (
+                    delivery.get("record_id") and delivery.get("session_id") and delivery.get("aircraft_id")
+                    and record.get("aircraft_id") == delivery["aircraft_id"]
+                    and record.get("session_id") == delivery["session_id"]
+                ))
             )]
         video = self._select_media(videos)
         video_path = processed_download(video)
