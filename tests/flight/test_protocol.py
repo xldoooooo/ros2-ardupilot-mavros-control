@@ -121,7 +121,7 @@ def test_lease_generation_is_explicit_on_the_wire(interface):
         source = parse_message_file("guided_interfaces", root / "msg" / f"{interface}.msg")
         generated = getattr(msg, interface)
         if interface == "ControlStatus":
-            fields.extend(("lease_client_instance", "active_command_lease_generation"))
+            fields.extend(("lease_client_instance", "lease_grant_sequence", "active_command_lease_generation"))
             assert {f.name: str(f.type) for f in source.fields}["active_command_source_id"] == "string"
             assert generated.get_fields_and_field_types()["active_command_source_id"] == "string"
     else:

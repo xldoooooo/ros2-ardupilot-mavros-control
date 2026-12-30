@@ -369,8 +369,12 @@ def test_lost_withdrawal_repeated_after_a_refused_later_request(avoidance_node):
     assert not send(3).granted
     late = send(2, cancel=1)
     assert not late.granted and late.owner == "withdraw"
+    h.until(lambda: h.status[-1].lease_generation == first.lease_generation)
+    assert h.status[-1].lease_grant_sequence == 1
     retry = send(4, cancel=1)
     assert retry.granted and not retry.owner
+    h.until(lambda: not h.status[-1].lease_owner)
+    assert h.status[-1].lease_grant_sequence == 0
     repeated = send(5, cancel=1)
     assert not repeated.granted and not repeated.owner
     assert send(6).granted
