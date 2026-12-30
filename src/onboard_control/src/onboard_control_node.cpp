@@ -26,8 +26,8 @@ namespace
 constexpr char kInterfaceVersion[] = "3.8";
 // Fixed reliable progress text shared with V5. Only after both dispatch and FCU readback.
 constexpr char kLandConfirmed[] = "飞控已回读 LAND，等待落地和解除武装";
-// FCU mode feedback does not distinguish RC input from another external mode change.
-constexpr char kExternalControl[] = "飞控已由外部接管，本架次停止机载飞行控制，等待飞控确认解除武装";
+// State has no RC provenance. V5 also uses “模式被外部切换” to classify interruptions.
+constexpr char kExternalControl[] = "飞控模式被外部切换，本架次交由外部接管，等待飞控确认解除武装";
 constexpr std::size_t kMaximumWaypoints = 256;
 constexpr double kPi = 3.14159265358979323846;
 // Preserve the existing 20 m takeoff limit as an actual climb, not a task-frame Z limit.
@@ -495,7 +495,7 @@ void OnboardControlNode::on_fcu_state(
     avoidance_last_land_attempt_.reset();
     if (flight_.task() == ActiveTask::kLand) {
       finish_land(guided_interfaces::msg::CommandResult::STATUS_CANCELLED,
-        "飞控已由外部接管，降落结果未确认");
+        "飞控模式被外部切换，外部已接管，降落结果未确认");
     }
     waypoint_task_.discard_source();
     release_task_state(TaskExit::kExternalMode, kExternalControl);
