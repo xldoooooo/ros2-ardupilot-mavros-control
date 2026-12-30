@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -74,32 +75,35 @@ public:
     if (const auto error = field_error(event, stamp_ns)) {return {false, error};}
     if (!lease.client_instance) {return {false, "缺少客户端实例号，请升级飞行接口"};}
     const Client client{event.source, lease.client_instance};
-    auto & last = sequences_[client].lease;
-    if (event.sequence <= last) {return {false, "租约请求序号重复或乱序"};}
+    auto & history = sequences_[client];
+    if (event.sequence <= history.lease) {return {false, "租约请求序号重复或乱序"};}
     if (lease.release) {
-      if (owner_ != client) {
-        // Fence an unanswered application even if cancellation wins the transport race.
-        last = event.sequence;
-        return {false, "当前客户端不是控制权持有者"};
+      const auto target = lease.cancel_acquire_sequence;
+      if (!event.generation && target > history.lease && target < event.sequence) {
+        // An early cancellation names one application, not the active or expired owner.
+        // Advancing the shared lease cursor here would also reject unrelated heartbeats.
+        history.cancelled.insert(target);
+        return {false, "已撤销尚未到达的申请，未释放现有控制权"};
       }
-      const bool cancel = !event.generation && acquire_sequence_ &&
-        lease.cancel_acquire_sequence == acquire_sequence_;
-      if (event.generation != generation_ && !cancel) {
+      if (owner_ != client) {return {false, "当前客户端不是控制权持有者"};}
+      const bool cancel = !event.generation && target && target == acquire_sequence_;
+      if (!cancel && (target || event.generation != generation_)) {
         return {false, "释放请求与当前持权代次不符"};
       }
-      last = event.sequence;
+      history.record_lease(event.sequence);
       owner_ = {};
       deadline_ = Time{};
       anchor_ = {};
       return {true, "控制权已主动释放"};
     }
 
+    if (history.cancelled.count(event.sequence)) {return {false, "该租约申请已撤销"};}
     const auto received = Clock::now();
     if (event.generation && (client != owner_ || event.generation != generation_)) {
       return {false, "续租请求与当前持权代次不符"};
     }
     // As before, an application refused during arbitration cannot be replayed later.
-    last = event.sequence;
+    history.record_lease(event.sequence);
     if (owner().empty() || received >= deadline_) {
       new_grant(event.sequence);
     } else if (owner_ != client) {
@@ -130,7 +134,9 @@ public:
       const auto age = anchor_.receiver_elapsed(received) - anchor_.sender_elapsed(stamp_ns());
       if (age < -max_clock_skew_seconds_ || age * 1000.0 > event.ttl_ms) {return false;}
     }
-    if (!advance(sequences_.at(owner_).lease, event.sequence)) {return false;}
+    auto & history = sequences_.at(owner_);
+    if (event.sequence <= history.lease) {return false;}
+    history.record_lease(event.sequence);
     if (expired) {new_grant(0);}
     align(event.source, stamp_ns, warn);
     deadline_ = received + std::chrono::milliseconds(event.ttl_ms);
@@ -258,6 +264,14 @@ private:
   struct Sequences
   {
     std::uint64_t lease{}, flight{};
+    std::set<std::uint64_t> cancelled;
+
+    /** A normal ordered lease event permanently fences all older applications. */
+    void record_lease(std::uint64_t next)
+    {
+      lease = next;
+      cancelled.erase(cancelled.begin(), cancelled.upper_bound(next));
+    }
   };
 
   double max_clock_skew_seconds_;
