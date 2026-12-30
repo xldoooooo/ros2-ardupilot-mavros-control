@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <string_view>
 
 #include "onboard_control/command_identity.hpp"
 #include "onboard_control/dob_controller.hpp"
@@ -42,6 +43,25 @@ public:
   FlightMode mode() const {return mode_;}
   std::uint8_t mode_code() const {return static_cast<std::uint8_t>(mode_);}
   bool engaged() const {return engaged_;}
+  bool external_control() const {return external_control_;}
+
+  /** Yield once on an unexpected armed mode. A disconnected State cannot end
+   * the pilot's sortie, even when its default value says armed=false. */
+  bool observe_control_mode(bool connected, bool armed, std::string_view mode)
+  {
+    if (!connected) {return false;}
+    if (!armed) {
+      external_control_ = false;
+      return false;
+    }
+    if (external_control_) {return false;}
+    const bool landing = task_ == ActiveTask::kLand;
+    if (landing && mode == "LAND") {return false;}
+    if (mode == "GUIDED" && !(landing && land_observed_)) {return false;}
+    external_control_ = true;
+    idle();
+    return true;
+  }
 
   /** Existing asynchronous replies identify a running task by source and sequence. */
   bool matches(const CommandIdentity & reply) const
@@ -193,7 +213,6 @@ public:
   // Retiring a task invalidates pending replies without replacing its result identity or mode.
   void retire() {task_ = ActiveTask::kNone;}
   void idle() {mode_ = FlightMode::kIdle; engaged_ = false;}
-  void external_takeover() {engaged_ = false; mode_ = FlightMode::kIdle;}
 
 private:
   void begin(const CommandIdentity & command, ActiveTask task)
@@ -207,6 +226,7 @@ private:
   ActiveTask task_{ActiveTask::kNone};
   FlightMode mode_{FlightMode::kIdle};
   bool engaged_{};
+  bool external_control_{};  // Independent of task cancellation, leases and reconnects.
   Time started_{}, height_wait_started_{};
   Time land_requested_{};  // Unlike the timeout clock, ACKs cannot renew the evidence boundary.
   bool land_sent_{}, land_observed_{};

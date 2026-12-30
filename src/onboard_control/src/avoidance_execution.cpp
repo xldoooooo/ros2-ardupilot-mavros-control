@@ -117,6 +117,8 @@ void OnboardControlNode::avoidance_tick()
   publish_avoidance_path();
   const auto steady_now = SteadyClock::now();
   const auto & state = fcu_.state();
+  // Do not let the independent retry timer reclaim control from the pilot.
+  if (flight_.external_control()) {return;}
   if (avoidance_land_latched_ && state.armed && state.connected && state.mode != "LAND") {
     // A negative ACK or temporarily missing service must not strand a latched timeout in GUIDED.
     // Only this avoidance timeout path retries; original non-avoidance LAND semantics remain intact.
