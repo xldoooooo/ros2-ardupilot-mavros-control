@@ -12,6 +12,7 @@
 #include <fstream>
 #include <cstdlib>
 #include <cerrno>
+#include <mavconn/mavlink_dialect.hpp>
 
 extern char ** environ;
 
@@ -69,6 +70,27 @@ void OnboardControlNode::initialize_navigation()
     }
   }
   navigation_ = NavigationState(limits);
+  if (declare_parameter("require_odin", false)) {
+    // Observe the bridge's source-stamped output without adding a reliable reader.
+    vision_subscription_ = create_subscription<geometry_msgs::msg::PoseStamped>(
+      mavros_prefix_ + "/vision_pose/pose", rclcpp::SensorDataQoS().keep_last(1),
+      [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr message) {
+        const auto entered = SteadyClock::now();
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        odin_health_.observe_vision(*message, entered, calibration_evidence_.samples(), pose_timeout_seconds_);
+      }, telemetry_subscription_options_);
+    fcu_health_subscription_ = create_subscription<mavros_msgs::msg::SysStatus>(
+      mavros_prefix_ + "/sys_status", rclcpp::SensorDataQoS().keep_last(1),
+      [this](mavros_msgs::msg::SysStatus::ConstSharedPtr message) {
+        using Sensor = mavlink::common::MAV_SYS_STATUS_SENSOR;
+        const auto entered = SteadyClock::now();
+        // Absent or disabled sensors are not negative observations.
+        const auto faults = message->sensors_present & message->sensors_enabled & ~message->sensors_health;
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        odin_health_.observe_fcu(entered, faults & static_cast<std::uint32_t>(Sensor::VISION_POSITION),
+          faults & static_cast<std::uint32_t>(Sensor::AHRS));
+      }, telemetry_subscription_options_);
+  }
   navigation_status_subscription_ = create_subscription<std_msgs::msg::String>(
     "/odin1/navigation_status", rclcpp::QoS(1).reliable().transient_local(),
     std::bind(&OnboardControlNode::on_navigation_status, this, std::placeholders::_1));
@@ -83,6 +105,7 @@ void OnboardControlNode::initialize_navigation()
       std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
       std::lock_guard<std::recursive_mutex> lock(mutex_);
       calibration_evidence_.observe(*message);
+      if (vision_subscription_) {odin_health_.observe_session(*message, fcu_.last_online_armed());}
       check_fusion_identity();
       navigation_.refresh_transform(local_origin(calibration_evidence_.samples().extnav));
       if (navigation_.frame() == "map" && !message->correction_valid &&
@@ -122,7 +145,7 @@ void OnboardControlNode::on_navigation_status(const std_msgs::msg::String::Share
   try {
     // The last accepted identity survives cancellation or a refused LAND, even in IDLE.
     navigation_.observe_status(message->data,
-      {fcu_.state().armed, fcu_.landing().airborne,
+      {fcu_.last_online_armed(), fcu_.landing().airborne,
         flight_.engaged() || flight_.task() != ActiveTask::kNone, !flight_.command().source.empty()});
     navigation_.refresh_transform(local_origin(calibration_evidence_.samples().extnav));
   } catch (const std::exception & error) {
@@ -142,10 +165,33 @@ void OnboardControlNode::on_navigation_tf(const tf2_msgs::msg::TFMessage::Shared
     navigation_.observe_transform(
       {{q.w, q.x, q.y, q.z}, {p.x, p.y, p.z}}, measurements_.motion().position,
       local_origin(calibration_evidence_.samples().extnav),
-      {fcu_.state().armed, fcu_.landing().airborne, flight_.task() != ActiveTask::kNone});
+      {fcu_.last_online_armed(), fcu_.landing().airborne, flight_.task() != ActiveTask::kNone});
     // A service may validate a replacement before the next control tick.
     navigation_.refresh_transform(local_origin(calibration_evidence_.samples().extnav));
   }
+}
+
+/** Keep a loss of local odometry separate from a lost map transform. */
+const char * OnboardControlNode::odin_failure(SteadyTime now, bool admission) const
+{
+  if (!vision_subscription_) {return nullptr;}
+  if (land_latch_ == LandLatch::kOdin) {return land_lock_reason();}
+  if (navigation_.identity_changed()) {return "Odin 设备会话或坐标基准已改变";}
+  return odin_health_.failure(now, calibration_evidence_.samples(), pose_timeout_seconds_, admission);
+}
+
+/** Advisory comparisons run at status frequency and never drive flight decisions. */
+void OnboardControlNode::update_odin_warning(SteadyTime now)
+{
+  if (!vision_subscription_) {return;}
+  const bool moving = measurements_.motion().velocity.norm() > waypoint_arrival_speed_tolerance_ ||
+    (flight_.uses_attitude_control() &&
+    (reference_state_.current().velocity.norm() > waypoint_arrival_speed_tolerance_ ||
+    (reference_state_.current().position - measurements_.motion().position).norm() > waypoint_tolerance_));
+  auto warning = odin_health_.warning(
+    now, calibration_evidence_.samples(), measurements_, moving, pose_timeout_seconds_, waypoint_tolerance_);
+  if (!warning && navigation_.driver_silent(now)) {warning = "Odin 驱动状态异常或超时";}
+  odin_warning_ = warning;
 }
 
 /** Explain whether the selected task frame can currently be used. */
@@ -153,6 +199,7 @@ bool OnboardControlNode::navigation_ready(
   const SteadyTime & now, std::string & reason, const bool allow_hold_recovery) const
 {
   if (!navigation_.driver_ready(now, reason, allow_hold_recovery)) {return false;}
+  if (const auto fault = odin_failure(now, !flight_.engaged())) {reason = fault; return false;}
   if (navigation_.frame() == "odom") {return true;}
   const auto age = [&now](SteadyTime time) {return std::chrono::duration<double>(now - time).count();};
   // TODO(odom-map-tag): compose Tag correction and revalidate map/avoidance before enabling it.
@@ -183,6 +230,18 @@ void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt
   // After an airborne restart this process only observes until a command takes control.
   // An incomplete map must not create a flight task while FCU parameters are still arriving.
   if (!flight_.engaged() && flight_.task() == ActiveTask::kNone) {return;}
+  if (flight_.task() != ActiveTask::kLand && !failsafe_land_requested_) {
+    if (const auto fault = odin_failure(now, false)) {
+      // Local hover and the map brake both require usable position feedback.
+      if (fcu_.state().armed && flight_.engaged()) {
+        land_latch_ = LandLatch::kOdin;
+        trigger_failsafe_land(std::string("Odin 定位保护：") + fault);
+      } else {
+        fail_active_task(std::string("Odin 定位未就绪：") + fault, false);
+      }
+      return;
+    }
+  }
   std::string reason;
   bool ready = navigation_ready(now, reason, true);
   if (ready && navigation_.frame() == "map" && flight_.task() == ActiveTask::kWaypoint &&
@@ -272,6 +331,9 @@ void OnboardControlNode::fill_navigation_status(guided_interfaces::msg::ControlS
   message.navigation_frame = navigation_.frame();
   message.navigation_map = navigation_.map();
   message.navigation_ready = navigation_ready(now, message.navigation_detail);
+  if (message.navigation_ready && odin_warning_) {
+    message.navigation_detail = std::string("Odin 告警：") + odin_warning_;
+  }
   const auto & transform = navigation_.task_to_local();
   write_vector(message.task_to_local.translation, transform.translation);
   message.task_to_local.rotation.x = transform.rotation.x();

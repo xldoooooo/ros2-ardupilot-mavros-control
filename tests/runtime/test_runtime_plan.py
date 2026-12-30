@@ -385,8 +385,8 @@ def test_explicit_bridge_and_identity_fallback_are_visible(checkout):
     assert result.returncode == 1 and "0.0.1" in result.stderr and "1.2.3" in result.stderr
 
 
-def check_onboard_start(root, *, standalone_mavros=False, **extra):
-    """Run --check or the standalone MAVROS entry with synthetic overlays and a fake serial file."""
+def check_onboard_start(root, *, standalone_mavros=False, supervisor_exit=None, **extra):
+    """Run the selected entry with synthetic overlays, a fake serial file and a stub ROS CLI."""
     for library in ("odin_runtime.bash", "project_config.bash"):
         shutil.copyfile(ROOT / "scripts/lib" / library, root / "scripts/lib" / library)
     write(root / "config/aircraft/simulation/odin/odom.yaml", "custom_map_mode: 0\n")
@@ -410,6 +410,44 @@ def check_onboard_start(root, *, standalone_mavros=False, **extra):
 ros2() { [[ "$1" == launch ]] && runtime_package_prefix mavros > "$HOME/actual-mavros"; }
 runtime_ensure_mavros_timesync() { :; }
 '''
+    if supervisor_exit:
+        entry.pop()  # Exercise the real supervisor with private replacement children.
+        underlay += 'runtime_ensure_mavros_timesync() { :; }\n'
+        extra.update(FAIL_COMPONENT=supervisor_exit, ONBOARD_LOG_ROOT=str(root / "logs"))
+        write(binary / "ros2", '''#!/usr/bin/env python
+import os, signal, sys, time
+from pathlib import Path
+
+home = Path.home()
+failed = os.environ["FAIL_COMPONENT"]
+signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+if sys.argv[1] == "topic":
+    query = sys.argv[sys.argv.index("--filter") + 1]
+    if "m.on_ground" not in query:
+        (home / "checking").touch()
+        if failed == "odin_ros_driver":
+            time.sleep(6)
+        sys.exit(0)
+    assert os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] == "LOCALHOST"
+    assert "not m.armed" in query and "m.fcu_connected" in query
+    time.sleep(.3)
+    for name in ("mavros", "onboard_control"):
+        os.kill(int((home / name).read_text()), 0)
+    (home / "control-preserved").touch()
+    print("on_ground: true")
+    sys.exit(0)
+name = "mavros" if sys.argv[2].endswith(".xml") else sys.argv[2]
+(home / name).write_text(str(os.getpid()))
+if name == failed:
+    for _ in range(100):
+        if (home / "checking").exists():
+            break
+        time.sleep(.02)
+    if name != "odin_ros_driver":
+        time.sleep(.35)
+    sys.exit(7)
+time.sleep(6)
+''')
     write(root / "ros/jazzy/setup.bash", underlay)
     write(root / "install/setup.bash", 'export AMENT_PREFIX_PATH="$PACKAGES:$AMENT_PREFIX_PATH"\n')
     # Model a later overlay reintroducing an older dependency after bridge selection.
@@ -426,6 +464,18 @@ runtime_ensure_mavros_timesync() { :; }
     )
     assert not (root / "launched").exists()
     return result
+
+
+@pytest.mark.parametrize("component", ["odin_ros_driver", "extnav_bridge", "mavros"])
+def test_supervisor_preserves_control_until_local_ground_report(checkout, component):
+    """Cover localization loss during and after readiness, and an ordinary core failure."""
+    result = check_onboard_start(checkout, supervisor_exit=component)
+    assert result.returncode != 0
+    assert "components stopped" in result.stdout
+    assert (checkout / "control-preserved").exists() == (component != "mavros"), result.stderr
+    if component != "mavros":
+        assert "confirmed disarmed on ground" in result.stdout
+        assert ("[startup] READY" in result.stdout) == (component != "odin_ros_driver")
 
 
 @pytest.mark.parametrize("standalone", [False, True])

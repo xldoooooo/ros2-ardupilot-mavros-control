@@ -56,6 +56,7 @@ add_executable(onboard_control_node
   src/avoidance_execution.cpp
   src/navigation_frame.cpp
   src/navigation_state.cpp
+  src/odin_health.cpp
   src/waypoint_calibration.cpp
   src/calibration_evidence.cpp
   src/tag_search_execution.cpp
@@ -98,7 +99,8 @@ if(BUILD_TESTING)
   if(TARGET test_line_reference)
     target_link_libraries(test_line_reference dob_controller Eigen3::Eigen)
   endif()
-  ament_add_gtest(test_calibration_state test/test_calibration_state.cpp src/calibration_evidence.cpp)
+  ament_add_gtest(test_calibration_state test/test_calibration_state.cpp src/calibration_evidence.cpp
+    test/test_odin_health.cpp src/odin_health.cpp)
   if(TARGET test_calibration_state)
     ament_target_dependencies(test_calibration_state
       correction_interfaces geometry_msgs nav_msgs rclcpp tf2 tf2_geometry_msgs)

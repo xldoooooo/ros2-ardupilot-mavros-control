@@ -77,9 +77,12 @@ Jetson 另设匹配 OpenCV ABI 的 `ODIN_CV_BRIDGE_SETUP`，见
 ```
 
 四组件为 MAVROS、项目 Odin、extnav 和 onboard_control；systemd unit 为
-`ros2-ardupilot-onboard.service`。重复实例会拒绝启动，任一组件退出会清理本组。
+`ros2-ardupilot-onboard.service`。重复实例会拒绝启动。MAVROS 或控制器退出时清理本组。
+Odin 或 extnav 退出时保留 MAVROS 与控制器，让[定位保护](../../../docs/odom-map.md#odin-保护)
+有机会发出并核对 LAND。监督脚本等本机控制器新报在线、已落地、未解锁且未控制后才退出，
+随后由 systemd 按失败策略重启。若无法确认，保留控制进程并提示人工检查，见 `ground.log`。
 Ctrl+C 或停止脚本结束组件；日志在 `/tmp/ros2_ardupilot_onboard/<时间戳>/`。
-`READY` 要求同一条状态中的 FCU 连接、未解锁、遥测配置、推力语义及本地位姿均有效。
+`READY` 要求同一条状态中的 FCU 连接、未解锁、遥测配置、推力语义、本地位姿及任务定位均有效。
 等待超时会保留受监督组件，原因见 `readiness.log`，不能把进程存在当成已就绪。
 
 完整入口检查实际 MAVROS TIMESYNC 参数，恢复被禁用的 MAVLINK 同步频率并等待有效

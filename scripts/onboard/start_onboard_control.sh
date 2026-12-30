@@ -172,6 +172,47 @@ any_child_alive() {
   return 1
 }
 
+# Stop the passive status observer, including an in-progress readiness check.
+stop_observer() {
+  if [[ -n "${readiness_pid}" ]]; then
+    kill -TERM -- "-${readiness_pid}" 2>/dev/null || true
+    wait "${readiness_pid}" 2>/dev/null || true
+    readiness_pid=""
+  fi
+}
+
+# A failed localization process must not take down the controller's LAND path.
+# Leave the two core processes supervised until a new, local ground report or a manual stop.
+preserve_land_path() {
+  local index pid observer_result=0
+  local -a core=() discovery=(ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST)
+  for index in "${!component_pids[@]}"; do
+    case "${component_names[index]}" in
+      mavros|onboard)
+        pid="${component_pids[index]}"
+        kill -0 "${pid}" 2>/dev/null || return 0
+        core+=("${pid}") ;;
+    esac
+  done
+  stop_observer
+  echo "[startup] localization exited, retaining MAVROS and onboard until confirmed disarmed on ground" >&2
+  if [[ "${ROS_DISTRO:-}" == humble ]]; then discovery=(ROS_LOCALHOST_ONLY=1); fi
+  setsid env -u ROS_STATIC_PEERS -u ROS_DISCOVERY_SERVER "${discovery[@]}" \
+    ros2 topic echo --no-daemon --qos-profile sensor_data --qos-durability volatile --once \
+    --filter 'm.fcu_connected and m.on_ground and not m.armed and not m.controller_active' \
+    /onboard_control/status guided_interfaces/msg/ControlStatus \
+    > "${run_directory}/ground.log" 2>&1 &
+  readiness_pid=$!
+  wait -n "${core[@]}" "${readiness_pid}" || observer_result=$?
+  for pid in "${core[@]}"; do kill -0 "${pid}" 2>/dev/null || return 0; done
+  if ((observer_result == 0)) && grep -qx 'on_ground: true' "${run_directory}/ground.log"; then
+    echo "[startup] local controller confirmed disarmed on ground"
+    return 0
+  fi
+  echo "[startup] ground state unknown, retaining control processes until manual stop" >&2
+  wait -n "${core[@]}" || true
+}
+
 # Stop only the process sessions created by this launcher.
 cleanup() {
   local exit_code=$?
@@ -184,11 +225,7 @@ cleanup() {
   cleanup_started=1
   trap - EXIT INT TERM
 
-  # The passive readiness subscriber belongs to this launcher too.
-  if [[ -n "${readiness_pid}" ]]; then
-    kill -TERM -- "-${readiness_pid}" 2>/dev/null || true
-    wait "${readiness_pid}" 2>/dev/null || true
-  fi
+  stop_observer
 
   if ((${#component_pids[@]} > 0)); then
     echo "[startup] stopping all four components..."
@@ -231,13 +268,16 @@ launch_component "onboard" \
   "navigation_switch_script:=${project_root}/scripts/onboard/switch_navigation_mode.sh"
 
 echo "[startup] all components launched on ROS domain ${ROS_DOMAIN_ID}"
-runtime_ensure_mavros_timesync
+if ! runtime_ensure_mavros_timesync; then
+  if ! children_alive; then preserve_land_path; fi
+  exit 1
+fi
 echo "[startup] waiting for a safe, unarmed readiness snapshot (no control commands are sent)..."
 
 # Keep one DDS subscriber alive. GNU timeout uses a relative timer, so NTP wall-clock
 # steps cannot expire this wait early (unlike Bash SECONDS on this platform).
 # All readiness fields must be true in the SAME newly received, unarmed snapshot.
-readonly readiness_filter='not m.armed and m.fcu_connected and m.message_rates_configured and m.thrust_mode_verified and m.local_position_valid'
+readonly readiness_filter='not m.armed and m.fcu_connected and m.message_rates_configured and m.thrust_mode_verified and m.local_position_valid and m.navigation_ready'
 setsid timeout --signal=TERM --kill-after=3 120 ros2 topic echo \
   --no-daemon \
   --spin-time 0.1 \
@@ -251,6 +291,7 @@ readiness_pid=$!
 while kill -0 "${readiness_pid}" 2>/dev/null; do
   if ! children_alive; then
     echo "[startup] a component exited during readiness checks" >&2
+    preserve_land_path
     exit 1
   fi
   sleep 0.1
@@ -262,7 +303,7 @@ fi
 readiness_pid=""
 
 if ((ready)); then
-  echo "[startup] READY: FCU connected, unarmed, rates/parameters/local position verified"
+  echo "[startup] READY: FCU connected, unarmed, rates/parameters/local position and navigation verified"
 else
   echo "[startup] WARNING: processes remain running, but full readiness was not reached in time" >&2
   echo "[startup] inspect ${run_directory} and /onboard_control/status before any manual flight" >&2
@@ -277,12 +318,13 @@ set -e
 
 exited_name="unknown"
 for index in "${!component_pids[@]}"; do
-  if [[ "${component_pids[${index}]}" == "${exited_pid}" ]]; then
+  if [[ "${component_pids[${index}]}" == "${exited_pid:-}" ]]; then
     exited_name="${component_names[${index}]}"
     break
   fi
 done
 echo "[startup] component ${exited_name} exited unexpectedly with code ${component_exit_code}" >&2
+preserve_land_path
 if ((component_exit_code == 0)); then
   component_exit_code=1
 fi

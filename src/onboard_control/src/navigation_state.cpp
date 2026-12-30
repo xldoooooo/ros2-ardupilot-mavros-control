@@ -31,6 +31,7 @@ void NavigationState::on_arm(bool airborne_start)
 
 void NavigationState::on_disarm()
 {
+  identity_changed_ = false;
   armed_identity_.reset();
   end_hold();
   fault_.clear();
@@ -55,21 +56,27 @@ void NavigationState::observe_status(const std::string & data, Flight flight)
   // Drivers can report null or a negative sentinel when no map transform is available.
   const auto age = tf_age.is_number() ? tf_age.get<double>() : -1.0;
   const auto incoming = identity(mode, map, session);
-  if (!driver_seen_ && flight.armed && !armed_identity_) {
+  if (!driver_seen_ && flight.armed && mode == "odom" && frame_ == mode && map_ == map) {
+    // The first 2 Hz status may follow valid vision. No previous session has been replaced.
+    armed_identity_ = incoming;
+  } else if (!driver_seen_ && flight.armed && !armed_identity_) {
     // Returning to IDLE cannot reopen frame discovery after local control.
     armed_identity_ = (flight.command_seen || flight.has_task) ?
       identity(frame_, map_, session_) : incoming;
   }
   if (incoming != identity(frame_, map_, session_) && driver_seen_) {
     if (flight.armed || flight.airborne || flight.has_task) {
+      identity_changed_ = true;
       fault_ = "Odin 工作模式、地图或设备会话在飞行任务中改变，请落地后重新连接";
     } else {
+      identity_changed_ = false;
       fault_.clear();
       end_hold();
     }
     tf_valid_ = false;
   }
   if (armed_identity_ && *armed_identity_ != incoming) {
+    identity_changed_ = true;
     fault_ = "飞行中禁止改变 Odin 工作模式、地图或设备会话";
   }
   frame_ = mode;
@@ -78,6 +85,7 @@ void NavigationState::observe_status(const std::string & data, Flight flight)
   localized_ = localized && connected;
   driver_tf_age_ = std::isfinite(age) && age >= 0.0 ? age : std::numeric_limits<double>::infinity();
   driver_seen_ = true;
+  driver_connected_ = connected;
   driver_time_ = now_();
 }
 

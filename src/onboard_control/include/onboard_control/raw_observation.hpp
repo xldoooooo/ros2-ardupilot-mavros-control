@@ -35,6 +35,7 @@ struct RawBasis
 /** One read-only observation. Consumers independently decide whether a sample is continuous. */
 struct RawObservation
 {
+  static constexpr double kPositionSlack = .12;  // Metres allowed in addition to motion over dt.
   std::int64_t now_ns{}, raw_ns{}, raw_arrival_ns{};
   Eigen::Vector3d raw{Eigen::Vector3d::Zero()};
   Eigen::Quaterniond attitude{Eigen::Quaterniond::Identity()};
@@ -53,7 +54,7 @@ struct RawObservation
   bool jumped_from(const Eigen::Vector3d & position, const Eigen::Quaterniond & rotation,
     double seconds) const
   {
-    return (raw - position).norm() > .12 + 3. * seconds ||
+    return (raw - position).norm() > kPositionSlack + 3. * seconds ||
       attitude.angularDistance(rotation) > .30 + 4. * seconds;
   }
 };

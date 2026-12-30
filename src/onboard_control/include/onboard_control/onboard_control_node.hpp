@@ -57,6 +57,7 @@
 #include <mavros_msgs/msg/param_event.hpp>
 #include <mavros_msgs/msg/mavlink.hpp>
 #include <mavros_msgs/msg/state.hpp>
+#include <mavros_msgs/msg/sys_status.hpp>
 #include <mavros_msgs/msg/timesync_status.hpp>
 #include <mavros_msgs/srv/command_long.hpp>
 #include <mavros_msgs/srv/command_bool.hpp>
@@ -86,6 +87,7 @@
 #include "onboard_control/waypoint_policy.hpp"
 #include "onboard_control/avoidance_trajectory.hpp"
 #include "onboard_control/navigation_state.hpp"
+#include "onboard_control/odin_health.hpp"
 #include "onboard_control/line_run.hpp"
 #include "onboard_control/line_worker.hpp"
 
@@ -121,6 +123,8 @@ private:
 
   /** Initialize passive Odin mode/TF observation and ground-only restart service. */
   void initialize_navigation();
+  const char * odin_failure(SteadyTime now, bool admission) const;
+  void update_odin_warning(SteadyTime now);
   /** Consume the driver's actual running mode rather than assuming the launch preset. */
   void on_navigation_status(const std_msgs::msg::String::SharedPtr message);
   /** Cache only Odin's native odom<-map transform; MAVROS's map is a separate world. */
@@ -327,6 +331,10 @@ private:
 
   // Odin map affects task goals, never the continuous FCU/point-cloud execution world.
   NavigationState navigation_;
+  OdinHealth odin_health_;
+  const char * odin_warning_{};
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr vision_subscription_;
+  rclcpp::Subscription<mavros_msgs::msg::SysStatus>::SharedPtr fcu_health_subscription_;
   std::string navigation_switch_script_;
   pid_t navigation_switch_pid_{};  // Wait only for our launcher, never an unrelated process.
   SteadyTime navigation_dispatched_{};  // A successful systemd dispatch can precede the restart.
@@ -485,12 +493,15 @@ private:
   double avoidance_result_timeout_seconds_{0.8};  // Maximum native search age and stream receive interval.
   double avoidance_resume_seconds_{0.4};  // CHECK_LINE stopped/clear window; PLAN joins immediately.
   double avoidance_join_position_tolerance_{0.08}, avoidance_join_velocity_tolerance_{0.08};
-  bool avoidance_land_latched_{false};  // 超时LAND只在地面且解除武装后清除。
+  // Both causes share the existing retry and touchdown confirmation path.
+  enum class LandLatch {kNone, kAvoidance, kOdin};
+  LandLatch land_latch_{LandLatch::kNone};
+  const char * land_lock_reason() const;
   // 接管即撤销本次重试，独立于等待落地证据的任务闭锁。
-  std::optional<SteadyTime> avoidance_last_land_attempt_;
-  // Every LAND path shares one in-flight request. Only avoidance may retry it.
-  std::optional<std::int64_t> avoidance_land_service_request_;
-  std::uint64_t avoidance_land_request_generation_{0};
+  std::optional<SteadyTime> last_land_attempt_;
+  // Every LAND path shares one in-flight request. Only a latched LAND may retry it.
+  std::optional<std::int64_t> land_service_request_;
+  std::uint64_t land_request_generation_{0};
   rclcpp::Publisher<guided_interfaces::msg::AvoidanceRequest>::SharedPtr avoidance_request_publisher_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr avoidance_path_publisher_;
   rclcpp::Subscription<guided_interfaces::msg::AvoidanceResult>::SharedPtr avoidance_result_subscription_;

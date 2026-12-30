@@ -68,6 +68,8 @@ public:
   };
 
   const State & state() const {return state_;}
+  // MAVROS may emit an offline default State. Only a connected frame ends a sortie.
+  bool last_online_armed() const {return last_online_armed_;}
   const Landing & landing() const {return landing_;}
   const Battery & battery() const {return battery_;}
 
@@ -79,6 +81,7 @@ public:
     const std::string previous_mode = state_.mode;
     state_.connected = connected;
     state_.armed = armed;
+    if (connected) {last_online_armed_ = armed;}
     state_.mode = mode;
     state_.received = Clock::now();
     return {
@@ -140,6 +143,7 @@ public:
 
 private:
   State state_;
+  bool last_online_armed_{};
   Landing landing_;
   bool extended_seen_{};
   Battery battery_;

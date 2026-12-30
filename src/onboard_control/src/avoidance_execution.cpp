@@ -119,26 +119,26 @@ void OnboardControlNode::avoidance_tick()
   const auto & state = fcu_.state();
   // Do not let the independent retry timer reclaim control from the pilot.
   if (flight_.external_control()) {return;}
-  if (avoidance_land_latched_ && state.armed && state.connected && state.mode != "LAND") {
-    if (!avoidance_last_land_attempt_) {return;}
-    const auto elapsed = std::chrono::duration<double>(steady_now - *avoidance_last_land_attempt_);
-    // A negative ACK or temporarily missing service must not strand a latched timeout in GUIDED.
-    // Only this avoidance timeout path retries; original non-avoidance LAND semantics remain intact.
-    if (avoidance_land_service_request_ && elapsed.count() > 2.0) {
-      set_mode_client_->remove_pending_request(*avoidance_land_service_request_);
-      avoidance_land_service_request_.reset();
-      ++avoidance_land_request_generation_;
+  if (land_latch_ != LandLatch::kNone && state.armed && state.connected && state.mode != "LAND") {
+    if (!last_land_attempt_) {return;}
+    const auto elapsed = std::chrono::duration<double>(steady_now - *last_land_attempt_);
+    // Neither loss of odometry nor an avoidance timeout may resume GUIDED after a failed LAND.
+    if (land_service_request_ && elapsed.count() > 2.0) {
+      set_mode_client_->remove_pending_request(*land_service_request_);
+      land_service_request_.reset();
+      ++land_request_generation_;
     }
-    if (!avoidance_land_service_request_ && elapsed.count() >= 1.0) {
+    if (!land_service_request_ && elapsed.count() >= 1.0) {
       if (flight_.task() == ActiveTask::kLand) {send_land_mode_request(flight_.command(), true);}
-      else {start_land(CommandIdentity{"onboard-avoidance-land",
+      else {start_land(CommandIdentity{land_latch_ == LandLatch::kOdin ?
+          "onboard-odin-land" : "onboard-avoidance-land",
           ++avoidance_request_sequence_, "failsafe_land"}, true);}
     }
     return;
   }
   if (!uses_avoidance(waypoint_task_.strategy()) || flight_.task() != ActiveTask::kWaypoint ||
     flight_.mode() != FlightMode::kWaypoint ||
-    !waypoint_task_.current() || avoidance_land_latched_)
+    !waypoint_task_.current() || land_latch_ != LandLatch::kNone)
   {
     return;
   }
@@ -251,7 +251,7 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
     return;
   }
   if (flight_.task() != ActiveTask::kWaypoint || !uses_avoidance(waypoint_task_.strategy()) ||
-    avoidance_land_latched_ ||
+    land_latch_ != LandLatch::kNone ||
     message->controller_session != avoidance_controller_session_ ||
     message->task_revision != avoidance_task_revision_ ||
     message->waypoint_index != waypoint_task_.number())
@@ -285,7 +285,7 @@ void OnboardControlNode::on_avoidance_result(const Result::SharedPtr message)
     std::chrono::duration<double>(now - *avoidance_wait_started_).count() >=
     avoidance_wait_timeout_seconds_)
   {
-    avoidance_land_latched_ = true;
+    land_latch_ = LandLatch::kAvoidance;
     fail_active_task("避障等待超时，当前航点失败，锁存原地LAND", true);
     return;
   }
@@ -423,7 +423,7 @@ bool OnboardControlNode::update_avoidance_reference(const SteadyTime & now, doub
     if (std::chrono::duration<double>(now - *avoidance_wait_started_).count() >=
       avoidance_wait_timeout_seconds_)
     {
-      avoidance_land_latched_ = true;
+      land_latch_ = LandLatch::kAvoidance;
       fail_active_task("避障等待超时，当前航点失败，锁存原地LAND", true);
       return false;
     }

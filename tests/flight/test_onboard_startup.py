@@ -159,6 +159,8 @@ def test_startup_pull_and_readiness_require_actual_valid_parameters(tmp_path, pa
         sample.thrust_mode_verified = False
         assert not until(lambda: probe.poll() is not None, .4)
         sample.thrust_mode_verified = True
+        assert not until(lambda: probe.poll() is not None, .4), "本地位姿有效不能替代任务定位就绪"
+        sample.navigation_ready = True
         assert until(lambda: probe.poll() is not None)
         assert probe.returncode == 0
         node.destroy_timer(timer)

@@ -382,3 +382,34 @@ def test_takeover_retires_pending_land_and_inhibits_latched_retries(navigation_n
     assert not h.command(FlightCommand.Request.COMMAND_HOVER).accepted
     h.spin(1.2)
     assert h.mode_calls == ["LAND"] and not h.arm_calls
+
+
+@pytest.mark.parametrize("change", ["driver", "transform", "strategy"])
+def test_default_offline_state_does_not_end_the_sortie(navigation_node, change):
+    """MAVROS resets its State on disconnect. Only an online disarm releases sortie locks."""
+    h = navigation_node
+    h.map_ready()
+    h.state.armed = True
+    h.until(lambda: h.status[-1].armed)
+    assert h.execute_navigation().accepted
+    h.until(lambda: h.status[-1].waypoint_configuration_locked)
+    h.state.connected = h.state.armed = False
+    h.state.mode = ""
+    h.until(lambda: not h.status[-1].fcu_connected)
+    if change == "driver":
+        h.driver_session = "new-device"
+    elif change == "transform":
+        h.translation[0] += 3.
+    h.spin(.25)
+    h.state.connected = h.state.armed = True
+    h.state.mode = "GUIDED"
+    h.until(lambda: h.status[-1].armed and h.status[-1].thrust_mode_verified)
+    assert h.status[-1].waypoint_configuration_locked
+    assert h.status[-1].navigation_ready == (change == "strategy")
+    if change == "strategy":
+        assert not h.execute_navigation(strategy=2).accepted
+    else:
+        assert not h.execute_navigation().accepted
+    h.state.armed = False
+    h.until(lambda: h.status[-1].on_ground and h.status[-1].navigation_ready and
+            not h.status[-1].waypoint_configuration_locked)

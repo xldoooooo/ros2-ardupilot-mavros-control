@@ -214,6 +214,8 @@ class Stack:
                 self.config / "control.yaml",
                 "-p",
                 "simulation_calibration:=false",
+                "-p",
+                "require_odin:=true",
                 *options,
             ],
             env=env,

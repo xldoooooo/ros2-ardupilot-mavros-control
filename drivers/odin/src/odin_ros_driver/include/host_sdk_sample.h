@@ -1514,6 +1514,9 @@ void publishRgb(capture_Image_List_t *stream) {
                     order->warn("old connection or non-increasing device stamp", source_ns);
                     return false;
                 }
+            } else if (!source_ns || source_ns > kMaxRosStampNs) {
+                // A wrapped TF stamp would fence every later map update until reconnection.
+                return false;
             }
 
 #ifdef ROS2

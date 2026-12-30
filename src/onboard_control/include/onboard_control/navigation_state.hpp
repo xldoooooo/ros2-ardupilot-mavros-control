@@ -56,6 +56,12 @@ public:
   void switch_failed() {switch_pending_ = false;}
 
   bool needs_protection() const;
+  bool identity_changed() const {return identity_changed_;}
+  bool driver_silent(Time now) const
+  {
+    return driver_seen_ && (!driver_connected_ ||
+           std::chrono::duration<double>(now - driver_time_).count() > limits_.status_timeout);
+  }
   bool holding() const {return hold_started_.has_value();}
   void start_hold(Time now) {hold_started_ = now;}
   void end_hold() {hold_started_.reset();}
@@ -72,7 +78,8 @@ private:
   std::optional<std::string> armed_identity_;
   std::optional<Time> hold_started_;
   bool switch_pending_{false};
-  bool driver_seen_{false}, localized_{false}, tf_valid_{false};
+  bool identity_changed_{};  // A driver restart can invalidate local odometry as well as the map.
+  bool driver_seen_{false}, driver_connected_{false}, localized_{false}, tf_valid_{false};
   double driver_tf_age_{0.0};
   Time driver_time_{}, tf_time_{};
   NavigationTransform odom_from_map_, task_to_local_;

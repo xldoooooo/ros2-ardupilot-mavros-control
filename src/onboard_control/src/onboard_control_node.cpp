@@ -466,6 +466,7 @@ void OnboardControlNode::on_fcu_state(
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   record_receive(state_diagnostic_, info, message->header.stamp, entered, SteadyClock::now());
+  const bool was_armed = fcu_.last_online_armed();
   const auto edge = fcu_.observe_state(message->connected, message->armed, message->mode);
   const auto & state = fcu_.state();
   if (edge.changed) {
@@ -475,7 +476,7 @@ void OnboardControlNode::on_fcu_state(
       state.connected ? "true" : "false", state.armed ? "true" : "false",
       state.mode.c_str(), position.x(), position.y(), position.z());
   }
-  if (edge.armed) {
+  if (fcu_.last_online_armed() && !was_armed) {
     navigation_.on_arm(!flight_.has_online_state());
     if (flight_.task() == ActiveTask::kLand) {
       finish_land(guided_interfaces::msg::CommandResult::STATUS_FAILED,
@@ -505,13 +506,13 @@ void OnboardControlNode::on_fcu_state(
   }
 
   // Re-arming must never revive an old retry, even if ExtendedState missed touchdown.
-  if (state.connected && !state.armed) {avoidance_last_land_attempt_.reset();}
+  if (state.connected && !state.armed) {last_land_attempt_.reset();}
   // Retire autonomous actions in the State callback, before the next map or safety tick.
   const bool was_external = flight_.external_control();
   if (flight_.observe_control_mode(state.connected, state.armed, state.mode)) {
     navigation_.end_hold();
     link_loss_started_.reset();
-    avoidance_last_land_attempt_.reset();
+    last_land_attempt_.reset();
     if (flight_.task() == ActiveTask::kLand) {
       finish_land(guided_interfaces::msg::CommandResult::STATUS_CANCELLED,
         "飞控模式被外部切换，外部已接管，降落结果未确认");
@@ -525,8 +526,13 @@ void OnboardControlNode::on_fcu_state(
     set_status_message("飞控已确认解除武装，外部接管结束");
   }
 
-  if (edge.disarmed) {
+  // A disconnect stops output immediately, but preserves the coordinate and strategy locks.
+  if (was_armed && !fcu_.last_online_armed()) {
     navigation_.on_disarm();
+    odin_health_.disarm();
+    waypoint_task_.release_if_disarmed(false);
+  }
+  if (edge.disarmed) {
     waypoint_task_.discard_source();
     const auto completed = flight_.begin_disarm();
     release_task_state(TaskExit::kDisarmed, state.connected ?
@@ -713,6 +719,14 @@ void OnboardControlNode::on_heartbeat(
   }
 }
 
+/** Keep the reason distinct even when both faults require the same handover. */
+const char * OnboardControlNode::land_lock_reason() const
+{
+  return land_latch_ == LandLatch::kOdin ?
+    "Odin 定位保护，LAND已锁存，等待落地并解除武装" :
+    "避障等待超时，LAND已锁存，等待落地并解除武装";
+}
+
 /** Only deltas from the same continuous grant may accumulate. */
 void OnboardControlNode::on_motion_intent(
   const guided_interfaces::msg::MotionIntent::SharedPtr message)
@@ -720,9 +734,10 @@ void OnboardControlNode::on_motion_intent(
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   CommandIdentity command{message->source_id, message->sequence, "motion", message->lease_generation};
-  if (avoidance_land_latched_) {
-    publish_result(command, guided_interfaces::msg::CommandResult::STATUS_REJECTED, true,
-      "避障等待超时，LAND已锁存，必须实际落地并解除武装后才能接受运动");
+  const auto refusal = land_latch_ != LandLatch::kNone ? land_lock_reason() :
+    odin_failure(SteadyClock::now(), !flight_.engaged());
+  if (refusal) {
+    publish_result(command, guided_interfaces::msg::CommandResult::STATUS_REJECTED, true, refusal);
     return;
   }
   std::string reason;
@@ -800,13 +815,22 @@ void OnboardControlNode::on_flight_command(
   }
 
   CommandIdentity command{request->source_id, request->sequence, "unknown", authority_.generation()};
-  if (avoidance_land_latched_ && request->command != FlightCommand::Request::COMMAND_LAND &&
+  if (land_latch_ != LandLatch::kNone && request->command != FlightCommand::Request::COMMAND_LAND &&
     request->command != FlightCommand::Request::COMMAND_CONFIGURE_RATES)
   {
-    response->message = "避障等待超时，LAND已锁存，必须实际落地并解除武装后才能接受新任务";
+    response->message = land_lock_reason();
     return;
   }
   const auto & state = fcu_.state();
+  // Both commands can start or resume position control without going through waypoints.
+  if (request->command == FlightCommand::Request::COMMAND_HOVER ||
+    (request->command == FlightCommand::Request::COMMAND_CANCEL && state.armed_guided()))
+  {
+    if (const auto fault = odin_failure(SteadyClock::now(), !flight_.engaged())) {
+      response->message = fault;
+      return;
+    }
+  }
   switch (request->command) {
     case FlightCommand::Request::COMMAND_REBOOT_FCU:
       command.name = "reboot_fcu";
@@ -951,8 +975,8 @@ void OnboardControlNode::on_execute_waypoints(
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   std::string reason;
-  if (avoidance_land_latched_) {
-    response->message = "避障等待超时，LAND已锁存，拒绝新航点任务";
+  if (land_latch_ != LandLatch::kNone) {
+    response->message = land_lock_reason();
     return;
   }
   if (!authorize_command(
@@ -1334,7 +1358,7 @@ void OnboardControlNode::release_task_state(const TaskExit exit, const std::stri
     controller_.reset();  // FCU handover ends the output ramp, unlike a gain-only switch.
   }
   // 武装前失败/取消不得迫使操作者起飞再降落才能更改实验配置。
-  waypoint_task_.release_if_disarmed(fcu_.state().armed);
+  waypoint_task_.release_if_disarmed(fcu_.last_online_armed());
 }
 
 /** Superseding an outstanding LAND also invalidates its ROS service callback. */
@@ -1392,6 +1416,11 @@ bool OnboardControlNode::can_continue_start(
     return false;
   }
   std::string reason;
+  if (const auto fault = odin_failure(now, !fcu_.state().armed)) {
+    if (fcu_.state().armed) {land_latch_ = LandLatch::kOdin;}
+    fail_active_task(std::string("Odin 定位未就绪：") + fault, true);
+    return false;
+  }
   if (!navigation_ready(now, reason)) {
     fail_active_task("定位未就绪：" + reason, land_on_failure);
     return false;
@@ -1533,7 +1562,13 @@ void OnboardControlNode::update_land_confirmation()
   const bool ground = fresh_on_ground(SteadyClock::now());
   const bool pending = flight_.task() == ActiveTask::kLand;
   const bool touchdown = ground && (!pending || flight_.after_land_request(fcu_.landing().received));
-  if (touchdown) {avoidance_land_latched_ = false;}
+  if (touchdown) {land_latch_ = LandLatch::kNone;}
+  // A changed origin can abort preparation before the FCU ever arms.
+  if (ground && navigation_.identity_changed() && !flight_.engaged() &&
+    flight_.task() == ActiveTask::kNone)
+  {
+    navigation_.on_disarm();
+  }
   if (!pending) {return;}
   if (!state.connected) {
     finish_land(Result::STATUS_FAILED, "飞控连接中断，降落结果未知");
@@ -1564,11 +1599,11 @@ void OnboardControlNode::update_land_confirmation()
 void OnboardControlNode::finish_land(const std::uint8_t status, const std::string & message)
 {
   using Result = guided_interfaces::msg::CommandResult;
-  if (avoidance_land_service_request_) {
-    set_mode_client_->remove_pending_request(*avoidance_land_service_request_);
-    avoidance_land_service_request_.reset();
+  if (land_service_request_) {
+    set_mode_client_->remove_pending_request(*land_service_request_);
+    land_service_request_.reset();
   }
-  ++avoidance_land_request_generation_;
+  ++land_request_generation_;
   flight_.retire();
   flight_.idle();
   // Preserve the existing handover even on refusal. Only a new command may resume control.
@@ -1583,7 +1618,7 @@ void OnboardControlNode::finish_land(const std::uint8_t status, const std::strin
 void OnboardControlNode::send_land_mode_request(
   const CommandIdentity & command, const bool failsafe)
 {
-  if (avoidance_land_latched_) {avoidance_last_land_attempt_ = SteadyClock::now();}
+  if (land_latch_ != LandLatch::kNone) {last_land_attempt_ = SteadyClock::now();}
   if (!set_mode_client_->service_is_ready()) {
     finish_land(guided_interfaces::msg::CommandResult::STATUS_FAILED,
       "MAVROS 模式服务不可用，无法发送 LAND");
@@ -1591,13 +1626,13 @@ void OnboardControlNode::send_land_mode_request(
   }
   auto request = std::make_shared<mavros_msgs::srv::SetMode::Request>();
   request->custom_mode = "LAND";
-  const auto generation = ++avoidance_land_request_generation_;
+  const auto generation = ++land_request_generation_;
   auto receive =
     [this, command, failsafe, generation](rclcpp::Client<mavros_msgs::srv::SetMode>::SharedFuture future) {
       std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
       std::lock_guard<std::recursive_mutex> lock(mutex_);
-      if (generation != avoidance_land_request_generation_) {return;}
-      avoidance_land_service_request_.reset();
+      if (generation != land_request_generation_) {return;}
+      land_service_request_.reset();
       if (!flight_.matches(command)) {
         return;
       }
@@ -1627,7 +1662,7 @@ void OnboardControlNode::send_land_mode_request(
         message);
     };
   try {
-    avoidance_land_service_request_ = set_mode_client_->async_send_request(request, receive).request_id;
+    land_service_request_ = set_mode_client_->async_send_request(request, receive).request_id;
   } catch (const std::exception & error) {
     finish_land(guided_interfaces::msg::CommandResult::STATUS_FAILED,
       std::string("LAND 请求发送异常: ") + error.what());
@@ -2035,6 +2070,7 @@ void OnboardControlNode::run_status_maintenance(const SteadyTime & now, std::siz
   reboot_tick(now);
   maintain_parameters(now);
   maintain_message_rates(now);
+  update_odin_warning(now);
   if (publisher_count > 1U) {
     ++conflict_observations_;
   } else {
@@ -2142,7 +2178,7 @@ void OnboardControlNode::fill_control_status(
   message.locked_tracking_controller = static_cast<std::uint8_t>(
     locked ? locked->tracking : active_tracking_controller_);
   message.avoidance_ready = avoidance_ready(now);
-  message.avoidance_state = avoidance_land_latched_ ? 4 : avoidance_state_;
+  message.avoidance_state = land_latch_ == LandLatch::kAvoidance ? 4 : avoidance_state_;
   message.avoidance_wait_remaining_seconds = avoidance_wait_started_ ?
     std::max(0.0, avoidance_wait_timeout_seconds_ -
     std::chrono::duration<double>(now - *avoidance_wait_started_).count()) : 0.0;

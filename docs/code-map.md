@@ -45,6 +45,7 @@
 
 ## 验证与按需资料
 
+机载 [Odin 保护](odom-map.md#odin-保护)按[定位流与会话](../src/onboard_control/src/odin_health.cpp)判断，故障注入见[隔离执行器测试](../tests/flight/test_odin_health.py)。
 地面导航切换先看[重启脚本](../scripts/onboard/switch_navigation_mode.sh)，发布者、空闲状态和新驱动会话由[重启前后检查](../scripts/lib/navigation_evidence.py)读取。
 核对飞行栈、视频、校准和导航切换所用服务的工作区、启动身份及手工进程树，查[停机范围](../scripts/lib/stack_processes.bash)。
 

@@ -98,6 +98,20 @@ TEST(NavigationState, AirborneStartupCanLearnOnlyTheFirstActualDriverIdentity)
   EXPECT_FALSE(state.driver_ready(now(), reason));
 }
 
+TEST(NavigationState, LateFirstOdomHeartbeatOnlyBindsTheExistingLocalFrame)
+{
+  NavigationState state({}, now);
+  state.on_arm();
+  state.observe_status(odom_status, {true, true, true, true});
+  std::string reason;
+  EXPECT_TRUE(state.driver_ready(now(), reason));
+  EXPECT_FALSE(state.identity_changed());
+  EXPECT_TRUE(state.driver_silent(now() + 4s));
+  EXPECT_TRUE(state.driver_ready(now() + 4s, reason));
+  state.observe_status(map_status, armed);
+  EXPECT_TRUE(state.identity_changed());
+}
+
 TEST(NavigationState, NormalArmingOrKnownDriverKeepsTheOriginalFrameLock)
 {
   for (const bool cold : {false, true}) {

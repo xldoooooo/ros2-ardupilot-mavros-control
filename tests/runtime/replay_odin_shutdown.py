@@ -89,6 +89,7 @@ static void replay_transforms(lidar_device_callback_t callback, lidar_device_inf
     send("unknown", original, ros2_odom_convert_t{}, 5, 1, true, 1);
     send("zero_rotation", original, ros_odom_convert_complete_t{}, 6, 2, false);
     send("zero_stamp", original, ros2_odom_convert_t{}, 0, 3);
+    send("overflow", original, ros_odom_convert_complete_t{}, -1, 88);
     send("compact", original, ros2_odom_convert_t{}, 10, 4);
     send("full", original, ros_odom_convert_complete_t{}, 11, 5);
     send("duplicate", original, ros2_odom_convert_t{}, 11, 6);
@@ -416,7 +417,7 @@ def test_tf_requires_valid_payload_and_current_connection(driver, tmp_path):
         readings[name] = (int(refreshed), json.loads(status))
     positions = [float(value) for value in re.findall(r"^MAP (.+)$", result.stdout, re.M)]
     print("K7", [(name, new, s["localized"]) for name, (new, s) in readings.items()], positions)
-    assert list(readings) == ["unknown", "zero_rotation", "zero_stamp", "compact", "full",
+    assert list(readings) == ["unknown", "zero_rotation", "zero_stamp", "overflow", "compact", "full",
                               "duplicate", "out_of_order", "empty", "extra", "inflight", "retired",
                               "reconnected"]
     for name, (changed, status) in readings.items():

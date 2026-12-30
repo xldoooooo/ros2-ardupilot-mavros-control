@@ -31,6 +31,28 @@ map 模式下只读预览使用 `fcu_local`，由机载发布静态 `odom ← fc
 航点与轨迹显示使用零时间戳查询最新 TF；MAP 机体位姿先按最新 `map ← fcu_local` 转入显示系，
 模型 TF 保留状态源时刻，兼容 Odin 设备启动秒与控制状态墙钟不同的配置，不改写原生 TF 或控制输入。
 
+## Odin 保护
+
+依赖 Odin 的飞机在 `control.yaml` 开启 `require_odin`。机载直接观察发往 MAVROS 的
+`vision_pose/pose`，复用高频原始里程计和 extnav 辅助输出。开始自主控制前要求超时窗口内有两帧
+源时间递增的有效 vision。超时用本机单调时钟，沿用 `pose_timeout_seconds`，当前三架配置均为 0.50 秒。
+
+已解锁且机载正在控制时，以下情况结束当前任务、停止姿态输出并锁存 LAND 请求。
+
+- vision 超时，且已有的原始流中断或两路辅助输出同时中断。全部定位流缺失也触发保护。
+  其他定位流仍在更新时，启动中尚未发现的话题不作为第二条断流证据。
+- vision 持续收到无效或不推进的样本，跨越整个超时窗口。
+- 已锁定的驱动连接、模式或地图改变，或 extnav 更换会话导致已用的 Tag 基准失效。
+
+只缺一路观测、驱动心跳过期、位置跳变、运动时坐标不变、位移与速度积分不符、飞控与
+外部定位水平偏差等只在 `navigation_detail` 提醒。飞控 `SYS_STATUS` 中已存在且启用的视觉定位或
+AHRS 明确报错也只告警。该状态不能证明 EKF 正在融合外部定位。地图 TF、Tag 和巡线自身的检查继续生效。
+同一 extnav 会话内正常应用 Tag 修正不触发换会话保护。飞控和 Odin 共用数据，无法独立判定慢漂。
+
+LAND 未回读时沿用避障保护重试机制。外部接管后不再重试。飞控确认落地且已解除武装才清除
+LAND 锁，原任务不会自行恢复。LAND 由飞控执行，不能保证定位失效后仍可垂直原地降落。
+飞控断连期间保留本架次的导航身份、地图跳变基准与航点配置锁。
+
 ## 配置与切换
 
 - 安装外参：`config/aircraft/<AIRCRAFT_ID>/odin_extrinsics.yaml`，由本机 `config/aircraft.local.env` 选择飞机。
@@ -64,6 +86,7 @@ map 模式下只读预览使用 `fcu_local`，由机载发布静态 `odom ← fc
 | --- | --- |
 | 坐标数学、小修正的连续偏移 | `src/onboard_control/include/onboard_control/navigation_frame.hpp` |
 | 定位健康、目标转换、模式切换服务 | `src/onboard_control/src/navigation_frame.cpp` |
+| 定位流断流和告警、故障注入 | `src/onboard_control/src/odin_health.cpp`、`tests/flight/test_odin_health.py` |
 | 航点提交、起飞前校验、状态输出 | `src/onboard_control/src/onboard_control_node.cpp` |
 | 规划目标撤销重发、遇障悬停通道重查 | `src/onboard_control/src/avoidance_execution.cpp` |
 | 固定安装姿态、杆臂、速度与协方差 | `drivers/odin/src/odin_ros_driver/include/fcu_odometry.h` |
@@ -78,9 +101,9 @@ map 模式下只读预览使用 `fcu_local`，由机载发布静态 `odom ← fc
 
 地图原航点始终保留，机载转换后检查本地 Z `[0.1,50]m`。正常小修正累计到配置精度后，
 直线叠加连续位置/速度/加速度偏移，自主避障撤销旧目标再规划，遇障悬停先重新检查新通道再应用偏移。
-大跳变或飞行中 session/模式变化取消原任务，本地制动悬停，默认 15 秒后 LAND。
-定位暂时不可用时同样取消任务并制动；同一身份下导航条件恢复后取消该降落倒计时，保持悬停，
-等待新指令；持续不可用仍按原超时 LAND。不会自动切回 odom 或恢复旧任务。
+仅地图 TF 跳变或定位暂时不可用且本地定位仍可信时，取消原任务并制动悬停，默认 15 秒后 LAND。
+同一身份下导航条件恢复后取消该降落倒计时，保持悬停等待新指令。不会自动切回 odom 或恢复旧任务。
+开启 `require_odin` 后，驱动会话、模式或地图改变等[确认失效](#odin-保护)优先请求 LAND。
 阈值在 `control.yaml` 的 `navigation_*`，不与 FCU 遥测时效混用。
 
 **TODO：map 与 Odin-Tag 的组合尚未适配。** map 要求 extnav 无 active Tag 修正，GUI 禁用 Tag 入口；
