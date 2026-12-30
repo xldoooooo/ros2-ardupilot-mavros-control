@@ -9,6 +9,7 @@
 #include "FarmMode.generated.h"
 
 class UMaterialInstanceDynamic;
+class UMaterialInterface;
 class UStaticMesh;
 class UStaticMeshComponent;
 class ACameraActor;
@@ -92,6 +93,7 @@ private:
     void SettleMotion();
     TOptional<int32> SavedBuildBudget;
     bool Import(const FString& Folder);
+    bool InstallAirframe(const FString& Folder, UMaterialInterface* Skin);
     bool SelectAirframe(const FString& Model);
     FString AircraftFolder;
     FString AirframeId = TEXT("01");

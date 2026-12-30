@@ -1,5 +1,6 @@
 // Decode the shared metre-scale Rig prototypes. Preserve UV1 for every instance.
 #include "FarmMode.h"
+#include "LabRoom.h"
 #include "FarmRaster.h"
 #include "FarmExplore.h"
 #include "FarmLibrary.h"
@@ -454,22 +455,27 @@ bool FFarmTurntable::LoadModel(AActor& Owner, const FString& Folder, const FStri
 
 bool FFarmSite::Airframe(AFarmMode& Owner, UMaterialInterface* Skin)
 {
+    return Owner.InstallAirframe(DataRoot / TEXT("fuyang"), Skin);
+}
+
+bool AFarmMode::InstallAirframe(const FString& Folder, UMaterialInterface* Skin)
+{
     TArray<FAircraftNode> Nodes;
-    if (!ReadAircraft(Owner, DataRoot / TEXT("fuyang"), TEXT("01"), Skin, Nodes,
-                      FVector::ZeroVector, nullptr, &Owner.Discs)) return false;
+    if (!ReadAircraft(*this, Folder, TEXT("01"), Skin, Nodes,
+                      FVector::ZeroVector, nullptr, &Discs)) return false;
     for (const auto& Node : Nodes)
     {
-        auto* Part = NewObject<UStaticMeshComponent>(&Owner);
+        auto* Part = NewObject<UStaticMeshComponent>(this);
         Part->SetCollisionEnabled(ECollisionEnabled::NoCollision);
         Part->SetStaticMesh(Node.Mesh);
-        if (Node.Id.StartsWith(TEXT("rotor"))) Owner.Blades.Add(Node.Id, Node.Mesh);
+        if (Node.Id.StartsWith(TEXT("rotor"))) Blades.Add(Node.Id, Node.Mesh);
         else Part->SetMaterial(0, Skin);
         Part->RegisterComponent();
-        Owner.Body.Add(Node.Id, Part);
-        Owner.Pivots.Add(Node.Id, Node.Pivot);
+        Body.Add(Node.Id, Part);
+        Pivots.Add(Node.Id, Node.Pivot);
     }
-    Owner.AirframeId = TEXT("01");
-    return Owner.Discs.Num() == 4 && Owner.Body.Num() == 6;
+    AirframeId = TEXT("01");
+    return Discs.Num() == 4 && Body.Num() == 6;
 }
 
 // Commit stationary and moving geometry, including model-specific hardware, together.
@@ -520,6 +526,20 @@ bool AFarmMode::SelectAirframe(const FString& Model)
 bool AFarmMode::Import(const FString& Folder)
 {
     if (Explore && Explore->Site) return Explore->Site->Import(*this);
+    if (Explore && Explore->Lab)
+    {
+        auto* Solid = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Farm/M_Farm.M_Farm"));
+        auto* Atlas = LoadTexture(Folder / TEXT("aircraft-fine.png"), true, true);
+        auto* Relief = LoadTexture(Folder / TEXT("aircraft-relief.png"), false, true);
+        if (!Solid || !Atlas || !Relief) return false;
+        auto* Skin = UMaterialInstanceDynamic::Create(Solid, this);
+        Skin->SetTextureParameterValue(TEXT("Atlas"), Atlas);
+        Skin->SetTextureParameterValue(TEXT("Relief"), Relief);
+        LayoutHash = TEXT("lab-v1");
+        int32 Hidden = 0;
+        for (int32 I = 0; I < 12; ++I) if (!Explore->LabVisible(I)) Hidden |= 1 << I;
+        return InstallAirframe(Folder, Skin) && Explore->Lab->Build(*this, Replay, Hidden);
+    }
     FString Json;
     TArray64<uint8> Data;
     TSharedPtr<FJsonObject> Scene;

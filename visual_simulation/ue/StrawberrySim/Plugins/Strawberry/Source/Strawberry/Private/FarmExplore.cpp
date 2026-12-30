@@ -1,5 +1,6 @@
 // Local playback and read-only observation share the same free camera.
 #include "FarmExplore.h"
+#include "LabRoom.h"
 #include "FarmLightingJob.h"
 #include "FarmTransfer.h"
 #include "FarmFilm.h"
@@ -43,7 +44,8 @@ const TArray<FFarmCard>& FFarmExplore::Cards(EFarmPage Collection)
     static const TArray<FFarmCard> Scenes = {
         {TEXT("fuyang"), TEXT("富阳 · 六米样板段"), TEXT("双侧六层栽培架"), TEXT("aisle"), true},
         {TEXT("fuyang-full"), TEXT("富阳全厂"), TEXT("五廊 · 每廊 30 m"), TEXT("fuyang"), true},
-        {TEXT("jiande"), TEXT("建德全厂"), TEXT("五廊 · 每廊 40 m"), TEXT("jiande"), true}
+        {TEXT("jiande"), TEXT("建德全厂"), TEXT("五廊 · 每廊 40 m"), TEXT("jiande"), true},
+        {TEXT("lab"), TEXT("无人机实验室"), TEXT("八层 · 动捕飞行区"), TEXT("lab"), true}
     };
     static const TArray<FFarmCard> Aircraft = {
         {TEXT("01"), TEXT("01   原型机"), TEXT("侧置单云台   /   外置电池接头"), TEXT("quad01"), true},
@@ -107,7 +109,9 @@ void FFarmExplore::Open()
         if (Index != INDEX_NONE) Selected[1] = Index;
     }
     UserRoot = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir());
-    const bool IsCheck = FParse::Param(Cmd, TEXT("ExploreCheck")) && FParse::Param(Cmd, TEXT("RenderOffscreen")) &&
+    const bool LabWindow = FParse::Param(Cmd, TEXT("LabCheck")) && FParse::Param(Cmd, TEXT("LabWindowCheck"));
+    const bool IsCheck = FParse::Param(Cmd, TEXT("ExploreCheck")) &&
+        (FParse::Param(Cmd, TEXT("RenderOffscreen")) || LabWindow) &&
         FParse::Value(Cmd, TEXT("FarmOutput="), Farm.Output);
     FString JourneyPhase, JourneyRoot;
     const bool HasPhase = FParse::Value(Cmd,TEXT("RigJourney="),JourneyPhase);
@@ -119,12 +123,14 @@ void FFarmExplore::Open()
     {
         SettingsPath = Farm.Output / TEXT("Explore.json");
         if (!RigJourney) UserRoot = Farm.Output;
-        if (FParse::Param(Cmd, TEXT("MapCheck"))) CheckMode = TEXT("map");
+        if (FParse::Param(Cmd, TEXT("LabCheck"))) CheckMode = TEXT("lab");
+        else if (FParse::Param(Cmd, TEXT("MapCheck"))) CheckMode = TEXT("map");
         else if (FParse::Param(Cmd, TEXT("RigCheck"))) CheckMode = TEXT("rig");
         else if (FParse::Param(Cmd, TEXT("SiteCheck"))) CheckMode = TEXT("site");
         else if (FParse::Param(Cmd, TEXT("ObserveCheck"))) CheckMode = TEXT("observe");
         else Tour = MakeShared<FFarmTour>();
     }
+    ReadLab();
     if (!ReadReferenceViews(Cmd))
     {
         UE_LOG(LogFarm, Error, TEXT("Invalid RefBatch. Use an offline ReferenceCheck, one camera CSV and a new output folder."));
@@ -150,7 +156,7 @@ void FFarmExplore::Open()
     if (!IsCheck) ReadResume();
     if (FParse::Param(Cmd, TEXT("SiteMaximum"))) Applied.SelectPreset(4);
     if (!PrepareBenchmark()) return Farm.Stop(false);
-    if (!Tour && !Benchmark && !FParse::Param(Cmd, TEXT("RenderOffscreen"))) Applied.ApplyDisplay();
+    if (!LabWindow && !Tour && !Benchmark && !FParse::Param(Cmd, TEXT("RenderOffscreen"))) Applied.ApplyDisplay();
     Menu = SNew(SFarmMenu, this);
     Farm.GetWorld()->GetGameViewport()->AddViewportWidgetContent(Menu.ToSharedRef(), 20);
     Show(EFarmPage::Home);
@@ -158,6 +164,13 @@ void FFarmExplore::Open()
     {
         // Reconnecting a real-time observer always requires an explicit choice.
         if (Selected[2] == 3) return Show(EFarmPage::Modes);
+        return Start();
+    }
+    if (CheckMode == TEXT("lab")) return Show(EFarmPage::Scenes);
+    if (!IsCheck && FParse::Param(Cmd,TEXT("ExploreLab")))
+    {
+        Selected[0] = LabIndex;
+        Selected[2] = 0;
         return Start();
     }
     if (CheckMode == TEXT("map")) OpenMap();
@@ -225,7 +238,7 @@ void FFarmExplore::UpdateMenuBackdrop()
     auto* Viewport = Farm.GetWorld()->GetGameViewport();
     const bool Room = bPlaying && bLoaded;
     const bool Static = Room && !RigEditor && !MapEditor && (!Site || !Site->bExternal) &&
-        Page != EFarmPage::World && Page != EFarmPage::Lights && Page != EFarmPage::Loading &&
+        Page != EFarmPage::World && Page != EFarmPage::Lights && Page != EFarmPage::LabEditor && Page != EFarmPage::Loading &&
         !(MenuBenchmark && FParse::Param(FCommandLine::Get(), TEXT("BenchMenuLive")));
     const auto Size = Viewport->Viewport ? Viewport->Viewport->GetSizeXY() : FIntPoint::ZeroValue;
     const bool Frozen = Menu->UpdateBackdrop(Static, Size);
@@ -319,6 +332,7 @@ void FFarmExplore::Act(EFarmAction Action, int32 Index, int32 Direction)
     using P = EFarmPage;
     switch (Action)
     {
+    case A::LabPart: return ToggleLab(Index);
     case A::Map: return OpenMap();
     case A::Rig: return OpenRig(bPlaying && bLoaded);
     case A::Info:
@@ -407,7 +421,7 @@ void FFarmExplore::Act(EFarmAction Action, int32 Index, int32 Direction)
         Restart();
         Notice(TEXT("已从起点重新播放"));
         return Show(P::World);
-    case A::Lights: return Show(P::Lights);
+    case A::Lights: return Show(LabSelected() ? P::LabEditor : P::Lights);
     case A::Home:
         bPlaying = false;
         return Show(P::Home);
@@ -521,7 +535,7 @@ void FFarmExplore::RestoreSelection()
     bApplyMap = false;
     if (!bLoaded) return;
     MapPath = ActiveMapPath;
-    Selected[0] = Site ? (Site->Map.Farm == TEXT("jiande") ? 2 : 1) : 0;
+    Selected[0] = Lab ? LabIndex : Site ? (Site->Map.Farm == TEXT("jiande") ? 2 : 1) : 0;
     Selected[2] = ActiveMode;
     const int32 AircraftIndex = Cards(EFarmPage::Aircraft).IndexOfByPredicate(
         [this](const FFarmCard& Card){ return Farm.AirframeId == Card.Id; });
@@ -532,12 +546,25 @@ void FFarmExplore::Start()
 {
     Record(TEXT("start"));
     bFirstView = false;
+    if (LabSelected())
+    {
+        if (Selected[2] == 3) return Notice(TEXT("实验室仅支持本地回放"));
+        if (!Lab)
+        {
+            Unload();
+            Lab = MakeShared<FLabRoom>();
+            ActivePath.Reset();
+            bApplyMap = false;
+            SelectFarmSite(FString(), false);
+        }
+        return PlaySelection();
+    }
     FString Path = MapPath;
     if (Path.IsEmpty() && Selected[0])
         Path = DataRoot() / TEXT("layouts") / (Selected[0] == 2 ? TEXT("jiande.json") : TEXT("fuyang.json"));
     const bool External = Selected[2] == 3;
     if (External && Path.IsEmpty()) return Notice(TEXT("请先选择全厂或已绑定的布局"));
-    if (!bLoaded || ActivePath != Path || bApplyMap || (Site && External != Site->bExternal))
+    if (!bLoaded || Lab || ActivePath != Path || bApplyMap || (Site && External != Site->bExternal))
     {
         TSharedPtr<FFarmSite> Next;
         if (!Path.IsEmpty())
@@ -822,6 +849,7 @@ void FFarmExplore::Load()
     if (bSettingsUnsaved) return Notice(TEXT("设置仅本次生效，请检查磁盘空间后重新保存"));
     if (FFarmSettings::HardwareUnavailable()) return Notice(TEXT("设备或驱动不支持硬件光追，已切换到实时光栅"));
     if (FarmRendererIndex() == 2 && !FarmFastSite()) return Notice(TEXT("当前场景使用常规硬件光追，高帧率模式适用于富阳内置整厂"));
+    if (Lab && !bFallback) return Notice(TEXT("Esc  场景菜单      F2  切换镜头      F3  实验室取景"));
     Notice(bFallback ? TEXT("机体文件不可用，已恢复 01。可返回机库重新选择。") :
                        TEXT("Esc  打开菜单        F1  状态信息        F2  切换镜头"));
 }
@@ -879,6 +907,7 @@ double FFarmExplore::Duration() const
 bool FFarmExplore::CanContinue() const
 {
     if (!bLoaded || bApplyMap || (Site && Site->bExternal != (Selected[2] == 3))) return false;
+    if (Lab || LabSelected()) return Lab && LabSelected();
     if (!MapPath.IsEmpty()) return MapPath == ActivePath;
     return Site ? Selected[0] == (Site->Map.Farm == TEXT("jiande") ? 2 : 1) &&
                   FPaths::GetBaseFilename(ActivePath) == Site->Map.Farm : !Selected[0];
@@ -902,7 +931,7 @@ FString FFarmExplore::SourceStatus() const
 // discontinuity, extrapolate, or use display poses as input to a camera rig.
 double FFarmExplore::ReplayFraction(double Remainder) const
 {
-    if (!(Remainder > 0.) || !bRealtimeReplay || !LocalPlayback() || Preview || Farm.bResearch ||
+    if (!(Remainder > 0.) || (!Lab && (!bRealtimeReplay || !LocalPlayback())) || Preview || Farm.bResearch ||
         !Farm.Replay.IsValidIndex(Farm.Step + 1)) return 0.;
     const auto& A = Farm.Replay[Farm.Step];
     const auto& B = Farm.Replay[Farm.Step + 1];
@@ -946,10 +975,17 @@ void FFarmExplore::ApplyPose(double Remainder, bool bBodyOnly)
             if (const FQuat* Joint = Next.Gimbals.Find(Pair.Key))
                 Pair.Value = FQuat::Slerp(Pair.Value, *Joint, Fraction);
     }
-    const auto& Shown = Display.IsSet() ? Display.GetValue() : Frame;
-    if (bBodyOnly)
+    if (Lab && Farm.AirframeId == TEXT("01"))
     {
-        if (!Farm.ApplyBody(Shown)) Farm.Stop(false);
+        // 01's landing gear extends 1.35 cm lower than the common 03/04 mesh.
+        if (!Display.IsSet()) Display.Emplace(Frame);
+        Display->Position.Z += 1.35;
+    }
+    const auto& Shown = Display.IsSet() ? Display.GetValue() : Frame;
+    if (bBodyOnly || Lab)
+    {
+        if (!Farm.ApplyBody(Shown)) return Farm.Stop(false);
+        if (Lab && !bBodyOnly) Spotlight.Apply(Farm.Body, Farm.AirframeId, Frame);
         return;
     }
     TConstArrayView<uint8> Values;
@@ -1021,7 +1057,7 @@ void FFarmExplore::Advance(float Dt)
         Budget += Dt;
         if (Budget >= Interval)
         {
-            if (bRealtimeReplay && LocalPlayback())
+            if (Lab || (bRealtimeReplay && LocalPlayback()))
             {
                 const double Target = Current + Budget;
                 while (Next + 1 < Farm.Replay.Num() && Farm.Replay[Next + 1].Time <= Target) ++Next;
@@ -1041,7 +1077,7 @@ void FFarmExplore::Advance(float Dt)
             return;
         }
     }
-    if (BodyFraction > 0. || (bRealtimeReplay && LocalPlayback())) ApplyPose(Budget, true);
+    if (Lab || BodyFraction > 0. || (bRealtimeReplay && LocalPlayback())) ApplyPose(Budget, true);
     if (bHoldVelocity)
     {
         Farm.SettleMotion();
@@ -1052,6 +1088,7 @@ void FFarmExplore::Advance(float Dt)
 void FFarmExplore::SetCamera(EFarmCamera Next)
 {
     FramedAisle = 0;
+    LabView = 0;
     Camera = Next;
     if (BodyFraction > 0. && WalkingRoute()) ApplyPose(0., true);
     Record(TEXT("camera"));
@@ -1062,6 +1099,7 @@ void FFarmExplore::SetCamera(EFarmCamera Next)
         {
             Eye = Site ? Site->Walk.Tour(0).Eye : FVector(432, 5, 163);
             Look = Site ? Site->Walk.Tour(0).Look : FRotator(-3, -3, 0);
+            if (Lab) { Eye = FVector(378, 457, 160); Look = FRotator(-6, -7, 0); }
         }
         else
         {
@@ -1133,7 +1171,8 @@ void FFarmExplore::Move(float Dt, const FVector& Axis, const FVector2D& Mouse, b
     Eye = Site ? Site->Walk.Move(Eye, Dest) : Dest;
     Velocity += (Goal - Velocity) * Weight;
     // Limit travel to the short bay without adding collisions to research meshes.
-    if (!Site) Eye = Eye.BoundToBox(FVector(385, -106, 8), FVector(1015, 106, 320));
+    if (Lab) Eye = Eye.BoundToBox(FVector(10, 10, 10), FVector(1790, 790, 280));
+    else if (!Site) Eye = Eye.BoundToBox(FVector(385, -106, 8), FVector(1015, 106, 320));
 }
 
 void FFarmExplore::Observe(float Dt)
@@ -1155,7 +1194,7 @@ void FFarmExplore::Observe(float Dt)
             CameraComponent->PostProcessSettings.DepthOfFieldFocalDistance = 255.f;
             CameraComponent->PostProcessSettings.DepthOfFieldFstop = 9.f;
         }
-        else CameraComponent->SetFieldOfView(78);
+        else CameraComponent->SetFieldOfView(Lab ? 88 : 78);
     }
     else if (Site)
     {
@@ -1165,6 +1204,20 @@ void FFarmExplore::Observe(float Dt)
         Farm.Observer->SetActorLocationAndRotation(Shot.Eye, Shot.Look);
         CameraComponent->SetFieldOfView(Shot.Fov);
         CameraComponent->PostProcessSettings.DepthOfFieldFocalDistance = Shot.Focus;
+    }
+    else if (Lab)
+    {
+        if (!bPaused) Angle += Dt * .43;
+        const auto& Pose = Farm.Replay[Farm.Step];
+        const auto& Next = Farm.Replay[FMath::Min(Farm.Step+1,Farm.Replay.Num()-1)];
+        const FVector Target = FMath::Lerp(Pose.Position, Next.Position, BodyFraction);
+        const FQuat Heading = FQuat::Slerp(Pose.Rotation, Next.Rotation, BodyFraction);
+        FVector Offset = Heading.RotateVector(FVector(-155, 0, 49));
+        if (Camera == EFarmCamera::Orbit) Offset = FVector(107*FMath::Cos(Angle), 107*FMath::Sin(Angle), 43);
+        if (Camera == EFarmCamera::Stroll) Offset = FVector(-203, 71, 65);
+        const FVector Point = (Target + Offset).BoundToBox(FVector(380,145,68),FVector(1710,472,232));
+        Farm.Observer->SetActorLocationAndRotation(Point, (Target-Point).Rotation());
+        CameraComponent->SetFieldOfView(80);
     }
     else if (Camera == EFarmCamera::Orbit)
     {
@@ -1195,7 +1248,11 @@ void FFarmExplore::Key(FKey Button)
         if (!Applied.Value[FFarmSettings::Stats]) Timings.Reset();
     }
     if (Button == EKeys::F2) SetCamera(EFarmCamera((int32(Camera) + 1) % int32(EFarmCamera::Count)));
-    if (Button == EKeys::F3) FrameAisle();
+    if (Button == EKeys::F3)
+    {
+        if (Lab) NextLabView();
+        else FrameAisle();
+    }
     if (Button == EKeys::L && Farm.Replay.IsValidIndex(Farm.Step) &&
         (!Site || !Site->bExternal || LiveFrames))
     {
@@ -1266,6 +1323,7 @@ void FFarmExplore::Update(float Delta)
     if (CheckMode == TEXT("site") && FParse::Param(FCommandLine::Get(), TEXT("LightingJourney")))
         return CheckLightingJourney();
     if (Page == EFarmPage::Loading) return Load();
+    if (CheckMode == TEXT("lab")) return CheckLab();
     if (Benchmark) return UpdateBenchmark();
     if (CheckMode == TEXT("site") && FParse::Param(FCommandLine::Get(), TEXT("DimmerCheck"))) return CheckDimmer();
     if (CheckMode == TEXT("site") && FParse::Param(FCommandLine::Get(), TEXT("SpotCheck"))) return CheckSpotlight();

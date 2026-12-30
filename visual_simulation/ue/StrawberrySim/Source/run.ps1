@@ -33,6 +33,7 @@ if ($Capture -or $Game) {
     $Width = if ($Params.ResX) { [long]$Params.ResX } else { 1920 }
     $Height = if ($Params.ResY) { [long]$Params.ResY } else { 1080 }
     $Images = [math]::Max(1L, [long]$Params.SiteViews)
+    if ($Options -contains '-LabCheck') { $Images += 18 }
     if ($Params.RefBatch) { $Images += @(Get-Content -LiteralPath $Params.RefBatch).Count }
     if ($Params.Shots) { $Images += $Params.Shots.Split('+').Count }
     if ($Params.SaveEvery) {
@@ -207,6 +208,7 @@ function Invoke-Viewer([string]$Stage, [string[]]$Flags) {
 }
 if ($Materials) {
     $Flags = @('-run=pythonscript', '-AllowCommandletRendering', "-script=$Project\Content\Python\farm_material.py")
+    if ($Options -contains '-LabMaterials') { $Flags += '-LabMaterials' }
     if ($Options -contains '-SiteMaterials') { $Flags += '-SiteMaterials' }
     if ($Options -contains '-CropMaterials') { $Flags += '-CropMaterials' }
     if ($Options -contains '-StillMaterials') { $Flags += '-StillMaterials' }
@@ -310,6 +312,7 @@ if ($Package) {
                 }
                 Copy-Item "$Project\Source\Explore.cmd" $Root
                 Copy-Item "$Project\Source\ExploreRaster.cmd" $Root
+                Copy-Item "$Project\Source\Lab.cmd" $Root
                 if ($PlantCache) {
                     Copy-Item "$Project\Source\ExploreNanite.cmd" $Root
                     Copy-Item "$Project\Source\ExploreHardwareNanite.cmd" $Root

@@ -329,7 +329,7 @@ bool AFarmMode::ApplyBody(const FFarmFrame& Frame)
 // A held pose must not keep writing the preceding frame's velocity into TSR.
 void AFarmMode::SettleMotion()
 {
-    UploadMotion(Previous, Motion);
+    if (Previous) UploadMotion(Previous, Motion);
 }
 
 // Shared camera tracks. Moving the observer never advances the physical source.

@@ -231,7 +231,7 @@ void FFarmExplore::Record(const TCHAR* Name)
     const bool Valid = bLoaded && Farm.Replay.IsValidIndex(Farm.Step);
     const FVector P = Farm.Observer ? Farm.Observer->GetActorLocation() : FVector::ZeroVector;
     const FString Scene = Site ? Site->Map.LayoutId.Replace(TEXT(","),TEXT("_")) :
-        bLoaded ? TEXT("sample") : Cards(EFarmPage::Scenes)[Selected[0]].Id;
+        Lab ? TEXT("lab") : bLoaded ? TEXT("sample") : Cards(EFarmPage::Scenes)[Selected[0]].Id;
     const FString Aisle = Site ? Site->Aisle.Replace(TEXT(","),TEXT("_")) : TEXT("");
     T.Buffer += FString::Printf(TEXT("%llu,%s,%s,%s,%d,%d,%.2f,%.2f,%.2f,%d,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%.2f,%.2f,%.9f\n"),
         Stamp, Name, *Scene, *Aisle, int32(Camera), Valid ? SourceIndex() : -1, P.X, P.Y, P.Z, T.Scale,
