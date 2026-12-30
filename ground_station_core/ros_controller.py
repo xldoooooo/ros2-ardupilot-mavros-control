@@ -239,15 +239,24 @@ class GroundStationRosController:
             "tracking_controller": controller_value,
         }, confirmed_navigation=confirmed_navigation, connection_generation=generation, lease_generation=grant)
 
-    def request_reboot_fcu(self) -> int:
+    def request_reboot_fcu(
+        self, *, confirmed_generation: int | None = None, confirmed_lease_generation: int | None = None,
+    ) -> int:
         """请求机载未解锁重启事务；服务端复核落地和待机条件。"""
-        return self._enqueue("reboot_fcu")
+        return self._enqueue(
+            "reboot_fcu", connection_generation=confirmed_generation, lease_generation=confirmed_lease_generation,
+        )
 
-    def request_navigation_mode(self, mode: str) -> int:
+    def request_navigation_mode(
+        self, mode: str, *, confirmed_generation: int | None = None, confirmed_lease_generation: int | None = None,
+    ) -> int:
         """Request an onboard ground-only restart into odom or map mode."""
         if mode not in {"odom", "map"}:
             raise ValueError("导航模式必须是 odom 或 map")
-        return self._enqueue("navigation_mode", mode)
+        return self._enqueue(
+            "navigation_mode", mode, connection_generation=confirmed_generation,
+            lease_generation=confirmed_lease_generation,
+        )
 
     def request_avoidance_backend(self, backend: str) -> int:
         """异步选择可选规划后端；实际选择只由管理器状态回读确认。"""
