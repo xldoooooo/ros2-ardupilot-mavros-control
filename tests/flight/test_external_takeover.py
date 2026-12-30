@@ -1,7 +1,7 @@
 """Exercise pilot handover against the production node with isolated FCU doubles."""
 
 import pytest
-from guided_interfaces.msg import CommandResult, ControlStatus
+from guided_interfaces.msg import CommandResult, ControlStatus, MotionIntent
 from guided_interfaces.srv import AcquireControl, FlightCommand
 
 from tests.support.avoidance_node import avoidance_node
@@ -126,6 +126,13 @@ def test_external_control_requires_connected_disarm(navigation_node):
         assert not response.accepted and "接管" in response.message
     response = h.execute_navigation()
     assert not response.accepted and "接管" in response.message
+    h.sequence += 1
+    motion = MotionIntent(source_id="avoidance-test", sequence=h.sequence, ttl_ms=3000)
+    motion.header.stamp = h.node.get_clock().now().to_msg()
+    motion.velocity_delta.x = .1
+    h.motion.publish(motion)
+    h.until(lambda: any(r.sequence == motion.sequence and r.command == "motion" and
+                        r.status == CommandResult.STATUS_REJECTED and "接管" in r.message for r in h.results))
     h.spin(.3)
     assert not h.mode_calls and not h.arm_calls and len(h.attitudes) == checkpoint
     assert not h.status[-1].controller_active and "接管" in h.status[-1].failsafe_reason
