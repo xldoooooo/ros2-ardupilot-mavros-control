@@ -114,7 +114,7 @@ void OnboardControlNode::avoidance_tick()
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   // 地面preview按接收超时撤销显示；重复发布也让飞行期间新打开的RViz看到当前轨迹。
-  publish_avoidance_path();
+  publish_avoidance_path(true);
   const auto steady_now = SteadyClock::now();
   const auto & state = fcu_.state();
   if (avoidance_land_latched_ && state.armed && state.connected && state.mode != "LAND") {
@@ -469,7 +469,7 @@ bool OnboardControlNode::update_avoidance_reference(const SteadyTime & now, doub
 }
 
 /** Publish the currently executable trajectory, explicitly clearing revoked plans. */
-void OnboardControlNode::publish_avoidance_path()
+void OnboardControlNode::publish_avoidance_path(bool refresh)
 {
   if (!avoidance_path_publisher_) {return;}
   nav_msgs::msg::Path path;
@@ -490,6 +490,9 @@ void OnboardControlNode::publish_avoidance_path()
     }
   }
   // Empty paths explicitly revoke a previous success on failure, cancel, or a new task.
-  avoidance_path_publisher_->publish(path);
+  outputs_->submit(refresh ? FlightOutputQueue::Kind::Refresh : FlightOutputQueue::Kind::Path,
+    flight_.command().sequence, [publisher = avoidance_path_publisher_, path = std::move(path)] {
+      publisher->publish(path);
+    });
 }
 }  // namespace onboard_control

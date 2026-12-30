@@ -415,6 +415,10 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
     std::chrono::duration<double>(1.0 / control_frequency_hz_));
   const auto status_period = std::chrono::duration_cast<std::chrono::nanoseconds>(
     std::chrono::duration<double>(1.0 / status_frequency_hz_));
+  // No wait on a normal control tick. At an event boundary give an idle writer at most
+  // one tenth of a period (capped at 1 ms) before safety and setpoints take priority.
+  outputs_ = std::make_unique<FlightOutputQueue>(
+    std::min(control_period / 10, std::chrono::nanoseconds(1'000'000)));
   // 独立回调组允许 100 Hz 控制与图查询、服务响应在多线程执行器中并行调度。
   control_callback_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   control_timer_ = create_wall_timer(
@@ -437,6 +441,13 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
     "机载控制服务 %s 启动：控制 %.1f Hz，接口 %s，MAVROS %s，视频 %s",
     kInterfaceVersion, control_frequency_hz_, interface_prefix_.c_str(), mavros_prefix_.c_str(),
     video_prefix_.c_str());
+}
+
+/** Finish an in-progress flight transition before closing the notification FIFO. */
+void OnboardControlNode::drain_outputs()
+{
+  std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
+  outputs_->stop();
 }
 
 /** Measure State delivery and handle FCU transitions without inferring touchdown offline. */
@@ -2083,6 +2094,10 @@ void OnboardControlNode::fill_control_status(
   message.setpoint_conflict = setpoint_conflict_;
   message.failsafe_reason = failsafe_reason_;
   message.status_message = status_message_;
+  if (const auto failures = outputs_->failures()) {
+    message.status_message += "；机载通知发布失败累计 " + std::to_string(failures) +
+      " 次，请核对命令结果与媒体";
+  }
   message.control_rate_hz = measured_control_rate_hz_;
   message.max_jitter_ms = max_jitter_ms_;
   message.deadline_miss_count = deadline_miss_count_;
@@ -2179,15 +2194,20 @@ void OnboardControlNode::publish_result(
   result.message = message;
   result.waypoint_index = waypoint_index;
   result.waypoint_count = waypoint_count;
-  result_publisher_->publish(result);
-  if (command.name != "motion") {
-    RCLCPP_INFO(
-      get_logger(), "命令结果：source=%s sequence=%llu command=%s status=%u "
-      "final=%s waypoint=%u/%u detail=%s",
-      command.source.c_str(), static_cast<unsigned long long>(command.sequence),
-      command.name.c_str(), static_cast<unsigned>(status), final ? "true" : "false",
-      waypoint_index, waypoint_count, message.c_str());
-  }
+  using Kind = FlightOutputQueue::Kind;
+  const auto kind = command.name == "motion" ? Kind::Motion : (final ? Kind::Final : Kind::Progress);
+  outputs_->submit(kind, command.sequence,
+    [publisher = result_publisher_, logger = get_logger(), result = std::move(result)] {
+      publisher->publish(result);
+      if (result.command != "motion") {
+        RCLCPP_INFO(
+          logger, "命令结果：source=%s sequence=%llu command=%s status=%u "
+          "final=%s waypoint=%u/%u detail=%s",
+          result.source_id.c_str(), static_cast<unsigned long long>(result.sequence),
+          result.command.c_str(), static_cast<unsigned>(result.status), result.final ? "true" : "false",
+          result.waypoint_index, result.waypoint_count, result.message.c_str());
+      }
+    });
 }
 
 void OnboardControlNode::publish_video_control(
@@ -2199,10 +2219,13 @@ void OnboardControlNode::publish_video_control(
   message.sequence = ++video_command_sequence_;
   message.enabled = enabled;
   message.reason = reason;
-  video_control_publisher_->publish(message);
-  RCLCPP_INFO(
-    get_logger(), "视频期望状态已发布：enabled=%s，reason=%s",
-    enabled ? "true" : "false", reason.c_str());
+  outputs_->submit(FlightOutputQueue::Kind::Video, video_command_sequence_,
+    [publisher = video_control_publisher_, logger = get_logger(), message = std::move(message)] {
+      publisher->publish(message);
+      RCLCPP_INFO(
+        logger, "视频期望状态已发布：enabled=%s，reason=%s",
+        message.enabled ? "true" : "false", message.reason.c_str());
+    });
 }
 
 void OnboardControlNode::publish_waypoint_capture(
@@ -2219,12 +2242,15 @@ void OnboardControlNode::publish_waypoint_capture(
   message.mission_sequence = flight_.command().sequence;
   message.waypoint_index = waypoint_task_.number();
   message.photo_no = waypoint.has_photo_no ? waypoint.photo_no : "";
-  video_capture_publisher_->publish(message);
-  RCLCPP_INFO(
-    get_logger(), "航点抓拍已发布：source=%s mission=%llu sequence=%llu waypoint=%u photo=%s",
-    message.source_id.c_str(), static_cast<unsigned long long>(message.mission_sequence),
-    static_cast<unsigned long long>(message.sequence), message.waypoint_index,
-    message.photo_no.c_str());
+  outputs_->submit(FlightOutputQueue::Kind::Capture, video_command_sequence_,
+    [publisher = video_capture_publisher_, logger = get_logger(), message = std::move(message)] {
+      publisher->publish(message);
+      RCLCPP_INFO(
+        logger, "航点抓拍已发布：source=%s mission=%llu sequence=%llu waypoint=%u photo=%s",
+        message.source_id.c_str(), static_cast<unsigned long long>(message.mission_sequence),
+        static_cast<unsigned long long>(message.sequence), message.waypoint_index,
+        message.photo_no.c_str());
+    });
 }
 
 /** Copy only the two height samples needed by the optional ground and reboot checks. */

@@ -21,10 +21,18 @@ int main(int argc, char ** argv)
     rclcpp::shutdown();
     return 1;
   }
-  rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 4);
-  executor.add_node(node);
-  executor.spin();
-  executor.remove_node(node);
+  auto executor = std::make_shared<rclcpp::executors::MultiThreadedExecutor>(
+    rclcpp::ExecutorOptions(), 4);
+  executor->add_node(node);
+  // SIGINT/SIGTERM 先停止新回调并排空已接收的通知，再由 rcl_shutdown 关闭发布上下文。
+  auto context = node->get_node_base_interface()->get_context();
+  context->add_pre_shutdown_callback(
+    [runner = std::weak_ptr(executor), owner = std::weak_ptr(node)] {
+      if (auto active = runner.lock()) {active->cancel();}
+      if (auto active = owner.lock()) {active->drain_outputs();}
+    });
+  executor->spin();
+  executor->remove_node(node);
   rclcpp::shutdown();
   return 0;
 }
