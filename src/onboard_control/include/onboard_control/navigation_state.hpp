@@ -29,6 +29,7 @@ public:
   struct Flight
   {
     bool armed, airborne, has_task;
+    bool command_seen{};  // An admitted flight command can outlive its task and output.
   };
 
   NavigationState() : NavigationState(Limits{}) {}

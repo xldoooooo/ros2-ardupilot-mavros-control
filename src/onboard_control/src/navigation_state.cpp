@@ -56,9 +56,9 @@ void NavigationState::observe_status(const std::string & data, Flight flight)
   const auto age = tf_age.is_number() ? tf_age.get<double>() : -1.0;
   const auto incoming = identity(mode, map, session);
   if (!driver_seen_ && flight.armed && !armed_identity_) {
-    // Only an idle observer may adopt the first identity. A command already using
-    // the local frame must keep that frame even when the first status arrives late.
-    armed_identity_ = flight.has_task ? identity(frame_, map_, session_) : incoming;
+    // Returning to IDLE cannot reopen frame discovery after local control.
+    armed_identity_ = (flight.command_seen || flight.has_task) ?
+      identity(frame_, map_, session_) : incoming;
   }
   if (incoming != identity(frame_, map_, session_) && driver_seen_) {
     if (flight.armed || flight.airborne || flight.has_task) {
