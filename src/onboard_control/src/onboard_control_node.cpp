@@ -28,6 +28,7 @@ constexpr char kInterfaceVersion[] = "3.8";
 constexpr char kLandConfirmed[] = "飞控已回读 LAND，等待落地和解除武装";
 // State has no RC provenance. V5 also uses “模式被外部切换” to classify interruptions.
 constexpr char kExternalControl[] = "飞控模式被外部切换，本架次交由外部接管，等待飞控确认解除武装";
+constexpr char kAirborneStart[] = "机载启动时飞控已武装，接管历史未知，等待飞控确认解除武装";
 constexpr std::size_t kMaximumWaypoints = 256;
 constexpr double kPi = 3.14159265358979323846;
 // Preserve the existing 20 m takeoff limit as an actual climb, not a task-frame Z limit.
@@ -491,6 +492,7 @@ void OnboardControlNode::on_fcu_state(
   if (state.connected && !state.armed) {avoidance_last_land_attempt_.reset();}
   // Retire autonomous actions in the State callback, before the next map or safety tick.
   const bool was_external = flight_.external_control();
+  const bool first_online = !flight_.has_online_state();
   if (flight_.observe_control_mode(state.connected, state.armed, state.mode)) {
     navigation_.end_hold();
     link_loss_started_.reset();
@@ -500,9 +502,9 @@ void OnboardControlNode::on_fcu_state(
         "飞控模式被外部切换，外部已接管，降落结果未确认");
     }
     waypoint_task_.discard_source();
-    release_task_state(TaskExit::kExternalMode, kExternalControl);
-    failsafe_reason_ = kExternalControl;
-    set_status_message(kExternalControl, StatusLogLevel::kWarn);
+    failsafe_reason_ = first_online ? kAirborneStart : kExternalControl;
+    release_task_state(TaskExit::kExternalMode, failsafe_reason_);
+    set_status_message(failsafe_reason_, StatusLogLevel::kWarn);
   } else if (was_external && !flight_.external_control()) {
     clear_failsafe_locked();
     set_status_message("飞控已确认解除武装，外部接管结束");
@@ -633,7 +635,7 @@ bool OnboardControlNode::authorize_command(
   }
   // Consume the sequence even when pilot ownership prevents execution.
   if (flight_.external_control()) {
-    reason = kExternalControl;
+    reason = failsafe_reason_;
     return false;
   }
   return true;

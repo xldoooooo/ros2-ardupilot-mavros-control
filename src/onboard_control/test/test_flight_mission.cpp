@@ -122,9 +122,24 @@ TEST(FlightMission, LandConfirmationAndDisarmPreserveTheOriginalCommand)
   EXPECT_EQ(flight.mode(), FlightMode::kIdle);
 }
 
+TEST(FlightMission, RestartWhileArmedKeepsPilotControlUntilAnOnlineDisarm)
+{
+  Flight flight;
+  EXPECT_FALSE(flight.observe_control_mode(false, false, ""));
+  EXPECT_FALSE(flight.has_online_state());
+  EXPECT_TRUE(flight.observe_control_mode(true, true, "GUIDED"));
+  EXPECT_TRUE(flight.external_control());
+  EXPECT_FALSE(flight.observe_control_mode(false, false, ""));
+  EXPECT_TRUE(flight.external_control());
+  EXPECT_FALSE(flight.observe_control_mode(true, false, "STABILIZE"));
+  EXPECT_FALSE(flight.observe_control_mode(true, true, "GUIDED"));
+  EXPECT_FALSE(flight.external_control());
+}
+
 TEST(FlightMission, AwaitingLandReadbackDoesNotConfuseGuidedWithASecondSwitch)
 {
   Flight flight;
+  EXPECT_FALSE(flight.observe_control_mode(true, false, "STABILIZE"));
   flight.start_land({"pilot", 22, "land"});
   EXPECT_FALSE(flight.observe_control_mode(true, true, "GUIDED"));
   EXPECT_FALSE(flight.observe_control_mode(true, true, "LAND"));
@@ -144,6 +159,7 @@ TEST(FlightMission, AwaitingLandReadbackDoesNotConfuseGuidedWithASecondSwitch)
 TEST(FlightMission, ManualAndExternalTakeoversRespectObserverSelectionOrder)
 {
   Flight flight;
+  EXPECT_FALSE(flight.observe_control_mode(true, false, "STABILIZE"));
   flight.motion({"pilot", 1, "motion"});
   EXPECT_FALSE(flight.matches(flight.command()));
   EXPECT_EQ(flight.task(), ActiveTask::kNone);
