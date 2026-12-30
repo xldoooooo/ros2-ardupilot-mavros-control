@@ -253,6 +253,7 @@ def avoidance_node(tmp_path, monkeypatch, request):
                         "avoidance_result_timeout_seconds": .3,
                         "avoidance_resume_seconds": .1}
     parameters.update(getattr(request, "param", {}))
+    harness.state.connected = parameters.pop("initially_connected", True)
     for name, value in parameters.items():
         if isinstance(value, bool):
             value = str(value).lower()
@@ -262,7 +263,8 @@ def avoidance_node(tmp_path, monkeypatch, request):
         try:
             harness.until(lambda: harness.status and harness.lease.service_is_ready()
                           and harness.waypoints.service_is_ready()
-                          and harness.status[-1].thrust_mode_verified
+                          and harness.status[-1].fcu_connected == harness.state.connected
+                          and (not harness.state.connected or harness.status[-1].thrust_mode_verified)
                           and harness.status[-1].avoidance_ready, 20)
             request = harness.request(AcquireControl)
             request.lease_duration_ms = 3000

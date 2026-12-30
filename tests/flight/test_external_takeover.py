@@ -12,6 +12,23 @@ from tests.support.navigation_node import navigation_node, navigation_process_se
 pytestmark = pytest.mark.integration
 
 
+@pytest.mark.parametrize("avoidance_node", [{}, {"initially_connected": False}], indirect=True)
+def test_airborne_restart_allows_explicit_control_after_online_guided(avoidance_node):
+    """Require the first online FCU report, without inferring a takeover from a restart."""
+    h = avoidance_node
+    h.until(lambda: h.status[-1].armed and h.status[-1].autopilot_mode == "GUIDED")
+    if not h.state.connected:
+        # Cached armed GUIDED before the first connection cannot initiate an airborne hold.
+        response = h.command(FlightCommand.Request.COMMAND_CANCEL)
+        assert not response.accepted and "在线" in response.message
+        assert not h.attitudes and not h.status[-1].controller_active
+        h.state.connected = True
+        h.until(lambda: h.status[-1].fcu_connected and h.status[-1].thrust_mode_verified)
+    assert not h.attitudes
+    assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    h.until(lambda: h.attitudes and h.status[-1].controller_active)
+
+
 def test_external_takeover_ends_map_timer(navigation_node):
     """Do not switch mode after yielding to external LOITER."""
     h = navigation_node
