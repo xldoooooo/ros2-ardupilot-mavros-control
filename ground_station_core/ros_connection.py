@@ -92,7 +92,7 @@ class RosConnection:
             if kind is AcquireControl.Request:
                 required.extend(("client_instance", "cancel_acquire_sequence"))
             elif kind is ControlStatus:
-                required.extend(("lease_client_instance", "active_command_lease_generation"))
+                required.extend(("lease_client_instance", "lease_grant_sequence", "active_command_lease_generation"))
                 if fields.get("active_command_source_id") != "string":
                     raise RuntimeError("请重建 guided_interfaces，ControlStatus 缺少任务来源字段")
             for field in required:

@@ -14,6 +14,9 @@ from guided_interfaces.srv import AcquireControl, FlightCommand
 
 def main() -> int:
     """Bound discovery and completion; release our lease even after a rejected command."""
+    if ControlStatus.get_fields_and_field_types().get("lease_grant_sequence") != "uint64":
+        print("请重建 guided_interfaces，ControlStatus 缺少 3.10 持权序号", flush=True)
+        return 1
     rclpy.init()
     node = rclpy.create_node("onboard_reboot_client")
     source = "onboard-reboot-" + uuid.uuid4().hex[:12]

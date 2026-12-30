@@ -49,6 +49,7 @@ public:
   std::uint64_t client_instance() const {return owner_.second;}
   /** A renewal can extend one continuous grant but cannot revive work from a previous grant. */
   std::uint64_t generation() const {return generation_;}
+  std::uint64_t grant_sequence() const {return owner().empty() ? 0 : grant_sequence_;}
   bool active() const {return !owner().empty() && Clock::now() < deadline_;}
   bool controls(const std::string & source) const {return active() && owner() == source;}
 
@@ -112,7 +113,7 @@ public:
     // As before, an application refused during arbitration cannot be replayed later.
     history.record_lease(event.sequence);
     if (owner().empty() || received >= deadline_) {
-      new_grant(event.generation ? 0 : application);
+      new_grant(event.sequence, event.generation ? 0 : application);
     } else if (owner_ != client) {
       return {false, "控制权正由另一客户端持有"};
     } else if (!event.generation) {
@@ -144,7 +145,7 @@ public:
     auto & history = sequences_.at(owner_);
     if (event.sequence <= history.lease) {return false;}
     history.record_lease(event.sequence);
-    if (expired) {new_grant(0);}
+    if (expired) {new_grant(event.sequence, 0);}
     align(event.source, stamp_ns, warn);
     deadline_ = received + std::chrono::milliseconds(event.ttl_ms);
     return true;
@@ -261,10 +262,11 @@ private:
   }
 
   /** Seed once per node boot and reserve zero for unbound packets. */
-  void new_grant(std::uint64_t acquire_sequence)
+  void new_grant(std::uint64_t sequence, std::uint64_t application)
   {
     if (++generation_ == 0) {++generation_;}
-    acquire_sequence_ = acquire_sequence;
+    grant_sequence_ = sequence;         // Actual event, including recovery after expiry.
+    acquire_sequence_ = application;    // Only the first request in a cancellable round.
   }
 
   using Client = std::pair<std::string, std::uint64_t>;
@@ -290,7 +292,7 @@ private:
 
   double max_clock_skew_seconds_;
   Client owner_;
-  std::uint64_t generation_{}, acquire_sequence_{};
+  std::uint64_t generation_{}, grant_sequence_{}, acquire_sequence_{};
   Time deadline_{};
   SenderClock anchor_;
   std::map<Client, Sequences> sequences_;

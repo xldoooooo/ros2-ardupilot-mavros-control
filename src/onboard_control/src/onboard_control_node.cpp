@@ -2152,6 +2152,7 @@ void OnboardControlNode::fill_control_status(
   message.lease_owner = authority_.owner();
   message.lease_client_instance = authority_.client_instance();
   message.lease_generation = authority_.owner().empty() ? 0 : authority_.generation();
+  message.lease_grant_sequence = authority_.grant_sequence();
   message.lease_active = authority_.active();
   message.lease_remaining_ms = authority_.remaining_ms();
   message.active_command_sequence = flight_.command().sequence;
