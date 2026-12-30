@@ -33,6 +33,7 @@ class LeaseProgress:
     sequence: int = 0
     future: object | None = None
     acquire_sequence: int = 0  # 未确认申请的首笔序号，超时重试沿用。
+    withdrawn_sequence: int = 0  # 已发送但未确认的撤单目标，只用于后续精确撤销。
     last_attempt: float = 0.0
     last_heartbeat: float = 0.0
     grant_generation: int = 0
@@ -59,6 +60,7 @@ class LeaseProgress:
             self.retire_grant()
             self.last_confirmed_grant = generation
             self.acquire_sequence = 0
+            self.withdrawn_sequence = 0
         self.grant_generation = generation
         self.grant_hint_deadline = hint_deadline
 
@@ -193,6 +195,7 @@ class ControlLease:
                 response = release_future.result()
                 if response and response.granted:
                     state.retire_grant()
+                    state.withdrawn_sequence = 0
                     self._finish_release()
                 else:
                     reason = response.message if response else "无响应"
@@ -248,7 +251,7 @@ class ControlLease:
                 if now - state.last_attempt < _ACQUIRE_GRACE_SECONDS:
                     return
                 state.stop_waiting_for_acquire()
-            if not (state.last_confirmed_grant or state.acquire_sequence):
+            if not (state.last_confirmed_grant or state.acquire_sequence or state.withdrawn_sequence):
                 self._finish_release()
                 return
             if not client.service_is_ready():
@@ -257,7 +260,8 @@ class ControlLease:
             try:
                 request = self._request(endpoints.acquire_type, node, state, release=True)
                 state.release_future = client.call_async(request)
-                # 下一次启用必须发起独立申请，不能重用已送出的撤单目标。
+                # 再次启用须独立申请。新申请被拒不能证明旧撤单已到达。
+                state.withdrawn_sequence = request.cancel_acquire_sequence
                 state.acquire_sequence = 0
                 state.release_generation = generation
             except Exception as exc:
@@ -324,7 +328,9 @@ class ControlLease:
         request.client_instance = self.client_instance
         request.lease_generation = state.last_confirmed_grant if release else 0
         request.cancel_acquire_sequence = state.acquire_sequence
-        if not release and not state.acquire_sequence:
+        if release and not state.acquire_sequence:
+            request.cancel_acquire_sequence = state.withdrawn_sequence
+        elif not release and not state.acquire_sequence:
             state.acquire_sequence = state.sequence
         request.sequence = state.sequence
         request.lease_duration_ms = LEASE_DURATION_MS
