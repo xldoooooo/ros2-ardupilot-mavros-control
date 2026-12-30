@@ -52,6 +52,40 @@ def test_offline_origin_without_a_deferred_ground_check_cannot_write(avoidance_n
     assert not writes and not h.status[-1].origin_pending
 
 
+@pytest.mark.parametrize("avoidance_node", [{"initially_connected": False}], indirect=True)
+@pytest.mark.parametrize("first", ["state", "map"])
+def test_airborne_boot_observes_map_without_initiating_flight(navigation_node, monkeypatch, first):
+    """A cold GUIDED observer must not brake or request LAND while map and parameters arrive."""
+    h = navigation_node
+    h.tf_enabled = False
+    with monkeypatch.context() as pause:
+        pause.setattr(h.pubs["param/event"], "publish", lambda _: None)
+        if first == "map":
+            h.nav_enabled = True
+            h.until(lambda: h.status[-1].navigation_frame == "map")
+        h.state.armed = h.state.connected = True
+        h.until(lambda: h.status[-1].fcu_connected and h.status[-1].armed)
+        h.nav_enabled = True
+        h.until(lambda: h.status[-1].navigation_frame == "map")
+        h.spin(.8)  # Exceed the fixture's map protection timeout, before any command.
+        status = h.status[-1]
+        assert not status.thrust_mode_verified and not status.navigation_ready
+        assert not h.mode_calls and not h.arm_calls and not h.attitudes, status.failsafe_reason
+        assert status.control_mode == ControlStatus.MODE_IDLE and not status.controller_active
+        assert not h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    h.tf_enabled = True
+    h.map_ready()
+    h.until(lambda: h.status[-1].thrust_mode_verified)
+    assert not h.mode_calls and not h.attitudes and not h.status[-1].failsafe_reason
+    assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    h.until(lambda: h.attitudes and h.status[-1].controller_active)
+    # Once the process actually controls the aircraft, the normal map protection must apply.
+    h.tf_enabled = False
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_FAILSAFE_HOLD)
+    h.until(lambda: "LAND" in h.mode_calls)
+    assert h.mode_calls == ["LAND"] and not h.arm_calls
+
+
 def test_external_takeover_ends_map_timer(navigation_node):
     """Do not switch mode after yielding to external LOITER."""
     h = navigation_node
