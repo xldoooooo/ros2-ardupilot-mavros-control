@@ -3,12 +3,14 @@
 import asyncio
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
 from ground_station_core.event_log import EventLog
 from ground_station_core.models import CommandResult, FlightMode
+from ground_station_core.service_telemetry import VideoTelemetry
 from ground_station_core.upstream.mapping import parse_command
 from ground_station_core.upstream.service import UpstreamCommunicationService
 from tests.support.qt import _close_window, _operational_snapshot
@@ -95,6 +97,68 @@ def test_interrupted_cycle_reports_once(ground, failure, summary):
     assert result["type"] == 0 and result["data"] == {"reason": summary}
     assert not service._projector._mission
     assert not window._waypoint_running
+
+
+@pytest.mark.parametrize("late", ["catalog", "capture", "failure"])
+def test_reused_ticket_only_accepts_original_waypoint_grant(ground, late):
+    """同名客户端重启后票号重用，过期目录、抓拍和失败都不属于新任务。"""
+    window, ros, service, _ = ground
+    window._handle_upstream_command(_command("03"))
+    ros.current_snapshot = _operational_snapshot(armed=True)
+    ros.results.append(CommandResult(1, 1, "takeoff", True, "完成"))
+    ros.lease_generation = 42
+    submit = ros.request_waypoints
+
+    def handover(*args, confirmed_lease_generation, **options):
+        assert confirmed_lease_generation == 42
+        ticket = submit(*args, **options)
+        ros.lease_generation = 43  # 任务已投递，返回 GUI 时控制权已经交接。
+        return ticket
+
+    ros.request_waypoints = handover
+    window._refresh()
+    assert window._upstream_sequence.ticket == 2
+
+    def media(folder, grant):
+        return tuple({
+            "id": f"{folder}-{kind}", "session_id": folder, "aircraft_id": "refresh",
+            "mission_sequence": 2, "waypoint_index": 1, "photo_no": "1", "kind": kind,
+            "variant": "experiment" if kind == "image" else "rebuilt",
+            "state": "ready", "ftp_path": f"/refresh/{folder}/{kind}",
+            "download_url": f"http://ground/api/file?id={folder}-{kind}",
+            "metadata": {"source_id": ros.source_id, "sequence": 7, **grant},
+        } for kind in ("image", "video"))
+
+    def reports():
+        return [msg["data"] for _, msg in service._pending_events
+                if msg["data"]["uavStatus"] in ("09", "08", "0D")]
+
+    current = media("NEW", {"lease_generation": 42})
+    projector = service._projector
+    if late == "capture":
+        projector.observe_ground_media(current)
+        telemetry = VideoTelemetry()
+        for generation, count in ((41, 0), (42, 1)):
+            telemetry.add_capture(SimpleNamespace(
+                source_id=ros.source_id, sequence=7, success=True, kind=2, photo_no="1",
+                mission_sequence=2, waypoint_index=1, lease_generation=generation,
+            ))
+            service.observe_video_capture(telemetry.captures_after(0)[-1])
+            assert len(reports()) == count
+        return
+
+    service.observe_result(CommandResult(2, 2, "waypoints", True, "完成"))
+    service.begin_landing(3)
+    service.observe_result(CommandResult(3, 3, "land", True, "完成"))
+    old = media("OLD", {"lease_generation": 41}) + media("LEGACY", {})
+    if late == "failure":
+        old = (dict(old[1], kind="delivery", state="failed", error="上一轮失败"),)
+    projector.observe_ground_media(old)
+    assert reports() == []
+    projector.observe_ground_media(old + current)
+    assert [row["uavStatus"] for row in reports()] == ["09", "08"]
+    assert reports()[0]["data"]["pointPic"] == "/refresh/NEW/image"
+    assert reports()[1]["data"]["videoPath"] == "/refresh/NEW/video"
 
 
 def test_replacement_and_concurrent_route_do_not_steal_identity(ground):
