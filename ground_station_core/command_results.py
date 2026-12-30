@@ -86,14 +86,14 @@ class CommandResults:
         self._sequence = 0
         self._results: deque[CommandResult] = deque(maxlen=_RESULT_WINDOW)
         self._ticket_results: dict[int, CommandResult] = {}
-        self._submitted: dict[int, tuple[str, str]] = {}
+        self._submitted: dict[int, tuple[str, str, int]] = {}
         self._waiters: Counter[int] = Counter()
         self._latest_ticket: dict[str, int] = {}
 
     def submitted(self, command: CommandRequest, source_id: str) -> None:
         """在实际发送边界登记来源和命令，等待 Tag 或仍排队的票不接收回执。"""
         with self._condition:
-            self._submitted[command.ticket] = (source_id, command.name)
+            self._submitted[command.ticket] = (source_id, command.name, command.lease_generation)
 
     def disconnect(self) -> None:
         """ROS 会话串行更替，旧连接的未决票不再接收下一连接的回执。"""
@@ -166,12 +166,15 @@ class CommandResults:
                     self._release_if_unused(ticket)
 
     def ingest(self, message: object, successful: bool) -> None:
-        """只合并本连接、同来源、同命令的可靠结果，保留航点计数。"""
+        """只合并本连接、同来源、同持权期、同命令的可靠结果，保留航点计数。"""
         ticket = int(getattr(message, "sequence", 0))
         command = str(getattr(message, "command", ""))
         source_id = str(getattr(message, "source_id", ""))
+        generation = int(getattr(message, "lease_generation", 0))
+        if not generation:
+            return
         with self._condition:
-            if command in _SERVICE_ONLY or self._submitted.get(ticket) != (source_id, command):
+            if command in _SERVICE_ONLY or self._submitted.get(ticket) != (source_id, command, generation):
                 return
             self.record(
                 ticket, command, successful,

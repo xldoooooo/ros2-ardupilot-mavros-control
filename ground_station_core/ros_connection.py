@@ -81,6 +81,22 @@ class RosConnection:
         from rcl_interfaces.msg import Log as RosLog
         from rclpy.executors import SingleThreadedExecutor
 
+        # 本地混用旧生成物时，不能仅凭机载版本号开始申请控制权。
+        for kind in (
+            AcquireControl.Request, AcquireControl.Response, ControlHeartbeat, ControlStatus,
+            MotionIntent, RemoteCommandResult, FlightCommand.Request, ExecuteWaypoints.Request,
+            SetNavigationMode.Request, SetGpsOrigin.Request,
+        ):
+            fields = kind.get_fields_and_field_types()
+            required = ["lease_generation"]
+            if kind is AcquireControl.Request:
+                required.extend(("client_instance", "cancel_acquire_sequence"))
+            elif kind is ControlStatus:
+                required.append("lease_client_instance")
+            for field in required:
+                if fields.get(field) != "uint64":
+                    raise RuntimeError(f"请重建 guided_interfaces，缺少 {kind.__name__}.{field} 持权字段")
+
         self._context = context = rclpy.Context()
         rclpy.init(
             args=["--ros-args", "--log-level", "warn"],

@@ -10,6 +10,7 @@ def _stamp_request(request, command: CommandRequest, source_id: str, send_stamp)
     request.stamp = send_stamp()
     request.source_id = source_id
     request.sequence = command.ticket
+    request.lease_generation = command.lease_generation
     request.ttl_ms = COMMAND_TTL_MS
 
 
@@ -19,6 +20,7 @@ def motion_intent(message_type, command: CommandRequest, source_id: str, send_st
     message.header.stamp = send_stamp()
     message.source_id = source_id
     message.sequence = command.ticket
+    message.lease_generation = command.lease_generation
     message.ttl_ms = COMMAND_TTL_MS
     (
         message.velocity_delta.x,
