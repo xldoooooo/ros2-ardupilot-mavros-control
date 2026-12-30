@@ -28,7 +28,7 @@ namespace onboard_control
 class FlightOutputQueue
 {
 public:
-  enum class Kind {Refresh, Path, Progress, Motion, Final, Capture, Video, Frame, LandFinal};
+  enum class Kind {Refresh, Path, Progress, Motion, Final, Capture, Video, Frame, LandFinal, LandProgress};
   using Origin = std::array<double, 3>;  // The only variable part of odom -> fcu_local.
   // Include in-flight sends in the budgets shared with the corresponding DDS readers.
   static constexpr std::size_t kResultDepth = 512;  // Ground and media DDS/history window.
@@ -39,6 +39,8 @@ public:
   static constexpr std::size_t kVideoLimit = 8;
   static constexpr std::size_t kPathLimit = 8;
   static constexpr std::size_t kFrameLimit = 8;
+  // One LAND retry interval is the upper bound for ordinary cross-stream ordering.
+  static constexpr auto kCaptureOrderLimit = std::chrono::seconds(1);
 
   explicit FlightOutputQueue(std::chrono::nanoseconds handoff)
   : handoff_(handoff)
@@ -60,6 +62,8 @@ public:
   {
     std::unique_lock<std::mutex> lock(mutex_);
     if (closing_) {return failure(kind, ticket, "sender stopped");}
+    // Even a refused progress message must unblock results already ahead of LAND.
+    if (kind == Kind::LandFinal || kind == Kind::LandProgress) {release_capture_order();}
     auto & lane = stream(kind);
     const bool idle = lane.idle();
     if (kind == Kind::Refresh && (!idle || !media_.idle() || !results_.idle())) {
@@ -120,6 +124,7 @@ public:
 
   std::uint64_t failures() const {return failures_.load();}
   std::uint64_t superseded() const {return superseded_.load();}
+  std::uint64_t bypasses() const {return bypasses_.load();}
 
 private:
   using Clock = std::chrono::steady_clock;
@@ -232,7 +237,8 @@ private:
     pollfd output{STDERR_FILENO, POLLOUT, 0};
     if (::poll(&output, 1, 0) != 1 || output.revents != POLLOUT) {return;}
     constexpr const char * names[] = {
-      "refresh", "path", "progress", "motion", "final", "capture", "video", "frame", "land"};
+      "refresh", "path", "progress", "motion", "final", "capture", "video", "frame",
+      "land", "land-progress"};
     char buffer[256];
     const int size = std::snprintf(buffer, sizeof(buffer),
       "Flight output failed: %s ticket=%llu count=%llu (%s)\n",
@@ -241,6 +247,32 @@ private:
     if (size > 0 && static_cast<std::size_t>(size) < sizeof(buffer)) {
       const auto written = ::write(STDERR_FILENO, buffer, size);
       (void)written;
+    }
+  }
+
+  /** Release all current capture fences on LAND or timeout, without removing any events. */
+  void release_capture_order()
+  {
+    if (last_capture_ <= std::max(media_.completed, released_capture_)) {return;}
+    released_capture_ = last_capture_;
+    capture_ready_ = Clock::now();
+    ++bypasses_;
+    completed_.notify_all();
+  }
+
+  /** Keep each FIFO strict. Only cross-stream order may degrade under backpressure. */
+  void await_predecessors(std::unique_lock<std::mutex> & lock, const Entry & item)
+  {
+    const auto ready = [&] {return item.capture <= std::max(media_.completed, released_capture_);};
+    if (!ready() && !completed_.wait_until(lock, media_.started + kCaptureOrderLimit, ready)) {
+      release_capture_order();
+    }
+    if (display_.completed < item.path) {
+      // Give a just-unblocked path time to clear, but never renew this budget per result.
+      const auto until = std::max(display_.started, capture_ready_) + handoff_;
+      if (Clock::now() < until) {
+        completed_.wait_until(lock, until, [&] {return display_.completed >= item.path;});
+      }
     }
   }
 
@@ -266,10 +298,7 @@ private:
       if (is_path(item.kind)) {--paths_;}
       if (item.kind == Kind::Frame) {--frames_;}
       lane.sending = true;
-      completed_.wait(lock, [&] {return media_.completed >= item.capture;});
-      if (display_.completed < item.path) {
-        completed_.wait_for(lock, handoff_, [&] {return display_.completed >= item.path;});
-      }
+      await_predecessors(lock, item);
       lock.unlock();
       bool failed = false;
       try {
@@ -279,7 +308,10 @@ private:
       }
       lock.lock();
       if (failed) {failure(item.kind, item.ticket, "publisher exception");}
-      if (item.kind == Kind::Capture) {--captures_;}
+      if (item.kind == Kind::Capture) {
+        --captures_;
+        capture_ready_ = Clock::now();
+      }
       if (item.kind == Kind::Video) {--videos_;}
       lane.completed = item.id;
       lane.sending = false;
@@ -294,9 +326,10 @@ private:
   Lane media_, display_, results_;
   bool closing_{false};
   std::size_t paths_{0}, frames_{0}, videos_{0}, captures_{0};
-  std::uint64_t last_capture_{0}, last_path_{0};
+  std::uint64_t last_capture_{0}, released_capture_{0}, last_path_{0};
+  Clock::time_point capture_ready_{};
   Origin latest_origin_{};
-  std::atomic<std::uint64_t> failures_{0}, superseded_{0};
+  std::atomic<std::uint64_t> failures_{0}, superseded_{0}, bypasses_{0};
   unsigned reported_{0};
   std::optional<Failure> diagnostic_;
 };

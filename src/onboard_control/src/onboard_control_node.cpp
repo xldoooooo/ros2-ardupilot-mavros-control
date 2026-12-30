@@ -2103,6 +2103,9 @@ void OnboardControlNode::fill_control_status(
     message.status_message += "；机载通知发布失败累计 " + std::to_string(failures) +
       " 次，请核对命令结果与媒体";
   }
+  if (const auto bypasses = outputs_->bypasses()) {
+    message.status_message += "；抓拍发布延迟，通知先行累计 " + std::to_string(bypasses) + " 次";
+  }
   message.control_rate_hz = measured_control_rate_hz_;
   message.max_jitter_ms = max_jitter_ms_;
   message.deadline_miss_count = deadline_miss_count_;
@@ -2202,8 +2205,8 @@ void OnboardControlNode::publish_result(
   using Kind = FlightOutputQueue::Kind;
   auto kind = final ? Kind::Final : Kind::Progress;
   if (command.name == "motion") {kind = Kind::Motion;}
-  if (final && (command.name == "land" || command.name == "failsafe_land")) {
-    kind = Kind::LandFinal;
+  if (command.name == "land" || command.name == "failsafe_land") {
+    kind = final ? Kind::LandFinal : Kind::LandProgress;
   }
   outputs_->submit(kind, command.sequence,
     [publisher = result_publisher_, logger = get_logger(), result = std::move(result)] {

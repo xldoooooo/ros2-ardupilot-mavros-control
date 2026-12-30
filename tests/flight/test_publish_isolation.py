@@ -337,6 +337,7 @@ def test_stuck_capture_does_not_strand_results(slow_notice, calibration_node, mo
         # LAND breaks the existing head-of-line wait immediately, before the ordinary timeout.
         h.until(lambda: len(h.results) >= before + len(expected), .5 if land else 2.)
         assert [(r.command, r.status, r.final) for r in h.results[before:]] == expected
+        h.until(lambda: "抓拍发布延迟，通知先行累计 1 次" in h.status[-1].status_message)
         assert not trigger.with_suffix(".returned").exists() and not h.captures
         assert not trigger.with_suffix(".late_attitude").exists()
         trigger.with_suffix(".release").touch()
