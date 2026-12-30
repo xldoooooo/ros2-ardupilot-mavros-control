@@ -487,6 +487,8 @@ void OnboardControlNode::on_fcu_state(
       StatusLogLevel::kDebug);
   }
 
+  // Re-arming must never revive an old retry, even if ExtendedState missed touchdown.
+  if (state.connected && !state.armed) {avoidance_last_land_attempt_.reset();}
   // Retire autonomous actions in the State callback, before the next map or safety tick.
   const bool was_external = flight_.external_control();
   if (flight_.observe_control_mode(state.connected, state.armed, state.mode)) {
@@ -1508,10 +1510,7 @@ void OnboardControlNode::update_land_confirmation()
   const bool ground = fresh_on_ground(SteadyClock::now());
   const bool pending = flight_.task() == ActiveTask::kLand;
   const bool touchdown = ground && (!pending || flight_.after_land_request(fcu_.landing().received));
-  if (touchdown) {
-    avoidance_land_latched_ = false;
-    avoidance_last_land_attempt_.reset();
-  }
+  if (touchdown) {avoidance_land_latched_ = false;}
   if (!pending) {return;}
   if (!state.connected) {
     finish_land(Result::STATUS_FAILED, "飞控连接中断，降落结果未知");
