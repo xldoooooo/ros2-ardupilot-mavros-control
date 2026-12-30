@@ -92,9 +92,9 @@ def write_configs(rec):
             "/extnav_to_vision_pose": {"ros__parameters": {"vision_rate_hz": 40.0, "ctrl_rate_hz": 100.0}},
         },
     )
-    general = yaml.safe_load((profile / "uav002/correction/general_settings.yaml").read_text())
+    general = yaml.safe_load((profile / "simulation/correction/general_settings.yaml").read_text())
     general["logging"]["directory"] = "../../service"
-    general["detection"].update(roi_enabled=True, image_scale=1.0)
+    general["detection"].update(roi_enabled=True, image_scale=1.0, opencv_threads=1)
     if experiment["fault"] == "timeout":
         general["timeouts"]["first_tag_seconds"] = 4.0
     _save(folder / "general_settings.yaml", general)

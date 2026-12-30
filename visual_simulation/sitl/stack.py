@@ -131,6 +131,7 @@ class Stack:
         watch = self.ws / "correction_service/correction_service/tag_watch.py"
         self.rec.update(
             stack={
+                "home": HOME,
                 "revision": revision.read_text().strip() if revision.is_file() else None,
                 "node_sha256": sha256(self.ws / "correction_service/correction_service/node.py"),
                 "tag_watch_sha256": sha256(watch) if watch.is_file() else None,

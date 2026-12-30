@@ -4,7 +4,7 @@
 
 ## 后台跑一轮
 
-按[依赖](README.md#按需安装)准备 .venv、Jazzy 和同级 ArduPilot。Linux 需要允许用户命名空间。构建只提取指定 Git 提交，未提交的机载更改不会进入被测副本。运行器从当前工作目录加载 `visual_simulation`。在仓库根目录执行，首次使用空的批次路径。
+按[依赖](README.md#按需安装)准备 .venv、Jazzy 和同级 ArduPilot。Linux 需要允许用户命名空间。有 Git 时默认构建 HEAD 或指定提交，验证本地改动时传 `--source`，无 Git 的部署目录默认按本机源码构建。运行器从当前工作目录加载 `visual_simulation`，控制器和 ROS 消息从已核对的隔离栈加载。在仓库根目录执行，首次使用空的批次路径。
 
 ```bash
 v=visual_simulation
@@ -12,6 +12,7 @@ d="$v/local/check-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$d"
 env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation batch "$v/experiments/preview-matrix.yaml" --output "$d/images"
 bash visual_simulation/build_sitl.sh
+.venv/bin/python -B -m visual_simulation.sitl.versions
 env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation batch "$v/inspection_media/short.yaml" --output "$d/short"
 env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation batch "$v/inspection_media/batch.yaml" --output "$d/paired"
 .venv/bin/python -m visual_simulation.inspection_media "$d/paired"/round-{one,two}

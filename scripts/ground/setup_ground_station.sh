@@ -4,17 +4,21 @@
 set -Eeuo pipefail
 
 ground_setup_usage() {
-  echo "Usage: scripts/ground/setup_ground_station.sh [--ui ground_station]"
-  echo "ground_station uses the built-in preview."
+  echo "Usage: scripts/ground/setup_ground_station.sh [--ui ground_station] [--with-sitl]"
+  echo "--with-sitl also builds the private Jazzy flight stack from this checkout."
 }
 
-if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-  ground_setup_usage
-  exit 0
-elif (( $# != 0 )) && { (( $# != 2 )) || [[ "$1" != --ui || ( "$2" != ground_station && "$2" != v5 ) ]]; }; then
-  ground_setup_usage >&2
-  exit 2
-fi
+with_sitl=false
+while (( $# )); do
+  case "$1" in
+    --help|-h) ground_setup_usage; exit 0 ;;
+    --with-sitl) with_sitl=true; shift ;;
+    --ui)
+      [[ "${2:-}" == ground_station || "${2:-}" == v5 ]] || { ground_setup_usage >&2; exit 2; }
+      shift 2 ;;
+    *) ground_setup_usage >&2; exit 2 ;;
+  esac
+done
 
 readonly project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 readonly runtime_helpers="${project_root}/scripts/lib/runtime_common.bash"
@@ -30,6 +34,10 @@ runtime_source_environment_file "${project_root}/config/host.local.env"
 ros_setup="$(runtime_detect_ros_setup "${GROUND_STATION_ROS_DISTRO:-${PROJECT_ROS_DISTRO:-}}")" || exit 1
 readonly ros_setup
 runtime_source_setup "${ros_setup}"
+if "$with_sitl" && [[ "$ROS_DISTRO" != jazzy ]]; then
+  echo "[ground-setup] --with-sitl requires ROS 2 Jazzy. Omit it for a ground-only install." >&2
+  exit 1
+fi
 source "${project_root}/scripts/lib/build_dependencies.bash"
 build_ensure_control_dependencies
 build_ensure_correction_dependencies
@@ -103,4 +111,9 @@ runtime_source_setup "${project_root}/install/setup.bash"
 
 "${project_root}/.venv/bin/python3" ground_station.py --check-environment
 "${project_root}/.venv/bin/python3" -m ground_station_core.startup
+if "$with_sitl"; then
+  build_ensure_apt_packages util-linux mount iproute2
+  bash visual_simulation/build_sitl.sh --source
+  "${project_root}/.venv/bin/python" -m visual_simulation.sitl.versions
+fi
 echo "[ground-setup] setup passed. Run scripts/ground/start_ground_station.sh"

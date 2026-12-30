@@ -139,6 +139,8 @@ class Mission:
         from rcl_interfaces.msg import ParameterType
         from rcl_interfaces.srv import GetParameters
 
+        from ground_station_core.config import INTERFACE_VERSION
+
         self.stack.check()
         client = self.node.create_client(GetParameters, "/onboard_control_node/get_parameters")
         names = [
@@ -187,6 +189,11 @@ class Mission:
         if not self.telemetry.ready() or not self.telemetry.prearm or not self.node.feed.last:
             raise RuntimeError("缺少独立 FDM 或飞控参数读回")
         snap = self.ctrl.snapshot()
+        if snap.interface_version != INTERFACE_VERSION:
+            raise RuntimeError(
+                f"隔离机载接口读回 {snap.interface_version or '未知'}，需要 {INTERFACE_VERSION}，"
+                "请运行 bash visual_simulation/build_sitl.sh"
+            )
         if not (
             snap.local_position_valid
             and snap.control_authority
@@ -218,6 +225,7 @@ class Mission:
             raise RuntimeError("飞前 Odin 会话、滑窗或修正状态与空初始条件不符")
         gates = verify_sockets(self.stack.processes, self.ctrl, self.node)
         gates.update(
+            interface_version=snap.interface_version,
             offset=origin,
             installation_rad=angles,
             parameters=dict(self.telemetry.parameters),
@@ -551,12 +559,12 @@ def _check_layout(rec):
 def run(spec):
     """Use a separate ROS context for monitoring. Only this worker owns the namespace."""
     check_namespace()
-    sys.path.insert(0, str(workspace()))
     import cv2
     import rclpy
     from rclpy.executors import SingleThreadedExecutor
 
     from .observer import Observer
+    from .versions import loaded_stack
 
     ap = spec.pop("ardupilot")
     station_fd = spec.pop("station_fd", None)
@@ -600,6 +608,7 @@ def run(spec):
 
     try:
         print(f"本机隔离 SITL · {rec.path}", flush=True)
+        rec.update(loaded_stack=loaded_stack(workspace()))
         _check_layout(rec)
         write_configs(rec)
         if station_fd is not None:

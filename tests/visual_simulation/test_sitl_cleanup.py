@@ -313,6 +313,7 @@ def test_worker_tail_failure_preserves_first_error_and_archive_order(tmp_path, m
     monkeypatch.setitem(sys.modules, "rclpy", ros)
     monkeypatch.setitem(sys.modules, "rclpy.executors", SimpleNamespace(SingleThreadedExecutor=lambda: executor))
     monkeypatch.setitem(sys.modules, "visual_simulation.sitl.observer", SimpleNamespace(Observer=lambda _: obs))
+    monkeypatch.setattr("visual_simulation.sitl.versions.loaded_stack", Mock(return_value={}))
     monkeypatch.setattr(mission, "check_namespace", Mock())
     monkeypatch.setattr(mission, "_check_layout", Mock())
     monkeypatch.setattr(mission, "write_configs", Mock())

@@ -19,6 +19,34 @@ _BACKEND_STATUS_TOPIC = "/avoidance/backend/status"
 _BACKEND_SELECT_SERVICE = "/avoidance/backend/select"
 
 
+def require_flight_interfaces(fields_by_type: dict[str, dict[str, str]] | None = None) -> None:
+    """连接和隔离预检共用实际生成类型检查，不能仅凭包版本申请控制权。"""
+    if fields_by_type is None:
+        from guided_interfaces import msg, srv
+
+    for name in (
+        "AcquireControl_Request", "AcquireControl_Response", "ControlHeartbeat", "ControlStatus",
+        "MotionIntent", "CommandResult", "FlightCommand_Request", "ExecuteWaypoints_Request",
+        "SetNavigationMode_Request", "SetGpsOrigin_Request",
+    ):
+        if fields_by_type is None:
+            service, _, part = name.partition("_")
+            kind = getattr(getattr(srv, service), part) if part else getattr(msg, name)
+            fields = kind.get_fields_and_field_types()
+        else:
+            fields = fields_by_type.get(name, {})
+        required = ["lease_generation"]
+        if name == "AcquireControl_Request":
+            required.extend(("client_instance", "cancel_acquire_sequence"))
+        elif name == "ControlStatus":
+            required.extend(("lease_client_instance", "lease_grant_sequence", "active_command_lease_generation"))
+            if fields.get("active_command_source_id") != "string":
+                raise RuntimeError("请重建 guided_interfaces，ControlStatus 缺少任务来源字段")
+        for field in required:
+            if fields.get(field) != "uint64":
+                raise RuntimeError(f"请重建 guided_interfaces，缺少 {name}.{field} 持权字段")
+
+
 def _line_interfaces_compatible(status_type, flight_type, waypoints_type) -> bool:
     """核对实际加载的 ROS 生成类，排除同值私有枚举、旧消息或混用的服务。"""
     for message_type in (status_type, flight_type.Request, waypoints_type.Request):
@@ -81,23 +109,7 @@ class RosConnection:
         from rcl_interfaces.msg import Log as RosLog
         from rclpy.executors import SingleThreadedExecutor
 
-        # 本地混用旧生成物时，不能仅凭机载版本号开始申请控制权。
-        for kind in (
-            AcquireControl.Request, AcquireControl.Response, ControlHeartbeat, ControlStatus,
-            MotionIntent, RemoteCommandResult, FlightCommand.Request, ExecuteWaypoints.Request,
-            SetNavigationMode.Request, SetGpsOrigin.Request,
-        ):
-            fields = kind.get_fields_and_field_types()
-            required = ["lease_generation"]
-            if kind is AcquireControl.Request:
-                required.extend(("client_instance", "cancel_acquire_sequence"))
-            elif kind is ControlStatus:
-                required.extend(("lease_client_instance", "lease_grant_sequence", "active_command_lease_generation"))
-                if fields.get("active_command_source_id") != "string":
-                    raise RuntimeError("请重建 guided_interfaces，ControlStatus 缺少任务来源字段")
-            for field in required:
-                if fields.get(field) != "uint64":
-                    raise RuntimeError(f"请重建 guided_interfaces，缺少 {kind.__name__}.{field} 持权字段")
+        require_flight_interfaces()
 
         self._context = context = rclpy.Context()
         rclpy.init(

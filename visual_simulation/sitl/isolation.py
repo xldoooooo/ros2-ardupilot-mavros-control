@@ -29,15 +29,14 @@ export TMPDIR={PRIVATE_TMP}
 mkdir -m 700 "$TMPDIR"
 source /opt/ros/jazzy/setup.bash
 source "$VISUAL_SIM_STACK/install/local_setup.bash"
-export PYTHONPATH="$VISUAL_SIM_STACK:$VISUAL_SIM_STACK/correction_service:$PYTHONPATH"
-exec "$1" -m visual_simulation.sitl.mission
+export PYTHONPATH="$VISUAL_SIM_STACK:$VISUAL_SIM_STACK/correction_service:$PWD:$PYTHONPATH"
+exec "$1" -P -m visual_simulation.sitl.mission
 """
 
 
 def workspace():
     """Use one consistent overlay including its Python source and native sidecars."""
-    default = STACK if STACK.is_dir() else ROOT
-    return Path(os.environ.get("VISUAL_SIM_STACK", default)).expanduser().resolve()
+    return Path(os.environ.get("VISUAL_SIM_STACK") or STACK).expanduser().resolve()
 
 
 def planner_available():
@@ -53,13 +52,34 @@ def planner_available():
 
 def runtime_paths(backend):
     """Check only the files required for this local simulation, without opening any sockets."""
-    base = Path(os.environ.get("ARDUPILOT_ROOT", ROOT.parent / "ardupilot")).expanduser().resolve()
-    paths = {}
-    missing = []
-    if not (base / "build/sitl/bin/arducopter").is_file():
-        missing.append(f"缺少本地 ArduCopter SITL，请设置 ARDUPILOT_ROOT，当前为 {base}")
-    if not (workspace() / "install/local_setup.bash").is_file():
-        missing.append("请先运行 bash visual_simulation/build_sitl.sh")
+    from .versions import check_stack, host_issues
+
+    stack = workspace()
+    # Pin the checked prefix even if a concurrent rebuild replaces local/stack.
+    paths = {"VISUAL_SIM_STACK": str(stack)}
+    missing = host_issues()
+    if configured := os.environ.get("ARDUPILOT_ROOT"):
+        base = Path(configured).expanduser().resolve()
+    else:
+        # Accept the station's ArduPilot path without invoking its legacy launcher.
+        from ground_station_core.config import ardupilot_root, find_sim_vehicle
+
+        base = ROOT.parent / "ardupilot"
+        if configured := os.environ.get("GROUND_STATION_SIM_VEHICLE"):
+            # A minimal installation needs the binary and defaults only.
+            base = ardupilot_root(Path(configured).expanduser())
+        elif not base.is_dir() and (vehicle := find_sim_vehicle()):
+            base = ardupilot_root(vehicle)
+    copter = base / "build/sitl/bin/arducopter"
+    if not copter.is_file() or not os.access(copter, os.X_OK):
+        missing.append(f"缺少可执行的 ArduCopter SITL，请设置 ARDUPILOT_ROOT，当前为 {base}")
+    defaults = base / "Tools/autotest/default_params/copter.parm"
+    if not defaults.is_file() or not os.access(defaults, os.R_OK):
+        missing.append(f"缺少 ArduCopter 默认参数 {defaults}")
+    try:
+        check_stack(stack)
+    except (OSError, ValueError, RuntimeError) as exc:
+        missing.append(f"隔离栈 {stack} · {exc} · 请运行 bash visual_simulation/build_sitl.sh")
     if backend == "ue":
         # Never forward a desktop, observer port or remote DDS configuration.
         for key in ("VISUAL_SIM_UE", "VISUAL_SIM_UE_DATA"):
