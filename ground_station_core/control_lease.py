@@ -37,6 +37,8 @@ class LeaseProgress:
     last_heartbeat: float = 0.0
     grant_generation: int = 0
     grant_hint_deadline: float = 0.0
+    last_confirmed_grant: int = 0  # 提示超时后仅作退出释放目标，不能据此续租。
+    superseded_grant: int = 0  # 刚被替换的代次，迟到的聚合状态不能让它复活。
     release_future: object | None = None
     release_generation: int = 0  # 只能确认发起释放的本地控制会话。
 
@@ -50,6 +52,15 @@ class LeaseProgress:
     def granted_hint(self) -> bool:
         """申请回执尚未由状态确认时，只信非零代次。"""
         return self.grant_generation != 0
+
+    def confirm_grant(self, generation: int, hint_deadline: float = 0.0) -> None:
+        """新授权结束本轮申请。重复看到旧代次不能确认另一次在途申请。"""
+        if generation != self.last_confirmed_grant:
+            self.superseded_grant = self.last_confirmed_grant
+            self.last_confirmed_grant = generation
+            self.acquire_sequence = 0
+        self.grant_generation = generation
+        self.grant_hint_deadline = hint_deadline
 
     def clear_grant_hint(self) -> None:
         """丢弃仅在本次连接生效的短暂确认。"""
@@ -210,36 +221,38 @@ class ControlLease:
                 self._finish_release(self.error)
             return
 
+        # 释放已送出或仅观察时，不让延迟状态重新写入本次退出目标。
+        if state.release_future is not None or not (self.enabled or self._release_requested.is_set()):
+            return
+
         # 服务响应先于状态消息到达时短暂相信 granted。若机载进程已重启且
         # 一秒后仍未报告本客户端持权，则重新申请租约，避免永久只发无效心跳。
         if snapshot.control_authority:
             # 同一实例的状态也能确认丢失回执的授权及断期恢复后的新代次。
-            state.stop_waiting_for_acquire()
-            state.acquire_sequence = 0
-            state.grant_generation = snapshot.lease_generation
-            state.grant_hint_deadline = 0.0
+            if snapshot.lease_generation != state.superseded_grant:
+                state.stop_waiting_for_acquire()
+                state.confirm_grant(snapshot.lease_generation)
         elif snapshot.onboard_available and now >= state.grant_hint_deadline:
             state.clear_grant_hint()
         grant = state.grant_generation
 
         if self._release_requested.is_set():
-            if state.release_future is not None:
-                return
             if state.future is not None:
                 if now - state.last_attempt < _ACQUIRE_GRACE_SECONDS:
                     return
                 state.stop_waiting_for_acquire()
-            if not (grant or state.acquire_sequence):
+            if not (state.last_confirmed_grant or state.acquire_sequence):
                 self._finish_release()
                 return
             if not client.service_is_ready():
                 self._finish_release("控制租约释放服务不可用")
                 return
             try:
-                request = self._request(endpoints.acquire_type, node, state, release=True, grant=grant)
+                request = self._request(endpoints.acquire_type, node, state, release=True)
                 state.release_future = client.call_async(request)
                 # 下一次启用必须发起独立申请，不能重用已送出的撤单目标。
                 state.acquire_sequence = 0
+                state.last_confirmed_grant = 0
                 state.release_generation = generation
             except Exception as exc:
                 self._finish_release(f"控制租约释放发送失败：{exc}")
@@ -282,26 +295,29 @@ class ControlLease:
                 response = lease_future.result()
                 if not response or (response.granted and not response.lease_generation):
                     raise ValueError("机载未返回有效持权代次")
-                # 首笔明确被拒才能排除远端持权。重试被拒时，首笔可能已经获准。
-                if response.granted or state.sequence == state.acquire_sequence:
-                    state.acquire_sequence = 0
-                state.grant_generation = response.lease_generation if response.granted else 0
-                state.grant_hint_deadline = now + 1.0 if state.granted_hint else 0.0
-                self.error = "" if state.granted_hint else response.message
+                if response.granted:
+                    state.confirm_grant(response.lease_generation, now + 1.0)
+                    self.error = ""
+                else:
+                    # 只有首笔明确被拒才能排除本轮持权，重试被拒时首笔可能已经获准。
+                    if state.sequence == state.acquire_sequence:
+                        state.acquire_sequence = 0
+                    state.clear_grant_hint()
+                    self.error = response.message
             except Exception as exc:
                 state.clear_grant_hint()
                 self.error = f"控制权申请异常: {exc}"
             state.future = None
 
-    def _request(self, service_type, node, state: LeaseProgress, *, release: bool, grant: int = 0):
+    def _request(self, service_type, node, state: LeaseProgress, *, release: bool):
         """申请和释放共用本客户端的序号与发送时钟。"""
         request = service_type.Request()
         state.sequence = self.next_sequence(state.sequence)
         request.stamp = node.get_clock().now().to_msg()
         request.source_id = self._source_id
         request.client_instance = self.client_instance
-        request.lease_generation = grant
-        request.cancel_acquire_sequence = state.acquire_sequence if not grant else 0
+        request.lease_generation = state.last_confirmed_grant if release else 0
+        request.cancel_acquire_sequence = state.acquire_sequence
         if not release and not state.acquire_sequence:
             state.acquire_sequence = state.sequence
         request.sequence = state.sequence

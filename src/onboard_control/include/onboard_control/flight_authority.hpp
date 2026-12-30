@@ -77,11 +77,15 @@ public:
     auto & history = sequences_[client];
     if (event.sequence <= history.lease) {return {false, "租约请求序号重复或乱序"};}
     const auto first = lease.cancel_acquire_sequence;
-    if (first && (event.generation || first >= event.sequence)) {
+    if (first && (first >= event.sequence || (!lease.release && event.generation))) {
       return {false, "未确认申请的首笔序号或持权代次无效"};
     }
     if (lease.release) {
-      if (first && (owner_ != client || first != acquire_sequence_)) {
+      // If a status went stale, either the last confirmed term or its unconfirmed
+      // replacement may still own the lease. Neither identifies any other client or term.
+      const bool known = owner_ == client && event.generation && event.generation == generation_;
+      const bool pending = owner_ == client && first && first == acquire_sequence_;
+      if (first && !known && !pending) {
         // A refused first request can still have retries in transit. Only fence this round,
         // leaving the shared sequence cursor available for unrelated heartbeats.
         auto & through = history.cancelled[first];
@@ -89,14 +93,14 @@ public:
         return {false, "已撤销该轮申请，未释放现有控制权"};
       }
       if (owner_ != client) {return {false, "当前客户端不是控制权持有者"};}
-      if (!first && event.generation != generation_) {
+      if (!known && !pending) {
         return {false, "释放请求与当前持权代次不符"};
       }
       history.record_lease(event.sequence);
       owner_ = {};
       deadline_ = Time{};
       anchor_ = {};
-      return {true, "控制权已主动释放"};
+      return {true, known ? "控制权已主动释放" : "已撤销该轮申请并释放对应控制权"};
     }
 
     const auto application = first ? first : event.sequence;
