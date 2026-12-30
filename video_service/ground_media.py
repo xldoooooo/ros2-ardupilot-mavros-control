@@ -266,22 +266,27 @@ class GroundMedia:
             if self.stop.is_set():
                 return
             payload = self._history.take_notice(aircraft, payload)
-            if payload.get('mission_sequence') and not accepts_grant(
-                    self._ledger.status(key), payload.get('source_id'), payload.get('lease_generation', 0)):
-                logging.warning('忽略另一持权期的录像通知：%s/%s', aircraft, session_id)
-                return
+            videos = []
+            if payload.get('mission_sequence'):
+                # A crash can leave a durable video without a closed-session catalog entry.
+                videos = [r for r in self.store.records() if r['kind'] == 'video'
+                          and (r['aircraft_id'], r['session_id']) == key]
+                known = self._ledger.status(key)
+                grant = payload.get('lease_generation', 0)
+                if (not accepts_grant(known, payload.get('source_id'), grant)
+                        or any(not accepts_grant(r['metadata'], payload.get('source_id'), grant)
+                               or (grant and not known.get('session_id') and not r['metadata'].get('lease_generation'))
+                               for r in videos)):
+                    logging.warning('忽略与已有录像任务身份冲突的通知：%s/%s', aircraft, session_id)
+                    return
             failure = self._ledger.receive(key, payload)
             if failure:
                 self.fail_delivery(failure)
                 return
             binding = mission_fields(self._ledger.status(key))
-            if payload.get('mission_sequence') and payload.get('source_id'):
-                for record in self.store.records():
-                    if (record['aircraft_id'], record['session_id']) == key and record['kind'] == 'video':
-                        metadata = dict(record['metadata'])
-                        metadata.update(binding)
-                        self.store.update(record['id'], metadata=metadata)
-            elif binding:
+            if binding:
+                for record in videos:
+                    self.store.update(record['id'], metadata={**record['metadata'], **binding})
                 # A durable session_start may arrive after a live notice has bound the task.
                 payload = {**payload, **binding}
             if self._ledger.ended(key):

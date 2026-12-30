@@ -315,7 +315,8 @@ class UploadQueue:
                         failed_upload['session_id'] != session_id or not self._index.authorized(failed_upload)
                         or not self._matches_snapshot(failed_upload)):
                     return
-                if not self._index.accepts_decision(session_id, decision=decision):
+                if not self._index.accepts_decision(
+                        session_id, decision=decision, local_failure=failed_upload is not None and state == 'failed'):
                     return
                 self.db.execute('INSERT OR REPLACE INTO delivery VALUES (?, ?, ?)',
                                 (session_id, state, str(reason)))

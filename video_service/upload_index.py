@@ -215,19 +215,21 @@ class UploadIndex:
     def registered(self, session_id):
         return session_id in self._registered_sessions
 
-    def accepts_decision(self, session_id, *, decision=None):
+    def accepts_decision(self, session_id, *, decision=None, local_failure=False):
         """Only a registered, unambiguous session can receive a delivery decision."""
         if session_id in self._blocked_sessions:
             return False
         if not self.registered(session_id):
             logging.warning('没有对应的队列记录，已忽略交付决定：%s', session_id)
             return False
-        if decision is not None:
-            mission = self._video_missions.get(session_id)
-            if (mission is None or mission != self._video_mission(decision)
-                    or decision.get('aircraft_id', self.aircraft_id) != self.aircraft_id
-                    or decision.get('session_id', session_id) != session_id):
-                raise ValueError(f'地面交付决定与原片任务不一致，已保留原片：{session_id}')
+        if local_failure:
+            return True  # The caller already verified the failed upload in this transaction.
+        mission = self._video_missions.get(session_id, ())
+        evidence = {} if decision is None else decision
+        if (mission is None or mission != self._video_mission(evidence)
+                or evidence.get('aircraft_id', self.aircraft_id) != self.aircraft_id
+                or evidence.get('session_id', session_id) != session_id):
+            raise ValueError(f'地面交付决定与原片任务不一致，已保留原片：{session_id}')
         return True
 
     def ambiguous_key(self, key):
