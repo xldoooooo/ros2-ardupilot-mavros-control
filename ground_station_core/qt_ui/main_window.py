@@ -1492,11 +1492,12 @@ class GroundStationWindow(QMainWindow):
             return
 
         if admission.is_landing(command.action):
-            ticket = self._land(refresh_after_queue=False, upstream=True, command=command)
+            session = self._waypoint_session(upstream=True, snapshot=snapshot)
+            ticket = self._land(refresh_after_queue=False, upstream=True, submission_session=session)
             if ticket is None:
                 self._reject_upstream_command(command, "降落操作已取消或未进入发送队列")
                 return
-            self._apply_task_notices(self._task.landing_requested(command, ticket))
+            self._apply_task_notices(self._task.landing_requested(command, ticket, session=session))
             self._refresh()
             return
 
@@ -1549,6 +1550,7 @@ class GroundStationWindow(QMainWindow):
 
         plan = ExecutionPlan.for_inspection(
             self._task.inspection, command, waypoints=values, coordinate_frame=snapshot.navigation_frame,
+            session=self._waypoint_session(upstream=True, snapshot=snapshot),
             navigation_map=snapshot.navigation_map,
             strategy=self.waypoints.selected_strategy(),
             reference_generator=self.waypoints.selected_reference_generator(),
@@ -1579,7 +1581,7 @@ class GroundStationWindow(QMainWindow):
         self._lock_waypoint_editor()
         self._set_standby_blocked(True)
 
-        ticket = self._takeoff(refresh_after_queue=False, upstream=True)
+        ticket = self._takeoff(refresh_after_queue=False, upstream=True, sequence=sequence)
         if not self._accept_sequence_ticket(sequence, ticket):
             return
         self._events.info(
@@ -1613,6 +1615,7 @@ class GroundStationWindow(QMainWindow):
                 )
             return False
 
+        session = self._waypoint_session(upstream=True, snapshot=snapshot)
         self._cancel_waypoint_confirmation("返航已接管")
         self._apply_task_notices(self._task.interrupt("返航接管", f"返航组合 {kind}"))
         # TODO(返航机库): 当前以本地 ENU 原点与起飞高度作为机库上方点；
@@ -1627,6 +1630,7 @@ class GroundStationWindow(QMainWindow):
         if self._connection_mode == "simulation" and strategy.requires_avoidance:
             strategy = WaypointFlightStrategy.STRAIGHT
         plan = ExecutionPlan(
+            session=session,
             coordinate_frame="local",
             waypoints=(return_point,),
             point_indexes=(1,),
@@ -1683,6 +1687,7 @@ class GroundStationWindow(QMainWindow):
         if self._task.abnormal_handled():
             return
         if not snapshot.armed:
+            session = self._waypoint_session(snapshot=snapshot)
             try:
                 in_hangar = self._upstream.is_in_hangar(snapshot)
             except Exception as exc:
@@ -1690,16 +1695,27 @@ class GroundStationWindow(QMainWindow):
                 return
             if not in_hangar:
                 return
-            self._apply_task_notices(self._task.abnormal_in_hangar(snapshot.vehicle_abnormal_reason))
+            self._apply_task_notices(self._task.abnormal_in_hangar(snapshot.vehicle_abnormal_reason, session=session))
             return
         self._start_return_sequence("abnormal", snapshot)
+
+    def _sequence_session(self, sequence: FlightSequence, *, upstream: bool = False) -> WaypointSession | None:
+        """可靠回执仍归原票，只有后续自动下发需要复核本轮控制权。"""
+        if sequence is not self._upstream_sequence:
+            return None
+        session = sequence.submission_session(self._waypoint_session(upstream=upstream))
+        if session is None:
+            self._abort_upstream_sequence("控制会话或持权已改变，已取消后续操作")
+        return session
 
     def _submit_sequence_waypoints(self, request: WaypointRequest) -> None:
         """任务模块已锁定本轮航点，提交后再核对轮次归属。"""
         sequence = request.sequence
         plan = sequence.plan
         # 发送返回时可能已交接控制权，媒体关联必须使用确认提交的原身份。
-        session = self._waypoint_session(upstream=True)
+        session = self._sequence_session(sequence, upstream=True)
+        if session is None:
+            return
         ticket = self._send_waypoints(
             plan.waypoints,
             plan.strategy,
@@ -1764,7 +1780,7 @@ class GroundStationWindow(QMainWindow):
             return
         if isinstance(action, LandingRequest):
             sequence = action.sequence
-            ticket = self._land(refresh_after_queue=False, upstream=True)
+            ticket = self._land(refresh_after_queue=False, upstream=True, sequence=sequence)
             if not self._accept_sequence_ticket(sequence, ticket):
                 return
             self._link_landing(action.link(ticket))
@@ -1781,7 +1797,10 @@ class GroundStationWindow(QMainWindow):
             if action is Action.CLEAR_ABNORMAL:
                 # TODO(异常清除): 现阶段的近原点判定只是机库证据占位；
                 # 未来必须在此叠加机库硬件确认后才允许清除。
-                ticket = self._ros.request_clear_abnormal()
+                session = self._sequence_session(sequence)
+                if session is None:
+                    return
+                ticket = self._ros.request_clear_abnormal(**session.confirmed_options())
                 self._task.abnormal_clear_queued(sequence, ticket)
                 self._events.info("upstream", "已入库并请求清除无人机异常状态")
                 return
@@ -2127,14 +2146,16 @@ class GroundStationWindow(QMainWindow):
         warn_waypoint_errors(errors, show_notice=self._show_notice, message_box=self._message_box)
 
     def _takeoff(
-        self, *, refresh_after_queue: bool = True, upstream: bool = False
+        self, *, refresh_after_queue: bool = True, upstream: bool = False, sequence: FlightSequence | None = None,
     ) -> int | None:
         """复用起飞入口；实机人工确认，上位机倒计时后执行。"""
-        sequence = self._upstream_sequence if upstream else None
         if self._takeoff_confirming or (sequence and sequence.phase != "takeoff"):
             return None
         client = self._ros
-        session = self._waypoint_session(upstream=upstream)
+        session = (self._sequence_session(sequence, upstream=True) if sequence is not None
+                   else self._waypoint_session(upstream=upstream))
+        if session is None:
+            return None
         snapshot = client.snapshot()
         if not self._takeoff_preflight_allowed(snapshot, sequence):
             return None
@@ -2204,34 +2225,40 @@ class GroundStationWindow(QMainWindow):
         return ticket
 
     def _land(
-        self, *, refresh_after_queue: bool = True, upstream: bool = False, command: UpstreamCommand | None = None,
+        self, *, refresh_after_queue: bool = True, upstream: bool = False,
+        submission_session: WaypointSession | None = None, sequence: FlightSequence | None = None,
     ) -> int | None:
         """复用 LAND 入口；实机人工确认，上位机倒计时后执行。"""
         self._cancel_waypoint_confirmation("已切换到降落操作")
         client = self._ros
-        options = {}
+        if sequence is not None:
+            session = self._sequence_session(sequence)
+            if session is None:
+                return None
+        else:
+            session = submission_session or self._waypoint_session()
         simulation = self._connection_mode == "simulation"
+        if not simulation and not self._confirm_action(
+            "确认降落",
+            "飞行器将切换 LAND 并开始下降。请确认降落区安全。",
+            critical=True,
+            auto_execute=upstream,
+        ):
+            return None
+        # 独立指令绑定收件站。已提交的巡检仍跟随原任务，人工降落不依赖上位机。
+        if sequence is not None and sequence is not self._upstream_sequence:
+            return None
+        if client is not self._ros or session != self._waypoint_session(upstream=submission_session is not None):
+            self._events.warn("upstream" if upstream else "operator", "降落确认期间连接会话已改变，旧指令已取消")
+            return None
         if not simulation:
-            # 独立指令绑定收件站。已提交的巡检仍跟随原任务，人工降落不依赖上位机。
-            session = self._waypoint_session(upstream=command is not None)
-            if not self._confirm_action(
-                "确认降落",
-                "飞行器将切换 LAND 并开始下降。请确认降落区安全。",
-                critical=True,
-                auto_execute=upstream,
-            ):
-                return None
-            if client is not self._ros or session != self._waypoint_session(upstream=command is not None):
-                self._events.warn("upstream" if upstream else "operator", "降落确认期间连接会话已改变，旧指令已取消")
-                return None
-            options = session.confirmed_options()
             actor = "上位机倒计时结束，自动" if upstream else "操作者确认"
             self._events.warn(
                 "upstream" if upstream else "operator", f"{actor}发送 LAND"
             )
         else:
             self._events.info("operator", "仿真模式请求发送 LAND")
-        ticket = client.request_land(**options)
+        ticket = client.request_land(**session.confirmed_options())
         self._task.queued("land", ticket)
         self._apply_task_notices(self._task.land_queued(ticket, manual=not upstream, rebind=refresh_after_queue))
         self.activity_banner.set_message("降落请求已发送，等待机载确认…", LogLevel.WARN, state="busy")
@@ -2286,6 +2313,7 @@ class GroundStationWindow(QMainWindow):
             (station.url, station.client_no) if station else None,
             getattr(self._ros, "connection_generation", None),
             grant,
+            getattr(self._ros, "client_instance", id(self._ros)),
         )
 
     def _cancel_waypoint_confirmation(self, reason: str) -> None:
