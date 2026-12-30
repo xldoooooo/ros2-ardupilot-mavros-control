@@ -236,6 +236,21 @@ foreach ($id in 'raster','rasterN','hardware','hardwareN') {
 
 用 `-Window -Measure` 核同进程 PresentMon 的冷、热两轮。分项另跑离屏。检查启用组 `benchmark.csv` 的 `probe_updates`、`ao_scale` 和 `circuit_mean`。复测关灯与复亮时改用 free 的 31 至 36 秒段并加 `-BenchTimedPulse`。动态画面按 R95 的定帧方法独立取图。
 
+### 固定灯具与连续货架遮挡试验
+
+沿用 R96 开启自适应照明的参数。在本机硬件光追计时进程中按下表逐项叠加，不改用户预设。先测跟飞返程 50–55 秒、跟飞下洗 8–13 秒和自由转廊 31–36 秒，再测两种视角各 64 秒。开发版用 `-FarmTiming`，Win64 实显单独用 `-Window -Measure`。取图关闭计时并指定固定帧率，例如返程 `-BenchFrom=52.25 -BenchDuration=1 -BenchCaptureFPS=20 -FarmGrowthAudit`。
+
+| 组别 | 相对上一组新增参数 | 变化 |
+|---|---|---|
+| 原版 | 无 | R96 硬件光追 |
+| 单板 | `-FarmPlateGrid -FarmReceiverPlate` | 灯下底板与受光区上方的底板 |
+| 连续架面 | `-FarmSpanGrid` | 同架同层且首尾吻合的两米底板共用一组边界，保留外沿余量。按实际发光矩形预计算遮挡边界并复用 GPU 表 |
+| 跨架 | `-FarmCrossGrid` | 对完整等距的多排货架，再检查中间各层。核对每个格位都有底板，缺格或间距不等时沿用上一组 |
+
+初始化时列出单管、合并灯组和顶灯。灯池会随视点回收组件，因而按世界位置、方向和半尺寸匹配当前发光面。无法匹配就保留该灯。只处理已验证的静态实心板及前向网格的 MegaLights 后缀。每帧仍用原灯权重、四个直射样本、动态阴影和原世界光源表。距离、朝向或遮挡不确定的组合继续参与原采样。
+
+独立诊断轮叠加 `-FarmSpanAudit`，仅计数，禁止写回候选索引与表头。开发版日志中 `FarmPlateGrid` 的 decks、emitters、levels 在完整富阳跨架组为 36、3665、6。分别汇总 `FarmPlateCounts` 和 `FarmPixelCounts` 的 rejected / candidates。前者按网格引用计，后者按深度缓冲中对应的像素数加权，均非实际射线数量。回读异步抽样可能含预热，禁止用诊断轮估算帧率收益。
+
 ### 生成独立包
 
 在 HZ 仓库根目录运行下列命令。批次目录需要先按[场地说明](full-site.md)备好场地、样板、装配和录像。每次使用未占用的运行名。去掉 `-WinShipping` 可生成带开发日志的 Development 包。

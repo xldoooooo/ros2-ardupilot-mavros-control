@@ -1051,7 +1051,7 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
         !FParse::Param(FarmArguments(), TEXT("NoFarmOcclusion")))
         Occlusion = FSceneViewExtensions::NewExtension<FFarmOcclusion>(Owner.GetWorld());
     if (ClosedPlate)
-        PlateGrid = FSceneViewExtensions::NewExtension<FFarmPlateGrid>(Owner.GetWorld(), TConstArrayView<FFarmSiteInstance>(Plan));
+        PlateGrid = FSceneViewExtensions::NewExtension<FFarmPlateGrid>(Owner.GetWorld(), TConstArrayView<FFarmSiteInstance>(Plan), Lights);
     UE_LOG(LogFarm, Display, TEXT("Built site %s parts=%d instances=%d batches=%d LOD0=%lld organs=%d joints=%d flowers=%d recorded=%d seconds=%.3f"),
            *Map.LayoutId, Meshes.Num(), Plan.Num(), Groups.Num()+(WarmLevels-1)*Crops.Num(), FullTriangles, Owner.Organs, Addresses,
            Binding.Flowers.Num(), bRecorded, FPlatformTime::Seconds()-Start);

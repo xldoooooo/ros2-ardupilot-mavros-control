@@ -31,6 +31,8 @@ public:
     int32 Index(const FFarmSiteInstance& Instance) const;
     bool Attach(TSharedRef<class FFarmRaster> Renderer, TSharedRef<struct FFarmTransfer> Grid);
     bool Valid() const;
+    // All downward sources, including the unpowered alternatives of the light pool.
+    void VisitEmitters(TFunctionRef<void(FVector, float, float)> Visit) const;
     // World centimetres. Include each active preview so it receives the same lighting as the observer.
     void Update(const FVector& Eye, TConstArrayView<FVector> Others = {});
     void UpdateSampling(const UCameraComponent& Lens);

@@ -751,6 +751,16 @@ bool FFarmSiteLights::Open(AActor& Owner, const FFarmMap& Map)
     return true;
 }
 
+void FFarmSiteLights::VisitEmitters(TFunctionRef<void(FVector, float, float)> Visit) const
+{
+    if (!State) return;
+    for (const auto& Circuit : State->Circuits)
+        for (const auto& Bank : Circuit.Banks)
+            for (const auto& Beam : Bank.Beams)
+                if (Beam.Type != FarmSiteLight::EBeam::Shoulder)
+                    Visit(Beam.Center, Beam.Width, Beam.Height);
+}
+
 void FFarmSiteLights::Add(const FFarmSiteInstance& Instance, UMaterialInstanceDynamic* Material, const FJsonObject& Part)
 {
     if (State && State->Good && !State->Add(Instance,Material,Part))

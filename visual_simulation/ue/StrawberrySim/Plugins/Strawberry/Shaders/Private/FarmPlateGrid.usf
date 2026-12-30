@@ -10,6 +10,8 @@
 
 StructuredBuffer<float4> FarmPlates;
 StructuredBuffer<float4> FarmLineLights;
+StructuredBuffer<float4> FarmEmitters;
+uint FarmEmitterCount;
 RWStructuredBuffer<float4> FarmOccluders;
 uint FarmLightCount;
 uint FarmPlateCount;
@@ -30,6 +32,32 @@ void FarmPlateSetupCS(uint3 Dispatch : SV_DispatchThreadID)
     float3 Tangent = FarmLineLights[Base+4].xyz;
     if (abs(Tangent.y) < .999999f || any(Size <= 0) || any(Size > 300)) return;
     float3 P = FarmLineLights[Base].xyz - FarmTranslate;
+    if (FarmEmitterCount)
+    {
+        // Find the physical rectangle. A component may now represent a
+        // different lamp, or a single tube may have become a wider bank.
+        uint Left = 0, Right = FarmEmitterCount;
+        while (Left < Right)
+        {
+            uint Mid = (Left+Right)/2;
+            if (FarmEmitters[Mid*5].x < P.x-.01) Left = Mid+1;
+            else Right = Mid;
+        }
+        for (uint K=Left; K<FarmEmitterCount; ++K)
+        {
+            float4 Key = FarmEmitters[K*5];
+            if (Key.x > P.x+.01) break;
+            if (any(abs(Key.xyz-P) > .01) || abs(Key.w-Size.x) > .1) continue;
+            float4 Height = FarmEmitters[K*5+3];
+            if (abs(Height.w-Size.y) > .1) continue;
+            FarmOccluders[4*I] = FarmEmitters[K*5+1];
+            FarmOccluders[4*I+1] = FarmEmitters[K*5+2];
+            FarmOccluders[4*I+2] = Height;
+            FarmOccluders[4*I+3] = FarmEmitters[K*5+4];
+            return;
+        }
+        return;
+    }
     // Support functions in the four inward directions +X,+Y,-X,-Y.
     // Inflate the emitter to cover the half precision pack and shadow bias.
     float4 Lens = float4(P.xy, -P.xy) - Size.xyxy - 1;
@@ -58,12 +86,34 @@ RWStructuredBuffer<uint> FarmHeaders;
 RWBuffer<uint> FarmIndices;
 #if FARM_PLATE_COUNTS
 RWStructuredBuffer<uint> FarmCounts;
+StructuredBuffer<uint> FarmPixelWeights;
 #endif
+uint FarmMeasureOnly;
+float4 FarmSpanXY;
+float4 FarmSpanYZ;
+uint FarmSpanLayers;
 int3 FarmGridSize;
 float3 FarmZGrid;
 uint FarmTilePixels;
 uint FarmCapacity;
 uint FarmMaxPerCell;
+
+Texture2D FarmPlateDepth;
+RWStructuredBuffer<uint> FarmPixelCounts;
+
+[numthreads(8,8,1)]
+void FarmPlatePixelsCS(uint3 Dispatch : SV_DispatchThreadID)
+{
+    uint2 Pixel = Dispatch.xy;
+    if (any(Pixel >= (uint2)View.ViewSizeAndInvSize.xy)) return;
+    float DeviceZ = FarmPlateDepth.Load(int3(Pixel + (uint2)View.ViewRectMin.xy, 0)).x;
+    if (DeviceZ <= 0) return;
+    float Depth = ConvertFromDeviceZ(DeviceZ);
+    uint Z = (uint)max(0, log2(Depth*FarmZGrid.x+FarmZGrid.y)*FarmZGrid.z);
+    uint2 Tile = Pixel / FarmTilePixels;
+    if (Z < FarmGridSize.z && all(Tile < (uint2)FarmGridSize.xy))
+        InterlockedAdd(FarmPixelCounts[(Z*FarmGridSize.y+Tile.y)*FarmGridSize.x+Tile.x], 1u);
+}
 
 void FarmCellBounds(uint3 Cell, out float3 Low, out float3 High)
 {
@@ -124,6 +174,28 @@ FFarmRoof FarmFindRoof(float3 Low, float3 High)
     return Roof;
 }
 
+// A light above one aisle can be screened by a third rack, even if no
+// plate directly below the source or above the receiver blocks it. Bound
+// the pencil of rays at each intervening height. The bounds are linear
+// in the interpolation parameter, so both receiver depth endpoints suffice.
+bool FarmCrossing(float4 Lens, float Z, float3 Low, float3 High)
+{
+    float H = FarmSpanYZ.z;
+    float2 Inv = rcp(max(float2(Z-Low.z, Z-High.z), .01));
+    float4 Delta = float4(Low.xy,-High.xy) - Lens;
+    for (uint L=0; L<FarmSpanLayers; ++L, H+=FarmSpanYZ.w)
+    {
+        if (H <= High.z+.5 || H >= Z-5) continue;
+        float2 T = (Z-H)*Inv;
+        float4 Edge = Lens + min(Delta*T.x, Delta*T.y);
+        float Row = round(((Edge.y-Edge.w)*.5 - FarmSpanXY.z)/FarmSpanYZ.x);
+        float Center = FarmSpanXY.z + Row*FarmSpanYZ.x;
+        if (Row >= 0 && Row <= FarmSpanYZ.y && Edge.x > FarmSpanXY.x && -Edge.z < FarmSpanXY.y &&
+            Edge.y > Center-FarmSpanXY.w && -Edge.w < Center+FarmSpanXY.w) return true;
+    }
+    return false;
+}
+
 // At deck height B, the line between each light point and receiver is
 // inside the deck iff its coordinates lie within all four inward planes.
 // The permitted receiver edges vary linearly with B - receiver.z. Taking
@@ -136,10 +208,15 @@ bool FarmBehindPlate(uint I, float3 Low, float3 High, FFarmRoof Roof)
     if (Roof.Found && Board.w > 0 && Board.z > Roof.Z+5 &&
         all(FarmShields[4*I+3] > Roof.Edges + (Board.z-Roof.Z)*Roof.Slope)) return true;
 #endif
-    if (Board.y == 0 || High.z >= Board.x) return false;
-    float4 Slope = FarmShields[4*I+1];
-    float4 Limits = FarmShields[4*I] + max((Board.x-Low.z)*Slope, (Board.x-High.z)*Slope);
-    return all(float4(Low.xy, -High.xy) > Limits);
+    if (Board.y > 0 && High.z < Board.x)
+    {
+        float4 Slope = FarmShields[4*I+1];
+        float4 Limits = FarmShields[4*I] + max((Board.x-Low.z)*Slope, (Board.x-High.z)*Slope);
+        if (all(float4(Low.xy, -High.xy) > Limits)) return true;
+    }
+    if (FarmSpanLayers && Board.w > 0 && Board.z > High.z+5)
+        return FarmCrossing(FarmShields[4*I+3], Board.z, Low, High);
+    return false;
 }
 
 // One owner per cell. Only compact the MegaLights suffix. Preserve order,
@@ -160,17 +237,31 @@ void FarmPlateGridCS(uint3 Cell : SV_DispatchThreadID)
     FarmCellBounds(Cell, Low, High);
     FFarmRoof Roof = FarmFindRoof(Low, High);
     uint Skip = 0;
+#if FARM_PLATE_COUNTS
+    uint Matched = 0;
+#endif
     for (uint K=Start + Total - Mega; K<Start+Total; ++K)
     {
         uint I = FarmIndices[K];
+#if FARM_PLATE_COUNTS
+        if (I < FarmLightCount && FarmShields[4*I+2].w > 0) ++Matched;
+#endif
         if (FarmBehindPlate(I, Low, High, Roof)) ++Skip;
-        else if (Skip > 0) FarmIndices[K-Skip] = I;
+        else if (Skip > 0 && !FarmMeasureOnly) FarmIndices[K-Skip] = I;
     }
-    if (Skip > 0) FarmHeaders[Header] = (Total-Skip) | ((Mega-Skip) << 16);
+    if (Skip > 0 && !FarmMeasureOnly) FarmHeaders[Header] = (Total-Skip) | ((Mega-Skip) << 16);
 #if FARM_PLATE_COUNTS
     InterlockedAdd(FarmCounts[0], Mega);
     InterlockedAdd(FarmCounts[1], Skip);
     InterlockedAdd(FarmCounts[2], 1u);
     if (Skip > 0) InterlockedAdd(FarmCounts[3], 1u);
+    uint Pixels = FarmPixelWeights[Header/2];
+    if (Pixels)
+    {
+        InterlockedAdd(FarmCounts[4], Pixels*Mega);
+        InterlockedAdd(FarmCounts[5], Pixels*Skip);
+        InterlockedAdd(FarmCounts[6], Pixels);
+        InterlockedAdd(FarmCounts[7], Pixels*Matched);
+    }
 #endif
 }
