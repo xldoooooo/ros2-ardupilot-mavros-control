@@ -149,7 +149,8 @@ def test_external_mode_ends_running_link_hold(navigation_node):
     assert "接管" in h.status[-1].failsafe_reason
 
 
-def test_external_control_requires_connected_disarm(navigation_node):
+@pytest.mark.parametrize("restart_client", [False, True])
+def test_external_control_requires_connected_disarm(navigation_node, restart_client):
     """Neither the link's offline defaults nor an active lease end pilot control."""
     h = navigation_node
     h.state.armed = True
@@ -166,6 +167,21 @@ def test_external_control_requires_connected_disarm(navigation_node):
     h.until(lambda: h.status[-1].fcu_connected and h.status[-1].armed
             and h.status[-1].thrust_mode_verified)
     assert h.status[-1].lease_active
+    if restart_client:
+        # A new station grant is not a new sortie, even across a simultaneous FCU reconnect.
+        old = h.lease_generation
+        h.leased = False
+        release = h.request(AcquireControl)
+        release.release, release.lease_duration_ms = True, 3000
+        assert h.call(h.lease, release).granted
+        h.client_instance += 1
+        acquire = h.request(AcquireControl)
+        acquire.lease_duration_ms = 3000
+        assert h.call(h.lease, acquire).granted
+        assert h.lease_generation != old
+        h.leased = True
+        h.until(lambda: h.status[-1].lease_active and h.status[-1].lease_generation == h.lease_generation
+                and h.status[-1].lease_client_instance == h.client_instance)
     for command in (FlightCommand.Request.COMMAND_HOVER, FlightCommand.Request.COMMAND_CANCEL,
                     FlightCommand.Request.COMMAND_LAND, FlightCommand.Request.COMMAND_TAKEOFF):
         response = h.command(command)
