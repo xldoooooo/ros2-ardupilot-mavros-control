@@ -86,7 +86,8 @@ def _submit(h, points):
 def _events(trace):
     """All selected sends are serialized today. An overlapping call or failed send is a change."""
     lines = trace.read_text().splitlines()
-    assert lines and lines[1::2] == ["return 0"] * (len(lines) // 2), lines
+    assert lines and lines[1::2] == ["return 0"] * (len(lines) // 2), [
+        lines[max(0, i-5):i+6] for i in range(1, len(lines), 2) if lines[i] != "return 0"]
     if len(lines) % 2:
         # The node is still live. A periodic send may have just begun while reading the file.
         assert lines[-1] in {"attitude", "path 0"}
@@ -120,6 +121,27 @@ def test_inspection_precedes_progress_and_next_attitude(observed, output_trace):
         f"{progress} wp=0/2", f"{progress} wp=1/2", captures[0], f"{progress} wp=2/2", captures[1], final]
     _consecutive(events, captures[0], "path 0", f"{progress} wp=2/2", "attitude")
     _consecutive(events, captures[1], "path 0", final, "attitude")
+    assert not h.land_calls
+
+
+@pytest.mark.parametrize("avoidance_node", [{"video_prefix": VIDEO, "waypoint_hold_seconds": 0.}], indirect=True)
+def test_dense_inspection_order_across_worker_handoffs(observed, output_trace):
+    """Exercise consecutive arrival boundaries without the normal dwell between points."""
+    from guided_interfaces.msg import CommandResult as Result
+
+    h = observed
+    count = 64
+    req = _submit(h, [point(calibration=False, inspection=True) for _ in range(count)])
+    h.until(lambda: len(h.captures) == count and any(r.final for r in h.results))
+    before = len(h.attitudes)
+    h.until(lambda: len(h.attitudes) > before)
+    events = _events(output_trace)
+    ticket = f"{req.source_id}#{req.sequence}"
+    for i, capture in enumerate(h.captures, 1):
+        at = events.index(f"capture {ticket} wp={i} seq={capture.sequence}")
+        status = Result.STATUS_RUNNING if i < count else Result.STATUS_SUCCEEDED
+        outcome = f"result {ticket} waypoints status={status} final={int(i == count)} wp={min(i+1, count)}/{count}"
+        assert events[at+1:at+4] == ["path 0", outcome, "attitude"], (i, events[at:at+6])
     assert not h.land_calls
 
 
