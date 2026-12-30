@@ -958,6 +958,9 @@ def test_preflight_keeps_maintenance_available_during_height_disagreement() -> N
         assert window._environment_active and window._auto_reconnect_required
         assert not window.preflight.isVisible()
         assert "1 项异常" in window.preflight.button.text()
+        with patch.object(window.preflight.button, "update") as redraw:
+            window._animate_indicators()
+            redraw.assert_called_once()
         assert "高度基准不一致" in window.operations.takeoff_button.toolTip()
         window.preflight.button.click()
         _application().processEvents()

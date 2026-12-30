@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from correction_service import correction_panel
 from tests.support.panel_clients import _FakeCorrectionClient
 from tests.support.qt import (
@@ -89,7 +91,8 @@ def test_map_hides_calibration_and_defers_confirmation(monkeypatch) -> None:
     assert client.closed == 1
 
 
-def test_map_dismisses_open_confirmation(monkeypatch) -> None:
+@pytest.mark.parametrize("detached", [False, True])
+def test_map_dismisses_open_confirmation(monkeypatch, detached) -> None:
     """已打开的清窗确认也随 map 切页取消，不留下可点击的写操作。"""
     from dataclasses import replace
 
@@ -113,8 +116,9 @@ def test_map_dismisses_open_confirmation(monkeypatch) -> None:
                 dialog.reject()
 
     try:
-        window.correction_panel_button.click()
+        window.correction_panel_button.actions()[int(detached)].trigger()
         page = window._tool_pages["correction"]
+        assert (page.window() is not window) == detached
         QTimer.singleShot(0, page, switch_to_map)
         page.clear_button.click()
         assert observed == [True, False]

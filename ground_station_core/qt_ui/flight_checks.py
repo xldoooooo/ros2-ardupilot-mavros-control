@@ -1,14 +1,16 @@
 """ground_station 顶栏飞行自检。收起时只更新摘要，展开后按异常、等待、通过展示同一帧结果。"""
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
     QVBoxLayout,
+    QWidget,
 )
 
 from ..models import VehicleSnapshot
@@ -27,14 +29,15 @@ class FlightCheckPanel(QFrame):
     """维护按钮复用主窗口的确认和互锁，展示层不越过控制入口。"""
 
     def __init__(self, parent, restart: QPushButton, reboot: QPushButton):
-        super().__init__(parent, Qt.WindowType.Popup)
-        self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay)
+        # Popup 在 X11 会独占键鼠，导致桌面截图快捷键收不到按键。
+        super().__init__(parent, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
         self.setObjectName("card")
         self.setFixedWidth(504)
         QShortcut(QKeySequence.StandardKey.Cancel, self, self.hide)
         self.button = ModuleButton("飞行自检")
         self.button.setAccessibleName("飞行自检")
-        self.button.setFixedWidth(146)
+        # 常规字号下为两位数异常和扩散圈留出间隔，窄窗随顶栏缩小。
+        self.button.setFixedWidth(162)
         self.button.set_hint("查看起飞条件和重启操作")
         self.button.clicked.connect(self._toggle)
         self._rows = []
@@ -80,6 +83,27 @@ class FlightCheckPanel(QFrame):
             return
         self._render()
         self.show()
+        self.activateWindow()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QApplication.instance().installEventFilter(self)
+
+    def hideEvent(self, event):
+        QApplication.instance().removeEventFilter(self)
+        super().hideEvent(event)
+
+    def eventFilter(self, watched, event):
+        """仅处理应用内的外部点击；截图工具接管焦点时保留面板。"""
+        kind = event.type()
+        if kind in (QEvent.Type.Move, QEvent.Type.Resize) and watched is self.parentWidget():
+            self._position()
+        if (kind == QEvent.Type.MouseButtonPress and isinstance(watched, QWidget)
+                and watched is not self.button and watched.window() is not self):
+            self.hide()
+            # 主窗点击只收起面板，其他窗口的确认或取消仍立即响应。
+            return watched.window() is self.parentWidget()
+        return super().eventFilter(watched, event)
 
     def refresh(self, snapshot: VehicleSnapshot, gates: UiAvailability, *, connection_note: str) -> None:
         """只展示实际起飞许可，工作流互锁、飞行中和断连都有单独提示。"""
@@ -146,6 +170,9 @@ class FlightCheckPanel(QFrame):
             return
         self._visible_count = len(checks)
         self.adjustSize()
+        self._position()
+
+    def _position(self) -> None:
         anchor = self.button.mapToGlobal(QPoint(0, self.button.height() + 4))
         area = self.button.screen().availableGeometry()
         self.move(min(anchor.x(), area.right() - self.width()), min(anchor.y(), area.bottom() - self.height()))

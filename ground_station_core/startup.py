@@ -23,7 +23,7 @@ PREFERENCES_PATH = PROJECT_ROOT / "config" / "ground" / "startup.json"
 
 
 def load_preferences(path: Path = PREFERENCES_PATH) -> dict[str, object]:
-    """读取自动连接与原点偏好；未创建文件时使用既有手动启动行为。"""
+    """读取连接、原点和独立窗口偏好；未创建文件时使用既有手动启动行为。"""
     if not path.exists():
         return {}
     preferences = json.loads(path.read_text(encoding="utf-8"))
@@ -45,13 +45,16 @@ def load_preferences(path: Path = PREFERENCES_PATH) -> dict[str, object]:
 
 
 def save_preferences(
-    auto_connect: bool, origin: tuple[float, float, float], path: Path = PREFERENCES_PATH
+    auto_connect: bool, origin: tuple[float, float, float], path: Path = PREFERENCES_PATH,
+    *, detached_pages: tuple[str, ...] = (),
 ) -> None:
-    """原子保存用户已选择的自动连接开关与对应实机原点。"""
+    """原子保存连接、原点和独立窗口偏好。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(
-        json.dumps({"auto_connect_aircraft": auto_connect, "origin": origin}, indent=2)
+        json.dumps({
+            "auto_connect_aircraft": auto_connect, "origin": origin, "detached_pages": detached_pages,
+        }, indent=2)
         + "\n",
         encoding="utf-8",
     )

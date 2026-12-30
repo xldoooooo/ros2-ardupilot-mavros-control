@@ -168,9 +168,11 @@ def test_compact_status_menu_shadow_and_external_entries_are_present() -> None:
         assert window.auto_connect_checkbox.isVisible()
         assert window.preflight.button.isVisible() and not window.preflight.isVisible()
         window.preflight.button.click()
+        assert QApplication.activePopupWidget() is None
         assert window.reboot_fcu_button.isVisible()
         assert not window.reboot_fcu_button.isEnabled()
-        window.preflight.hide()
+        QTest.mouseClick(window.upstream_panel_button, Qt.MouseButton.LeftButton)
+        assert not window.preflight.isVisible() and window.workspace.isVisible()
         assert window.upstream_panel_button.isVisible()
         assert window.upstream_panel_button.text() == "上位机通讯"
         assert window.camera_panel_button.isVisible()
@@ -701,6 +703,34 @@ def test_gallery_uses_production_controls_without_device_services() -> None:
         app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
+def test_page_modes_restore_independently_and_reset() -> None:
+    """自动显示飞行工作区，通讯页按需打开，恢复布局时一起收回。"""
+    state = _operational_snapshot(armed=False)
+    window, _ = _window(state)
+    try:
+        window.flight_panel_button.actions()[1].trigger()
+        assert window.workspace.isWindow() and window.log_pages.isVisible()
+        window.upstream_panel_button.actions()[1].trigger()
+        assert window._upstream_panel.window() is not window
+        assert window.workspace.isVisible()
+    finally:
+        _close_window(window)
+    window, _ = _window(state)
+    try:
+        assert window.workspace.isWindow() and window.workspace.isVisible()
+        assert not window._tool_pages
+        window.upstream_panel_button.click()
+        panel = window._upstream_panel
+        assert panel.window() is not window and panel.isVisible()
+        window._reset_layout()
+        assert window.workspace.window() is window and window.workspace.isVisible()
+        assert panel.window() is window and not panel.isVisible()
+        window.upstream_panel_button.click()
+        assert panel.isVisible() and not window.workspace.isVisible()
+    finally:
+        _close_window(window)
+
+
 def test_module_buttons_follow_snapshots_without_changing_flight_controls() -> None:
     """切换健康状态时保持按钮位置、任务入口和飞行门控，断开后撤销机载状态。"""
     from ground_station_core.models import CalibrationConfig, VideoServiceSnapshot
@@ -729,7 +759,7 @@ def test_module_buttons_follow_snapshots_without_changing_flight_controls() -> N
                                        calibration_service_error="校准服务状态超时")
         window._refresh()
         _application().processEvents()
-        assert [b.tone for b in buttons] == ["bad", "warn", "warn", "bad", "warn"]
+        assert [b.tone for b in buttons] == ["bad", "warn", "warn", "bad", "warn", "good"]
         assert "超时" in window.correction_panel_button.toolTip()
         assert "避障未就绪" in window.waypoints.parameters_button.toolTip()
         assert [button.geometry() for button in buttons] == positions
@@ -737,7 +767,7 @@ def test_module_buttons_follow_snapshots_without_changing_flight_controls() -> N
         window._environment_active = False
         window._connection_mode = "none"
         window._refresh()
-        assert [b.tone for b in buttons] == ["bad", "unknown", "warn", "unknown", "unknown"]
+        assert [b.tone for b in buttons] == ["bad", "unknown", "warn", "unknown", "unknown", "unknown"]
     finally:
         _close_window(window)
 

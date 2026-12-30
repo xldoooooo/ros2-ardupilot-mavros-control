@@ -11,6 +11,7 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
+    QActionGroup,
     QCloseEvent,
     QIcon,
     QKeySequence,
@@ -154,7 +155,7 @@ class _WaypointPrompt:
 
 
 class GroundStationWindow(QMainWindow):
-    """地面站单窗口入口；持续飞控仍完全位于机载 C++ 服务。"""
+    """地面站主窗口入口；持续飞控仍完全位于机载 C++ 服务。"""
 
     _REFRESH_INTERVAL_MS = 100
     _SHADOW_MARGIN = 14
@@ -249,7 +250,7 @@ class GroundStationWindow(QMainWindow):
         self._setup_shortcuts()
         self._module_buttons = (
             self.upstream_panel_button, self.camera_panel_button, self.file_manager_button,
-            self.correction_panel_button, self.waypoints.parameters_button,
+            self.correction_panel_button, self.waypoints.parameters_button, self.preflight.button,
         )
         self._indicator_timer = QTimer(self)
         self._indicator_timer.timeout.connect(self._animate_indicators)
@@ -278,6 +279,8 @@ class GroundStationWindow(QMainWindow):
             f"自动连接飞机={self.auto_connect_checkbox.isChecked()}；原点={self.operations.origin()}",
         )
         self._refresh()
+        if self._detached_actions["flight"].isChecked():
+            QTimer.singleShot(0, self, self._show_flight)
         # 默认保持手动连接；启用自动连接后复用正式实机工作流。
         if auto_start:
             QTimer.singleShot(0, self._start_ros)
@@ -457,6 +460,7 @@ class GroundStationWindow(QMainWindow):
                 self.nav_left.layout().setSpacing(2 if compact else 8)
                 self.login_autostart_checkbox.setText("自启" if compact else "开机自启")
                 self.auto_connect_checkbox.setText("自连" if compact else "自动连接")
+                self.preflight.button.setFixedWidth(146 if compact else 162)
                 self.nav_left.setStyleSheet(
                     "QCheckBox, QPushButton { font-size: 12px; } QPushButton { padding: 0 3px; }"
                     if compact else ""
@@ -518,7 +522,12 @@ class GroundStationWindow(QMainWindow):
         super().leaveEvent(event)
 
     def eventFilter(self, watched: object, event: QEvent) -> bool:  # noqa: N802
-        """允许从菜单空白处拖动、双击最大化自绘窗口。"""
+        """独立窗口关闭仅隐藏原页；主窗口仍可从菜单空白处拖动。"""
+        if event.type() == QEvent.Type.Close:
+            for key, view in self._page_views.items():
+                if watched is view:
+                    self._page_buttons[key].setChecked(False)
+                    break
         if watched is getattr(self, "_drag_menu_bar", None) and isinstance(
             event, QMouseEvent
         ):
@@ -754,6 +763,8 @@ class GroundStationWindow(QMainWindow):
         menu_bar.setCornerWidget(self.nav_left, Qt.Corner.TopLeftCorner)
 
         self._page_buttons = {}
+        self._detached_actions = {}
+        detached = self._startup_preferences.get("detached_pages", [])
         for key, label, tooltip, callback in (
             ("flight", "飞行控制", "返回航点、飞行预览与手动操纵", self._show_flight),
             ("upstream", "上位机通讯", "连接、命令映射、原始报文与 JSON 配置", self._open_upstream_panel),
@@ -767,11 +778,22 @@ class GroundStationWindow(QMainWindow):
             button.setProperty("compact", True)
             button.setCheckable(True)
             button.setChecked(key == "flight")
+            tooltip += "\n右键选择集成显示或独立窗口"
             if isinstance(button, ModuleButton):
                 button.set_hint(tooltip)
             else:
                 button.setToolTip(tooltip)
             button.clicked.connect(callback)
+            button.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
+            modes = QActionGroup(button)
+            for separate, title in ((False, "集成到主窗口"), (True, "独立窗口显示")):
+                action = QAction(title, modes)
+                action.setCheckable(True)
+                action.setChecked(separate == (isinstance(detached, list) and key in detached))
+                button.addAction(action)
+                if separate:
+                    self._detached_actions[key] = action
+            modes.triggered.connect(lambda _action, entry=button: self._change_page_mode(entry))
             controls_layout.addWidget(button)
             self._page_buttons[key] = button
         self._upstream_activity = UpstreamActivity(self._upstream, self)
@@ -814,7 +836,13 @@ class GroundStationWindow(QMainWindow):
         return button
 
     def _reset_layout(self) -> None:
-        """恢复双栏与日志区域的默认比例并确保日志可见。"""
+        """收回独立窗口，恢复双栏与日志区域的默认比例。"""
+        if any(action.isChecked() for action in self._detached_actions.values()):
+            for key in self._detached_actions:
+                self._page_buttons[key].actions()[0].setChecked(True)
+                if key in self._page_views and self._page_views[key].isWindow():
+                    self._dock_page(key)
+            self._save_startup_preferences()
         self._show_flight()
         self.workspace.reset_sizes()
         self.log_pages.setCurrentIndex(0)
@@ -888,8 +916,28 @@ class GroundStationWindow(QMainWindow):
             return CorrectionPanelWindow(parent=self, embedded=True)
         raise ValueError(f"未知页面 {key}")
 
+    def _change_page_mode(self, button: QPushButton) -> None:
+        """沿用原按钮入口复核校准等限制，偏好不影响其他页面。"""
+        self._save_startup_preferences()
+        button.click()
+
+    def _dock_page(self, key: str) -> None:
+        """把同一份工作区移回布局，保留播放器、表格和客户端。"""
+        view = self._page_views[key]
+        view.removeEventFilter(self)
+        view.hide()
+        view.setParent(self._page_area, Qt.WindowType.Widget)
+        self._page_layout.addWidget(view)
+        self._page_buttons[key].setChecked(False)
+
+    def _leave_embedded_page(self) -> None:
+        """当前页移出或停用时回到飞行页，飞行页已分离则留出日志区。"""
+        self._select_embedded_page("" if self._detached_actions["flight"].isChecked() else "flight")
+
     def _show_page(self, key: str) -> None:
-        """仅替换工作区，保持位姿、接管、降落和后台刷新常驻。"""
+        """每页只创建一次，独立显示时保留当前主窗页面和日志。"""
+        if self._shutting_down:
+            return
         if key not in self._page_views:
             try:
                 page = self._create_tool(key)
@@ -905,18 +953,49 @@ class GroundStationWindow(QMainWindow):
             view.setWidgetResizable(True)
             view.setWidget(page)
             self._page_views[key] = view
+            view.hide()
             self._page_layout.addWidget(view)
-        self._page_buttons[key].setChecked(True)
+        view = self._page_views[key]
+        button = self._page_buttons[key]
+        if self._detached_actions[key].isChecked():
+            if not view.isWindow():
+                if self._active_page == key:
+                    self._leave_embedded_page()
+                view.setParent(None, Qt.WindowType.Window)
+                view.setWindowTitle(f"{button.accessibleName()} · {APP_NAME}")
+                view.setWindowIcon(self.windowIcon())
+                view.installEventFilter(self)
+                area = self.screen().availableGeometry()
+                view.resize(min(1180, area.width()), min(780, area.height()))
+            button.setChecked(True)
+            if view.isMinimized():
+                view.showNormal()
+            else:
+                view.show()
+            view.raise_()
+            view.activateWindow()
+            return
+        if view.isWindow():
+            self._dock_page(key)
+        self._select_embedded_page(key)
+
+    def _select_embedded_page(self, key: str) -> None:
+        """仅切换主窗口内的工作区，空键表示只显示状态与日志。"""
+        if key:
+            self._page_buttons[key].setChecked(True)
         previous = self._active_page
         if key == previous:
             return
         self._page_logs[previous] = (self.show_log_action.isChecked(), self.log_pages.currentIndex())
         self._active_page = key
-        self._page_buttons[previous].setChecked(False)
-        self._page_views[previous].hide()
-        self._page_views[key].show()
+        if previous:
+            self._page_buttons[previous].setChecked(False)
+            self._page_views[previous].hide()
+        self._page_area.setVisible(bool(key))
+        if key:
+            self._page_views[key].show()
         # 通讯页的原始帧可与底部事件日志对照，避免两处同时显示同一批报文。
-        default_logs = (key == "upstream" and self.height() >= 700, 0)
+        default_logs = (not key or (key == "upstream" and self.height() >= 700), 0)
         visible, index = self._page_logs.get(key, default_logs)
         self.log_pages.setCurrentIndex(index)
         if visible != self.show_log_action.isChecked():
@@ -931,7 +1010,7 @@ class GroundStationWindow(QMainWindow):
 
     def _toggle_manual_panel(self, checked: bool) -> None:
         """从工具页点击常驻手动按钮时，直接返回飞行页并展开手动面板。"""
-        manual = checked or self._active_page != "flight"
+        manual = checked or not self.workspace.isVisible()
         self._show_flight()
         self.workspace.show_page(3 if manual else 0)
 
@@ -944,7 +1023,7 @@ class GroundStationWindow(QMainWindow):
     def _show_media_session(self, aircraft_id: str, session_id: str) -> None:
         """从媒体状态跳到对应任务，不覆盖用户直接切回文件页时的筛选。"""
         self._open_file_manager()
-        if self._active_page == "files":
+        if "files" in self._tool_pages and self._tool_pages["files"].isVisible():
             self._tool_pages["files"].set_context(aircraft_id, session_id)
 
     def _open_correction_panel(self) -> None:
@@ -962,6 +1041,9 @@ class GroundStationWindow(QMainWindow):
 
     def _dispose_tools(self) -> None:
         """只释放本窗口创建的客户端，不停止设备服务或取消独立任务。"""
+        for key, view in self._page_views.items():
+            if view.isWindow():
+                self._dock_page(key)
         for key, page in self._tool_pages.items():
             try:
                 page.close()
@@ -1047,10 +1129,10 @@ class GroundStationWindow(QMainWindow):
         hover = self.operations.hover_button
         show_key = enabled and hover.isEnabled() and self.width() >= 1000
         set_text_if_changed(hover, "制动  SPACE" if show_key else "制动")
-        set_text_if_changed(
-            self.operations.keyboard_hint,
-            "键盘快捷键已启用" if enabled else "点击卡片空白处使用快捷键",
-        )
+        hint = "键盘快捷键已启用" if enabled else "点击卡片空白处使用快捷键"
+        if self.workspace.isWindow():
+            hint = "飞行页集成后可用快捷键"
+        set_text_if_changed(self.operations.keyboard_hint, hint)
 
     def _start_ros(self) -> None:
         """显式请求时创建 ROS 客户端；单纯打开窗口不会加入远端 DDS 图。"""
@@ -1079,12 +1161,13 @@ class GroundStationWindow(QMainWindow):
         self._events.info("startup", f"地面站桌面登录自启已{'开启' if enabled else '关闭'}")
 
     def _save_startup_preferences(self, _origin: object = None) -> None:
-        """保存自动连接与原点，写盘失败只告警而不阻断当前手动功能。"""
+        """保存自动连接、原点和页面偏好，写盘失败只告警。"""
         try:
             save_preferences(
                 self.auto_connect_checkbox.isChecked(),
                 self.operations.origin(),
                 self._startup_preferences_path,
+                detached_pages=tuple(key for key, action in self._detached_actions.items() if action.isChecked()),
             )
         except OSError as exc:
             message = f"保存启动偏好失败，仅本次会话生效：{exc}"
@@ -2063,10 +2146,13 @@ class GroundStationWindow(QMainWindow):
         # TODO(map-tag): Odin-Tag correction is not supported in map navigation.
         tag_supported = snapshot.navigation_frame == "odom" and not self._navigation_restart.target
         self.correction_panel_button.setEnabled(tag_supported)
-        if not tag_supported and self._active_page == "correction":
-            self._show_flight()
+        if not tag_supported:
+            if self._active_page == "correction":
+                self._leave_embedded_page()
+            elif (view := self._page_views.get("correction")) is not None and view.isWindow() and view.isVisible():
+                view.close()
         self.correction_panel_button.set_hint(
-            "查看 AprilTag-Odin 校准、质量与数据链对照面板" if tag_supported
+            "查看 AprilTag-Odin 校准、质量与数据链对照面板\n右键选择集成显示或独立窗口" if tag_supported
             else "map 重定位模式暂不支持 Odin-Tag 修正"
         )
         notice = (snapshot.navigation_frame, snapshot.navigation_ready, snapshot.navigation_detail)
@@ -3265,7 +3351,8 @@ class GroundStationWindow(QMainWindow):
     def _focus_is_input(self) -> bool:
         """预览、输入、日志或按钮聚焦时不把按键解释为飞行命令。"""
         focus = QApplication.focusWidget()
-        if focus is self.preview.canvas or QApplication.activeModalWidget() or QApplication.activePopupWidget():
+        if (self.preflight.isVisible() or focus is self.preview.canvas
+                or QApplication.activeModalWidget() or QApplication.activePopupWidget()):
             return True
         return isinstance(
             focus,
@@ -3417,6 +3504,9 @@ class GroundStationWindow(QMainWindow):
         self._shutting_down = True
         self.preview.shutdown()
         self._page_area.setEnabled(False)
+        for view in self._page_views.values():
+            if view.isWindow():
+                view.setEnabled(False)
         for button in self._page_buttons.values():
             button.setEnabled(False)
         self._events.warn(source, message)
