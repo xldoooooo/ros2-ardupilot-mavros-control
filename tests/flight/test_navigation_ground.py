@@ -219,6 +219,7 @@ def test_maintenance_confirmation_cannot_borrow_a_later_grant(tmp_path, operatio
         client.enable_control()
         client._state._snapshot = idle
         ros.connection_generation, ros.lease_generation = client.connection_generation, 41
+        ros.results_after, ros.wait_for_result = client.results_after, client.wait_for_result
         method = "request_reboot_fcu" if operation == "flight-controller" else "request_navigation_mode"
         confirmations, tickets, sent = [], [], []
 
@@ -260,6 +261,8 @@ def test_maintenance_confirmation_cannot_borrow_a_later_grant(tmp_path, operatio
         elif handover == "before-call":
             result = client.wait_for_result(tickets[0], 0)
             assert result.final and not result.success and "持权" in result.message
+            window._refresh()
+            assert not window._pending_commands and window._navigation_restart.target is None
         elif operation == "flight-controller":
             assert sent[0].command == FlightCommand.Request.COMMAND_REBOOT_FCU
         else:
