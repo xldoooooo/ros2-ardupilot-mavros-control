@@ -76,6 +76,7 @@ class VehicleTelemetry:
         """在锁外复制 ROS 值，不保留订阅对象或修改接收统计。"""
         generation = int(getattr(message, "lease_generation", 0))
         grant_sequence = int(getattr(message, "lease_grant_sequence", 0))
+        client_instance = int(getattr(message, "lease_client_instance", 0))
         task_position = getattr(message, "task_position", message.position)
         task_velocity = getattr(message, "task_velocity", message.velocity)
         return VehicleSnapshot(
@@ -160,6 +161,7 @@ class VehicleTelemetry:
             avoidance_detail=str(getattr(message, "avoidance_detail", "")),
             lease_owner=message.lease_owner,
             lease_active=message.lease_active,
+            lease_client_instance=client_instance,
             lease_generation=generation,
             lease_grant_sequence=grant_sequence,
             control_authority=(
@@ -170,7 +172,7 @@ class VehicleTelemetry:
                 and generation != 0
                 and grant_sequence > 0
                 and self._client_instance != 0
-                and getattr(message, "lease_client_instance", 0) == self._client_instance
+                and client_instance == self._client_instance
             ),
             active_command_sequence=message.active_command_sequence,
             active_command_source_id=str(getattr(message, "active_command_source_id", "")),

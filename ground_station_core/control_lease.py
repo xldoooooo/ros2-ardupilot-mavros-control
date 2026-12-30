@@ -53,12 +53,12 @@ class LeaseProgress:
         """申请回执尚未由状态确认时，只信非零代次。"""
         return self.grant_generation != 0
 
-    def confirm_grant(self, generation: int, hint_deadline: float = 0.0) -> None:
-        """新授权结束本轮申请。重复看到旧代次不能确认另一次在途申请。"""
-        if generation != self.last_confirmed_grant:
-            self.last_confirmed_grant = generation
+    def confirm_grant(self, sequence: int, generation: int, hint_deadline: float = 0.0) -> None:
+        """先前心跳可能刚恢复了授权，但不能据此结清较晚发出的申请。"""
+        if sequence >= self.acquire_sequence:
             self.acquire_sequence = 0
-            self.withdrawn_sequence = 0
+        self.withdrawn_sequence = 0
+        self.last_confirmed_grant = generation
         self.grant_generation = generation
         self.grant_hint_deadline = hint_deadline
 
@@ -179,6 +179,15 @@ class ControlLease:
                 self._grant_generation = generation
             return sequence == self._grant_sequence and generation == self._grant_generation
 
+    def _older_grant(self, snapshot: VehicleSnapshot) -> bool:
+        """本实例旧持权帧不能授权，也不能作为新持权已经失效的证据。"""
+        with self._lease_sequence_lock:
+            return (
+                snapshot.lease_active and snapshot.lease_owner == self._source_id
+                and snapshot.lease_client_instance == self.client_instance
+                and 0 < snapshot.lease_grant_sequence < self._grant_sequence
+            )
+
     def bind(
         self, endpoints: LeaseEndpoints, read_snapshot: Callable[[], VehicleSnapshot],
     ) -> Callable[[], None]:
@@ -253,8 +262,8 @@ class ControlLease:
             # 同一实例的状态也能确认丢失回执的授权及断期恢复后的新代次。
             if self.observe_grant(snapshot.lease_grant_sequence, snapshot.lease_generation):
                 state.stop_waiting_for_acquire()
-                state.confirm_grant(snapshot.lease_generation)
-        elif snapshot.onboard_available and now >= state.grant_hint_deadline:
+                state.confirm_grant(snapshot.lease_grant_sequence, snapshot.lease_generation)
+        elif snapshot.onboard_available and now >= state.grant_hint_deadline and not self._older_grant(snapshot):
             state.clear_grant_hint()
         grant = state.grant_generation
 
@@ -321,7 +330,7 @@ class ControlLease:
                     raise ValueError("机载未返回有效持权代次")
                 if response.granted:
                     if self.observe_grant(state.sequence, response.lease_generation):
-                        state.confirm_grant(response.lease_generation, now + 1.0)
+                        state.confirm_grant(state.sequence, response.lease_generation, now + 1.0)
                         self.error = ""
                 else:
                     # 只有首笔明确被拒才能排除本轮持权，重试被拒时首笔可能已经获准。

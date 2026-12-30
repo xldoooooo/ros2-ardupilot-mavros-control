@@ -204,6 +204,7 @@ class VehicleSnapshot:
     avoidance_detail: str = ""
     lease_owner: str = ""
     lease_active: bool = False
+    lease_client_instance: int = 0
     lease_generation: int = 0
     lease_grant_sequence: int = 0
     control_authority: bool = False
