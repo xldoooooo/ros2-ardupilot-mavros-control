@@ -415,10 +415,10 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
     std::chrono::duration<double>(1.0 / control_frequency_hz_));
   const auto status_period = std::chrono::duration_cast<std::chrono::nanoseconds>(
     std::chrono::duration<double>(1.0 / status_frequency_hz_));
-  // No wait on a normal control tick. At an event boundary give an idle writer at most
-  // one tenth of a period (capped at 1 ms) before safety and setpoints take priority.
+  // Only transition events wait for normal dispatch. Bound one unresolved chain to
+  // a third of a tick (3 ms at 100 Hz); periodic previews never hold back LAND retries.
   outputs_ = std::make_unique<FlightOutputQueue>(
-    std::min(control_period / 10, std::chrono::nanoseconds(1'000'000)));
+    std::min(control_period / 3, std::chrono::nanoseconds(3'000'000)));
   // 独立回调组允许 100 Hz 控制与图查询、服务响应在多线程执行器中并行调度。
   control_callback_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   control_timer_ = create_wall_timer(

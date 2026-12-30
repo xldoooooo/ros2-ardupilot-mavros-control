@@ -68,6 +68,7 @@ public:
       return true;
     }
     if (!admit(kind, ticket, origin)) {return false;}
+    if (idle) {lane.started = Clock::now();}
     const auto id = ++lane.issued;
     // Only one-way dependencies: a capture precedes its clear and result. Display never
     // owns a result deadline, and neither display nor result can postpone a capture/stop.
@@ -80,11 +81,15 @@ public:
     if (is_path(kind)) {++paths_;}
     if (kind == Kind::Frame) {++frames_;}
     lane.ready.notify_one();
-    if (idle && kind != Kind::Refresh && kind != Kind::Frame &&
-      media_.completed >= capture && display_.completed >= path && handoff_.count() > 0)
-    {
-      // Yield only until a normally fast write returns or this tick's handoff budget expires.
-      completed_.wait_for(lock, handoff_, [&] {return lane.completed >= id;});
+    if (kind != Kind::Refresh && kind != Kind::Frame && handoff_.count() > 0) {
+      // Share one deadline with outstanding predecessors. A blocked capture must not
+      // restart the wait for each subsequent path and result in this transition.
+      auto first = lane.started;
+      if (media_.completed < capture) {first = std::min(first, media_.started);}
+      if (display_.completed < path) {first = std::min(first, display_.started);}
+      if (first + handoff_ > Clock::now()) {
+        completed_.wait_until(lock, first + handoff_, [&] {return lane.completed >= id;});
+      }
     }
     return true;
   }
@@ -105,6 +110,11 @@ public:
         for (auto * lane : {&media_, &display_, &results_}) {
           if (lane->thread.joinable()) {lane->thread.join();}
         }
+        // The result worker can finish before a late media/preview publisher fails.
+        std::unique_lock<std::mutex> lock(mutex_);
+        const auto remaining = std::exchange(diagnostic_, std::nullopt);
+        lock.unlock();
+        if (remaining) {report(*remaining);}
       });
   }
 
@@ -112,6 +122,8 @@ public:
   std::uint64_t superseded() const {return superseded_.load();}
 
 private:
+  using Clock = std::chrono::steady_clock;
+
   struct Entry
   {
     Kind kind;
@@ -126,6 +138,7 @@ private:
     std::condition_variable ready;
     std::deque<Entry> pending;
     std::uint64_t issued{0}, completed{0};
+    Clock::time_point started{};
     bool sending{false};
     bool idle() const {return !sending && pending.empty();}
   };
