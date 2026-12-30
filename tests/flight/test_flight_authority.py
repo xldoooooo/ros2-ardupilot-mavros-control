@@ -88,3 +88,50 @@ def test_sender_clock_and_command_sequence_are_shared_by_all_flight_inputs(avoid
     result = h.results[-1]
     assert (result.source_id, result.sequence, result.command) == (lease.source_id, flight.sequence, "motion")
     assert result.final and result.status == CommandResult.STATUS_REJECTED and result.message == "命令序号重复或乱序"
+
+
+@pytest.mark.parametrize("handover", [
+    "renew", "released", "reacquire", "peer", "expired", "spent", "clock-step",
+])
+def test_lease_boundary_for_first_delivery(avoidance_node, handover):
+    """Contrast an old first delivery with a new command after a small sender clock step."""
+    from guided_interfaces.srv import AcquireControl, FlightCommand
+
+    h = avoidance_node
+    h.leased = False
+
+    def lease(*, release=False, source="avoidance-test"):
+        """Check each explicit transition on the real node, without background heartbeats."""
+        grant = h.request(AcquireControl)
+        grant.source_id = source
+        grant.release, grant.lease_duration_ms = release, 3000
+        state = h.call(h.lease, grant)
+        assert state.granted and state.owner == ("" if release else source)
+
+    lease()
+    stamp = h.node.get_clock().now().to_msg()
+
+    def make_hover():
+        """Flight tickets and lease sequences have independent counters on a real client."""
+        return FlightCommand.Request(
+            source_id="avoidance-test", sequence=1, command=FlightCommand.Request.COMMAND_HOVER,
+            ttl_ms=1500, stamp=stamp,
+        )
+
+    command = None if handover == "clock-step" else make_hover()
+    if handover == "spent":
+        assert h.call(h.flight, command).accepted
+    h.spin(.08)
+    if handover != "renew":
+        lease(release=True)
+    if handover != "released":
+        lease(source="peer" if handover == "peer" else "avoidance-test")
+    h.spin(1.55 if handover == "expired" else .06)
+    if handover == "clock-step":
+        # The existing wire format cannot tell a ~140 ms clock step from a delayed request.
+        command = make_hover()
+    reply = h.call(h.flight, command)
+    h.spin(.18)
+    print("first-delivery", handover, command.sequence, reply.accepted, reply.message,
+          h.status[-1].lease_owner, h.status[-1].control_mode, "attitudes", len(h.attitudes))
+    assert reply.accepted == (handover in ("renew", "clock-step"))
