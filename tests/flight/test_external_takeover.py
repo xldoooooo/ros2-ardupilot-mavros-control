@@ -52,6 +52,86 @@ def test_offline_origin_without_a_deferred_ground_check_cannot_write(avoidance_n
     assert not writes and not h.status[-1].origin_pending
 
 
+@pytest.mark.parametrize("avoidance_node", [{"initially_connected": False}], indirect=True)
+@pytest.mark.parametrize("first", ["state", "map"])
+def test_airborne_boot_observes_map_without_initiating_flight(navigation_node, monkeypatch, first):
+    """A cold GUIDED observer must not brake or request LAND while map and parameters arrive."""
+    h = navigation_node
+    h.tf_enabled = False
+    with monkeypatch.context() as pause:
+        pause.setattr(h.pubs["param/event"], "publish", lambda _: None)
+        if first == "map":
+            h.nav_enabled = True
+            h.until(lambda: h.status[-1].navigation_frame == "map")
+        h.state.armed = h.state.connected = True
+        h.until(lambda: h.status[-1].fcu_connected and h.status[-1].armed)
+        h.nav_enabled = True
+        h.until(lambda: h.status[-1].navigation_frame == "map")
+        h.spin(.8)  # Exceed the fixture's map protection timeout, before any command.
+        status = h.status[-1]
+        assert not status.thrust_mode_verified and not status.navigation_ready
+        assert not h.mode_calls and not h.arm_calls and not h.attitudes, status.failsafe_reason
+        assert status.control_mode == ControlStatus.MODE_IDLE and not status.controller_active
+        assert not h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    h.tf_enabled = True
+    h.map_ready()
+    h.until(lambda: h.status[-1].thrust_mode_verified)
+    assert not h.mode_calls and not h.attitudes and not h.status[-1].failsafe_reason
+    assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    h.until(lambda: h.attitudes and h.status[-1].controller_active)
+    # Once the process actually controls the aircraft, the normal map protection must apply.
+    h.tf_enabled = False
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_FAILSAFE_HOLD)
+    h.until(lambda: "LAND" in h.mode_calls)
+    assert h.mode_calls == ["LAND"] and not h.arm_calls
+
+
+@pytest.mark.parametrize("avoidance_node", [{"initially_connected": False}], indirect=True)
+def test_late_first_map_cannot_replace_an_engaged_local_hover(navigation_node):
+    """The airborne startup exception ends when the first command starts in local coordinates."""
+    h = navigation_node
+    h.state.armed = h.state.connected = True
+    h.until(lambda: h.status[-1].armed and h.status[-1].thrust_mode_verified)
+    assert h.status[-1].navigation_frame == "odom"
+    assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    h.until(lambda: h.attitudes and h.status[-1].controller_active)
+    h.nav_enabled = True
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_FAILSAFE_HOLD)
+    assert not h.status[-1].navigation_ready
+    assert "飞行中禁止改变" in h.status[-1].navigation_detail
+    h.until(lambda: "LAND" in h.mode_calls)
+
+
+@pytest.mark.parametrize("avoidance_node", [{"initially_connected": False}], indirect=True)
+def test_refused_land_cannot_restore_airborne_startup_frame_discovery(navigation_node, monkeypatch):
+    """Returning to IDLE after a failed LAND must keep the local frame used for hover."""
+    from mavros_msgs.srv import SetMode
+
+    h = navigation_node
+    h.state.armed = h.state.connected = True
+    h.until(lambda: h.status[-1].armed and h.status[-1].thrust_mode_verified)
+    assert h.status[-1].navigation_frame == "odom"
+    assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    h.until(lambda: h.attitudes and h.status[-1].controller_active)
+
+    def refuse(request, response):
+        h.mode_calls.append(request.custom_mode)
+        response.mode_sent = False
+        return response
+
+    monkeypatch.setattr(next(s for s in h.node.services if s.srv_type is SetMode), "callback", refuse)
+    assert h.command(FlightCommand.Request.COMMAND_LAND).accepted
+    h.until(lambda: any(r.command == "land" and r.final and r.status == CommandResult.STATUS_FAILED
+                        for r in h.results) and h.status[-1].control_mode == ControlStatus.MODE_IDLE)
+    assert h.status[-1].armed and h.status[-1].autopilot_mode == "GUIDED"
+    h.nav_enabled = True
+    h.until(lambda: h.status[-1].navigation_frame == "map")
+    h.spin(.3)
+    assert not h.status[-1].navigation_ready
+    assert "飞行中禁止改变" in h.status[-1].navigation_detail
+    assert not h.execute_navigation().accepted and h.mode_calls == ["LAND"]
+
+
 def test_external_takeover_ends_map_timer(navigation_node):
     """Do not switch mode after yielding to external LOITER."""
     h = navigation_node

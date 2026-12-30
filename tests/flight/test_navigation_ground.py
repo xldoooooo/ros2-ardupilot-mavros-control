@@ -221,14 +221,19 @@ def test_maintenance_confirmation_cannot_borrow_a_later_grant(tmp_path, operatio
         window._environment_active, window._connection_mode = True, "hardware"
         client = GroundStationRosController(source_id=ros.source_id)
         client.enable_control()
-        client._state._snapshot = idle
+        ros.current_snapshot = client._state._snapshot = replace(
+            idle, lease_client_instance=client.client_instance, lease_grant_sequence=client._lease.next_sequence(),
+        )
         ros.connection_generation, ros.lease_generation = client.connection_generation, 41
         ros.results_after, ros.wait_for_result = client.results_after, client.wait_for_result
         method = "request_reboot_fcu" if operation == "flight-controller" else "request_navigation_mode"
         confirmations, tickets, sent = [], [], []
 
         def reacquire():
-            ros.current_snapshot = client._state._snapshot = replace(idle, lease_generation=42)
+            ros.current_snapshot = client._state._snapshot = replace(
+                idle, lease_generation=42, lease_client_instance=client.client_instance,
+                lease_grant_sequence=client._lease.next_sequence(),
+            )
             ros.lease_generation = 42
 
         def confirm(*args, **kwargs):

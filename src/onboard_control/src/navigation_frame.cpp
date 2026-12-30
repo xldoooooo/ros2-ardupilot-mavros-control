@@ -120,8 +120,10 @@ void OnboardControlNode::on_navigation_status(const std_msgs::msg::String::Share
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   try {
+    // The last accepted identity survives cancellation or a refused LAND, even in IDLE.
     navigation_.observe_status(message->data,
-      {fcu_.state().armed, fcu_.landing().airborne, flight_.task() != ActiveTask::kNone});
+      {fcu_.state().armed, fcu_.landing().airborne,
+        flight_.engaged() || flight_.task() != ActiveTask::kNone, !flight_.command().source.empty()});
     navigation_.refresh_transform(local_origin(calibration_evidence_.samples().extnav));
   } catch (const std::exception & error) {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Invalid Odin navigation status: %s", error.what());
@@ -178,6 +180,9 @@ bool OnboardControlNode::navigation_ready(
 /** Retarget ordinary corrections or brake locally after localization failure. */
 void OnboardControlNode::navigation_tick(const SteadyTime & now, const double dt_seconds)
 {
+  // After an airborne restart this process only observes until a command takes control.
+  // An incomplete map must not create a flight task while FCU parameters are still arriving.
+  if (!flight_.engaged() && flight_.task() == ActiveTask::kNone) {return;}
   std::string reason;
   bool ready = navigation_ready(now, reason, true);
   if (ready && navigation_.frame() == "map" && flight_.task() == ActiveTask::kWaypoint &&
