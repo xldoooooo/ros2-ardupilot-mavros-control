@@ -9,7 +9,10 @@ bool release
 uint64 client_instance
 # 首次申请填 0，主动续租和释放须回传已授予的代次。
 uint64 lease_generation
-# 申请尚未收到回执时，释放可仅指向该次申请序号，不能撤销其他持权期。
+# 首次申请、已知持权代次的续租或释放填 0。
+# 首笔申请未确认时，重试和撤销均使用新的 sequence，且这里始终填首笔序号。
+# 两者 lease_generation 均填 0。release=false 重试，release=true 一次撤销本轮所有申请。
+# 授权回执或本实例持权状态确认后结束该轮，后续独立申请本字段重新填 0。
 uint64 cancel_acquire_sequence
 ---
 bool granted

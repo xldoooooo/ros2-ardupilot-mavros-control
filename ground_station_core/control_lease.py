@@ -32,14 +32,19 @@ class LeaseProgress:
     """每次建连从空进度开始，申请和释放回执不跨连接复用。"""
     sequence: int = 0
     future: object | None = None
-    acquire_sequence: int = 0
-    acquire_unknown: bool = False  # 调用异常后仍可能在远端持权。
+    acquire_sequence: int = 0  # 未确认申请的首笔序号，超时重试沿用。
     last_attempt: float = 0.0
     last_heartbeat: float = 0.0
     grant_generation: int = 0
     grant_hint_deadline: float = 0.0
     release_future: object | None = None
     release_generation: int = 0  # 只能确认发起释放的本地控制会话。
+
+    def stop_waiting_for_acquire(self) -> None:
+        """停止本地等待。远端仍可能授予本轮申请，保留首笔序号。"""
+        if self.future is not None:
+            self.future.cancel()
+            self.future = None
 
     @property
     def granted_hint(self) -> bool:
@@ -164,14 +169,12 @@ class ControlLease:
             release_future.cancel()
             state.release_future = None
             state.clear_grant_hint()
-            state.acquire_unknown = True
         elif release_future is not None and release_future.done():
             state.clear_grant_hint()
             state.release_future = None
             try:
                 response = release_future.result()
                 if response and response.granted:
-                    state.acquire_unknown = False
                     self._finish_release()
                 else:
                     reason = response.message if response else "无响应"
@@ -211,6 +214,8 @@ class ControlLease:
         # 一秒后仍未报告本客户端持权，则重新申请租约，避免永久只发无效心跳。
         if snapshot.control_authority:
             # 同一实例的状态也能确认丢失回执的授权及断期恢复后的新代次。
+            state.stop_waiting_for_acquire()
+            state.acquire_sequence = 0
             state.grant_generation = snapshot.lease_generation
             state.grant_hint_deadline = 0.0
         elif snapshot.onboard_available and now >= state.grant_hint_deadline:
@@ -223,11 +228,8 @@ class ControlLease:
             if state.future is not None:
                 if now - state.last_attempt < _ACQUIRE_GRACE_SECONDS:
                     return
-                # 取消本地等待不能撤回远端申请。机载按同源序号拒绝晚到的旧申请。
-                state.future.cancel()
-                state.future = None
-                state.acquire_unknown = True
-            if not (grant or state.acquire_unknown):
+                state.stop_waiting_for_acquire()
+            if not (grant or state.acquire_sequence):
                 self._finish_release()
                 return
             if not client.service_is_ready():
@@ -236,6 +238,8 @@ class ControlLease:
             try:
                 request = self._request(endpoints.acquire_type, node, state, release=True, grant=grant)
                 state.release_future = client.call_async(request)
+                # 下一次启用必须发起独立申请，不能重用已送出的撤单目标。
+                state.acquire_sequence = 0
                 state.release_generation = generation
             except Exception as exc:
                 self._finish_release(f"控制租约释放发送失败：{exc}")
@@ -247,9 +251,7 @@ class ControlLease:
 
         if state.future is not None and now - state.last_attempt >= LEASE_DURATION_MS / 1000:
             # 丢失申请回执后通过本实例状态续租，未观察到授权则允许重新申请。
-            state.future.cancel()
-            state.future = None
-            state.acquire_unknown = not grant
+            state.stop_waiting_for_acquire()
         if grant and now - state.last_heartbeat >= HEARTBEAT_PERIOD_SECONDS:
             heartbeat = endpoints.heartbeat_type()
             state.sequence = self.next_sequence(state.sequence)
@@ -280,13 +282,14 @@ class ControlLease:
                 response = lease_future.result()
                 if not response or (response.granted and not response.lease_generation):
                     raise ValueError("机载未返回有效持权代次")
-                state.acquire_unknown = False
+                # 首笔明确被拒才能排除远端持权。重试被拒时，首笔可能已经获准。
+                if response.granted or state.sequence == state.acquire_sequence:
+                    state.acquire_sequence = 0
                 state.grant_generation = response.lease_generation if response.granted else 0
                 state.grant_hint_deadline = now + 1.0 if state.granted_hint else 0.0
                 self.error = "" if state.granted_hint else response.message
             except Exception as exc:
                 state.clear_grant_hint()
-                state.acquire_unknown = True
                 self.error = f"控制权申请异常: {exc}"
             state.future = None
 
@@ -298,8 +301,8 @@ class ControlLease:
         request.source_id = self._source_id
         request.client_instance = self.client_instance
         request.lease_generation = grant
-        request.cancel_acquire_sequence = state.acquire_sequence if release and not grant else 0
-        if not release:
+        request.cancel_acquire_sequence = state.acquire_sequence if not grant else 0
+        if not release and not state.acquire_sequence:
             state.acquire_sequence = state.sequence
         request.sequence = state.sequence
         request.lease_duration_ms = LEASE_DURATION_MS
