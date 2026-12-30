@@ -486,6 +486,54 @@ def test_catalog_without_closed_session_cannot_lend_older_video_to_new_grant(tmp
         close(media)
 
 
+@pytest.mark.integration
+def test_delayed_original_does_not_redirect_rebuild_or_block_end(tmp_path):
+    """A local operator cannot rebuild a different grant's source into this recording."""
+    media = ground(tmp_path)
+    queue = LocalQueue(tmp_path / 'cache', 'uav002', 'local', str(media.root), 3600, 0)
+    current = dict(aircraft_id='uav002', session_id='now', started_at=time.time(),
+                   source_id='station', mission_sequence=8, lease_generation=42, action='start')
+    older = dict(current, started_at=current['started_at'] - 80, lease_generation=41)
+    try:
+        media.session(current)
+        active = media.store.create_record('uav002', 'now', metadata=current)
+        original = queue.enqueue(video(tmp_path / 'original.mp4'), 'video', 'now', older)
+        queue.tick()
+        media.store.ingest_pending()
+        row = next(r for r in media.inventory()['records'] if r['id'] == active)
+        assert not row.get('original_id')
+        with pytest.raises(ValueError, match='原片'):
+            media.rebuild(active)
+        with pytest.raises(ValueError, match='原片'):
+            media.rebuild(original)
+        media.session(dict(current, action='end', ended_at=time.time(), landed_at=time.time()))
+        assert 'uav002' not in media.sessions
+        assert media.delivery_status('uav002', 'now')['landed_at']
+    finally:
+        queue.close()
+        close(media)
+
+
+def test_delayed_worker_failure_cannot_stop_another_grant(tmp_path):
+    """Late disk and decode failures remain visible on the affected record alone."""
+    media = ground(tmp_path)
+    current = dict(aircraft_id='uav002', session_id='now', started_at=time.time(),
+                   source_id='station', mission_sequence=8, lease_generation=42, action='start')
+    older = dict(current, started_at=current['started_at'] - 80, lease_generation=41)
+    try:
+        media.session(current)
+        record = media.store.create_record('uav002', 'now', metadata=older)
+        snapshot = RecordingFragment('uav002', 'now', record, str(tmp_path / 'old.mkv'),
+                                     1, 2, None, older, {}, ())
+        with patch.object(media, '_run_media_job', side_effect=PermissionError(13, 'denied')):
+            media._validate_recording(snapshot)
+        assert media.store.get(record)['state'] == 'error'
+        assert 'uav002' in media.sessions
+        assert media.delivery_status('uav002', 'now')['state'] == 'waiting'
+    finally:
+        close(media)
+
+
 def test_unbound_old_end_cannot_close_a_new_recording_of_the_same_name(tmp_path):
     """A stale end can predate mission binding and reach the server after a restart."""
     media = ground(tmp_path)

@@ -39,7 +39,7 @@ from video_service.archive_jobs import ArchiveJobs
 from video_service.recording_session import RecordingFragment, RecordingSession
 from video_service.stream_processes import StreamProcesses, relay_group_exists
 from video_service.video_delivery import (
-    DeliveryChoice, DeliveryLedger, UploadHistory, can_bind_recording, choose_live, choose_rebuilt,
+    DeliveryChoice, DeliveryLedger, UploadHistory, accepts_notice, can_bind_recording, choose_live, choose_rebuilt,
     matches_delivery, mission_fields, recording_pending,
 )
 
@@ -266,14 +266,17 @@ class GroundMedia:
             if self.stop.is_set():
                 return
             payload = self._history.take_notice(aircraft, payload)
+            known = self._ledger.status(key)
+            if not accepts_notice(known, payload):
+                logging.warning('忽略与已有录像任务身份冲突的通知：%s/%s', aircraft, session_id)
+                return
             videos = []
             if payload.get('mission_sequence'):
                 # A crash can leave a durable video without a closed-session catalog entry.
-                videos = [r for r in self.store.records() if r['kind'] == 'video'
-                          and (r['aircraft_id'], r['session_id']) == key]
-                known = self._ledger.status(key)
-                if ((known.get('session_id') and not can_bind_recording(known, payload))
-                        or any(not can_bind_recording(r['metadata'], payload) for r in videos)):
+                named = [r for r in self.store.records() if r['kind'] == 'video'
+                         and (r['aircraft_id'], r['session_id']) == key]
+                videos = [r for r in named if can_bind_recording(r['metadata'], payload)]
+                if named and not videos and not known.get('session_id'):
                     logging.warning('忽略与已有录像任务身份冲突的通知：%s/%s', aircraft, session_id)
                     return
             failure = self._ledger.receive(key, payload)
@@ -321,6 +324,16 @@ class GroundMedia:
         """Check the persisted decision before starting or publishing any more work."""
         with self.lock:
             return self._ledger.failed((aircraft, session))
+
+    def _recording_failure(self, identity, metadata, error):
+        """A worker keeps its own error, but can only terminate the delivery it belongs to."""
+        with self.lock:
+            current = self._ledger.status(identity)
+            if current.get('session_id') and not matches_delivery(metadata, current):
+                if metadata.get('mission_sequence') or not can_bind_recording(metadata, current):
+                    return
+            self.fail_delivery(dict(aircraft_id=identity[0], session_id=identity[1], error=error,
+                                    **mission_fields(current if current.get('session_id') else metadata)))
 
     def fail_delivery(self, payload):
         """Persist a terminal failure and cancel this session's active media jobs."""
@@ -590,8 +603,7 @@ class GroundMedia:
             with self.lock:
                 self._commit_fragment(snapshot, f'录像保存检查失败：{exc}')
             if isinstance(exc, OSError) and exc.errno in {errno.EACCES, errno.ENOSPC, errno.EROFS}:
-                self.fail_delivery(dict(aircraft_id=snapshot.aircraft_id, session_id=snapshot.session_id,
-                                        error=f'本地保存需要人工处理：{exc}'))
+                self._recording_failure(snapshot.identity, snapshot.metadata, f'本地保存需要人工处理：{exc}')
 
     def _ingest_loop(self):
         """Accept verified uploads and replay durable start/end events independently of previews."""
@@ -800,11 +812,15 @@ class GroundMedia:
         records = self.store.records()
         public = self.config['public_host']
         self._history.include_in(records)
-        originals = {(row['aircraft_id'], row['session_id']): row for row in records
-                     if row['kind'] == 'video' and row['variant'] == 'original'}
+        originals = {}
+        for row in records:
+            if row['kind'] == 'video' and row['variant'] == 'original':
+                originals.setdefault((row['aircraft_id'], row['session_id']), []).append(row)
         for record in records:
             if record['kind'] == 'video' and record['variant'] != 'original':
-                original = originals.get((record['aircraft_id'], record['session_id']))
+                named = originals.get((record['aircraft_id'], record['session_id']), ())
+                original = next((r for r in reversed(named)
+                                 if matches_delivery(r['metadata'], record['metadata'])), None)
                 if original:
                     record['original_id'] = original['id']
                     record['cache_state'] = original.get('cache_state', 'unknown')
@@ -850,12 +866,16 @@ class GroundMedia:
             raise ValueError('请选择原始录像记录')
         if not record.get('original_path'):
             candidates = [row for row in self.store.records() if row['aircraft_id'] == record['aircraft_id']
-                          and row['session_id'] == record['session_id'] and row.get('original_path') and row['kind'] == 'video']
+                          and row['session_id'] == record['session_id'] and row.get('original_path')
+                          and row['kind'] == 'video' and matches_delivery(row['metadata'], record['metadata'])]
             if not candidates:
                 raise ValueError('完整原片尚未上传，暂不能重建')
             record = candidates[0]
         if not Path(record['original_path']).is_file():
             raise ValueError('原片已被容量策略清理，暂不能重建')
+        delivery = self.delivery_status(record['aircraft_id'], record['session_id'])
+        if delivery.get('session_id') and not matches_delivery(record['metadata'], delivery):
+            raise ValueError('原片与本轮任务不一致，不能重建')
         if self._session_failed(record['aircraft_id'], record['session_id']):
             raise ValueError('该轮交付已终止，不再上传或处理')
         metadata = dict(record['metadata'])
@@ -875,7 +895,8 @@ class GroundMedia:
             target = self.root / 'staging' / (record_id + '.mp4')
             calibration = self.root / 'internal' / record['aircraft_id'] / record['session_id'] / 'intrinsics.yaml'
             previous = next((r for r in self.store.records() if r['session_id'] == record['session_id']
-                             and r['aircraft_id'] == record['aircraft_id'] and r['metadata'].get('processing')), None)
+                             and r['aircraft_id'] == record['aircraft_id'] and r['metadata'].get('processing')
+                             and matches_delivery(r['metadata'], record['metadata'])), None)
             options = previous['metadata']['processing'] if previous else self.config
             if not calibration.is_file():
                 raise ValueError('会话固定内参缺失，不能保证重建与实时版一致')
@@ -892,8 +913,8 @@ class GroundMedia:
             self._publish_recording(target, record_id, (record['aircraft_id'], record['session_id']), metadata)
         except Exception as exc:
             self.store.update(record_id, state='error', error=str(exc))
-            self.fail_delivery(dict(aircraft_id=record['aircraft_id'], session_id=record['session_id'],
-                                    error=f'原片重建失败，需要人工处理：{exc}'))
+            self._recording_failure((record['aircraft_id'], record['session_id']), record['metadata'],
+                                    f'原片重建失败，需要人工处理：{exc}')
             logging.exception('Task video processing failed: %s', record_id)
         finally:
             self.store.update(record['id'], state=original_state)
