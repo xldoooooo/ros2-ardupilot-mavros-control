@@ -2,6 +2,15 @@
 // UV3.y holds a discrete surface ID. Perspective interpolation can move even
 // a constant ID by one ULP on long strips. UV3.x is continuous attenuation.
 float surfaceID = round(Kind.y);
+// 03/04 status lenses (airframe03.py) run independently of the room dimmers.
+// Use display time even when the aircraft is parked or the replay is paused.
+if (surfaceID == 14 || surfaceID == 15)
+{
+    if (surfaceID == 15 && frac(View.RealTime) >= .20) return 0;
+    float facing = saturate(dot(Parameters.TangentToWorld[2].xyz, V));
+    float3 diode = surfaceID == 14 ? float3(.8, 8, 350) : float3(1, 190, 7);
+    return diode * (.08 + .92 * facing * facing);
+}
 if (surfaceID != 2 && surfaceID != 10) return 0;
 // Rect lights already account for direct illumination. A single high-radiance
 // hit on a diode must not light a diffuse probe a second time. The surface

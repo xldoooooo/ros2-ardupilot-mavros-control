@@ -1,6 +1,7 @@
-// A product view rendered only while the camera changes. Stand lights have
+// A product view rendered on demand. Stand lights have
 // a short throw and the scene capture sees only the detached aircraft.
 #include "FarmTurntable.h"
+#include "FarmIndicator.h"
 #include "Components/RectLightComponent.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Components/StaticMeshComponent.h"
@@ -96,6 +97,7 @@ void FFarmTurntable::Close()
     Stand.Reset();
     Capture = nullptr;
     Backdrop = nullptr;
+    Beacon.Reset();
 }
 
 void FFarmTurntable::Reset()
@@ -115,6 +117,7 @@ void FFarmTurntable::Update(float Delta)
         Azimuth = FRotator::NormalizeAxis(Azimuth + Delta * 16);
         Dirty = FMath::Max(Dirty,1);
     }
+    if (Beacon.IsValid() && Beacon->Refresh()) Dirty = FMath::Max(Dirty,1);
     if (!Dirty) return;
     // Keep the last redraw pending while first-use shaders or PSOs compile.
     // Otherwise a missing translucent section can persist until the next drag.

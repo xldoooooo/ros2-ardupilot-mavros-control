@@ -43,6 +43,8 @@
 
 03、04 是按实拍估计安装尺寸的外观模型。机型选择不改变碰撞体、动力学和科研相机的标定。配套 04 方案将 gimbal2 和 gimbal 分别绑定到 gimbal_left 和 gimbal_right，另有独立下视 down。新版回放优先采用源关节姿态。传统样板缺少独立关节记录时仍使用原补偿。
 
+在三维预览中将 03 或 04 转到右侧，可以看到尾部、飞控和机载计算机的蓝色常亮灯。尾部绿灯按展示时间每秒亮 0.2 秒。灯光仅用于外观展示，与设备状态无关。俯视可见顶部 X 形接头的四个插槽和嵌入的碳条。
+
 “巡检原画”沿用六米 Service 的照明、探针限制和原生比例。全厂使用单独的展示照明参数。“最高画质”使用全分辨率反射和精细植被。“均衡”和“流畅”降低内部分辨率及直接光采样密度。Lumen 硬件光追开关只影响 Lumen，植物灯继续使用 MegaLights。图形质量、显示与性能、镜头效果可分别调整。“显示帧率与帧时间”可在关闭 HUD 时保留右上角读数。P95 表示最近至多 90 个场景帧中 95% 的耗时不超过该值，统计排除加载和菜单。
 
 应用显示模式或分辨率变更时有 15 秒确认时间。按 Esc、点“还原”或倒计时结束都会退回之前的显示设置，其他改动仍在草稿中。无边框全屏跟随桌面。确认应用后写入 UE 用户保存目录中的 `Explore.json`。显示异常时运行 `Explore.cmd -ExploreDefaults`，进入设置后应用默认值。
@@ -68,6 +70,8 @@ bash visual_simulation/ue/prepare.sh "$data" sample
 ```
 
 已有样板只需更新机体时运行 `$p -m visual_simulation.ue.export --airframes --output "$data"`，只写 `fuyang/aircraft/{03,04}/`。01 仍由原样板的 `sample/scene.json` 和 `sample/geometry.bin` 提供。
+
+03、04 的指示灯位置由 [airframe03.py](airframe03.py) 生成。UV3.y 的 14、15 分别标识蓝、绿灯罩，UV3.x 为 1 的端面中心是点光源安装点。[FarmIndicator.cpp](StrawberrySim/Plugins/Strawberry/Source/Strawberry/Private/FarmIndicator.cpp) 控制光强和照射范围。[Light.ush](StrawberrySim/Plugins/Strawberry/Shaders/Light.ush) 控制灯罩亮度。修改闪烁周期时同步调整两处，修改着色器后用 `run.ps1 -Runs $runs -Name "led-$id" -Materials -Options @('-FixtureMaterials')` 重建 M_Farm。旧版程序需重新打包才能照亮周围的机身。
 
 样板完成后运行 `bash visual_simulation/ue/prepare.sh "$data" full`，生成两地的 `detail/`、科研原生网格、静态遮蔽和两档隔离实验计划。只需原生数据可单独运行 `$p -m visual_simulation.ue.export --farm fuyang --output "$data"`。旧版数据缺少灯具表和距离分级，需要重新生成。引擎、私人实拍和回放资料包均不入库。`demo` 和 `flight` 各包含一对 JSONL、BIN，均为富阳。没有资料包时用[实时状态流](bridge.md)从求解器产生两地演示。
 

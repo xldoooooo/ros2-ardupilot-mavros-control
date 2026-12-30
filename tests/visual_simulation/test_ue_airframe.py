@@ -95,6 +95,34 @@ def _check_guard_clearance(fixed, faces, hub, rotor):
     assert np.linalg.norm(a[away] + t[:, None] * delta, axis=1).min() > radii.max()
 
 
+def _check_crown_and_indicators(v):
+    """The four forks follow the laminate, with no horizontal cap above the tips."""
+    top = v[v[:, 2] > .130]
+    xyz = top[:, :3] * 1000
+    centre = xyz[np.linalg.norm(xyz[:, :2], axis=1) < .1]
+    assert 8 < np.ptp(centre[:, 2]) < 9
+    for sx, sy in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+        along = xyz[:, :2] @ [sx, sy] / np.sqrt(2)
+        across = xyz[:, :2] @ [-sy, sx] / np.sqrt(2)
+        slope = np.deg2rad(11.5)
+        height = (xyz[:, 2] - 147) * np.cos(slope) + along * np.sin(slope)
+        end = (along > 34) & (along < 39) & (abs(across) < 5)
+        assert np.max(abs(height[end])) < 4.4
+        # Both sides of the slot end at the strip's upper edge.
+        lips = across[end & (height > 4.2)]
+        np.testing.assert_allclose(np.unique(np.round(lips, 2)), [-4.5, -1.45, 1.45, 4.5])
+
+    # UE attaches one point light at each outward-facing lens pole.
+    poles = v[v[:, 12] == 1]
+    blue = poles[poles[:, 13] == 14]
+    green = poles[poles[:, 13] == 15]
+    assert len(blue) == 3 and len(green) == 1
+    assert np.all(poles[:, 4] == -1)
+    tail, controller, computer = blue[np.argsort(blue[:, 0]), :3] * 1000
+    assert tail[0] < -50 and abs(controller[0]) < 15 and computer[2] > 35
+    assert 3 < np.linalg.norm(green[0, :3] * 1000 - tail) < 8
+
+
 @pytest.mark.parametrize("model", ["03", "04"])
 def test_interchangeable_airframes(aircraft, tmp_path, model):
     """Read the actual UE buffers and compare every motor against 01."""
@@ -130,6 +158,7 @@ def test_interchangeable_airframes(aircraft, tmp_path, model):
                 assert (lens[:, 4] * side > 0).all()
                 np.testing.assert_allclose(lens[:, 2].mean(), 0, atol=1e-6)
             else:
+                _check_crown_and_indicators(v)
                 # Front glass is planar and segmented, with no exposed lead or
                 # dangling connector at the rear. Only 03 carries the two whips.
                 glass = v[(v[:, 13] == GLASS) & np.isclose(v[:, 0], .08424)]

@@ -237,7 +237,7 @@ class _Parts(Mesh):
         self.turn(seat, axis, np.array(profile) * r, "metal", 18, hex_from=3)
         self.tube([seat, seat + axis * (0.18 * r)], 0.52 * r, "rubber", 6)
 
-    def ribbon(self, path, right, width, thickness):
+    def ribbon(self, path, right, width, thickness, *, cut_edge=False):
         """Continuous carbon laminate with softened edges along the bent centreline."""
         p = np.array(path)
         direction = _unit(np.gradient(p, axis=0))
@@ -252,7 +252,13 @@ class _Parts(Mesh):
         normal = outer[:, :1] * right[:, None] - outer[:, 1:] * up[:, None]
         shell = p[:, None] + rim[:, :1] * right[:, None] - rim[:, 1:] * up[:, None]
         u, v = (np.r_[0, np.cumsum(np.linalg.norm(np.diff(q, axis=0), axis=1))] for q in (p, rim))
-        self.surface(shell, normal, u, v, "carbon")
+        if cut_edge:
+            # The narrow upper edge exposes the cut plies between the two bevels.
+            for start, end, tile in ((0, 8, "carbon"), (8, 9, "wire"), (9, 12, "carbon")):
+                band = slice(start, end + 1)
+                self.surface(shell[:, band], normal[:, band], u, v[band] - v[start], tile, kind=0)
+        else:
+            self.surface(shell, normal, u, v, "carbon")
 
     def cable(self, control, radius, tile):
         """Continuous flexible wiring anchored at the two connector sockets."""

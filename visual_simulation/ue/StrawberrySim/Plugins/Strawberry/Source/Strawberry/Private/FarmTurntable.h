@@ -9,6 +9,7 @@ class AActor;
 class USceneCaptureComponent2D;
 class UStaticMeshComponent;
 class UMaterialInterface;
+class UFarmIndicator;
 struct FProcMeshSection;
 
 class FFarmTurntable
@@ -52,5 +53,6 @@ private:
     };
     TMap<FString, UStaticMeshComponent*> PartMap;
     TMap<FString, FStudioMesh> Shapes;
+    TWeakObjectPtr<UFarmIndicator> Beacon;
     int32 Dirty = 0;
 };
