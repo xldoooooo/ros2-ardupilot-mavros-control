@@ -190,7 +190,7 @@ def test_queued_snapshot_cannot_move_to_next_recording(media, tmp_path, active_a
     from video_service.onboard_video_node import OnboardVideoNode
 
     camera = media.controller
-    media.update_mission('first', 18)
+    media.update_mission('first', 18, 41)
     if active_at_enqueue:
         node = _queue_snapshot(media)
     camera.stop()
@@ -254,7 +254,7 @@ def test_late_snapshot_stays_with_its_recording(media, tmp_path, restart_before_
 
     camera = media.controller
     old = media.session['session_id']
-    media.update_mission('first', 18)
+    media.update_mission('first', 18, 41)
     photo = tmp_path / 'late.jpg'
     node = _queue_snapshot(media)
 

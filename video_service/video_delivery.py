@@ -76,6 +76,13 @@ def _has_mission(source, ticket):
     return bool(source) and str(ticket).isdecimal() and int(ticket) > 0
 
 
+def accepts_grant(current, source, generation):
+    """A recording can be bound late, but it cannot move to another grant."""
+    previous = current.get('lease_generation', 0)
+    return (not current.get('mission_sequence') or not (previous or generation)
+            or (previous == generation and current.get('source_id') == source))
+
+
 def mission_fields(value):
     """Copy one task identity atomically. Unbound notices cannot erase a later binding."""
     source, ticket = value.get('source_id'), value.get('mission_sequence', 0)

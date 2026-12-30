@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 
 from video_service.media_transfer import UploadQueue
+from video_service.video_delivery import accepts_grant
 
 # Bound offline polling so old video rounds cannot delay session notices indefinitely.
 DELIVERY_POLL_BATCH = 5
@@ -168,6 +169,8 @@ class OnboardMedia:
         """Only a command generated in this recording can bind its original mission."""
         with self._lock:
             if not self.session or not source_id or not sequence:
+                return False
+            if not accepts_grant(self.session, source_id, lease_generation):
                 return False
             if stamp_ns is not None:
                 if not lease_generation or not stamp_ns or stamp_ns < self._recording_started_ns:
