@@ -84,15 +84,13 @@ def build(name, *, still=False):
 
     if name.startswith("Lab"):
         finish = name[3:]
-        clear = finish in ("Glass", "Water")
-        unlit = clear or finish in ("Glow", "Screen", "Breathe", "Sky")
+        clear = finish in ("Glass", "Water", "Net")
+        unlit = clear or finish in ("Glow", "Screen", "Breathe", "Sky", "City", "Facade")
         material.set_editor_property("two_sided", finish == "Net")
         if clear:
             material.set_editor_property("blend_mode", ue.BlendMode.BLEND_TRANSLUCENT)
         if unlit:
             material.set_editor_property("shading_model", ue.MaterialShadingModel.MSM_UNLIT)
-        if finish == "Net":
-            material.set_editor_property("blend_mode", ue.BlendMode.BLEND_MASKED)
         code = (SHADERS / "Lab.ush").read_text()
         inputs = dict(Tint=node("VertexColor", -1400, -280), Coord=uv(0, -40),
                       PointCm=node("WorldPosition", -1400, 200),
@@ -101,24 +99,26 @@ def build(name, *, still=False):
         if finish == "Foam":
             inputs["Hidden"] = scalar("LabHidden", 0, 1180)
 
-        def shade(base):
+        def shade(base=False, normal=False):
             flags = {f"LAB_{s.upper()}": int(finish == s) for s in LAB_FINISHES}
             flags["LAB_BASE"] = int(base)
+            flags["LAB_NORMAL"] = int(normal)
             body = "".join(f"#define {k} {v}\n" for k, v in flags.items()) + code
             body += "".join(f"\n#undef {k}" for k in flags) + "\n"
-            return custom(-500 if base else 140, body, 4, **inputs)
+            return custom(-500 if base else 720 if normal else 140, body, 4, **inputs)
 
         lighting = shade(False)
         if not unlit:
             put(custom(-490, "return S.rgb;", S=shade(True)), "BASE_COLOR")
-            roughness = {"Metal": .29, "Tile": .34, "Wood": .4, "Rubber": .81, "Foam": .68}
+            if finish in ("Foam", "Tile", "Wood", "Ceiling"):
+                put(custom(710, "return S.rgb;", S=shade(normal=True)), "NORMAL")
+            roughness = {"Metal": .29, "Tile": .36, "Wood": .41, "Rubber": .81, "Foam": .63, "Ceiling": .33}
             put(scalar("Roughness", roughness.get(finish, .53), 850), "ROUGHNESS")
             if finish == "Metal":
                 put(scalar("Metallic", .52, 1020), "METALLIC")
-        if finish != "Net":
-            put(custom(150, "return S.rgb;", S=lighting), "EMISSIVE_COLOR")
-        if clear or finish == "Net":
-            put(custom(380, "return S.a;", 1, S=lighting), "OPACITY" if clear else "OPACITY_MASK")
+        put(custom(150, "return S.rgb;", S=lighting), "EMISSIVE_COLOR")
+        if clear:
+            put(custom(380, "return S.a;", 1, S=lighting), "OPACITY")
         LIB.recompile_material(material)
         if not assets.save_loaded_asset(material, False):
             raise RuntimeError(path)
@@ -376,7 +376,7 @@ def build_print():
 
 
 LAB_FINISHES = ("Paint", "Metal", "Glass", "Glow", "Breathe", "Screen", "Rubber",
-                "Water", "Foam", "Tile", "Sky", "Net", "Wood")
+                "Water", "Foam", "Tile", "Sky", "Net", "Wood", "Ceiling", "City", "Facade")
 lab_models = tuple("Lab" + s for s in LAB_FINISHES)
 models = ("Farm", "Plant", "Berry", "Glass", "Shutter", "Optics") + lab_models
 still_only = "-StillMaterials" in ue.SystemLibrary.get_command_line()

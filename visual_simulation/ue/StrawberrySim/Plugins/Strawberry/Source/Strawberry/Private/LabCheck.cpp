@@ -1,17 +1,24 @@
 #include "FarmExplore.h"
 #include "FarmMode.h"
 #include "LabRoom.h"
+#include "LabPlan.h"
 #include "SFarmMenu.h"
 #include "Camera/CameraActor.h"
 #include "Camera/CameraComponent.h"
 #include "UnrealClient.h"
+#include "Engine/GameViewportClient.h"
+#include "Misc/FileHelper.h"
 
 // Run the same Slate controls and component changes used by a packaged desktop session.
 void FFarmExplore::CheckLab()
 {
+    if (FScreenshotRequest::IsScreenshotRequested()) return;
+    if ((CheckStep == 4 && FParse::Param(FCommandLine::Get(), TEXT("LabBenchOnly"))) ||
+        (CheckStep == 57 && FParse::Param(FCommandLine::Get(), TEXT("LabBench"))))
+        return MeasureLab();
     using A = EFarmAction;
     using P = EFarmPage;
-    if (FScreenshotRequest::IsScreenshotRequested() || ++CheckWait < 18) return;
+    if (++CheckWait < 18) return;
     CheckWait = 0;
     auto Shot = [&](const TCHAR* Name, bool UI = false)
     {
@@ -87,7 +94,79 @@ void FFarmExplore::CheckLab()
     case 37: Shot(TEXT("floor.png")); break;
     case 38: Aim({1097,456,202},{1110,654,51},89); break;
     case 39: Shot(TEXT("water.png")); break;
-    case 40: return FinishCheck();
+    case 40: Aim({1456,772,164},{1450,1240,80},86); break;
+    case 41: Shot(TEXT("window.png")); break;
+    case 42: Aim({1456,782,164},{1430,1190,-216},88); break;
+    case 43: Shot(TEXT("street.png")); break;
+    case 44: Key(EKeys::F3); Ok = LabView==6; break;
+    case 45: Shot(TEXT("console.png")); break;
+    case 46: Aim({1282,140,151},{1415,27,138},69); break;
+    case 47: Shot(TEXT("mesh.png")); break;
+    case 48: Aim({490,336,153},{782,465,306},92); break;
+    case 49: Shot(TEXT("ceiling.png")); break;
+    case 50: Aim({1456,772,167},{1478,1270,243},94); break;
+    case 51: Shot(TEXT("sky.png")); break;
+    case 52: Aim({165,411,125},{301,465,75},57); break;
+    case 53: Shot(TEXT("wood.png")); break;
+    case 54: Aim({1683,277,157},{1871,332,130},87); break;
+    case 55: Shot(TEXT("end-view.png")); break;
+    case 56:
+        Key(EKeys::F3);
+        Ok = LabView==7 && LabPlan::Inside(Eye).Equals(Eye);
+        Eye = {1790,790,150};
+        Move(.016f,FVector::ZeroVector,FVector2D::ZeroVector,false);
+        Ok &= Eye.X+Eye.Y < LabPlan::Line && FMath::IsNearlyEqual(Eye.Z,150.,.01);
+        Key(EKeys::F3);
+        Ok &= LabView==0;
+        break;
+    case 57: return FinishCheck();
     }
     if (!Ok) Farm.Stop(false);
+}
+
+// A repeatable, uncapped camera traverse. No frame grabs or disk writes in the timed section.
+void FFarmExplore::MeasureLab()
+{
+    struct FView { const TCHAR* Name; FVector From, Travel, Target; };
+    static const FView Views[] = {
+        {TEXT("window"),{1442,770,164},{41,0,0},{1450,1240,80}},
+        {TEXT("room"),{375,448,152},{280,-96,0},{1230,391,128}},
+        {TEXT("office"),{138,397,159},{70,143,-26},{305,635,96}}
+    };
+    constexpr int Warm = 60, Count = 240, Span = Warm + Count;
+    const double Now = FPlatformTime::Seconds();
+    const int Index = LabFrame / Span;
+    const int Frame = LabFrame++ % Span;
+    const auto& View = Views[Index];
+    if (!LabFrameStart)
+    {
+        IConsoleManager::Get().FindConsoleVariable(TEXT("t.MaxFPS"))->Set(0,ECVF_SetByCode);
+        IConsoleManager::Get().FindConsoleVariable(TEXT("r.VSync"))->Set(0,ECVF_SetByCode);
+    }
+    if (!Frame)
+    {
+        Farm.ResetViewHistory();
+        LabFrameTimes.Reset(Count);
+    }
+    if (Frame >= Warm) LabFrameTimes.Add((Now-LabFrameStart)*1000.);
+    LabFrameStart = Now;
+    const FVector At = View.From + View.Travel * (double(Frame)/Span);
+    Farm.Observer->SetActorLocationAndRotation(At,(View.Target-At).Rotation());
+    Farm.Observer->GetCameraComponent()->SetFieldOfView(86);
+    if (Frame != Span-1) return;
+    const FIntPoint Size = Farm.GetWorld()->GetGameViewport()->Viewport->GetSizeXY();
+    const int Scale = IConsoleManager::Get().FindConsoleVariable(TEXT("r.ScreenPercentage"))->GetInt();
+    double Sum = 0;
+    for (double Ms : LabFrameTimes) Sum += Ms;
+    LabFrameTimes.Sort();
+    const int History = IConsoleManager::Get().FindConsoleVariable(TEXT("r.TSR.History.ScreenPercentage"))->GetInt();
+    const FString Line = FString::Printf(TEXT("%s,%d,%d,%d,%d,%d,%.2f,%.3f,%.3f,%.3f\n"),
+        View.Name, Size.X, Size.Y, Scale, History, Count, Count*1000./Sum, Sum/Count,
+        LabFrameTimes[Count*95/100-1],LabFrameTimes.Last());
+    UE_LOG(LogFarm,Display,TEXT("LabBench %s"),*Line);
+    const FString Header = Index ? TEXT("") : TEXT("view,width,height,scale,history,frames,fps,mean_ms,p95_ms,max_ms\n");
+    if (!FFileHelper::SaveStringToFile(Header+Line,*(Farm.Output / TEXT("lab-bench.csv")),
+        FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM,&IFileManager::Get(),Index ? FILEWRITE_Append : 0))
+        return Farm.Stop(false);
+    if (Index+1 == int32(UE_ARRAY_COUNT(Views))) FinishCheck();
 }

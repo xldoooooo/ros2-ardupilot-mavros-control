@@ -1,3 +1,29 @@
+// Integer lattice coordinates give identical hashes on both sides of every cell.
+struct FLabField
+{
+    float hash(float2 ij)
+    {
+        uint2 c = asuint(int2(ij));
+        uint h = c.x*0x8da6b343u + c.y*0xd8163841u + 0xcb1ab31fu;
+        h = (h^(h>>16))*0x7feb352du;
+        h = (h^(h>>15))*0x846ca68bu;
+        return float((h^(h>>16))>>8) * (1./16777216.);
+    }
+    float sampleField(float2 st)
+    {
+        float2 c = floor(st);
+        float2 f = frac(st);
+        f = f*f*(3-2*f);
+        return lerp(lerp(hash(c),hash(c+float2(1,0)),f.x),
+                    lerp(hash(c+float2(0,1)),hash(c+1),f.x),f.y);
+    }
+    float lineCoverage(float dist, float halfWidth, float pixel)
+    {
+        float r = max(.0001,pixel);
+        return saturate((dist+halfWidth)/r+.5)-saturate((dist-halfWidth)/r+.5);
+    }
+};
+FLabField field;
 // Lab finishes, centimetres. RGB is authored in sRGB in the runtime vertex stream.
 float3 albedo = pow(saturate(Tint.rgb),2.2);
 float3 p = PointCm.xyz;
@@ -7,66 +33,184 @@ float3 r = reflect(-v,n);
 float edge = pow(1-saturate(abs(dot(v,n))),4);
 float3 ambient = float3(1,.965,.925) * (30 + 9*n.z);
 float wall = min(min(p.y,800-p.y),min(p.x,1800-p.x));
+wall = min(wall,(2358-p.x-p.y)*.707107);
 float ao = .69+.31*smoothstep(0,52,min(290-p.z,min(p.z,wall)));
 if(abs(n.z)>.7) ao = .68+.32*smoothstep(0,60,wall);
 float3 emission = 0;
+float bump = 0;
 #if LAB_FOAM
-// 1 m squares. Alternating jigsaw tongues displace both coordinates near seams.
-float2 g = p.xy - float2(350,0);
-float2 d = abs(frac((g+50)/100)*100-50);
-float2 across = frac((g+50)/100)*100-50;
-float2 key = cos((g.yx+.46*sin(across*2.1))*.62831853);
-g += smoothstep(4,2,d)*1.26*clamp(key*5,-1,1);
-float2 cell = floor(g/100);
-float k = fmod(cell.x + cell.y + 100,2);
-float t = frac(sin(dot(cell,float2(32.4,11.7)))*1567.2);
-albedo = k > .5 ? lerp(float3(.122,.27,.55),float3(.34,.539,.81),t) :
-        (t>.52 ? float3(.83,.55,.193) : float3(.375,.292,.224));
-float2 dist = abs(frac((g+50)/100)*100-50);
-float seam = min(dist.x,dist.y);
-float2 st = p.xy*.46;
-float2 h = frac(st)-.5;
-float turn = fmod(floor(st.x)+floor(st.y),2)>.5 ? 1:-1;
-float u = h.x+turn*h.y, w = h.x-turn*h.y;
-float relief = smoothstep(1,0,2.3*u*u+30*w*w);
-float fine = saturate(1-length(fwidth(st))*1.6);
-albedo *= (.55+.45*smoothstep(0,.32,seam)) * (1+fine*(w*relief*3.6-.16*relief));
+// Rounded EVA puzzle tabs, with a narrower neck than head.
+float2 g = p.xy-float2(350,0);
+float2 side = frac(g*.01+.5)*100-50;
+float2 turn = sign(cos(.62831853*g.yx));
+float2 across = side*turn;
+float2 wave = cos(.62831853*g.yx);
+float2 neck = .27*sin(clamp(across*2.4,-1.57,1.57));
+float2 key = smoothstep(-.17,.17,wave + turn*neck);
+g -= (2*key-1)*1.21*(1-smoothstep(1.3,2.4,abs(side)));
+float2 cell = clamp(floor(g/100),float2(0,0),float2(10,7));
+float k = fmod(cell.x+cell.y+100,2);
+float tint = field.hash(cell);
+albedo = k>.5 ? lerp(float3(.112,.234,.502),float3(.286,.48,.752),tint) :
+    (tint>.50 ? float3(.78,.52,.166) : float3(.326,.255,.209));
+float2 gap = abs(frac(g*.01+.5)*100-50);
+if (p.x<353 || p.x>1447) gap.x = 50;
+float seam = min(gap.x,gap.y);
+float pixel = max(.005,length(fwidth(p.xy))*.66);
+float join = field.lineCoverage(seam,.079,pixel);
+float rim = 1-smoothstep(.015,.36,seam);
+// Directional raised tread. Adjacent lozenges turn through 90 degrees.
+float2 st = (p.xy+.16)*.49;
+float2 a = frac(st)-.5;
+float parity = frac(dot(floor(st),float2(.5,.5)))>.25 ? 1:-1;
+float u = a.x+parity*a.y, w = a.x-parity*a.y;
+float ridge = 1-smoothstep(.12,1,2.38*u*u+18*w*w);
+float fine = (1-smoothstep(.21,.91,pixel))*abs(n.z);
+bump = .086*ridge*fine - .115*rim;
+albedo *= (1-.44*join-.22*rim)*(1+fine*(w*ridge*2.1-.109*ridge));
+albedo *= .955+.08*field.sampleField(p.xy*.067)+.052*fine*(field.sampleField(p.xy*3.4)-.5);
 // Short-range occlusion from each movable footprint follows the layout.
 float shade = 1;
 for(int i=0; i<6; ++i){
     float2 c = i==0 ? float2(1125,632.5) : (i==1 ? float2(782,720) : float2(580+190*(i-2),70));
     float2 b = i==0 ? float2(202,99) : (i==1 ? float2(64,39) : float2(90,30));
-    float gap = length(max(abs(p.xy-c)-b,0));
-    if (((int)Hidden & (1<<i))==0) shade *= 1-.51*exp(-gap*.051);
+    float distanceToPart = length(max(abs(p.xy-c)-b,0));
+    if (((int)Hidden & (1<<i))==0) shade *= 1-.51*exp(-distanceToPart*.051);
 }
 albedo *= shade;
 #elif LAB_TILE
-float2 f = frac(p.xy/60);
-float speck = frac(52.982*frac(dot(floor(p.xy*3),float2(.06711056,.00583715))));
-albedo *= (min(abs(f.x-.5),abs(f.y-.5))<.0018 ? .54 : 1) *
-          (1+saturate(1-length(fwidth(p.xy)))*(.09-.52*pow(speck,5)));
+// 60 cm terrazzo, light binder with blue-grey stone, dark and ivory chips.
+float2 st = (p.xy+30)/60;
+float2 joint = abs(frac(st+.5)-.5)*60;
+float pixel = max(.003,.65*length(fwidth(p.xy)));
+float grout = field.lineCoverage(min(joint.x,joint.y),.097,pixel);
+float2 gravel = p.xy*1.64;
+float2 c = floor(gravel);
+float seed = field.hash(c);
+float2 centre = .29+.42*float2(seed,field.hash(c+93));
+float2 q = frac(gravel)-centre;
+float chip = (1-smoothstep(.11,.235,length(q*float2(1.36,.93))))*(1-smoothstep(.21,.8,pixel));
+float dust = field.hash(floor(p.xy*5.8));
+float grain = (1-smoothstep(.095,.39,pixel))*(dust-.5);
+albedo *= .86+.085*field.sampleField(p.xy*.45)+.051*field.hash(floor(st))+.36*grain;
+albedo *= 1+chip*(seed>.36?-.82:.54);
+albedo *= 1-.57*grout;
+bump = -.085*grout + .008*grain;
 #elif LAB_WOOD
-float g = p.x*9+sin(p.y*.073+sin(p.x))*.8;
-albedo *= 1+.06*sin(g)+.05*cos(g*2.17)+.08*cos(g*.29);
+float2 uv = abs(n.y)>.9 ? p.xz : (abs(n.z)<.2 ? p.zy : p.xy);
+float warp = field.sampleField(uv*float2(.053,.023));
+float across = uv.x+warp*2.2+.18*sin(uv.y*.083+uv.x*.15);
+float2 grainUV = float2(across,uv.y);
+float band = field.sampleField(grainUV*float2(.41,.024));
+float grain = field.sampleField(grainUV*float2(4,.092));
+float pore = field.sampleField(grainUV*float2(12,.69));
+float fine = 1-smoothstep(.11,.61,fwidth(across));
+float rings = .5+.5*sin(across*3.7+band*11+grain*.85);
+float dark = smoothstep(.76,.98,rings)*(.51+.49*grain);
+albedo *= .91+.16*band+.12*(grain-.5)+fine*(.15*(pore-.5)-.105*dark);
+albedo *= lerp(float3(1.05,1,.965),float3(.92,.88,.82),warp*.78);
+bump = .013*(grain+fine*(pore-.5-dark));
+#elif LAB_CEILING
+// Recessed tray with powder-coated aluminium cassettes and matte side soffits.
+bool soffit = p.z<286;
+float2 uv = (p.xy-float2(120,132))/(soffit?float2(120,128):float2(75,134));
+float2 gap = abs(frac(uv+.5)-.5)*(soffit?float2(120,128):float2(75,134));
+float pixel = max(.01,length(fwidth(p.xy))*.64);
+float d = min(gap.x,gap.y);
+float seam = field.lineCoverage(d,.098,pixel);
+float panel = field.hash(floor(uv));
+float powder = field.sampleField(p.xy*2.74)-.5;
+float sheen = .5+.5*sin(.034*p.x+panel*.5);
+float daylight = pow(saturate(r.y),3)*smoothstep(-.22,.23,-r.z);
+albedo *= 1-.38*seam+.03*(panel-.5)+.047*powder;
+ambient *= (soffit?1.99:2.26)+.12*sheen;
+float bay = (p.x+r.x*max(0,800-p.y)/max(.02,r.y)-262)*.005;
+float window = 1-smoothstep(.17,.48,abs(frac(bay+.5)-.5));
+emission += float3(5,7,10)*daylight*(.55+window*.85);
+bump = -.084*seam + .009*powder + .047*sheen;
 #elif LAB_NET
-float2 f = abs(frac(Coord.xy/4.4)-.5);
-float net = min(f.x,f.y);
-return float4(albedo,net < .021 ? 1:0);
+// Braided ivory cords, with tension variation and a small knot at each crossing.
+// Analytic line coverage keeps distant cords visible without turning them black.
+float2 uv = Coord.xy;
+float2 f = uv/4.32;
+f += .09*sin(uv.yx*.079 + uv.xy*.041) + .046*sin(uv.xy*.19-uv.yx*.26);
+f += .19*sin(uv.yx*.039+uv.xy*.008)+.025*sin(uv.yx*.61+uv.xy*.09);
+float2 q = (frac(f+.5)-.5)*4.32;
+float2 px = max(.005,fwidth(f)*4.32);
+float2 width = .134+.018*cos(uv.yx*9+uv.xy*7);
+float x = field.lineCoverage(abs(q.x),width.x,px.x);
+float y = field.lineCoverage(abs(q.y),width.y,px.y);
+float knot = field.lineCoverage(length(q),.28,max(px.x,px.y));
+float coverage = max(knot,1-(1-x)*(1-y));
+float distant = smoothstep(1.45,4.45,max(px.x,px.y));
+coverage = lerp(coverage,.121,distant);
+float twist = sin((x>y?uv.y:uv.x)*15+q.x*12+q.y*10);
+float light = .84+.092*cos(.064*p.x+.041*p.z)+.08*abs(dot(n,v));
+float fibre = .98+.115*twist*(1-distant)-.23*knot-.38*saturate((x>y?q.x:q.y)*7.2);
+return float4(albedo*light*fibre*100,coverage*.975);
 #elif LAB_SKY
-// High-floor outlook with a softly clouded horizon.
-float3 sky = lerp(float3(.54,.76,1),float3(.024,.21,.87),saturate(-v.z*2.55+.51));
-float2 st = -v.xy/(.28+max(0,-v.z))*3.8;
+// Project the entire upper hemisphere from the view ray. Fade to haze before
+// the horizon so neither a cube edge nor a downward ray stretches a cloud.
+float height = saturate(-v.z);
+float3 haze = float3(.553,.768,.976);
+float3 sky = lerp(haze,float3(.035,.245,.71),1-exp(-height*5.9));
+float2 st = -v.xy/(height+.36)*3.8 + float2(4.9,7.4);
 float noise = 0;
-float a = .52;
-for(int i=0;i<5;i++){
-    float2 cell=floor(st);
-    float2 f=frac(st); f=f*f*(3-2*f);
-    float4 s=frac(sin(dot(cell,float2(127.1,311.7))+float4(0,127.1,311.7,438.8))*43758.54);
-    noise+=a*lerp(lerp(s.x,s.y,f.x),lerp(s.z,s.w,f.x),f.y);
-    a*=.49; st=st*2.13+7.3;
+float a = .51;
+[unroll] for(int i=0;i<6;i++)
+{
+    noise += a*field.sampleField(st);
+    a *= .504;
+    st = mul(float2x2(1.68,1.22,-1.22,1.68),st)+float2(13.6,7.4);
 }
-return float4(lerp(sky,1,smoothstep(.48,.66,noise))*150,1);
+float cloud = smoothstep(.458,.663,noise)*smoothstep(.005,.19,height);
+float3 vapour = lerp(float3(.627,.719,.841),float3(1.15,1.14,1.11),smoothstep(.437,.608,noise));
+return float4(lerp(sky,vapour,cloud)*158,1);
+#elif LAB_CITY || LAB_FACADE
+float altitude = p.z+2400;
+float distanceToEye = length(p.xy-float2(900,400));
+float mist = 1-exp(-max(0,distanceToEye-2300)*.000022);
+float sun = saturate(dot(n,normalize(float3(-.61,-.31,.76))));
+float3 daylight = (float3(.46,.54,.63)+sun*float3(.65,.56,.48));
+#if LAB_FACADE
+// Continuous wall and window masks on each block, with per-room blind heights.
+float2 axis = abs(n.x)>.5 ? float2(.156434,.987688) : float2(.987688,-.156434);
+float2 st = float2(dot(p.xy,axis)/210,altitude/315);
+float2 uv = frac(st);
+float seed = field.hash(floor(st)+round(dot(p.xy,n.xy)/94));
+bool ribbon = Tint.r < .71;
+bool glazed = Tint.b > .88 && Tint.r < .87;
+if (glazed) albedo = float3(.18,.294,.374);
+float2 q = abs(uv-float2(.5,.51));
+float2 pixel = max(.0001,fwidth(st));
+float2 span = glazed ? float2(.478,.461) : ribbon ? float2(.506,.284) : float2(.346,.279);
+float2 mask = 1-smoothstep(span-pixel*.5,span+pixel*.5,q);
+float window = mask.x*mask.y;
+float mullion = max(field.lineCoverage(q.x,.012,pixel.x),field.lineCoverage(abs(uv.y-.626),.009,pixel.y));
+float blind = smoothstep(.39+seed*.54,.41+seed*.54,uv.y);
+float3 pane = lerp(float3(.061,.123,.194),float3(.196,.326,.435),seed);
+pane = lerp(pane,float3(.398,.428,.464),blind*.64);
+pane += float3(.041,.069,.093)*smoothstep(0,3200,altitude);
+pane *= (glazed?.71:.84)+.29*field.hash(floor(st)+71);
+if (ribbon) pane = lerp(pane,float3(.049,.077,.109),smoothstep(.449,.48,q.x));
+float3 facing = lerp(albedo,pane,window*(1-.79*mullion));
+facing *= 1-.13*field.lineCoverage(abs(uv.y-.121),.023,pixel.y);
+albedo = lerp(facing,albedo,step(.65,abs(n.z)));
+daylight *= .6+.4*smoothstep(0,980,altitude);
+#else
+float2 coord = p.xy+float2(.3,.7)*p.z;
+float green = step(max(albedo.r,albedo.b),albedo.g-.023);
+float mottling = field.sampleField(coord*.021)+field.sampleField(coord*.08)-1;
+albedo *= 1+mottling*(.07+.39*green);
+daylight *= lerp(1,.73+.27*saturate(altitude/620),green);
+#endif
+float3 exterior = lerp(albedo*daylight,float3(.675,.823,.94),mist);
+return float4(exterior*144,1);
 #elif LAB_GLASS || LAB_WATER
+#if LAB_GLASS
+if (p.y>800 || p.x>1800)
+    return float4(float3(46,59,81)+edge*18,.027+.2*edge);
+#endif
 float2 ceiling = p.xy + r.xy*(289-p.z)/max(.001,r.z);
 float strip = abs(frac((ceiling.x-120)/300+.5)-.5)*300;
 float lobe = smoothstep(14,4,strip)*step(0,r.z)*step(abs(ceiling.y-400),264)*step(abs(ceiling.x-900),900);
@@ -108,7 +252,13 @@ if (p.y>718 && p.y<753 && p.z>76 && p.z<127 && p.x>285 && p.x<335) {
 }
 if(p.z>279 && n.z<-.85) ambient *= 2.27;
 #endif
-#if LAB_BASE
+#if LAB_NORMAL
+float3 dx = ddx(p), dy = ddy(p);
+float3 gradX = cross(dy,n), gradY = cross(n,dx);
+float det = dot(dx,gradX);
+float3 gradient = sign(det)*(gradX*ddx(bump)+gradY*ddy(bump))/max(.000001,abs(det));
+return float4(normalize(n-gradient),1);
+#elif LAB_BASE
 return float4(albedo,1);
 #else
 return float4(albedo*ambient*ao+emission,1);

@@ -1,6 +1,7 @@
 // Local playback and read-only observation share the same free camera.
 #include "FarmExplore.h"
 #include "LabRoom.h"
+#include "LabPlan.h"
 #include "FarmLightingJob.h"
 #include "FarmTransfer.h"
 #include "FarmFilm.h"
@@ -1171,7 +1172,7 @@ void FFarmExplore::Move(float Dt, const FVector& Axis, const FVector2D& Mouse, b
     Eye = Site ? Site->Walk.Move(Eye, Dest) : Dest;
     Velocity += (Goal - Velocity) * Weight;
     // Limit travel to the short bay without adding collisions to research meshes.
-    if (Lab) Eye = Eye.BoundToBox(FVector(10, 10, 10), FVector(1790, 790, 280));
+    if (Lab) Eye = LabPlan::Inside(Eye);
     else if (!Site) Eye = Eye.BoundToBox(FVector(385, -106, 8), FVector(1015, 106, 320));
 }
 

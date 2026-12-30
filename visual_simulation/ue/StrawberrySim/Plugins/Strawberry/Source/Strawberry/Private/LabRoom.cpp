@@ -56,7 +56,7 @@ void Lamp(AFarmMode& Owner, FVector At, FRotator Rotation, float Width, float He
     Light->SetIntensityUnits(ELightUnits::Candelas);
     Light->SetSourceWidth(Width);
     Light->SetSourceHeight(Height);
-    Light->SetAttenuationRadius(730);
+    Light->SetAttenuationRadius(Shadows ? 645 : 478);
     Light->SetLightColor(Color);
     Light->SetIntensity(Cd);
     Light->SetSpecularScale(.52f);
@@ -65,11 +65,18 @@ void Lamp(AFarmMode& Owner, FVector At, FRotator Rotation, float Width, float He
 }
 }
 
+FLabRoom::~FLabRoom()
+{
+    if (PreviousHistory)
+        if (auto* C = IConsoleManager::Get().FindConsoleVariable(TEXT("r.TSR.History.ScreenPercentage")))
+            C->Set(PreviousHistory, ECVF_SetByCode);
+}
+
 bool FLabRoom::Build(AFarmMode& Owner, TArray<FFarmFrame>& Route, int32 Hidden)
 {
     static const TCHAR* Names[] = {TEXT("Paint"),TEXT("Metal"),TEXT("Glass"),TEXT("Glow"),
         TEXT("Breathe"),TEXT("Screen"),TEXT("Rubber"),TEXT("Water"),TEXT("Foam"),TEXT("Tile"),
-        TEXT("Sky"),TEXT("Net"),TEXT("Wood")};
+        TEXT("Sky"),TEXT("Net"),TEXT("Wood"),TEXT("Ceiling"),TEXT("City"),TEXT("Facade")};
     static_assert(UE_ARRAY_COUNT(Names) == int32(ELabMat::Count));
     UMaterialInterface* Surfaces[UE_ARRAY_COUNT(Names)];
     for (int32 M=0; M<int32(ELabMat::Count); ++M)
@@ -101,7 +108,11 @@ bool FLabRoom::Build(AFarmMode& Owner, TArray<FFarmFrame>& Route, int32 Hidden)
         }
         auto* Part = NewObject<UProceduralMeshComponent>(&Owner);
         Part->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-        Part->SetCastShadow(I!=-2 && I!=11);
+        // The ceiling rails are just below the diffusers. Projecting their silhouette
+        // from the light centre produces a hard, room-wide stripe in raster mode.
+        Part->SetCastShadow(I!=-2 && I!=10 && I!=11);
+        Part->SetMobility(EComponentMobility::Static);
+        if (I==-2 || I==11) Part->SetVisibleInRayTracing(false);
         int32 Slot = 0;
         int32 Triangles = 0;
         for (int32 M=0; M<int32(ELabMat::Count); ++M)
@@ -117,11 +128,22 @@ bool FLabRoom::Build(AFarmMode& Owner, TArray<FFarmFrame>& Route, int32 Hidden)
         if (I>=0) Parts[I] = Part;
     }
     Apply(Hidden);
-    for (double X=120;X<1800;X+=300)
-        LabScene::Lamp(Owner,{X,400,284},{-90,0,0},518,19,{1,.93f,.85f},1850,true);
+    // Keep native output resolution. Avoid accumulating four history texels per
+    // pixel for the indoor view, including windows resized after launch.
+    if (auto* C = IConsoleManager::Get().FindConsoleVariable(TEXT("r.TSR.History.ScreenPercentage")))
+    {
+        if (C->GetInt() > 100)
+        {
+            PreviousHistory = C->GetInt();
+            C->Set(100,ECVF_SetByCode);
+        }
+    }
+    // One shadow-casting emitter for each pair of adjacent ceiling bands.
+    for (double X : {270.,870.,1470.})
+        LabScene::Lamp(Owner,{X,400,284},{-90,0,0},510,178,{1,.945f,.881f},3390,true);
     for (double X : {340.,862.,1350.})
         LabScene::Lamp(Owner,{X,793,172},{-8,-90,0},270,142,{.69f,.825f,1},970,false);
-    LabScene::Lamp(Owner,{1794,406,170},{-9,180,0},255,134,{.73f,.87f,1},1100,false);
+    LabScene::Lamp(Owner,{1794,385,170},{-9,180,0},255,134,{.73f,.87f,1},1100,false);
     LabScene::Flight(Route);
     return true;
 }

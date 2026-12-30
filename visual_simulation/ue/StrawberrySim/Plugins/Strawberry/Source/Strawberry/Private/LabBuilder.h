@@ -5,7 +5,7 @@
 
 enum class ELabMat : uint8
 {
-    Paint, Metal, Glass, Glow, Breathe, Screen, Rubber, Water, Foam, Tile, Sky, Net, Wood, Count
+    Paint, Metal, Glass, Glow, Breathe, Screen, Rubber, Water, Foam, Tile, Sky, Net, Wood, Ceiling, City, Facade, Count
 };
 
 // Centimetres, sRGB 0xRRGGBB. Each removable object owns one batch per finish.

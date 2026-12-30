@@ -1,5 +1,6 @@
 // Lab furniture in centimetres. Displays use synthetic UI rather than personal screenshots.
 #include "LabBuilder.h"
+#include "LabPlan.h"
 
 namespace LabFurniture
 {
@@ -118,6 +119,11 @@ static void Table(FLabBuilder& B, double Y, double Width, uint32 Top, uint32 Leg
 {
     B.Box({310, Y, 74.4}, {80, Width, 3.2}, Top, Top == Shell ? M::Paint : M::Wood,
           FRotator::ZeroRotator, .55);
+    // Edge band and recessed cable grommet at the back of each top.
+    B.Box({269.99,Y,73.25},{.14,Width-1,.2},Top == Shell ? 0xCDCCC9 : 0x895D42);
+    B.Rod({341,Y+Width*.5-14,75.96},{341,Y+Width*.5-14,76.18},3.36,Frame,M::Rubber,24);
+    B.Rod({341,Y+Width*.5-14,76.18},{341,Y+Width*.5-14,76.27},2.86,0x505156,M::Metal,24);
+    B.Box({340,Y+Width*.5-14,76.31},{1.81,3.7,.13},Ink,M::Rubber);
     B.Box({332, Y, 48}, {2, Width - 13, 40}, Leg);
     B.Box({343, Y, 68}, {10, Width - 10, 6}, 0x47464A);
     for (double Side : {-1., 1.})
@@ -377,6 +383,8 @@ void LabWorkshop(FLabBuilder& B)
 void LabConsole(FLabBuilder& B)
 {
     using namespace LabFurniture;
+    B.Transform = LabPlan::ConsoleWall();
+    B.Transform.AddToTranslation(B.Transform.TransformVector({LabPlan::Cut/UE_SQRT_2-1660,-801,0}));
     B.Box({1660, 765, 5.5}, {214, 58, 11}, Ink);
     B.Box({1660, 764, 39}, {217, 62, 62}, 0x777880);
     B.Box({1660, 759, 73}, {220, 78, 5}, Ink, M::Paint, FRotator::ZeroRotator, .8);
@@ -442,4 +450,5 @@ void LabConsole(FLabBuilder& B)
     B.Rod({1746, 733, 106.8}, {1746, 733, 107}, 6.6, 0xFFEBCC, M::Glow, 24);
     Chair(B, 1591, 678, 90, false);
     Chair(B, 1671, 670, 74, false);
+    B.Transform = FTransform::Identity;
 }

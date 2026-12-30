@@ -167,6 +167,10 @@ private:
     void ReadLab();
     void ToggleLab(int32 Index);
     void CheckLab();
+    void MeasureLab();
+    TArray<double> LabFrameTimes;
+    double LabFrameStart = 0;
+    int32 LabFrame = 0;
     void CloseMap();
     void UpdateMap();
     void FocusEditor(TSharedRef<SWidget> Widget);

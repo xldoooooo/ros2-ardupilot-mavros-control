@@ -1,5 +1,6 @@
 // EN: observer geometry, in UE centimetres. X runs away from the workstations.
 #include "LabBuilder.h"
+#include "LabPlan.h"
 
 void LabCamera(FLabBuilder& B);
 
@@ -40,7 +41,10 @@ void WindowWall(FLabBuilder& B, double Length, const TArray<double>& Centers)
         Last = X+63;
         B.Box({X,10,44},{126,20,88},Wall);
         B.Box({X,10,268},{126,20,44},Wall);
-        B.Box({X,5,88},{130,34,3},0xBFBDB4);
+        B.Box({X,5,88},{130,34,3},0xBDBBB4,M::Paint,FRotator::ZeroRotator,.45);
+        B.Box({X,5,90},{119,5,1.1},0x676967,M::Metal);
+        for (double Edge : {-56.,20.,26.,56.})
+            B.Box({X+Edge,6.2,167},{1.05,1.6,144},0x555357,M::Rubber);
         for (double J : {-60.,60.}) B.Box({X+J,11,167},{6,10,158},0x343437,M::Metal);
         for (double J : {92.,242.}) B.Box({X,11,J},{116,10,7},0x343437,M::Metal);
         B.Box({X+23,11,167},{4,9,145},0x363536,M::Metal);
@@ -51,28 +55,93 @@ void WindowWall(FLabBuilder& B, double Length, const TArray<double>& Centers)
     B.Box({Length/2,-.7,4},{Length,1.4,8},Trim);
 }
 
-// Generic skyline rather than a survey of the neighbourhood. Ground lies 24 m below the floor.
-void City(FLabBuilder& B)
+// The last span of each surface ends on the diagonal, including the lowered soffit.
+void Deck(FLabBuilder& B, double From, double To, double Z, uint32 Color, M Material, bool Up)
 {
-
-    FRandomStream Random(716);
-    for (int32 I=0; I<16; ++I)
+    for (double Y=From; Y<To;)
     {
-        const double X = I*1950.-14200, Y = Random.FRandRange(5400,9600);
-        const double H = 310*Random.RandRange(6,13), Top = H-2400;
-        B.Box({X,Y,H/2-2400},{1610,1460,H},I%2 ? 0xBBC6CF : 0xD8D3C4,M::Screen);
-        B.Box({X,Y,Top+90},{710,580,185},0xBBC2CE,M::Screen);
-        for (double Z = Top-199; Z>-2200; Z-=310)
+        const double Next = Y<LabPlan::End ? FMath::Min(To,LabPlan::End) : To;
+        const FVector A(0,Y,Z), P(LabPlan::LimitX(Y),Y,Z), Q(LabPlan::LimitX(Next),Next,Z), R(0,Next,Z);
+        if (Up) B.Quad(A,P,Q,R,Color,Material);
+        else B.Quad(R,Q,P,A,Color,Material);
+        Y = Next;
+    }
+}
+
+void Mats(FLabBuilder& B)
+{
+    // The two exposed edges have actual tabs, including the 2 cm vertical cut.
+    constexpr uint32 Foam = 0xE2C16F;
+    B.Quad({352,0,2},{1448,0,2},{1448,800,2},{352,800,2},Foam,M::Foam);
+    const FVector2D Edge[] = {
+        {1.2,0},{1.2,2.26},{.97,2.51},{-.94,2.06},{-1.2,2.37},
+        {-1.2,7.63},{-.94,7.94},{.97,7.49},{1.2,7.74},{1.2,10}
+    };
+    for (double Side : {-1.,1.})
+    {
+        const double X = 900+Side*550;
+        const double Back = X-Side*2;
+        for (int Tooth=0;Tooth<80;++Tooth)
         {
-            for (int J=-3; J<=3; ++J)
+            auto Point = [=](FVector2D V)
             {
-                B.Box({X+J*211,Y-733,Z},{135,9,147},J%2 ? 0x617F9A : 0x7995AD,M::Screen);
-                B.Box({X+J*211,Y-739,Z},{6,6,147},0xA3B1BF,M::Screen);
-                B.Box({X+J*211,Y-739,Z+34},{135,6,5},0xA3B1BF,M::Screen);
+                return FVector(X+Side*V.X,400+Side*(Tooth*10+V.Y-400),2);
+            };
+            // Join the undercuts to the flat field without overlapping the tabs.
+            constexpr double Inner[] = {0,1.2,1.4,1.55,2.,8.,8.45,8.6,8.8,10.};
+            for (int J=0;J+1<int(UE_ARRAY_COUNT(Edge));++J)
+            {
+                const FVector P = Point(Edge[J]), Q = Point(Edge[J+1]);
+                const FVector L(Back,400+Side*(Tooth*10+Inner[J]-400),2);
+                const FVector R(Back,400+Side*(Tooth*10+Inner[J+1]-400),2);
+                B.Quad(P,Q,R,L,Foam,M::Foam);
+                B.Quad(Q,P,P-FVector(0,0,2),Q-FVector(0,0,2),Foam,M::Foam);
             }
-            for (double Side : {-810.,810.})
-                B.Box({X+Side,Y,Z},{12,1460,274},0x9BA9B4,M::Screen);
-            B.Box({X,Y-729,Z-99},{1620,35,32},0xC0C9D3,M::Screen);
+        }
+    }
+}
+
+void Ceiling(FLabBuilder& B)
+{
+    Deck(B,0,800,290,0xECEBE7,M::Ceiling,false);
+    for (double Y : {64.,736.})
+    {
+        Deck(B,Y-64,Y+64,282,0xE9E7E1,M::Ceiling,false);
+        const double Edge = Y<400 ? 128 : 672, L = LabPlan::LimitX(Edge);
+        B.Box({L/2,Edge,286},{L,1.3,8},0xBAB9B1);
+        B.Box({L/2,Edge+(Y<400?2:-2),289},{L,3,2},0x706E6A,M::Metal);
+        B.Box({L/2,Edge,282.3},{L,2,.7},0xE1DFD9,M::Metal);
+        for (double X=72; X+48<LabPlan::LimitX(Y+10); X+=240)
+        {
+            B.Box({X,Y,281.7},{94,16,.7},0xC1C0BC,M::Metal);
+            B.Box({X,Y,281.3},{92,14,.2},0x323235);
+            for (int I=-3;I<=3;++I) B.Box({X,Y+I*1.8,280.99},{91,.44,.56},0xC7C6C2,M::Metal);
+            for (double U : {-27.,0.,27.}) B.Box({X+U,Y,281.02},{.42,14,.44},0x979795,M::Metal);
+            if (X+89 > LabPlan::LimitX(Y+7)) continue;
+            B.Rod({X+82,Y,281.4},{X+82,Y,282},5.1,0xD1CCC2,M::Metal,24);
+            B.Rod({X+82,Y,281.25},{X+82,Y,281.4},3.65,0xFFF1DB,M::Glow,24);
+        }
+    }
+    for (double X=120;X<1800;X+=300)
+    {
+        B.Box({X,400,289},{21,536,2},0x8E8C89,M::Metal);
+        B.Box({X,400,287.92},{18,533,.18},0x6A6867);
+        for (int J=0;J<5;++J)
+            B.Box({X,188.+J*106,287.66},{17,105,.52},0xFFF6EC,M::Glow);
+        // Flanged smoke sensors with vent slots, plus small pendant sprinkler heads.
+        const FVector P(X+65,351,290);
+        B.Rod(P,P-FVector(0,0,1),6.7,0xC5C5C0,M::Paint,24);
+        B.Rod(P-FVector(0,0,1),P-FVector(0,0,3),5.6,0xEEEEEB,M::Paint,24);
+        B.Rod(P-FVector(0,0,3),P-FVector(0,0,4),4.8,0x83837D,M::Paint,24);
+        B.Rod(P-FVector(0,0,4),P-FVector(0,0,4.8),4.6,Enamel,M::Paint,24);
+        for (int J=0;J<14;++J)
+            B.Box(P+FRotator(0,J*360./14,0).RotateVector({4.8,0,-3.45}),
+                  {.36,.55,1.13},Enamel,M::Paint,FRotator(0,J*360./14,0));
+        for (double Y : {214.,602.})
+        {
+            B.Rod({X-67,Y,290},{X-67,Y,289.4},3.7,Enamel,M::Metal);
+            B.Rod({X-67,Y,289.4},{X-67,Y,285.8},1,0xACA69A,M::Metal);
+            B.Rod({X-67,Y,285.8},{X-67,Y,285.5},1.85,Trim,M::Metal);
         }
     }
 }
@@ -81,8 +150,8 @@ void City(FLabBuilder& B)
 void LabBuilding(FLabBuilder& B)
 {
     using namespace LabArchitecture;
-    B.Box({900,400,-4},{1800,800,8},0xB6B6BC,M::Tile);
-    B.Box({900,400,1},{1100,799,2},0xE2C16F,M::Foam);
+    Deck(B,0,800,0,0xBFBFC2,M::Tile,true);
+    Mats(B);
     // Tape and the square marks at the ends of the alignment line.
     B.Box({900,181,2.04},{1100,.93,.05},0x292C32,M::Rubber);
     for (double X : {364.,903.,1436.})
@@ -100,50 +169,13 @@ void LabBuilding(FLabBuilder& B)
     Door(B,208);
     Door(B,1650);
     B.Transform = FTransform(FRotator::ZeroRotator,{0,800,0});
-    WindowWall(B,1800,{263,462,662,862,1062,1262,1462});
-    B.Transform = FTransform(FRotator(0,-90,0),{1800,800,0});
-    WindowWall(B,800,{310,481});
+    WindowWall(B,LabPlan::Side,{263,462,662,862,1062,1262,1462});
+    B.Transform = FTransform(FRotator(0,-90,0),{1800,LabPlan::End,0});
+    WindowWall(B,LabPlan::End,{LabPlan::End-475,LabPlan::End-308});
+    B.Transform = LabPlan::ConsoleWall();
+    WindowWall(B,LabPlan::Cut*UE_DOUBLE_SQRT_2,{});
     B.Transform = FTransform::Identity;
-    // Suspended ceiling, metal service rails, diffusers and return-air grilles.
-    B.Box({900,400,295},{1800,800,10},0xEBEBE8);
-    for (double Y : {64.,736.})
-    {
-        B.Box({900,Y,286},{1800,128,8},0xE3E2DE);
-        B.Box({900,Y<400?130.:670.,287},{1800,4,6},0xA09F99,M::Metal);
-        for (double X=72;X<1800;X+=240)
-        {
-            B.Box({X,Y,281.2},{92,15,1.7},Enamel);
-            B.Box({X,Y,280.3},{89,13,.25},0x39393D);
-            for (int I=-3;I<=3;++I) B.Box({X,Y+I*1.8,280.05},{89,.34,.5},0xA8ABAD,M::Metal);
-            B.Rod({X+82,Y,279},{X+82,Y,282},4.4,Enamel);
-            B.Rod({X+82,Y,278.9},{X+82,Y,279},3.7,0xfff4dc,M::Glow);
-        }
-    }
-    for (double X=120;X<1800;X+=300)
-    {
-        B.Box({X,400,288.9},{20,536,2},0x9A9690,M::Metal);
-        for (int J=0;J<5;++J)
-            B.Box({X,188.+J*106,287.7},{17,105,.65},0xfff6ec,M::Glow);
-        B.Rod({X+65,351,286},{X+65,351,290},7.5,Enamel);
-        B.Rod({X+65,351,285.8},{X+65,351,286},5.2,0xBEBBB3);
-        for (double U : {75.,150.,225.}) B.Box({X+U,400,289.87},{.16,534,.18},0xc7c6c3);
-    }
-}
-
-void LabExterior(FLabBuilder& B)
-{
-    constexpr double D = 18000;
-    for (int32 I=0; I<4; ++I)
-    {
-        B.Transform = FTransform(FRotator(0,90.*I,0));
-        B.Quad({-D,D,-D},{D,D,-D},{D,D,D},{-D,D,D},0xffffff,ELabMat::Sky);
-    }
-    B.Transform = FTransform::Identity;
-    B.Quad({-D,-D,D},{-D,D,D},{D,D,D},{D,-D,D},0xffffff,ELabMat::Sky);
-    B.Quad({-D,-D,-D},{D,-D,-D},{D,D,-D},{-D,D,-D},0xffffff,ELabMat::Sky);
-    LabArchitecture::City(B);
-    B.Transform = FTransform(FRotator(0,-90,0),{1800,1300,0});
-    LabArchitecture::City(B);
+    Ceiling(B);
 }
 
 void LabCaptureRig(FLabBuilder& B)
@@ -173,22 +205,5 @@ void LabCaptureRig(FLabBuilder& B)
             B.Rod({X,Y,254},{X,Y,290},1.3,Enamel,M::Metal);
             Unit({X,Y,258});
         }
-    }
-}
-
-void LabNets(FLabBuilder& B)
-{
-    using namespace LabArchitecture;
-    for (double Y : {28.,772.})
-    {
-        const uint32 Color = 0xE1DBD0;
-        B.Quad({370,Y,2},{1450,Y,2},{1450,Y,249},{370,Y,249},Color,M::Net);
-        for (double H : {4.,249.}) B.Rod({370,Y,H},{1450,Y,H},.8,Color);
-        for (double X=379;X<=1450;X+=20) B.Ring({X,Y,251},{1,0,0},3.4,.28,Color,M::Paint,8);
-    }
-    for (int I=0; I<12; ++I)
-    {
-        const double X=1450.+(I%2)*9, Y=29.+I*6;
-        B.Quad({X,Y,2},{X+(I%2?-9.:9.),Y+6,2},{X+(I%2?-9.:9.),Y+6,252},{X,Y,252},0xE8E3DC,M::Net);
     }
 }
