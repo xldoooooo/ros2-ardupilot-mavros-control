@@ -346,3 +346,32 @@ def test_exit_after_lease_retry_does_not_leave_the_native_node_owned(avoidance_n
     lease.update(endpoints, state, lambda: idle)
     last = replies[order[-1]]
     assert last.owner == "" and last.lease_remaining_ms == 0
+
+
+def test_lost_withdrawal_repeated_after_a_refused_later_request(avoidance_node):
+    """A delayed withdrawal cannot lower the shared cursor. Its exact retry can still release."""
+    from guided_interfaces.srv import AcquireControl
+
+    h = avoidance_node
+    h.leased = False
+    release = h.request(AcquireControl)
+    release.release, release.lease_duration_ms = True, 3000
+    assert h.call(h.lease, release).granted
+
+    def send(sequence, cancel=0):
+        return h.call(h.lease, AcquireControl.Request(
+            source_id="withdraw", client_instance=701, stamp=h.node.get_clock().now().to_msg(),
+            sequence=sequence, lease_duration_ms=1500, release=bool(cancel), cancel_acquire_sequence=cancel,
+        ))
+
+    first = send(1)
+    assert first.granted
+    assert not send(3).granted
+    late = send(2, cancel=1)
+    assert not late.granted and late.owner == "withdraw"
+    retry = send(4, cancel=1)
+    assert retry.granted and not retry.owner
+    repeated = send(5, cancel=1)
+    assert not repeated.granted and not repeated.owner
+    assert send(6).granted
+    assert not send(7, cancel=1).granted

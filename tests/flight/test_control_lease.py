@@ -338,3 +338,82 @@ def test_previous_status_cannot_override_the_next_grant_on_reenable(acknowledged
     assert not lease.release(True, lambda: old, timeout=0)
     lease.update(endpoints, state, lambda: old)
     assert [r.lease_generation for r, _ in requests] == [41, 0, 42]
+
+
+@pytest.mark.parametrize("withdrawal_ack", [False, True])
+@pytest.mark.parametrize("new_ack", [False, True])
+def test_unknown_old_grant_cannot_displace_a_new_grant(monkeypatch, withdrawal_ack, new_ack):
+    """Neither status nor an acquisition ACK revealed the generation of the withdrawn grant."""
+    now = 20.
+    monkeypatch.setattr("ground_station_core.control_lease.time", SimpleNamespace(monotonic=lambda: now))
+    lease, state, requests, beats = ControlLease("test", EventLog()), LeaseProgress(), [], []
+    endpoints = replace(
+        _endpoints(requests), heartbeat_type=lambda: SimpleNamespace(header=SimpleNamespace()),
+        heartbeat_publisher=SimpleNamespace(publish=beats.append),
+    )
+    idle = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION)
+    lease.enable()
+    lease.update(endpoints, state, lambda: idle)
+    assert not lease.release(True, lambda: idle, timeout=0)
+    now += .8
+    lease.update(endpoints, state, lambda: idle)
+    assert requests[1][0].release and requests[1][0].cancel_acquire_sequence == 1
+    if withdrawal_ack:
+        requests[1][1].set_result(SimpleNamespace(granted=True, lease_generation=0))
+        lease.update(endpoints, state, lambda: idle)
+    now += .3
+    lease.enable()
+    lease.update(endpoints, state, lambda: idle)
+    assert requests[2][0].sequence == 3 and not requests[2][0].cancel_acquire_sequence
+    if new_ack:
+        requests[2][1].set_result(SimpleNamespace(granted=True, lease_generation=42))
+        lease.update(endpoints, state, lambda: idle)
+
+    for origin, generation in ((1, 41), (3, 42), (3, 42)):
+        now += .25
+        status = SimpleNamespace(
+            onboard_available=True, interface_version=INTERFACE_VERSION, endpoint_conflict=False,
+            control_authority=True, lease_generation=generation, lease_grant_sequence=origin,
+        )
+        lease.update(endpoints, state, lambda: status)
+    assert [(beat.sequence, beat.lease_generation) for beat in beats] == [
+        (sequence, 42) for sequence in range(4, 8 if new_ack else 6)
+    ]
+    assert not lease.release(True, lambda: status, timeout=0)
+    lease.update(endpoints, state, lambda: status)
+    release = requests[-1][0]
+    assert release.release and release.sequence == (8 if new_ack else 6)
+    assert release.lease_generation == 42 and not release.cancel_acquire_sequence
+
+
+@pytest.mark.parametrize("still_owned", [False, True])
+def test_denied_reenable_cannot_acknowledge_an_old_withdrawal(monkeypatch, still_owned):
+    """Do not forget withdrawal 2 when a newer request 3 was refused by the same owner."""
+    now = 20.
+    monkeypatch.setattr("ground_station_core.control_lease.time", SimpleNamespace(monotonic=lambda: now))
+    lease, state, requests = ControlLease("test", EventLog()), LeaseProgress(), []
+    endpoints = _endpoints(requests)
+    idle = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION)
+    lease.enable()
+    lease.update(endpoints, state, lambda: idle)
+    now += .1
+    assert not lease.release(True, lambda: idle, timeout=0)
+    now += .4
+    lease.update(endpoints, state, lambda: idle)
+    now += .6
+    lease.enable()
+    lease.update(endpoints, state, lambda: idle)
+    requests[2][1].set_result(SimpleNamespace(granted=False, message="续租须提供当前持权代次"))
+    now += .1
+    lease.update(endpoints, state, lambda: idle)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        result = worker.submit(lease.release, True, lambda: idle, 1.)
+        assert lease._release_requested.wait(.5)
+        lease.update(endpoints, state, lambda: idle)
+        assert [(r.sequence, r.release, r.cancel_acquire_sequence) for r, _ in requests] == [
+            (1, False, 0), (2, True, 1), (3, False, 0), (4, True, 1),
+        ]
+        assert not result.done()
+        requests[3][1].set_result(SimpleNamespace(granted=still_owned, message="未释放现有控制权"))
+        lease.update(endpoints, state, lambda: idle)
+        assert result.result(timeout=.5) is still_owned
