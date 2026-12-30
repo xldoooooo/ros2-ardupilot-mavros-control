@@ -79,7 +79,7 @@ def _assert_attitude_spacing(trigger, delayed, duration):
 
 
 @pytest.mark.parametrize("slow_notice", [
-    ("onboard/avoidance_path", 8000, "gate"), ("onboard/command_result", 8000, "gate"),
+    ("onboard/avoidance_path", 8000, "gate"), ("onboard/command_result", 15000, "gate"),
 ], indirect=True)
 def test_backlog_delivers_every_ticket_to_the_real_ground_connection(slow_notice, avoidance_node, monkeypatch):
     """Verify actual DDS receipt after a burst, including a failed LAND surrounded by other tickets."""
@@ -125,7 +125,8 @@ def test_backlog_delivers_every_ticket_to_the_real_ground_connection(slow_notice
         trigger.touch()
         if delayed == "onboard/avoidance_path":
             h.until(trigger.with_suffix(".entered").exists)
-        for index in range(125):
+        # The larger burst fills all but the eight terminal slots reserved for LAND.
+        for index in range(125 if delayed == "onboard/avoidance_path" else 503):
             name = "land" if index == 30 else "set_rates"
             ticket = issue(name)
             if name == "land":
@@ -133,6 +134,13 @@ def test_backlog_delivers_every_ticket_to_the_real_ground_connection(slow_notice
                 expected.append((ticket, name, False, True))
                 land = ticket
             expected.append((ticket, name, True, name != "land"))
+        if delayed == "onboard/command_result":
+            # Exhaust all remaining slots with real LAND failures. Only their progress
+            # updates may be refused, and every refusal must be visible before release.
+            for _ in range(8):
+                expected.append((issue("land"), "land", True, False))
+            h.until(lambda: "机载通知发布失败累计 8 次" in h.status[-1].status_message)
+            assert len(expected) == 512
         assert trigger.with_suffix(".entered").exists() and not trigger.with_suffix(".returned").exists()
         trigger.with_suffix(".release").touch()
         h.until(trigger.with_suffix(".returned").exists)
