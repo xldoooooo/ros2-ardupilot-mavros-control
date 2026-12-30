@@ -27,22 +27,22 @@ TEST(FlightAuthority, CommandBoundsAreInclusiveAndDeniedEnvelopesDoNotSpendSeque
 {
   Clock::time = Clock::time_point{} + 10s;
   Authority authority(0.125);
-  ASSERT_TRUE(authority.request({pilot, 100, 5000}, false, stamp, no_jump).granted);
+  ASSERT_TRUE(authority.request({pilot, 100, 5000}, {false, 7}, stamp, no_jump).granted);
   std::string reason;
   Clock::time += 50ms;
-  EXPECT_TRUE(authority.authorize({pilot, 1, 50}, stamp, false, reason));
+  EXPECT_TRUE(authority.authorize({pilot, 1, 50, authority.generation()}, stamp, false, reason));
   Clock::time += 1ns;
-  EXPECT_FALSE(authority.authorize({pilot, 2, 50}, stamp, false, reason));
+  EXPECT_FALSE(authority.authorize({pilot, 2, 50, authority.generation()}, stamp, false, reason));
   EXPECT_EQ(reason, "命令已过期");
   Clock::time += 50ms - 1ns;
   const auto future = [] {return stamp() + 225'000'001;};
-  EXPECT_FALSE(authority.authorize({pilot, 2, 10000}, future, false, reason));
+  EXPECT_FALSE(authority.authorize({pilot, 2, 10000, authority.generation()}, future, false, reason));
   EXPECT_EQ(reason, "命令发送时间快于当前地面站本地时间基准");
   const auto edge = [] {return stamp() + 225'000'000;};
-  EXPECT_FALSE(authority.authorize({pilot, 2, 10001}, edge, false, reason));
+  EXPECT_FALSE(authority.authorize({pilot, 2, 10001, authority.generation()}, edge, false, reason));
   EXPECT_EQ(reason, "命令有效期超出允许范围");
-  EXPECT_TRUE(authority.authorize({pilot, 2, 10000}, edge, false, reason));
-  EXPECT_FALSE(authority.authorize({pilot, 2, 10000}, edge, false, reason));
+  EXPECT_TRUE(authority.authorize({pilot, 2, 10000, authority.generation()}, edge, false, reason));
+  EXPECT_FALSE(authority.authorize({pilot, 2, 10000, authority.generation()}, edge, false, reason));
   EXPECT_EQ(reason, "命令序号重复或乱序");
 }
 
@@ -50,27 +50,27 @@ TEST(FlightAuthority, OnlyOrderedOwnerHeartbeatsChangeTheClockAndDeadline)
 {
   Clock::time = Clock::time_point{} + 10s;
   Authority authority;
-  ASSERT_TRUE(authority.request({pilot, 10, 300}, false, stamp, no_jump).granted);
+  ASSERT_TRUE(authority.request({pilot, 10, 300}, {false, 7}, stamp, no_jump).granted);
   const auto shifted = [] {return stamp() + 4'000'000'000;};
   Clock::time += 100ms;
-  authority.heartbeat({peer, 11, 5000}, shifted, no_jump);
-  authority.heartbeat({pilot, 10, 5000}, shifted, no_jump);
-  authority.heartbeat({pilot, 11, 5001}, shifted, no_jump);
+  authority.heartbeat({peer, 11, 5000, authority.generation()}, shifted, no_jump);
+  authority.heartbeat({pilot, 10, 5000, authority.generation()}, shifted, no_jump);
+  authority.heartbeat({pilot, 11, 5001, authority.generation()}, shifted, no_jump);
   EXPECT_EQ(authority.remaining_ms(), 200U);
   double jump = 0.;
-  authority.heartbeat({pilot, 11, 5000}, shifted, [&](double seconds) {jump = seconds;});
+  authority.heartbeat({pilot, 11, 5000, authority.generation()}, shifted, [&](double seconds) {jump = seconds;});
   EXPECT_DOUBLE_EQ(jump, -3.9);
   EXPECT_EQ(authority.remaining_ms(), 5000U);
   std::string reason;
-  EXPECT_TRUE(authority.authorize({pilot, 11, 10000}, shifted, false, reason));
+  EXPECT_TRUE(authority.authorize({pilot, 11, 10000, authority.generation()}, shifted, false, reason));
   Clock::time += 5s - 1ns;
   EXPECT_TRUE(authority.controls(pilot));
   EXPECT_EQ(authority.remaining_ms(), 0U);
   Clock::time += 1ns;
   EXPECT_FALSE(authority.active());
-  EXPECT_FALSE(authority.authorize({pilot, 12, 10000}, shifted, false, reason));
+  EXPECT_FALSE(authority.authorize({pilot, 12, 10000, authority.generation()}, shifted, false, reason));
   EXPECT_EQ(reason, "控制权租约未建立或已过期");
-  EXPECT_TRUE(authority.request({peer, 11, 300}, false, stamp, no_jump).granted);
+  EXPECT_TRUE(authority.request({peer, 11, 300}, {false, 7}, stamp, no_jump).granted);
 }
 
 /** Exercise both sides of the exact deadline, including same-source reacquisition. */
@@ -78,22 +78,22 @@ TEST(FlightAuthority, OnlyContinuousGrantsKeepDeferredActionsAuthorized)
 {
   Clock::time = Clock::time_point{} + 10s;
   Authority authority;
-  ASSERT_TRUE(authority.request({pilot, 1, 300}, false, stamp, no_jump).granted);
+  ASSERT_TRUE(authority.request({pilot, 1, 300}, {false, 7}, stamp, no_jump).granted);
   const auto first = authority.generation();
   Clock::time += 300ms - 1ns;
-  authority.heartbeat({pilot, 2, 300}, stamp, no_jump);
+  authority.heartbeat({pilot, 2, 300, authority.generation()}, stamp, no_jump);
   Clock::time += 1ns;
-  ASSERT_TRUE(authority.request({pilot, 3, 300}, false, stamp, no_jump).granted);
+  ASSERT_TRUE(authority.request({pilot, 3, 300, authority.generation()}, {false, 7}, stamp, no_jump).granted);
   EXPECT_TRUE(authority.controls(pilot, first));
-  EXPECT_FALSE(authority.request({peer, 1, 300}, false, stamp, no_jump).granted);
+  EXPECT_FALSE(authority.request({peer, 1, 300}, {false, 7}, stamp, no_jump).granted);
   EXPECT_TRUE(authority.controls(pilot, first));
   Clock::time += 300ms;
   EXPECT_FALSE(authority.controls(pilot, first));
-  ASSERT_TRUE(authority.request({pilot, 4, 300}, false, stamp, no_jump).granted);
+  ASSERT_TRUE(authority.request({pilot, 4, 300}, {false, 7}, stamp, no_jump).granted);
   EXPECT_FALSE(authority.controls(pilot, first));
   const auto second = authority.generation();
-  ASSERT_TRUE(authority.request({pilot, 5, 300}, true, stamp, no_jump).granted);
-  ASSERT_TRUE(authority.request({pilot, 6, 300}, false, stamp, no_jump).granted);
+  ASSERT_TRUE(authority.request({pilot, 5, 300, authority.generation()}, {true, 7}, stamp, no_jump).granted);
+  ASSERT_TRUE(authority.request({pilot, 6, 300}, {false, 7}, stamp, no_jump).granted);
   EXPECT_FALSE(authority.controls(pilot, second));
   EXPECT_TRUE(authority.controls(pilot, authority.generation()));
 }
@@ -103,23 +103,23 @@ TEST(FlightAuthority, ExpiredHeartbeatUsesItsPreviousSenderAnchor)
 {
   Clock::time = Clock::time_point{} + 10s;
   Authority authority;
-  ASSERT_TRUE(authority.request({pilot, 100, 1500}, false, stamp, no_jump).granted);
+  ASSERT_TRUE(authority.request({pilot, 100, 1500}, {false, 7}, stamp, no_jump).granted);
   const auto old = authority.generation();
   Clock::time += 1500ms + 1ns;
-  EXPECT_FALSE(authority.heartbeat({pilot, 101, 1500}, stamp, no_jump));
+  EXPECT_FALSE(authority.heartbeat({pilot, 101, 1500, authority.generation()}, stamp, no_jump));
   EXPECT_FALSE(authority.active());
   EXPECT_EQ(authority.generation(), old);
   const auto early = [] {return stamp() + 3'500'000'002;};
-  EXPECT_FALSE(authority.heartbeat({pilot, 102, 1500}, early, no_jump));
+  EXPECT_FALSE(authority.heartbeat({pilot, 102, 1500, authority.generation()}, early, no_jump));
   const auto fresh = [] {return stamp() + 1'500'000'001;};
-  ASSERT_TRUE(authority.heartbeat({pilot, 102, 1500}, fresh, no_jump));
+  ASSERT_TRUE(authority.heartbeat({pilot, 102, 1500, authority.generation()}, fresh, no_jump));
   EXPECT_TRUE(authority.controls(pilot));
   EXPECT_FALSE(authority.controls(pilot, old));
-  EXPECT_FALSE(authority.request({pilot, 1, 1500}, false, fresh, no_jump).granted);
-  ASSERT_TRUE(authority.request({pilot, 103, 1500}, true, fresh, no_jump).granted);
-  EXPECT_FALSE(authority.heartbeat({pilot, 104, 1500}, fresh, no_jump));
-  ASSERT_TRUE(authority.request({peer, 1, 1500}, false, fresh, no_jump).granted);
-  EXPECT_FALSE(authority.heartbeat({pilot, 105, 1500}, fresh, no_jump));
+  EXPECT_FALSE(authority.request({pilot, 1, 1500}, {false, 7}, fresh, no_jump).granted);
+  ASSERT_TRUE(authority.request({pilot, 103, 1500, authority.generation()}, {true, 7}, fresh, no_jump).granted);
+  EXPECT_FALSE(authority.heartbeat({pilot, 104, 1500, authority.generation()}, fresh, no_jump));
+  ASSERT_TRUE(authority.request({peer, 1, 1500}, {false, 7}, fresh, no_jump).granted);
+  EXPECT_FALSE(authority.heartbeat({pilot, 105, 1500, authority.generation()}, fresh, no_jump));
 }
 
 TEST(FlightAuthority, RebootAndFieldGatesPrecedeTimestampConversion)
@@ -127,23 +127,78 @@ TEST(FlightAuthority, RebootAndFieldGatesPrecedeTimestampConversion)
   Clock::time = Clock::time_point{} + 10s;
   Authority authority;
   const auto unreadable = [] {ADD_FAILURE() << "Stamp read too early"; return 0;};
-  EXPECT_FALSE(authority.request({pilot, 1, 299}, false, unreadable, no_jump).granted);
-  ASSERT_TRUE(authority.request({pilot, 1, 300}, false, stamp, no_jump).granted);
+  EXPECT_FALSE(authority.request({pilot, 1, 299}, {false, 7}, unreadable, no_jump).granted);
+  ASSERT_TRUE(authority.request({pilot, 1, 300}, {false, 7}, stamp, no_jump).granted);
   std::string reason;
-  EXPECT_FALSE(authority.authorize({"", 2, 0}, unreadable, true, reason));
+  EXPECT_FALSE(authority.authorize({"", 2, 0, authority.generation()}, unreadable, true, reason));
   EXPECT_EQ(reason, "飞控重启/恢复进行中，禁止飞行和原点命令");
-  EXPECT_FALSE(authority.authorize({"", 2, 0}, unreadable, false, reason));
+  EXPECT_FALSE(authority.authorize({"", 2, 0, authority.generation()}, unreadable, false, reason));
   EXPECT_EQ(reason, "命令来源不能为空");
-  EXPECT_FALSE(authority.authorize({pilot, 2, 49}, unreadable, false, reason));
+  EXPECT_FALSE(authority.authorize({pilot, 2, 49, authority.generation()}, unreadable, false, reason));
   EXPECT_EQ(reason, "命令有效期超出允许范围");
-  EXPECT_FALSE(authority.authorize({pilot, 2, 50}, [] {return 0;}, false, reason));
+  EXPECT_FALSE(authority.authorize({pilot, 2, 50, authority.generation()}, [] {return 0;}, false, reason));
   EXPECT_EQ(reason, "命令时间戳无效");
-  EXPECT_TRUE(authority.authorize({pilot, 2, 50}, stamp, false, reason));
-  ASSERT_TRUE(authority.request({pilot, 2, 300}, true, stamp, no_jump).granted);
-  EXPECT_FALSE(authority.authorize({pilot, 3, 50}, stamp, false, reason));
+  EXPECT_TRUE(authority.authorize({pilot, 2, 50, authority.generation()}, stamp, false, reason));
+  ASSERT_TRUE(authority.request({pilot, 2, 300, authority.generation()}, {true, 7}, stamp, no_jump).granted);
+  EXPECT_FALSE(authority.authorize({pilot, 3, 50, authority.generation()}, stamp, false, reason));
   EXPECT_EQ(reason, "地面站本地时间基准未建立，请重新申请控制权");
-  ASSERT_TRUE(authority.request({pilot, 3, 300}, false, stamp, no_jump).granted);
-  EXPECT_FALSE(authority.authorize({pilot, 2, 50}, stamp, false, reason));
+  ASSERT_TRUE(authority.request({pilot, 3, 300}, {false, 7}, stamp, no_jump).granted);
+  EXPECT_FALSE(authority.authorize({pilot, 2, 50, authority.generation()}, stamp, false, reason));
   EXPECT_EQ(reason, "命令序号重复或乱序");
+}
+TEST(FlightAuthority, ANewGrantRejectsOldTrafficBeforeSpendingItsSequences)
+{
+  Clock::time = Clock::time_point{} + 10s;
+  Authority authority(2.0, 1000);
+  ASSERT_TRUE(authority.request({pilot, 1, 300}, {false, 7}, stamp, no_jump).granted);
+  const auto old = authority.generation();
+  ASSERT_NE(old, 0U);
+  Clock::time += 300ms;
+  ASSERT_TRUE(authority.heartbeat({pilot, 2, 300, old}, stamp, no_jump));
+  const auto current = authority.generation();
+  ASSERT_NE(current, old);
+  std::string reason;
+  EXPECT_FALSE(authority.authorize({pilot, 100, 500, old}, stamp, false, reason));
+  EXPECT_FALSE(authority.authorize({pilot, 100, 500, 0}, stamp, false, reason));
+  EXPECT_TRUE(authority.authorize({pilot, 1, 500, current}, stamp, false, reason));
+  EXPECT_FALSE(authority.heartbeat({pilot, 100, 5000, old}, stamp, no_jump));
+  EXPECT_FALSE(authority.request({pilot, 100, 300, old}, {true, 7}, stamp, no_jump).granted);
+  EXPECT_FALSE(authority.request({pilot, 100, 300}, {true, 7, 1}, stamp, no_jump).granted);
+  EXPECT_EQ(authority.remaining_ms(), 300U);
+  EXPECT_TRUE(authority.heartbeat({pilot, 3, 500, current}, stamp, no_jump));
+  EXPECT_EQ(authority.remaining_ms(), 500U);
+}
+
+TEST(FlightAuthority, CancellationFencesOnlyTheMatchingUnansweredApplication)
+{
+  Clock::time = Clock::time_point{} + 10s;
+  Authority authority;
+  EXPECT_FALSE(authority.request({pilot, 1, 300}, {false, 0}, stamp, no_jump).granted);
+  EXPECT_FALSE(authority.request({pilot, 2, 300}, {true, 7, 1}, stamp, no_jump).granted);
+  EXPECT_FALSE(authority.request({pilot, 1, 300}, {false, 7}, stamp, no_jump).granted);
+  ASSERT_TRUE(authority.request({pilot, 3, 300}, {false, 7}, stamp, no_jump).granted);
+  EXPECT_FALSE(authority.request({pilot, 4, 300}, {true, 7}, stamp, no_jump).granted);
+  EXPECT_FALSE(authority.request({pilot, 4, 300}, {true, 7, 1}, stamp, no_jump).granted);
+  EXPECT_TRUE(authority.request({pilot, 4, 300}, {true, 7, 3}, stamp, no_jump).granted);
+  EXPECT_FALSE(authority.active());
+}
+
+TEST(FlightAuthority, FixedNameRestartsUseAnIndependentInstanceAndANewGrant)
+{
+  Clock::time = Clock::time_point{} + 10s;
+  Authority authority(2.0, 77);
+  ASSERT_TRUE(authority.request({pilot, 90, 300}, {false, 7}, stamp, no_jump).granted);
+  const auto old = authority.generation();
+  std::string reason;
+  ASSERT_TRUE(authority.authorize({pilot, 44, 300, old}, stamp, false, reason));
+  EXPECT_FALSE(authority.request({pilot, 1, 300}, {false, 8}, stamp, no_jump).granted);
+  Clock::time += 300ms;
+  ASSERT_TRUE(authority.request({pilot, 2, 300}, {false, 8}, stamp, no_jump).granted);
+  EXPECT_FALSE(authority.request({pilot, 91, 300, old}, {true, 7}, stamp, no_jump).granted);
+  EXPECT_FALSE(authority.authorize({pilot, 45, 300, old}, stamp, false, reason));
+  EXPECT_TRUE(authority.authorize({pilot, 1, 300, authority.generation()}, stamp, false, reason));
+  Authority restarted(2.0, 200);
+  ASSERT_TRUE(restarted.request({pilot, 1, 300}, {false, 8}, stamp, no_jump).granted);
+  EXPECT_FALSE(restarted.authorize({pilot, 2, 300, authority.generation()}, stamp, false, reason));
 }
 }  // namespace onboard_control
