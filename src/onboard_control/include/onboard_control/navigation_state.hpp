@@ -39,7 +39,7 @@ public:
   const std::string & map() const {return map_;}
   const NavigationTransform & task_to_local() const {return task_to_local_;}
 
-  void on_arm();
+  void on_arm(bool airborne_start = false);
   void on_disarm();
   void observe_status(const std::string & data, Flight flight);
   void observe_transform(

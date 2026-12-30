@@ -476,7 +476,7 @@ void OnboardControlNode::on_fcu_state(
       state.mode.c_str(), position.x(), position.y(), position.z());
   }
   if (edge.armed) {
-    navigation_.on_arm();
+    navigation_.on_arm(!flight_.has_online_state());
     if (flight_.task() == ActiveTask::kLand) {
       finish_land(guided_interfaces::msg::CommandResult::STATUS_FAILED,
         "上次降落尚未确认，飞行器已重新武装");

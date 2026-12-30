@@ -121,7 +121,8 @@ void OnboardControlNode::on_navigation_status(const std_msgs::msg::String::Share
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   try {
     navigation_.observe_status(message->data,
-      {fcu_.state().armed, fcu_.landing().airborne, flight_.task() != ActiveTask::kNone});
+      {fcu_.state().armed, fcu_.landing().airborne,
+        flight_.engaged() || flight_.task() != ActiveTask::kNone});
     navigation_.refresh_transform(local_origin(calibration_evidence_.samples().extnav));
   } catch (const std::exception & error) {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Invalid Odin navigation status: %s", error.what());

@@ -19,8 +19,13 @@ std::string identity(const std::string & frame, const std::string & map, const s
 }
 }  // namespace
 
-void NavigationState::on_arm()
+/** A restarted process can see an armed FCU before Odin has reported any identity. */
+void NavigationState::on_arm(bool airborne_start)
 {
+  if (airborne_start && !driver_seen_) {
+    armed_identity_.reset();
+    return;
+  }
   armed_identity_ = identity(frame_, map_, session_);
 }
 
@@ -50,6 +55,11 @@ void NavigationState::observe_status(const std::string & data, Flight flight)
   // Drivers can report null or a negative sentinel when no map transform is available.
   const auto age = tf_age.is_number() ? tf_age.get<double>() : -1.0;
   const auto incoming = identity(mode, map, session);
+  if (!driver_seen_ && flight.armed && !armed_identity_) {
+    // Only an idle observer may adopt the first identity. A command already using
+    // the local frame must keep that frame even when the first status arrives late.
+    armed_identity_ = flight.has_task ? identity(frame_, map_, session_) : incoming;
+  }
   if (incoming != identity(frame_, map_, session_) && driver_seen_) {
     if (flight.armed || flight.airborne || flight.has_task) {
       fault_ = "Odin 工作模式、地图或设备会话在飞行任务中改变，请落地后重新连接";
