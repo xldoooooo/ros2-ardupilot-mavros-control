@@ -117,20 +117,19 @@ void OnboardControlNode::avoidance_tick()
   publish_avoidance_path();
   const auto steady_now = SteadyClock::now();
   const auto & state = fcu_.state();
+  // Do not let the independent retry timer reclaim control from the pilot.
+  if (flight_.external_control()) {return;}
   if (avoidance_land_latched_ && state.armed && state.connected && state.mode != "LAND") {
+    if (!avoidance_last_land_attempt_) {return;}
+    const auto elapsed = std::chrono::duration<double>(steady_now - *avoidance_last_land_attempt_);
     // A negative ACK or temporarily missing service must not strand a latched timeout in GUIDED.
     // Only this avoidance timeout path retries; original non-avoidance LAND semantics remain intact.
-    if (avoidance_land_service_request_ &&
-      std::chrono::duration<double>(steady_now - avoidance_last_land_attempt_).count() > 2.0)
-    {
+    if (avoidance_land_service_request_ && elapsed.count() > 2.0) {
       set_mode_client_->remove_pending_request(*avoidance_land_service_request_);
       avoidance_land_service_request_.reset();
       ++avoidance_land_request_generation_;
     }
-    if (!avoidance_land_service_request_ &&
-      std::chrono::duration<double>(steady_now - avoidance_last_land_attempt_).count() >= 1.0)
-    {
-      avoidance_last_land_attempt_ = steady_now;
+    if (!avoidance_land_service_request_ && elapsed.count() >= 1.0) {
       if (flight_.task() == ActiveTask::kLand) {send_land_mode_request(flight_.command(), true);}
       else {start_land(CommandIdentity{"onboard-avoidance-land",
           ++avoidance_request_sequence_, "failsafe_land"}, true);}

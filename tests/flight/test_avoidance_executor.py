@@ -310,6 +310,12 @@ def test_dob_survives_motion_hover_and_waypoint_cancel_until_control_stops(avoid
     h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_IDLE)
     h.state.mode = "GUIDED"
     h.until(lambda: h.status[-1].autopilot_mode == "GUIDED")
+    # Returning the switch alone cannot undo pilot takeover during this sortie.
+    assert not h.command(hover).accepted
+    h.state.armed = False
+    h.until(lambda: h.status[-1].on_ground)
+    h.state.armed = True
+    h.until(lambda: h.status[-1].armed)
     assert h.command(hover).accepted
     h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_HOVER)
     h.spin(.1)

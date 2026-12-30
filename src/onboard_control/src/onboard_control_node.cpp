@@ -26,6 +26,8 @@ namespace
 constexpr char kInterfaceVersion[] = "3.8";
 // Fixed reliable progress text shared with V5. Only after both dispatch and FCU readback.
 constexpr char kLandConfirmed[] = "飞控已回读 LAND，等待落地和解除武装";
+// State has no RC provenance. V5 also uses “模式被外部切换” to classify interruptions.
+constexpr char kExternalControl[] = "飞控模式被外部切换，本架次交由外部接管，等待飞控确认解除武装";
 constexpr std::size_t kMaximumWaypoints = 256;
 constexpr double kPi = 3.14159265358979323846;
 // Preserve the existing 20 m takeoff limit as an actual climb, not a task-frame Z limit.
@@ -485,6 +487,27 @@ void OnboardControlNode::on_fcu_state(
       StatusLogLevel::kDebug);
   }
 
+  // Re-arming must never revive an old retry, even if ExtendedState missed touchdown.
+  if (state.connected && !state.armed) {avoidance_last_land_attempt_.reset();}
+  // Retire autonomous actions in the State callback, before the next map or safety tick.
+  const bool was_external = flight_.external_control();
+  if (flight_.observe_control_mode(state.connected, state.armed, state.mode)) {
+    navigation_.end_hold();
+    link_loss_started_.reset();
+    avoidance_last_land_attempt_.reset();
+    if (flight_.task() == ActiveTask::kLand) {
+      finish_land(guided_interfaces::msg::CommandResult::STATUS_CANCELLED,
+        "飞控模式被外部切换，外部已接管，降落结果未确认");
+    }
+    waypoint_task_.discard_source();
+    release_task_state(TaskExit::kExternalMode, kExternalControl);
+    failsafe_reason_ = kExternalControl;
+    set_status_message(kExternalControl, StatusLogLevel::kWarn);
+  } else if (was_external && !flight_.external_control()) {
+    clear_failsafe_locked();
+    set_status_message("飞控已确认解除武装，外部接管结束");
+  }
+
   if (edge.disarmed) {
     navigation_.on_disarm();
     waypoint_task_.discard_source();
@@ -603,8 +626,21 @@ bool OnboardControlNode::authorize_command(
   const Authority::Envelope & event,
   std::string & reason)
 {
-  return authority_.authorize(
-    event, [&stamp] {return rclcpp::Time(stamp).nanoseconds();}, fcu_session_.active(), reason);
+  if (!authority_.authorize(
+      event, [&stamp] {return rclcpp::Time(stamp).nanoseconds();}, fcu_session_.active(), reason))
+  {
+    return false;
+  }
+  // Consume the sequence even when pilot ownership prevents execution.
+  if (!flight_.has_online_state()) {
+    reason = "尚未收到在线飞控状态，暂不能执行飞行命令";
+    return false;
+  }
+  if (flight_.external_control()) {
+    reason = kExternalControl;
+    return false;
+  }
+  return true;
 }
 
 void OnboardControlNode::warn_clock_jump(double seconds) const
@@ -759,6 +795,10 @@ void OnboardControlNode::on_flight_command(
       break;
     case FlightCommand::Request::COMMAND_TAKEOFF: {
       command.name = "takeoff";
+      if (flight_.fcu_landing()) {
+        response->message = "飞控已进入 LAND，拒绝切回 GUIDED 起飞";
+        return;
+      }
       if (!ground_origin_ready(reason)) {
         response->message = "拒绝起飞：" + reason;
         return;
@@ -900,6 +940,10 @@ void OnboardControlNode::on_execute_waypoints(
       request->stamp, {request->source_id, request->sequence, request->ttl_ms}, reason))
   {
     response->message = reason;
+    return;
+  }
+  if (flight_.fcu_landing()) {
+    response->message = "飞控已进入 LAND，拒绝切回 GUIDED 执行航点";
     return;
   }
   if (!fcu_.state().connected || !measurements_.pose().valid) {
@@ -1603,7 +1647,9 @@ void OnboardControlNode::control_tick()
   // This threshold only selects diagnostic events; it does not gate the controller.
   if (diagnostic_period_ms_ >= kDiagnosticSlowMs) {record_control_diagnostic("control_gap", false, now);}
 
-  navigation_tick(now, dt_seconds);
+  if (!flight_.has_online_state() || flight_.external_control()) {return;}
+  // A cancelled LAND ticket can leave the FCU descending. Do not re-enter a map hold.
+  if (!flight_.fcu_landing()) {navigation_tick(now, dt_seconds);}
   enforce_safety(now);
 
   if (flight_.task() == ActiveTask::kTakeoff) {
@@ -1845,14 +1891,6 @@ void OnboardControlNode::enforce_safety(const SteadyTime & now)
     trigger_failsafe_land("本地位置或速度遥测无效/超时");
     return;
   }
-  if (raw_control_mode && state.mode != "GUIDED") {
-    flight_.external_takeover();
-    failsafe_reason_ = "飞控模式被外部切换，机载服务已停止发送 setpoint";
-    release_task_state(TaskExit::kExternalMode, failsafe_reason_);
-    set_status_message(failsafe_reason_, StatusLogLevel::kError);
-    return;
-  }
-
   if (authority_.active() && !lost_grant) {
     // Each continuous outage gets its own hold period after heartbeats recover.
     link_loss_started_.reset();
@@ -1886,7 +1924,7 @@ void OnboardControlNode::trigger_link_loss_hold(const SteadyTime & now)
 
 void OnboardControlNode::trigger_failsafe_land(const std::string & reason)
 {
-  if (failsafe_land_requested_ || flight_.mode() == FlightMode::kLand) {
+  if (flight_.external_control() || failsafe_land_requested_ || flight_.mode() == FlightMode::kLand) {
     return;
   }
   failsafe_reason_ = reason;

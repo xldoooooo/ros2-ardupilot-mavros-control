@@ -125,7 +125,7 @@ def test_guided_reply_cannot_borrow_a_later_grant(avoidance_node, change):
     assert h.status[-1].waypoint_count == 0 and not h.status[-1].waypoint_configuration_locked
 
 
-@pytest.mark.parametrize("change", ["reacquire", "armed-reconnect", "armed-reboot"])
+@pytest.mark.parametrize("change", ["reacquire", "armed-reconnect", "armed-reboot", "armed-takeover"])
 def test_release_during_arm_cannot_start_climb_after_reacquisition(avoidance_node, change):
     """Delay an arming callback across ownership or a session change with an armed readback."""
     h = avoidance_node
@@ -162,7 +162,12 @@ def test_release_during_arm_cannot_start_climb_after_reacquisition(avoidance_nod
     else:
         h.state.armed = True
         h.until(lambda: h.status[-1].armed)
-        if change == "armed-reconnect":
+        if change == "armed-takeover":
+            h.state.mode = "LOITER"
+            h.until(lambda: h.status[-1].autopilot_mode == "LOITER")
+            h.state.mode = "GUIDED"
+            h.until(lambda: h.status[-1].autopilot_mode == "GUIDED")
+        elif change == "armed-reconnect":
             h.state.connected = False
             h.until(lambda: not h.status[-1].fcu_connected and h.status[-1].armed)
             h.state.connected = True
