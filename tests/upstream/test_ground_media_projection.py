@@ -70,6 +70,49 @@ def test_finished_flight_waits_for_media_and_reports_completion_only_once() -> N
     assert not projector._completed_missions
 
 
+def test_active_mission_grant_is_independent_of_current_owner() -> None:
+    """交接时现持权与执行中命令来自不同实例，只按原指令的完整身份上报到点。"""
+    from guided_interfaces.msg import ControlStatus
+    from ground_station_core.config import INTERFACE_VERSION
+    from ground_station_core.ros_controller import GroundStationRosController
+
+    sent, failures = [], []
+    projector = _projector(sent)
+    projector.begin_mission(8, "inspection", (10,), source_id="gui-one", lease_generation=42)
+    projector._fail_delivery = failures.append
+    client = GroundStationRosController(source_id="gui-one")
+    current = _record(lease_generation=42)
+    projector.observe_ground_media((current,))
+    for source, active, owner in (("gui-one", 41, 42), ("other", 42, 42), ("gui-one", 42, 43)):
+        client._state.update(ControlStatus(
+            interface_version=INTERFACE_VERSION, lease_owner="gui-one", lease_generation=owner,
+            active_command_sequence=8, active_command_source_id=source, active_command_lease_generation=active,
+            control_mode=4, waypoint_count=2, waypoint_index=2,
+        ))
+        projector.observe_vehicle(client.snapshot(), "hardware")
+        events = [msg["uavStatus"] for msg in sent if msg["uavStatus"] in ("03", "09")]
+        assert events == (["03", "09"] if owner == 43 else [])
+
+    _complete(projector)
+    projector.observe_ground_media((current, _record(
+        "video", lease_generation=42, metadata={"source_id": "gui-one", "lease_generation": 41},
+    )))
+    assert not any(msg["uavStatus"] == "08" for msg in sent)
+    projector.observe_ground_media((current, _record("delivery", state="failed", lease_generation=42)))
+    assert failures[0]["lease_generation"] == 42
+
+
+def test_old_and_new_failure_notifications_do_not_coalesce(tmp_path) -> None:
+    """同源同号的多代次失败通知各自保留，重启后仍按原代次投递。"""
+    reader = GroundMediaReader(lambda *args: None, config_path=tmp_path / "media.json")
+    for generation in (41, 42, 42):
+        reader.fail_delivery({"source_id": "gui-one", "mission_sequence": 8, "lease_generation": generation})
+    reader._persist_failures()
+    reader = GroundMediaReader(lambda *args: None, config_path=tmp_path / "media.json")
+    reader._restore_failures()
+    assert [value["lease_generation"] for value in reader._pending_failures.values()] == [41, 42]
+
+
 def test_media_identity_rejects_other_aircraft_source_task_and_photo() -> None:
     """相同任务序号或photoNo不得冒充本轮，HTTP路径也不能交给FTP客户端。"""
     sent = []
