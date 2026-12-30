@@ -315,6 +315,7 @@ legacy_isolated bash tests/run.sh --tests tests/*/replay_*.py -- -s -ra --tb=sho
 | --- | --- |
 | [A、B、F2–F6（已转常规）](../tests/flight/test_flight_protection.py) | 延迟 GUIDED 回执、LAND 证据、残缺导航、终态、状态发布阻塞与真实断流、过期心跳、落地证据中断。配合 `test_start_authority.py`、`test_flight_state.py` 和 `test_navigation_executor.py` 复测 |
 | [跨持权期首次送达](../tests/flight/test_flight_authority.py) | 同名重获后，旧 HOVER 即使仍在 TTL 内也须拒绝。另测新持权期时钟回拨约 140 ms、普通续租、同名客户端重启、旧释放和五类命令的跨期重放 |
+| [组合任务跨期](../tests/upstream/test_task_lifecycle.py) | 对同一来源和连接，依次提供起飞、航点和降落时的持权代次。41→41→41 正常完成，41→42→42 止于起飞，41→41→42 止于航点。再测切客户端、倒计时内取消、异常清除、独立人工降落、旧仿真调用 |
 | [F1 外部接管](../tests/flight/test_external_takeover.py) | 先后切换地图、飞控模式及心跳，检查重获授权、返回 GUIDED、断联默认未武装、降落票变更及延迟回执。飞控在线解除武装前须无新 LAND、姿态输出或任务。以无人接管时保护照常触发为对照 |
 | [到点告警](../tests/flight/replay_flight.py) | 观察到点告警后持续漂移、重新停稳与明确取消的抓拍和索引 |
 | [C、D、G1（已转常规）](../tests/upstream/test_station_routing.py) | 内存报文经过收件、V5 与投影器。无效替换、切站、同号异站、无 UUID 旧工具、迟到回执和拒绝后的人工处置入口 |
