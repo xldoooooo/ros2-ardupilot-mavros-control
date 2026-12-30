@@ -432,10 +432,14 @@ def test_late_failure_cannot_stop_or_claim_a_different_grant(tmp_path):
     try:
         media.session(current)
         media.session(dict(notice('new', mission=0, action='start'), source_id='onboard-flight'))
+        media.session(dict(notice('new'), lease_generation=41))
+        media.session(notice('new'))
         assert media.sessions['uav002'].metadata['mission_sequence'] == 8
         assert media.delivery_status('uav002', 'new')['lease_generation'] == 42
         with pytest.raises(ValueError, match='任务'):
             media.fail_delivery(dict(failure, aircraft_id='uav002', session_id='new', lease_generation=41))
+        with pytest.raises(ValueError, match='任务'):
+            media.fail_delivery(dict(action='fail', aircraft_id='uav002', session_id='new', error='old client'))
         media.session(dict(notice('old'), lease_generation=41))
         media.session(notice('archive'))
         assert media.delivery_status('uav002', 'old')['error'] == 'previous'
