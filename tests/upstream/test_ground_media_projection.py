@@ -320,6 +320,26 @@ def test_invalid_timeout_uses_ten_minutes(monkeypatch) -> None:
     assert sent[-1]["data"] == {"reason": "录像交付超时"}
 
 
+def test_photo_after_video_and_next_submission_keeps_the_original_grant() -> None:
+    """已发08后上一轮抓拍才回执，新轮同票同抓拍序号仍分别补09。"""
+    sent = []
+    projector = _projector(sent)
+    projector.begin_mission(8, "inspection", (10,), source_id="gui-one", lease_generation=41)
+    _complete(projector)
+    projector.observe_ground_media((_record("video", lease_generation=41),))
+    assert sent[-1]["uavStatus"] == "08"
+    projector.begin_mission(8, "inspection", (20,), source_id="gui-one", lease_generation=42)
+    projector.observe_ground_media((_record(lease_generation=42, ftp_path="/new.jpg"),))
+    event = VideoCaptureEvent(1, "gui-one", 42, True, 2, 8, 1, "-3", "", "", 41)
+    projector.observe_video_capture(event)
+    assert not any(msg["uavStatus"] == "09" for msg in sent)
+    projector.observe_ground_media((_record(lease_generation=42, ftp_path="/new.jpg"),
+                                    _record(lease_generation=41, ftp_path="/old.jpg")))
+    projector.observe_video_capture(replace(event, lease_generation=42))
+    assert [(msg["data"]["pointNo"], msg["data"]["pointPic"]) for msg in sent
+            if msg["uavStatus"] == "09"] == [("10", "/old.jpg"), ("20", "/new.jpg")]
+
+
 def test_late_photo_after_success_does_not_block_later_completion() -> None:
     """首轮照片晚到仍补09，第二轮08无需等待该照片。"""
     sent = []
