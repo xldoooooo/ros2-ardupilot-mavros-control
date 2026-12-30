@@ -25,6 +25,16 @@ def _clock(stamp):
     return SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=stamp)))
 
 
+def _observe_grant(client, generation):
+    """Deliver an active grant for this client, as distinct from another same-named process."""
+    from guided_interfaces.msg import ControlStatus
+
+    client._state.update(ControlStatus(
+        interface_version=INTERFACE_VERSION, lease_owner=client.source_id, lease_active=True,
+        lease_client_instance=client._lease.client_instance, lease_generation=generation,
+    ))
+
+
 def test_ticket_assignment_and_dispatch_share_one_order(monkeypatch):
     """G9：暂停第一张票的投递，维护线程和界面 LAND 必须按取号顺序发送。"""
     client = GroundStationRosController(source_id="local")
@@ -67,13 +77,13 @@ def test_ticket_assignment_and_dispatch_share_one_order(monkeypatch):
 def test_command_queue_sends_one_stamped_message_at_a_time(monkeypatch) -> None:
     """运动、两次独立 LAND 与维护命令共用序号，每轮只取一次发送戳。"""
     from builtin_interfaces.msg import Time
-    from guided_interfaces.msg import ControlStatus, MotionIntent
+    from guided_interfaces.msg import MotionIntent
     from guided_interfaces.srv import FlightCommand, SetGpsOrigin, SetNavigationMode
     from rclpy.serialization import deserialize_message, serialize_message
 
     monkeypatch.setattr(time, "monotonic", lambda: 20.)
     client = GroundStationRosController(source_id="local")
-    client._state.update(ControlStatus(interface_version=INTERFACE_VERSION, lease_owner="local", lease_active=True))
+    _observe_grant(client, 41)
     client.enable_control()
     sent, stamps = [], []
 
@@ -112,6 +122,7 @@ def test_command_queue_sends_one_stamped_message_at_a_time(monkeypatch) -> None:
         assert len(sent) == len(stamps) == ticket
         _, message = sent[-1]
         assert (message.source_id, message.sequence, message.ttl_ms) == ("local", ticket, 1500)
+        assert message.lease_generation == 41
         assert (message.header.stamp if ticket == 1 else message.stamp) == stamps[-1]
 
     endpoints, messages = zip(*sent)
@@ -136,7 +147,8 @@ def test_in_flight_service_cannot_complete_in_next_connection():
     lease = ControlLease("local", events)
     lease.enable()
     commands = queue.Queue()
-    snapshot = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION, control_authority=True)
+    snapshot = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION,
+                               control_authority=True, lease_generation=41)
 
     def connect(future):
         service = SimpleNamespace(service_is_ready=lambda: True, call_async=lambda request: future)
@@ -148,7 +160,7 @@ def test_in_flight_service_cannot_complete_in_next_connection():
 
     first, second = Future(), Future()
     old = connect(first)
-    commands.put(CommandRequest(1, "navigation_mode", "map"))
+    commands.put(CommandRequest(1, "navigation_mode", "map", lease_generation=41))
     old.send_one()
     assert 1 in old.pending_deadlines()
     old.disconnect()
@@ -156,7 +168,7 @@ def test_in_flight_service_cannot_complete_in_next_connection():
     assert not old.pending_deadlines() and not results.results_after(0)
 
     active = connect(second)
-    commands.put(CommandRequest(2, "navigation_mode", "odom"))
+    commands.put(CommandRequest(2, "navigation_mode", "odom", lease_generation=41))
     active.send_one()
     second.set_result(SimpleNamespace(accepted=True, message="新域接受"))
     active.poll_services()
@@ -236,11 +248,11 @@ def test_takeoff_late_service_rejection_releases_the_original_station_ticket():
 def _flight_link(*, motion=None, stamp=None):
     """让真实地面客户端提交内存服务请求，保留每张票对应的 future。"""
     from builtin_interfaces.msg import Time
-    from guided_interfaces.msg import ControlStatus, MotionIntent
+    from guided_interfaces.msg import MotionIntent
     from guided_interfaces.srv import FlightCommand, SetNavigationMode
 
     client = GroundStationRosController(source_id="local")
-    client._state.update(ControlStatus(interface_version=INTERFACE_VERSION, lease_owner="local", lease_active=True))
+    _observe_grant(client, 41)
     client.enable_control()
     sent = {}
 
@@ -293,12 +305,10 @@ def _queue_profiles(client):
 
 def test_queue_wait_distribution_on_immediate_memory_dispatch():
     """常规对照用本地单线程立即取件，按命令分开记录，运动样本有界。"""
-    from guided_interfaces.msg import ControlStatus
-
     published = []
     client, link, sent = _flight_link(motion=published.append)
     for _ in range(20):
-        client._state.update(ControlStatus(interface_version=INTERFACE_VERSION, lease_owner="local", lease_active=True))
+        _observe_grant(client, 41)
         for _ in range(26):
             client.adjust_velocity(0.125, 0., 0., 0.)
             link.send_one()
@@ -318,7 +328,6 @@ def test_queue_wait_distribution_on_immediate_memory_dispatch():
 def test_queue_wait_measures_backlog_without_changing_increment_policy(monkeypatch, takeover):
     """G8：受控堵塞下对照原 FIFO 与假设只丢弃超期增量，后者可能漏掉归零。"""
     from builtin_interfaces.msg import Time
-    from guided_interfaces.msg import ControlStatus
 
     now = 90.
     monkeypatch.setattr(time, "monotonic", lambda: now)
@@ -334,7 +343,7 @@ def test_queue_wait_measures_backlog_without_changing_increment_policy(monkeypat
     operator = client.request_hover() if takeover == "hover" else client.request_land()
     now = 110.
     # 保持机载遥测新鲜，单独注入本地队列延迟。
-    client._state.update(ControlStatus(interface_version=INTERFACE_VERSION, lease_owner="local", lease_active=True))
+    _observe_grant(client, 41)
     link.send_one()
     message = published[-1]
     assert (message.sequence, message.header.stamp.sec, message.ttl_ms) == (motion, 110, 1500)
@@ -363,7 +372,7 @@ def test_service_and_reliable_topic_have_one_conclusion(monkeypatch, first):
     client, link, sent = _flight_link()
     ticket = client.request_land()
     link.send_one()
-    topic = RemoteResult(sequence=ticket, source_id="local", command="land", message="申请中", final=False)
+    topic = RemoteResult(sequence=ticket, lease_generation=41, source_id="local", command="land", message="申请中", final=False)
     results = client._command_results
     if first in {"progress", "success"}:
         results.ingest(topic, True)
@@ -410,7 +419,7 @@ def test_service_timeout_keeps_current_future_until_resolution_or_disconnect(mon
         link.send_one()
     unknown, = client.results_after(0)
     assert not unknown.final and "结果未知" in unknown.message
-    topic = SimpleNamespace(sequence=ticket, source_id="local", command="takeoff", message="到达", final=True)
+    topic = SimpleNamespace(sequence=ticket, lease_generation=41, source_id="local", command="takeoff", message="到达", final=True)
     if later == "progress":
         topic.message, topic.final = "上升中", False
         client._command_results.ingest(topic, True)
@@ -454,7 +463,7 @@ def test_result_requires_current_connection_source_ticket_and_command():
     first, second = client.request_land(), client.request_hover()
     link.send_one()
     link.send_one()
-    topic = RemoteResult(sequence=first, source_id="other", command="land", final=True)
+    topic = RemoteResult(sequence=first, lease_generation=41, source_id="other", command="land", final=True)
     results = client._command_results
     results.ingest(topic, True)
     topic.source_id, topic.command = "local", "hover"
@@ -619,9 +628,10 @@ def test_lease_grant_before_status_and_release_during_reacquisition(monkeypatch)
 
     client.enable_control()
     client._lease.update(endpoints, state, client.snapshot)
-    state.future.set_result(AcquireControl.Response(granted=True))
+    state.future.set_result(AcquireControl.Response(granted=True, lease_generation=41))
     for now in (20., 20.125, 20.25, 21.):
         client._lease.update(endpoints, state, client.snapshot)
+    assert [beat.lease_generation for beat in heartbeats] == [41, 41]
     assert [(beat.sequence, beat.header.stamp) for beat in heartbeats] == [
         (2, Time(sec=20)), (3, Time(sec=20, nanosec=250_000_000)),
     ]
@@ -631,9 +641,11 @@ def test_lease_grant_before_status_and_release_during_reacquisition(monkeypatch)
     assert not client.control_enabled
     client._lease.update(endpoints, state, client.snapshot)
     assert len(requests) == 2
-    state.future.set_result(AcquireControl.Response(granted=True))
+    state.future.set_result(AcquireControl.Response(granted=True, lease_generation=42))
     client._lease.update(endpoints, state, client.snapshot)
     release = requests[-1]
+    assert [req.lease_generation for req in requests] == [0, 0, 42]
+    assert all(req.client_instance == client._lease.client_instance != 0 for req in requests)
     assert release.release and release.sequence == 5 and release.stamp == Time(sec=21)
     state.release_future.set_result(AcquireControl.Response(granted=True))
     now = 23.
@@ -641,3 +653,32 @@ def test_lease_grant_before_status_and_release_during_reacquisition(monkeypatch)
     assert state.release_future is None and not client.control_enabled
     assert len(requests) == 3 and len(heartbeats) == 2
     assert all((msg.source_id, msg.lease_duration_ms) == ("local", 1500) for msg in requests + heartbeats)
+
+
+def test_queued_command_and_results_cannot_borrow_a_reacquired_grant():
+    """同名、同连接重获控制后拒绝旧输入，但仍按原票接收已发送命令的终态。"""
+    from guided_interfaces.msg import CommandResult as RemoteResult
+
+    client, link, sent = _flight_link()
+    earlier = client.request_land()
+    link.send_one()
+    stale = client.request_hover()
+    _observe_grant(client, 42)
+    fresh = client.request_hover()
+    link.send_one()
+    link.send_one()
+    assert list(sent) == [earlier, fresh]
+    cancelled = client.wait_for_result(stale, 0)
+    assert not cancelled.success and "持权" in cancelled.message
+
+    topic = RemoteResult(sequence=fresh, source_id="local", command="hover", final=True)
+    for wrong in (0, 41):
+        topic.lease_generation = wrong
+        client._command_results.ingest(topic, True)
+    assert client.wait_for_result(fresh, 0) is None
+    topic.lease_generation = 42
+    client._command_results.ingest(topic, True)
+    assert client.wait_for_result(fresh, 0).success
+    topic.sequence, topic.command, topic.lease_generation = earlier, "land", 41
+    client._command_results.ingest(topic, True)
+    assert client.wait_for_result(earlier, 0).success

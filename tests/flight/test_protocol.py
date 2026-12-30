@@ -28,12 +28,12 @@ def test_protocol_version_is_synchronized_across_deployments() -> None:
         for package in ("guided_interfaces", "onboard_control", "guided_sim")
     }
 
-    assert INTERFACE_VERSION == "3.9"
-    assert package_versions == {"3.9.0"}
+    assert INTERFACE_VERSION == "3.10"
+    assert package_versions == {"3.10.0"}
 
 
 def test_ground_waypoint_codes_match_protocol() -> None:
-    """按 3.9 协议约定核对地面枚举和能力号，防止两端同步误改。"""
+    """按 3.10 协议约定核对地面枚举和能力号，防止两端同步误改。"""
     assert WaypointFlightStrategy.__members__ == {
         "STRAIGHT": 0, "AVOID": 1, "HOVER_ON_OBSTACLE": 2, "LINE_FOLLOW": 3,
     }

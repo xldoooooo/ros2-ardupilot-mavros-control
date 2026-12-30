@@ -28,7 +28,8 @@ def _endpoints(requests, ready=True):
 def test_late_release_cannot_confirm_another_term():
     """A timed-out release in the same ROS context cannot acknowledge a later grant."""
     lease, state, requests = ControlLease("test", EventLog()), LeaseProgress(), []
-    snapshot = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION, control_authority=True)
+    snapshot = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION,
+                               control_authority=True, lease_generation=41)
     endpoints = _endpoints(requests)
     lease.enable()
     with ThreadPoolExecutor(max_workers=1) as worker:
@@ -41,7 +42,7 @@ def test_late_release_cannot_confirm_another_term():
         lease.enable()
         lease.update(endpoints, state, lambda: snapshot)
         assert [(r.sequence, r.release) for r, _ in requests] == [(1, True), (2, False)]
-        requests[1][1].set_result(SimpleNamespace(granted=True))
+        requests[1][1].set_result(SimpleNamespace(granted=True, lease_generation=42))
         state.last_heartbeat = float("inf")  # This test has no heartbeat publisher.
         lease.update(endpoints, state, lambda: snapshot)
         assert state.granted_hint
@@ -51,6 +52,7 @@ def test_late_release_cannot_confirm_another_term():
             requests[0][1].set_result(SimpleNamespace(granted=True))
         lease.update(endpoints, state, lambda: snapshot)
         assert [(r.sequence, r.release) for r, _ in requests] == [(1, True), (2, False), (3, True)]
+        assert [r.lease_generation for r, _ in requests] == [41, 0, 42]
         assert not second.done()
         requests[2][1].set_result(SimpleNamespace(granted=False, message="denied"))
         lease.update(endpoints, state, lambda: snapshot)
@@ -61,7 +63,8 @@ def test_late_release_cannot_confirm_another_term():
 def test_release_requires_ack(outcome):
     """A completed call or a stopped executor does not necessarily confirm a release."""
     lease, state, requests = ControlLease("test", EventLog()), LeaseProgress(), []
-    snapshot = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION, control_authority=True)
+    snapshot = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION,
+                               control_authority=True, lease_generation=41)
     endpoints = _endpoints(requests, ready=outcome != "missing")
     lease.enable()
     with ThreadPoolExecutor(max_workers=1) as worker:
@@ -105,6 +108,8 @@ def test_unanswered_acquire_cannot_hold_release_open(monkeypatch, outcome):
         now += .6
         lease.update(endpoints, state, lambda: snapshot)
         assert [(r.sequence, r.release) for r, _ in requests] == [(1, False), (2, True)]
+        assert requests[1][0].cancel_acquire_sequence == requests[0][0].sequence
+        assert requests[1][0].lease_generation == 0
         requests[1][1].set_result(SimpleNamespace(granted=True))
         lease.update(endpoints, state, lambda: snapshot)
         assert result.result(timeout=.5)
@@ -112,3 +117,21 @@ def test_unanswered_acquire_cannot_hold_release_open(monkeypatch, outcome):
         requests[0][1].set_result(SimpleNamespace(granted=True))
     lease.update(endpoints, state, lambda: snapshot)
     assert not lease.enabled and not state.granted_hint and len(requests) == 2
+
+
+def test_lost_grant_reply_does_not_block_a_later_acquisition(monkeypatch):
+    """An unanswered service call cannot permanently block acquisition after an outage."""
+    now = 20.
+    monkeypatch.setattr("time.monotonic", lambda: now)
+    lease, state, requests = ControlLease("test", EventLog()), LeaseProgress(), []
+    snapshot = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION)
+    endpoints = _endpoints(requests)
+    lease.enable()
+    lease.update(endpoints, state, lambda: snapshot)
+    now += requests[0][0].lease_duration_ms / 1000 + 1
+    lease.update(endpoints, state, lambda: snapshot)
+    assert [(r.sequence, r.lease_generation) for r, _ in requests] == [(1, 0), (2, 0)]
+    assert requests[0][1].cancelled()
+    requests[1][1].set_result(SimpleNamespace(granted=True, lease_generation=0))
+    lease.update(endpoints, state, lambda: snapshot)
+    assert not state.granted_hint and lease.error

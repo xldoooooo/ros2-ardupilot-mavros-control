@@ -184,7 +184,7 @@ def test_line_follow_requires_protocol_but_not_planner_or_visible_line() -> None
         panel.add_button.click()
         panel.strategy_combo.setCurrentIndex(1)
         panel.strategy_combo.setCurrentIndex(3)
-        for version, protocol in (("3.7", 1), ("3.8", 0)):
+        for version, protocol in (("3.7", 1), ("3.10", 0)):
             ros.current_snapshot = replace(
                 ros.current_snapshot, interface_version=version, line_follow_protocol=protocol,
             )

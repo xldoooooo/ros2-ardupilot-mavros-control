@@ -111,7 +111,10 @@ def test_delayed_put_cannot_replay_intent_in_a_new_context(monkeypatch, restart)
         resume.set()
         producer.join(5)
     assert not producer.is_alive()
-    client._state.update(ControlStatus(interface_version=INTERFACE_VERSION, lease_owner="offline", lease_active=True))
+    client._state.update(ControlStatus(
+        interface_version=INTERFACE_VERSION, lease_owner="offline", lease_active=True,
+        lease_generation=41, lease_client_instance=client._lease.client_instance,
+    ))
     client.enable_control()
     sent = []
     clock = SimpleNamespace(now=lambda: SimpleNamespace(to_msg=Time))
@@ -149,6 +152,7 @@ def test_reconnect_during_preparation_cannot_replay_a_request(monkeypatch, opera
         client._state.update(ControlStatus(
             interface_version=INTERFACE_VERSION, navigation_frame="odom",
             lease_owner=client.source_id, lease_active=True,
+            lease_generation=41, lease_client_instance=client._lease.client_instance,
         ))
 
     def submit():

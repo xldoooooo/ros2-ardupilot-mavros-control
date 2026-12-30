@@ -111,7 +111,7 @@ def test_clear_abnormal_uses_dedicated_flight_command_code() -> None:
         onboard_available=True,
         interface_version=INTERFACE_VERSION,
         control_authority=True,
-        lease_owner="gcs-clear-abnormal",
+        lease_owner="gcs-clear-abnormal", lease_generation=41,
     )
     controller._state._last_status_time = time.monotonic()
     controller.enable_control()
@@ -159,7 +159,7 @@ def test_status_store_maps_remote_mode_and_lease_owner(monkeypatch) -> None:
     """GUI 展示必须来自机载聚合状态，而不是本地猜测。"""
     monotonic_now = [100.0]
     monkeypatch.setattr(time, "monotonic", lambda: monotonic_now[0])
-    store = _VehicleStateStore("gcs-test")
+    store = _VehicleStateStore("gcs-test", 7)
     vector = SimpleNamespace(x=1.0, y=2.0, z=3.0)
     message = SimpleNamespace(
         header=SimpleNamespace(stamp=SimpleNamespace(sec=7, nanosec=0)),
@@ -195,7 +195,7 @@ def test_status_store_maps_remote_mode_and_lease_owner(monkeypatch) -> None:
         avoidance_state=1,
         avoidance_wait_remaining_seconds=7.5,
         avoidance_detail="NO_PATH：等待地图更新",
-        lease_owner="gcs-test",
+        lease_owner="gcs-test", lease_client_instance=7, lease_generation=41,
         lease_active=True,
         active_command_sequence=44,
         waypoint_index=2,
@@ -284,8 +284,8 @@ def test_endpoint_monitor_counts_consecutive_samples_in_one_connection():
     """前一域的连续发现不能累加到新连接，单发布者还会重新开始计数。"""
     from guided_interfaces.msg import ControlStatus
 
-    store = _VehicleStateStore("gcs")
-    store.update(ControlStatus(lease_active=True, lease_owner="gcs"))
+    store = _VehicleStateStore("gcs", 7)
+    store.update(ControlStatus(lease_active=True, lease_owner="gcs", lease_client_instance=7, lease_generation=41))
     events = EventLog()
     for _ in range(2):
         monitor = StatusMonitor(store, events)
@@ -310,8 +310,8 @@ def test_endpoint_conflict_needs_new_status_to_restore_authority() -> None:
     """冲突切换清空预览，重复轮询保留新样本，解冲突本身不能恢复控制权。"""
     from guided_interfaces.msg import ControlStatus
 
-    store = _VehicleStateStore("gcs")
-    status = ControlStatus(lease_active=True, lease_owner="gcs")
+    store = _VehicleStateStore("gcs", 7)
+    status = ControlStatus(lease_active=True, lease_owner="gcs", lease_client_instance=7, lease_generation=41)
     store.update(status)
     assert store.snapshot().control_authority
     store.set_endpoint_conflict(True)
@@ -342,9 +342,9 @@ def test_stable_endpoint_poll_reuses_snapshot(conflict) -> None:
     """稳定轮询复用不可变快照，避免以机器相关的耗时判断优化是否生效。"""
     from guided_interfaces.msg import ControlStatus
 
-    store = _VehicleStateStore("gcs")
+    store = _VehicleStateStore("gcs", 7)
     store.set_endpoint_conflict(conflict)
-    store.update(ControlStatus(lease_active=True, lease_owner="gcs"))
+    store.update(ControlStatus(lease_active=True, lease_owner="gcs", lease_client_instance=7, lease_generation=41))
     saved = store._snapshot
     store.set_endpoint_conflict(conflict)
     assert store._snapshot is saved
@@ -352,7 +352,7 @@ def test_stable_endpoint_poll_reuses_snapshot(conflict) -> None:
 
 def test_repeated_conflict_revokes_inconsistent_authority() -> None:
     """两个冲突位相同也不能保留相互矛盾的控制权。"""
-    store = _VehicleStateStore("gcs")
+    store = _VehicleStateStore("gcs", 7)
     store.set_endpoint_conflict(True)
     store._snapshot = VehicleSnapshot(endpoint_conflict=True, control_authority=True)
     store.set_endpoint_conflict(True)
@@ -367,7 +367,7 @@ def test_endpoint_poll_reconciles_in_flight_status(monkeypatch, conflict) -> Non
 
     from guided_interfaces.msg import ControlStatus
 
-    store = _VehicleStateStore("gcs")
+    store = _VehicleStateStore("gcs", 7)
     store.set_endpoint_conflict(not conflict)
     entered, resume = Event(), Event()
     transform = store._task_transform
@@ -379,7 +379,7 @@ def test_endpoint_poll_reconciles_in_flight_status(monkeypatch, conflict) -> Non
 
     monkeypatch.setattr(store, "_task_transform", pause)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        pending = pool.submit(store.update, ControlStatus(lease_active=True, lease_owner="gcs"))
+        pending = pool.submit(store.update, ControlStatus(lease_active=True, lease_owner="gcs", lease_client_instance=7, lease_generation=41))
         try:
             assert entered.wait(5)
             store.set_endpoint_conflict(conflict)
@@ -396,12 +396,13 @@ def test_endpoint_poll_reconciles_in_flight_status(monkeypatch, conflict) -> Non
     assert store.preview_samples(0) == samples
 
 
-def test_previous_interface_version_is_rejected_before_command_transport() -> None:
+@pytest.mark.parametrize("old", ["3.7", "3.8", "3.9"])
+def test_previous_interface_version_is_rejected_before_command_transport(old) -> None:
     """旧机载端不得在飞行接口升级后被误判为兼容。"""
     controller = GroundStationRosController(source_id="gcs-version-gate")
     controller._state._snapshot = VehicleSnapshot(
         onboard_available=True,
-        interface_version="3.7",
+        interface_version=old,
         control_authority=True,
         lease_owner="gcs-version-gate",
     )
@@ -412,7 +413,7 @@ def test_previous_interface_version_is_rejected_before_command_transport() -> No
     controller._command_transport(CommandEndpoints(node=None)).send_one()
     result = controller.wait_for_result(ticket, timeout=0.1)
 
-    assert INTERFACE_VERSION == "3.8"
+    assert INTERFACE_VERSION == "3.10"
     assert result is not None
     assert not result.success
     assert "接口版本不兼容" in result.message
@@ -632,3 +633,23 @@ def test_stale_grant_hint_reacquires_after_onboard_restart() -> None:
     assert not state.granted_hint
     assert len(client.requests) == 1
     assert client.requests[0].release is False
+
+
+def test_same_named_station_must_observe_its_own_nonzero_grant():
+    """同名重启不继承旧实例控制权，缺失代次的状态也不能授权。"""
+    from guided_interfaces.msg import ControlStatus
+
+    client = GroundStationRosController(source_id="shared")
+    previous = GroundStationRosController(source_id="shared")
+    status = ControlStatus(
+        interface_version=INTERFACE_VERSION, lease_owner="shared", lease_active=True,
+        lease_generation=41, lease_client_instance=previous._lease.client_instance,
+    )
+    client._state.update(status)
+    assert not client.snapshot().control_authority
+    status.lease_client_instance, status.lease_generation = client._lease.client_instance, 0
+    client._state.update(status)
+    assert not client.snapshot().control_authority
+    status.lease_generation = 42
+    client._state.update(status)
+    assert client.snapshot().control_authority and client.snapshot().lease_generation == 42

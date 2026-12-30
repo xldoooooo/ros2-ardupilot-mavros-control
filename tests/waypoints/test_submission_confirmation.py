@@ -173,6 +173,7 @@ def test_g3_navigation_stays_bound_through_ros_submission(editor, operation, cha
     assert ticket is not None
     client._state.update(ControlStatus(
         interface_version=INTERFACE_VERSION, lease_owner=client.source_id, lease_active=True,
+        lease_generation=41, lease_client_instance=client._lease.client_instance,
         navigation_frame="odom", navigation_map="other" if change == "after_enqueue" else "",
     ))
     client.enable_control()
