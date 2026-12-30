@@ -292,3 +292,57 @@ def test_unanswered_applications_cancelled_before_server_receipt_cannot_reacquir
     for delayed in pending:
         assert not h.call(h.lease, delayed).granted
     assert h.call(h.lease, request(12)).granted
+
+
+@pytest.mark.parametrize("order", ["rejected", "123", "312", "231"])
+def test_exit_after_lease_retry_does_not_leave_the_native_node_owned(avoidance_node, monkeypatch, order):
+    """Deliver ground requests to the real service in a chosen order, withholding ACKs and status."""
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    from guided_interfaces.srv import AcquireControl
+    from ground_station_core import control_lease
+    from ground_station_core.config import INTERFACE_VERSION
+    from ground_station_core.event_log import EventLog
+    from ground_station_core.models import VehicleSnapshot
+
+    h = avoidance_node
+    h.leased = False
+    release = h.request(AcquireControl)
+    release.release, release.lease_duration_ms = True, 3000
+    assert h.call(h.lease, release).granted
+
+    now = 20.
+    monkeypatch.setattr(control_lease, "time", SimpleNamespace(monotonic=lambda: now))
+    requests = []
+
+    def capture(request):
+        future = Future()
+        requests.append((request, future))
+        return future
+
+    endpoints = control_lease.LeaseEndpoints(
+        h.node, SimpleNamespace(service_is_ready=lambda: True, call_async=capture), AcquireControl,
+    )
+    lease, state = control_lease.ControlLease("delayed", EventLog()), control_lease.LeaseProgress()
+    idle = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION)
+    lease.enable()
+    lease.update(endpoints, state, lambda: idle)
+    now += 1.6
+    lease.update(endpoints, state, lambda: idle)
+    if order == "rejected":
+        assert h.call(h.lease, requests[0][0]).granted
+        refused = h.call(h.lease, requests[1][0])
+        assert not refused.granted and refused.owner == "delayed"
+        requests[1][1].set_result(refused)
+        lease.update(endpoints, state, lambda: idle)
+        order = "3"
+    assert not lease.release(True, lambda: idle, timeout=0)
+    now += .6
+    lease.update(endpoints, state, lambda: idle)
+    assert len(requests) == 3 and requests[-1][0].release
+    replies = {key: h.call(h.lease, requests[int(key) - 1][0]) for key in order}
+    requests[-1][1].set_result(replies["3"])
+    lease.update(endpoints, state, lambda: idle)
+    last = replies[order[-1]]
+    assert last.owner == "" and last.lease_remaining_ms == 0

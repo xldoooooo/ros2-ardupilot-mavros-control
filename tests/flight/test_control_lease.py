@@ -182,9 +182,93 @@ def test_late_cancellation_reply_does_not_clear_a_new_grant(monkeypatch):
     now += 1.
     lease.update(endpoints, state, lambda: idle)
     assert requests[-1][0].sequence == 3 and not requests[-1][0].release
+    assert not requests[-1][0].cancel_acquire_sequence
     requests[-1][1].set_result(SimpleNamespace(granted=True, lease_generation=42))
     state.last_heartbeat = float("inf")
     lease.update(endpoints, state, lambda: idle)
     reply.set_result(SimpleNamespace(granted=True))
     lease.update(endpoints, state, lambda: idle)
     assert state.grant_generation == 42 and lease.enabled and len(requests) == 3
+
+
+@pytest.mark.parametrize("retry", ["unanswered", "rejected", "error"])
+def test_exit_withdraws_the_first_unanswered_application_and_its_retry(monkeypatch, retry):
+    """A rejected retry does not prove the first request failed. Wait for the withdrawal ACK."""
+    now = 20.
+    monkeypatch.setattr("time.monotonic", lambda: now)
+    lease, state, requests = ControlLease("test", EventLog()), LeaseProgress(), []
+    endpoints = _endpoints(requests)
+    idle = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION)
+    lease.enable()
+    lease.update(endpoints, state, lambda: idle)
+    now += 1.6
+    lease.update(endpoints, state, lambda: idle)
+    assert requests[0][1].cancelled()
+    if retry == "rejected":
+        requests[1][1].set_result(SimpleNamespace(granted=False, message="续租须提供当前持权代次"))
+    elif retry == "error":
+        requests[1][1].set_exception(RuntimeError("unknown"))
+    lease.update(endpoints, state, lambda: idle)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        release = worker.submit(lease.release, True, lambda: idle, 1.)
+        assert lease._release_requested.wait(.5)
+        now += .6
+        lease.update(endpoints, state, lambda: idle)
+        assert [(r.sequence, r.release, r.cancel_acquire_sequence) for r, _ in requests] == [
+            (1, False, 0), (2, False, 1), (3, True, 1),
+        ]
+        assert not release.done()
+        requests[2][1].set_result(SimpleNamespace(granted=True))
+        lease.update(endpoints, state, lambda: idle)
+        assert release.result(timeout=.5)
+
+
+def test_long_outage_needs_only_one_withdrawal_and_one_pending_future(monkeypatch):
+    """Every retry of the unresolved intent can be cancelled without growing an exit queue."""
+    now = 20.
+    monkeypatch.setattr("time.monotonic", lambda: now)
+    lease, state, requests = ControlLease("test", EventLog()), LeaseProgress(), []
+    endpoints = _endpoints(requests)
+    idle = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION)
+    lease.enable()
+    for _ in range(256):
+        lease.update(endpoints, state, lambda: idle)
+        now += 1.6
+    assert len(requests) == 256
+    assert all(reply.cancelled() for _, reply in requests[:-1])
+    assert not lease.release(True, lambda: idle, timeout=0)
+    lease.update(endpoints, state, lambda: idle)
+    assert len(requests) == 257 and requests[-1][0].release
+    assert {r.cancel_acquire_sequence for r, _ in requests[1:]} == {1}
+
+
+def test_status_recovery_detaches_the_retry_before_reacquisition(monkeypatch):
+    """A late reply cannot revive a grant superseded by status or attach the next application to it."""
+    now = 20.
+    monkeypatch.setattr("time.monotonic", lambda: now)
+    lease, state, requests, beats = ControlLease("test", EventLog()), LeaseProgress(), [], []
+    endpoints = replace(
+        _endpoints(requests), heartbeat_type=lambda: SimpleNamespace(header=SimpleNamespace()),
+        heartbeat_publisher=SimpleNamespace(publish=beats.append),
+    )
+    idle = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION)
+    lease.enable()
+    lease.update(endpoints, state, lambda: idle)
+    now += 1.6
+    lease.update(endpoints, state, lambda: idle)
+    delayed_reply = requests[-1][1]
+    assert delayed_reply.set_running_or_notify_cancel()
+    for generation in (41, 42):
+        now += .3
+        active = replace(idle, control_authority=True, lease_active=True, lease_generation=generation)
+        lease.update(endpoints, state, lambda: active)
+    delayed_reply.set_result(SimpleNamespace(granted=True, lease_generation=41))
+    now += .5
+    lease.update(endpoints, state, lambda: idle)
+    assert [beat.lease_generation for beat in beats] == [41, 42]
+    assert requests[-1][0].sequence == 5 and not requests[-1][0].cancel_acquire_sequence
+    requests[-1][1].set_result(SimpleNamespace(granted=True, lease_generation=43))
+    assert not lease.release(True, lambda: idle, timeout=0)
+    lease.update(endpoints, state, lambda: idle)
+    release = requests[-1][0]
+    assert release.release and release.lease_generation == 43 and not release.cancel_acquire_sequence
