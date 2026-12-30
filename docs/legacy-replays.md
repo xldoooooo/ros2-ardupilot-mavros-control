@@ -37,6 +37,12 @@ function legacy_isolated() {
 }
 ```
 
+### 合成相机与逐机配置
+
+不使用现场标定时，先为私有挂载准备临时相机档案。用 `config/aircraft/simulation` 的 `odin_extrinsics.yaml` 和 `correction` 下的 `camera.conf`、`lens.conf`、`extrinsics.yaml`、`tag_pose.csv`、`general_settings.yaml` 作为模板。只改临时副本。将设备设为不存在的路径，图像设为 1920×1200。另造同尺寸的 `intrinsics.yaml`，主点 (960, 600)，五项畸变为零。共享相机测试中胶带占 39 px，带宽 0.015 m，相机离地 0.91 − 0.01726 m，所以两个焦距均为 `39 × (0.91 − 0.01726) / 0.015 = 2321.124` px。其他测试的 1150 px 焦距在这里会把带宽还原成约 30 mm，巡线不出几何结果。
+
+在上面函数拼装挂载时，用 `--ro-bind` 分别将这一套临时 `correction` 目录和外参文件映射到测试工作区的三个 `uav00*` 档案对应位置。确认私有进程读到临时设备路径，运行修正和航点组。逐机完整性测试 `test_aircraft_correction_configs_are_complete` 的 `uav001`、`uav002`、`uav003` 三项用 `--deselect` 明确排除并报告，保留 simulation 项。合成结果不计入设备验收。
+
 ### 离线仿真兼容组
 
 `visual_simulation` 有用例写地坪缓存，另有三个用例自行创建网络命名空间。在上面的只读 Bubblewrap 中运行前者会报只读错误，后者在本机被嵌套隔离策略拒绝。先预览影响范围，将常规组与此组分开。专用工作区执行以下离线检查，保留每组退出码。需要已有的 EGL 开发库和可用的本机 `unshare`。这组不启动 UE 或连接设备，图形硬件及可选工具跳过项按输出单记。
@@ -314,7 +320,7 @@ legacy_isolated bash tests/run.sh --tests tests/*/replay_*.py -- -s -ra --tb=sho
 | [机型选择（已转常规）](../tests/runtime/test_aircraft_selector.py) | 临时选择文件分别交给 Python、Bash 和 Odin 直接入口，检查所选路径以及非法输入能否被拒绝 |
 | [K7 路径、TF 和连接](../tests/runtime/replay_odin_shutdown.py) | 用替身 SDK 和虚构 USB 探测临时编译驱动、深度图和重投影入口，核对搬迁、根目录退出、异常长度、无效姿态、旧连接回调、重连和收尾。不接设备 |
 
-复核降落时一起跑 [机载顺序](../tests/flight/test_flight_state.py) 和 [上位机投影](../tests/upstream/test_upstream_communication.py)。为保持已有消息布局，可靠进度使用 `飞控已回读 LAND，等待落地和解除武装`。改动时同步核对机载 `kLandConfirmed` 和地面 `_LAND_CONFIRMED`。服务只确认发送、快照显示上一拍 LAND 时均不报 07。只有可靠终态的旧端会延至成功补报。
+复核降落时一起跑 [机载顺序](../tests/flight/test_flight_state.py) 和 [上位机投影](../tests/upstream/test_upstream_communication.py)。可靠进度沿用 `飞控已回读 LAND，等待落地和解除武装`。改动时同步核对机载 `kLandConfirmed` 和地面 `_LAND_CONFIRMED`。服务只确认发送、快照显示上一拍 LAND 或活动命令与回执同票但来源或持权代次不同，均不报 07。若缺少确认进度，可靠成功终态仍可补报。
 
 第二次主批复跑时，[原共享相机用例](../tests/correction/test_shared_camera.py)在 `mismatch.latest()` 偶发断管。原断言保留在常规回归。用下面的命令同时查看自然调度和固定顺序结果。测试只使用合成输入，不会启动真实相机。
 
