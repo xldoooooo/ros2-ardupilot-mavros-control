@@ -264,3 +264,31 @@ def test_ground_client_renews_reports_and_restarts_in_one_private_domain(avoidan
             previous = generation
         finally:
             client.stop()
+
+
+def test_unanswered_applications_cancelled_before_server_receipt_cannot_reacquire(avoidance_node):
+    """An expired owner is still recorded. Out-of-order cancellations must also work in this state."""
+    from guided_interfaces.srv import AcquireControl
+
+    h = avoidance_node
+    h.leased = False
+    release = h.request(AcquireControl)
+    release.release, release.lease_duration_ms = True, 3000
+    assert h.call(h.lease, release).granted
+
+    def request(sequence, cancel=0):
+        return AcquireControl.Request(
+            stamp=h.node.get_clock().now().to_msg(), source_id=release.source_id, client_instance=701,
+            sequence=sequence, lease_duration_ms=300, release=bool(cancel), cancel_acquire_sequence=cancel,
+        )
+
+    first = h.call(h.lease, request(1))
+    assert first.granted
+    h.until(lambda: h.status[-1].lease_generation == first.lease_generation and not h.status[-1].lease_active)
+    assert h.status[-1].lease_owner == release.source_id
+    pending = [request(10), request(13)]
+    for target in reversed(pending):
+        assert not h.call(h.lease, request(target.sequence + 1, cancel=target.sequence)).granted
+    for delayed in pending:
+        assert not h.call(h.lease, delayed).granted
+    assert h.call(h.lease, request(12)).granted

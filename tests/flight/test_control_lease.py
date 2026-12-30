@@ -161,3 +161,30 @@ def test_status_can_recover_a_lost_ack_but_expired_authority_requires_a_new_gran
     lease.update(endpoints, state, lambda: idle)
     assert len(beats) == 2
     assert [(r.sequence, r.lease_generation) for r, _ in requests] == [(1, 0), (4, 0)]
+
+
+def test_late_cancellation_reply_does_not_clear_a_new_grant(monkeypatch):
+    """Re-enable control before the reply to an unanswered application's cancellation arrives."""
+    now = 20.
+    monkeypatch.setattr("time.monotonic", lambda: now)
+    lease, state, requests = ControlLease("test", EventLog()), LeaseProgress(), []
+    idle = VehicleSnapshot(onboard_available=True, interface_version=INTERFACE_VERSION)
+    endpoints = _endpoints(requests)
+    lease.enable()
+    lease.update(endpoints, state, lambda: idle)
+    assert not lease.release(True, lambda: idle, timeout=0)
+    now += .6
+    lease.update(endpoints, state, lambda: idle)
+    cancellation, reply = requests[-1]
+    assert cancellation.release and cancellation.cancel_acquire_sequence == 1
+    assert reply.set_running_or_notify_cancel()
+    lease.enable()
+    now += 1.
+    lease.update(endpoints, state, lambda: idle)
+    assert requests[-1][0].sequence == 3 and not requests[-1][0].release
+    requests[-1][1].set_result(SimpleNamespace(granted=True, lease_generation=42))
+    state.last_heartbeat = float("inf")
+    lease.update(endpoints, state, lambda: idle)
+    reply.set_result(SimpleNamespace(granted=True))
+    lease.update(endpoints, state, lambda: idle)
+    assert state.grant_generation == 42 and lease.enabled and len(requests) == 3

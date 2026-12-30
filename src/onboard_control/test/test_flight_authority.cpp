@@ -184,6 +184,51 @@ TEST(FlightAuthority, CancellationFencesOnlyTheMatchingUnansweredApplication)
   EXPECT_FALSE(authority.active());
 }
 
+TEST(FlightAuthority, EarlyCancellationsFenceOnlyTheirApplicationsAcrossExpiry)
+{
+  for (const bool expired : {false, true}) {
+    Clock::time = Clock::time_point{} + 10s;
+    Authority authority;
+    ASSERT_TRUE(authority.request({pilot, 1, 300}, {false, 7}, stamp, no_jump).granted);
+    const auto original = authority.generation();
+    if (expired) {Clock::time += 300ms;}
+    // The second cancellation may reach the server first. Neither releases the old owner.
+    for (const auto seq : {14U, 11U, 11U}) {
+      EXPECT_FALSE(authority.request({pilot, seq, 300}, {true, 7, seq - 1}, stamp, no_jump).granted);
+    }
+    EXPECT_EQ(authority.active(), !expired);
+    EXPECT_EQ(authority.generation(), original);
+    if (!expired) {
+      EXPECT_TRUE(authority.heartbeat({pilot, 2, 300, original}, stamp, no_jump));
+      Clock::time += 300ms;
+    }
+    for (const auto seq : {10U, 13U, 10U}) {
+      EXPECT_FALSE(authority.request({pilot, seq, 300}, {false, 7}, stamp, no_jump).granted);
+    }
+    EXPECT_FALSE(authority.active());
+    EXPECT_EQ(authority.generation(), original);
+    ASSERT_TRUE(authority.request({pilot, 12, 300}, {false, 7}, stamp, no_jump).granted);
+    const auto current = authority.generation();
+    Clock::time += 300ms;
+    EXPECT_FALSE(authority.request({pilot, 13, 300}, {false, 7}, stamp, no_jump).granted);
+    EXPECT_TRUE(authority.heartbeat({pilot, 14, 300, current}, stamp, no_jump));
+    EXPECT_NE(authority.generation(), current);
+  }
+}
+
+TEST(FlightAuthority, CancellationNeverReservesAnotherInstancesSequence)
+{
+  Clock::time = Clock::time_point{} + 10s;
+  Authority authority;
+  EXPECT_FALSE(authority.request({pilot, 11, 300}, {true, 7, 10}, stamp, no_jump).granted);
+  ASSERT_TRUE(authority.request({pilot, 10, 300}, {false, 8}, stamp, no_jump).granted);
+  ASSERT_TRUE(authority.request({pilot, 11, 300, authority.generation()}, {true, 8}, stamp, no_jump).granted);
+  ASSERT_TRUE(authority.request({pilot, 9, 300}, {false, 7}, stamp, no_jump).granted);
+  Clock::time += 300ms;
+  EXPECT_FALSE(authority.request({pilot, 10, 300}, {false, 7}, stamp, no_jump).granted);
+  EXPECT_TRUE(authority.request({pilot, 12, 300}, {false, 7}, stamp, no_jump).granted);
+}
+
 TEST(FlightAuthority, FixedNameRestartsUseAnIndependentInstanceAndANewGrant)
 {
   Clock::time = Clock::time_point{} + 10s;
