@@ -282,6 +282,48 @@ struct FSeasonalCrop
     }
 };
 
+bool PlaceDisplay(const FFarmMap& Map, const FJsonObject& Library,
+                  const TMap<FString, TSharedPtr<FJsonObject>>& Parts, bool Exhibit, int32 Alternates,
+                  TArray<FFarmSiteInstance>& Plan, TFunctionRef<bool()> Cancelled, FString& Error)
+{
+    const bool FuyangKit = Parts.Contains(TEXT("fy-rail")) && Parts.Contains(TEXT("fy-rail-1")) &&
+                            Parts.Contains(TEXT("fy-rail-2")) && Parts.Contains(TEXT("fy-anchor"));
+    const bool MixCrops = Exhibit && Library.HasField(TEXT("strawberry_truss_seeds"));
+    TArray<FFarmHarvestProfile> Profiles;
+    if (MixCrops && !HarvestProfiles(Parts, Profiles))
+    {
+        Error = TEXT("草莓冠层与花果数据不完整");
+        return false;
+    }
+    if (!MakeFarmSitePlan(Map, Plan, Error, Parts.Contains(TEXT("lamp-45")), FuyangKit, false,
+                          Cancelled, MixCrops, Profiles)) return false;
+    if (Alternates)
+        for (auto& Item : Plan)
+            if (Item.bAlternateLeaves) Item.Name += TEXT("-leaf");
+    if (Exhibit && Parts.Contains(TEXT("bed-soil-1")))
+    {
+        // Only the soil changes. Keep the planned shell, label and matching feed.
+        // Draw once per bay at assembly and exclude the last mix along the shelf.
+        FRandomStream Soil(Map.Seed);
+        int32 Mix = Soil.RandRange(0, 3);
+        for (auto& Item : Plan)
+            if (Item.Name == TEXT("bed") || Item.Name.StartsWith(TEXT("bed-")))
+            {
+                Mix = (Mix + Soil.RandRange(1, 3)) % 4;
+                if (Mix) Item.Name += FString::Printf(TEXT("-soil-%d"), Mix);
+            }
+    }
+    return true;
+}
+
+bool HiddenVertices(FJsonObject& Part, const FFarmMap& Map, TArray<FIntPoint>& Hidden)
+{
+    FSeasonalCrop Selection;
+    if (!Selection.Select(Part, Map.Display)) return false;
+    Hidden = MoveTemp(Selection.Levels[0].Hidden);
+    return true;
+}
+
 struct FSurface
 {
     UTexture2D* Atlas = nullptr;
@@ -686,35 +728,9 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     }
     if (!CheckLeafPoses(*Library, Parts, Alternates, Geometry->TotalSize(), Error)) return false;
     TArray<FFarmSiteInstance> Plan;
-    const bool FuyangKit = Parts.Contains(TEXT("fy-rail")) && Parts.Contains(TEXT("fy-rail-1")) &&
-                            Parts.Contains(TEXT("fy-rail-2")) && Parts.Contains(TEXT("fy-anchor"));
     const bool Exhibit = !bExternal && FParse::Param(FarmArguments(), TEXT("Explore")) &&
                          !FParse::Param(FarmArguments(), TEXT("Research"));
-    const bool MixCrops = Exhibit && Library->HasField(TEXT("strawberry_truss_seeds"));
-    TArray<FFarmHarvestProfile> Profiles;
-    if (MixCrops && !HarvestProfiles(Parts, Profiles))
-    {
-        Error = TEXT("草莓冠层与花果数据不完整");
-        return false;
-    }
-    if (!MakeFarmSitePlan(Map, Plan, Error, Parts.Contains(TEXT("lamp-45")), FuyangKit, false,
-                          []{ return false; }, MixCrops, Profiles)) return false;
-    if (Alternates)
-        for (auto& Item : Plan)
-            if (Item.bAlternateLeaves) Item.Name += TEXT("-leaf");
-    if (Exhibit && Parts.Contains(TEXT("bed-soil-1")))
-    {
-        // Only the soil changes. Keep the planned shell, label and matching feed.
-        // Draw once per bay at assembly and exclude the last mix along the shelf.
-        FRandomStream Soil(Map.Seed);
-        int32 Mix = Soil.RandRange(0, 3);
-        for (auto& Item : Plan)
-            if (Item.Name == TEXT("bed") || Item.Name.StartsWith(TEXT("bed-")))
-            {
-                Mix = (Mix + Soil.RandRange(1, 3)) % 4;
-                if (Mix) Item.Name += FString::Printf(TEXT("-soil-%d"), Mix);
-            }
-    }
+    if (!PlaceDisplay(Map, *Library, Parts, Exhibit, Alternates, Plan, []{ return false; }, Error)) return false;
     TMap<FString, FSeasonalCrop> Seasons;
     if (Exhibit)
         for (const auto& Entry : Parts)

@@ -88,6 +88,7 @@ struct FCapture
     TArray<FVector4f> Windows;
     int32 Rows = 0, Circuits = 0, Skies = 0;
     FVector4f Aircraft = FVector4f(0, 0, 0, 0);
+    FBox2D MovingXY{ForceInit};
     uint32 Phases = 0;
 
     void Locate(const TArray<FZone>& Zones, FVector Eye, TConstArrayView<FVector> Others,
@@ -604,7 +605,7 @@ struct FFarmShadow::FState
 {
     bool Enabled = false, Ledges = true, Ceiling = true, ClipTubes = false;
     bool Scroll = false, MotionBounds = false;
-    bool Partial = false, StaticOnly = false;
+    bool Partial = false, StaticOnly = false, TrackMoving = false;
     FarmShadow::FHistory History;
     bool CanopyOnly = false, ClipLedges = false;
     TWeakObjectPtr<UTexture2D> Motion, Indices;
@@ -628,6 +629,7 @@ void FFarmShadow::Open(UTexture2D* Table, UTexture2D* Indices)
         !FParse::Param(FCommandLine::Get(), TEXT("NoFarmScroll"));
     State->MotionBounds = State->Scroll && !FParse::Param(FCommandLine::Get(), TEXT("NoFarmMotionBounds"));
     State->Partial = State->MotionBounds && FarmTransferTrial() && FarmTraceTrial(TEXT("FarmShadowRegions"));
+    State->TrackMoving = Indices && FarmTraceTrial(TEXT("FarmSurfaceDirect"));
     State->StaticOnly = State->Partial && FarmTraceTrial(TEXT("FarmRestDepth"));
     State->CanopyOnly = Indices && FarmTraceTrial(TEXT("FarmLeafReceivers")) &&
         FarmTraceTrial(TEXT("FarmBounceCache")) && FarmTraceTrial(TEXT("FarmCanopyReturn")) &&
@@ -709,6 +711,30 @@ void FFarmShadow::FinishFrame(FVector Eye, TConstArrayView<FVector> Others)
     if (Motion && (Indices || !State->Samples.IsEmpty() || !State->Parts.IsEmpty()))
     {
         Capture.Locate(State->Zones, Eye, Others, FarmShadow::MaxRows - int32(!State->Parts.IsEmpty()), State->Ledges);
+        // Do not cull by view here. An offscreen plant can still cast onto
+        // a cached receiver. Invalidate the swept bounds of moving geometry.
+        if (State->TrackMoving)
+        {
+            if (!State->Parts.IsEmpty())
+            {
+                Capture.MovingXY += FVector2D(State->Origin) - FVector2D(100,100);
+                Capture.MovingXY += FVector2D(State->Origin) + FVector2D(100,100);
+            }
+            for (const auto& Patch : State->Patches)
+            {
+                if (Patch.Base == 0) continue;
+                if (!Patch.Mesh || Patch.BendCm < 0)
+                {
+                    Capture.MovingXY += FVector2D(-1.e8,-1.e8);
+                    Capture.MovingXY += FVector2D(1.e8,1.e8);
+                    break;
+                }
+                const auto Bounds = Patch.Mesh->GetBounds().TransformBy(Patch.Placement);
+                const FVector2D P(Bounds.Origin), E(Bounds.BoxExtent + FVector(Patch.BendCm + 5.f));
+                Capture.MovingXY += P - E;
+                Capture.MovingXY += P + E;
+            }
+        }
         for (const auto& Patch : State->Patches)
             // A negative first joint skips the displacement fetch. Samples
             // below still use a real, zero-based start in their organ table.
@@ -735,6 +761,14 @@ void FFarmShadow::FinishFrame(FVector Eye, TConstArrayView<FVector> Others)
             Next.Indices = Indices ? Indices->TextureRHI : Next.Motion;
             Shared->Current = MoveTemp(Next);
         });
+}
+
+FVector4f FFarmShadow::MovingBounds_RenderThread() const
+{
+    const auto& F = State->Current;
+    if (!F.Motion || !F.Indices) return FVector4f(-1.e8f, -1.e8f, 1.e8f, 1.e8f);
+    const auto& B = F.MovingXY;
+    return B.bIsValid ? FVector4f(B.Min.X, B.Min.Y, B.Max.X, B.Max.Y) : FVector4f(1.e8f, 1.e8f, -1.e8f, -1.e8f);
 }
 
 void FFarmShadow::Close()

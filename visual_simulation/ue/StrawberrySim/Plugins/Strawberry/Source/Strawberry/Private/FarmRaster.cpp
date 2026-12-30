@@ -25,6 +25,9 @@ class FFarmTransferCS : public FGlobalShader
 {
     DECLARE_GLOBAL_SHADER(FFarmTransferCS);
     SHADER_USE_PARAMETER_STRUCT(FFarmTransferCS, FGlobalShader);
+public:
+    class FAngular : SHADER_PERMUTATION_BOOL("FARM_ANGULAR");
+    using FPermutationDomain = TShaderPermutationDomain<FAngular>;
     BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
         SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FarmCoefficients)
         SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, FarmPower)
@@ -32,6 +35,7 @@ class FFarmTransferCS : public FGlobalShader
         SHADER_PARAMETER(int32, FarmLanes)
         SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<float4>, FarmBounceOut)
         SHADER_PARAMETER(FIntVector, FarmSize)
+        SHADER_PARAMETER(uint32, FarmSparse)
         SHADER_PARAMETER(FVector2f, FarmAbscissa)
     END_SHADER_PARAMETER_STRUCT()
 
@@ -43,12 +47,36 @@ class FFarmTransferCS : public FGlobalShader
     }
 };
 
+class FFarmBoundaryCS : public FGlobalShader
+{
+    DECLARE_GLOBAL_SHADER(FFarmBoundaryCS);
+    SHADER_USE_PARAMETER_STRUCT(FFarmBoundaryCS, FGlobalShader);
+public:
+    BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+        SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FarmCoefficients)
+        SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, FarmPower)
+        SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, FarmBoundaryOut)
+        SHADER_PARAMETER(FIntPoint, FarmBoundarySize)
+        SHADER_PARAMETER(uint32, FarmBoundaryOffset)
+        SHADER_PARAMETER(uint32, FarmSparse)
+    END_SHADER_PARAMETER_STRUCT()
+
+    static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Params,
+                                             FShaderCompilerEnvironment& Env)
+    {
+        FGlobalShader::ModifyCompilationEnvironment(Params, Env);
+        Env.SetDefine(TEXT("FARM_INPUTS"), FFarmTransfer::Inputs);
+        Env.SetDefine(TEXT("FARM_BOUNDARY"), 1);
+    }
+};
+IMPLEMENT_GLOBAL_SHADER(FFarmBoundaryCS, "/Plugin/Strawberry/Private/FarmTransfer.usf", "FarmBoundaryCS", SF_Compute);
+
 class FFarmLightingPS : public FGlobalShader
 {
     DECLARE_GLOBAL_SHADER(FFarmLightingPS);
     SHADER_USE_PARAMETER_STRUCT(FFarmLightingPS, FGlobalShader);
 public:
-    class FLightPath : SHADER_PERMUTATION_INT("FARM_LIGHT_PATH", 5);
+    class FLightPath : SHADER_PERMUTATION_INT("FARM_LIGHT_PATH", 8);
     using FPermutationDomain = TShaderPermutationDomain<FLightPath>;
     BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
         SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
@@ -57,6 +85,11 @@ public:
         SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, FarmPower)
         SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, FarmLayout)
         SHADER_PARAMETER_RDG_TEXTURE(Texture3D, FarmIndirect)
+        SHADER_PARAMETER_RDG_TEXTURE(Texture2D, FarmBoundary)
+        SHADER_PARAMETER(FVector4f, FarmRoom)
+        SHADER_PARAMETER(FVector4f, FarmSurfaceSize)
+        SHADER_PARAMETER(FVector4f, FarmMovingXY)
+        SHADER_PARAMETER(float, FarmMaxPath)
         SHADER_PARAMETER_SAMPLER(SamplerState, FarmFilter)
         SHADER_PARAMETER(FVector3f, FarmOrigin)
         SHADER_PARAMETER(FVector3f, FarmInverse)
@@ -89,6 +122,8 @@ struct FFarmRaster::FRenderState
     FVector4f Optics, Factors;
     int32 Lanes = 0;
     bool bWholeSite = false;
+    bool bAngular = false;
+    bool bSparse = false;
     bool bCanopyReturn = false;
     bool bKeepStaticAO = false;
     bool bFloorReturn = false;
@@ -98,7 +133,11 @@ struct FFarmRaster::FRenderState
     float UpChroma = 1.f;
     FVector2f Hood = FVector2f::ZeroVector;
     TRefCountPtr<FRDGPooledBuffer> Coefficients, Geometry, Gain;
-    TRefCountPtr<IPooledRenderTarget> Bounce;
+    FIntVector Surfaces = FIntVector::ZeroValue;
+    FVector4f Room = FVector4f(0,0,0,0);
+    float Height = 0, MaxPath = 0;
+    uint32 VolumeWords = 0;
+    TRefCountPtr<IPooledRenderTarget> Bounce, Boundary;
 };
 
 FFarmRaster::FFarmRaster(const FAutoRegister& Auto, UWorld* World, UTexture2D* Table, UTexture2D* Indices)
@@ -114,6 +153,20 @@ void FFarmRaster::Install(TSharedRef<FFarmTransfer> Data, FLinearColor Rack, FLi
     Layout = Data;
     State->Upload = MoveTemp(Data->Weights);
     State->Size = Data->Size;
+    State->bAngular = Data->bFlux;
+    State->bSparse = Data->bAllCircuits;
+    State->Surfaces = Data->Surfaces;
+    State->Room = Data->Room;
+    State->Height = Data->Height;
+    State->VolumeWords = Data->VolumeWords();
+    if (Data->bDirectField)
+        for (const auto& S : Data->Strips)
+            for (const auto& Bay : S.Bays)
+            {
+                const float Radius = S.Side ? FMath::Max(Data->ThrowCm.X, Data->ThrowCm.Y) : 600.f;
+                // Radius is relative to the centre, not the endpoints of a tube.
+                State->MaxPath = FMath::Max(State->MaxPath, Radius + .5f * (Bay.Width + S.Height) + 12.f);
+            }
     State->Origin = Data->Origin;
     State->Step = Data->Step;
     State->Optics = FVector4f(Shoulder, Haze, 100 * Throw, 100 * InnerThrow);
@@ -374,6 +427,7 @@ void FFarmRaster::BeginRenderViewFamily(FSceneViewFamily& Family)
         Render->Power = MoveTemp(Values);
         Render->Gain.SafeRelease();
         Render->Bounce.SafeRelease();
+        Render->Boundary.SafeRelease();
     });
 }
 
@@ -386,6 +440,7 @@ void FFarmRaster::Close()
         Render->Power.Reset();
         Render->Gain.SafeRelease();
         Render->Bounce.SafeRelease();
+        Render->Boundary.SafeRelease();
         Render->Coefficients.SafeRelease();
         Render->Geometry.SafeRelease();
     });
@@ -415,22 +470,53 @@ void FFarmRaster::PostRenderBasePassDeferred_RenderThread(FRDGBuilder& Graph, FS
     if (!R.Bounce)
     {
         RDG_EVENT_SCOPE_STAT(Graph, FarmBounce, "FarmBounce");
-        auto* Out = Graph.CreateTexture(FRDGTextureDesc::Create3D(R.Size, PF_FloatRGBA, FClearValueBinding::None,
+        FIntVector Size = R.Size;
+        if (R.bAngular) Size.Z *= 6;
+        auto* Out = Graph.CreateTexture(FRDGTextureDesc::Create3D(Size, PF_FloatRGBA, FClearValueBinding::None,
             TexCreate_ShaderResource | TexCreate_UAV), TEXT("Farm.Bounce"));
         auto* CS = Graph.AllocParameters<FFarmTransferCS::FParameters>();
         CS->FarmSize = R.Size;
+        CS->FarmSparse = R.bSparse;
         CS->FarmAbscissa = FVector2f(R.Origin.X, R.Step.X);
         CS->FarmPower = Power;
         CS->FarmLayout = Geometry;
         CS->FarmLanes = R.Lanes;
         CS->FarmCoefficients = Graph.CreateSRV(Graph.RegisterExternalBuffer(R.Coefficients));
         CS->FarmBounceOut = Graph.CreateUAV(Out);
-        TShaderMapRef<FFarmTransferCS> Shader(ShaderMap);
+        FFarmTransferCS::FPermutationDomain Mode;
+        Mode.Set<FFarmTransferCS::FAngular>(R.bAngular);
+        TShaderMapRef<FFarmTransferCS> Shader(ShaderMap, Mode);
         FComputeShaderUtils::AddPass(Graph, RDG_EVENT_NAME("Mix farm circuits"), Shader, CS,
             FComputeShaderUtils::GetGroupCount(R.Size, FIntVector(4,4,4)));
         R.Bounce = Graph.ConvertToExternalTexture(Out);
     }
+    if (R.Surfaces.X && !R.Boundary)
+    {
+        RDG_EVENT_SCOPE_STAT(Graph, FarmBounce, "FarmBoundary");
+        const FIntPoint Size(R.Surfaces.X, R.Surfaces.Y + 4 * R.Surfaces.Z);
+        auto* Out = Graph.CreateTexture(FRDGTextureDesc::Create2D(Size, PF_FloatRGBA, FClearValueBinding::None,
+            TexCreate_ShaderResource | TexCreate_UAV), TEXT("Farm.Boundary"));
+        auto* CS = Graph.AllocParameters<FFarmBoundaryCS::FParameters>();
+        CS->FarmBoundarySize = Size;
+        CS->FarmBoundaryOffset = R.VolumeWords;
+        CS->FarmSparse = R.bSparse;
+        CS->FarmPower = Power;
+        CS->FarmCoefficients = Graph.CreateSRV(Graph.RegisterExternalBuffer(R.Coefficients));
+        CS->FarmBoundaryOut = Graph.CreateUAV(Out);
+        TShaderMapRef<FFarmBoundaryCS> Shader(ShaderMap);
+        FComputeShaderUtils::AddPass(Graph, RDG_EVENT_NAME("Mix farm boundary irradiance"), Shader, CS,
+            FComputeShaderUtils::GetGroupCount(Size, FIntPoint(8,8)));
+        R.Boundary = Graph.ConvertToExternalTexture(Out);
+    }
     auto* PS = Graph.AllocParameters<FFarmLightingPS::FParameters>();
+    if (R.Boundary)
+    {
+        PS->FarmBoundary = Graph.RegisterExternalTexture(R.Boundary);
+        PS->FarmRoom = R.Room;
+        PS->FarmSurfaceSize = FVector4f(R.Surfaces.X, R.Surfaces.Y, R.Surfaces.Z, R.Height);
+        PS->FarmMovingXY = Shadow.MovingBounds_RenderThread();
+        PS->FarmMaxPath = R.MaxPath;
+    }
     Shadow.Render(Graph, View, PS->Shadows, R.Power, R.Factors.X > 0 || R.bCanopyReturn);
     RDG_EVENT_SCOPE_STAT(Graph, FarmLighting, "FarmLighting");
     PS->View = View.ViewUniformBuffer;
@@ -463,6 +549,7 @@ void FFarmRaster::PostRenderBasePassDeferred_RenderThread(FRDGBuilder& Graph, FS
     int32 Path = 0;
     if (R.bCanopyReturn || R.bFloorReturn || R.bLineEnergy || R.bExitCanopy || R.UpChroma < 1.f)
         Path = (R.bCanopyReturn ? 2 : 1) + (R.UpChroma < 1.f ? 2 : 0);
+    if (R.bAngular) Path = R.Factors.X > 0 ? (R.Boundary ? 7 : 5) : 6;
     FFarmLightingPS::FPermutationDomain Permutation;
     Permutation.Set<FFarmLightingPS::FLightPath>(Path);
     TShaderMapRef<FFarmLightingPS> Shader(ShaderMap, Permutation);

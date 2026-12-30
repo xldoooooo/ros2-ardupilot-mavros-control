@@ -38,6 +38,7 @@ public:
     void Aircraft(const TMap<FString, TObjectPtr<UStaticMeshComponent>>& Body,
                   const TMap<FString, TObjectPtr<UStaticMesh>>& Blades);
     void FinishFrame(FVector Eye, TConstArrayView<FVector> Others);
+    FVector4f MovingBounds_RenderThread() const;
     void Close();
 
     void Render(FRDGBuilder& GraphBuilder, const FSceneView& View, FFarmShadowParameters& Out,

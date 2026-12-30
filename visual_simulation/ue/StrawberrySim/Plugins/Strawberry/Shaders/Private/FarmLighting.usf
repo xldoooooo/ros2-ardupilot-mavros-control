@@ -14,13 +14,14 @@ float4 FarmOptics;
 float4 FarmFactors;
 // 0 ordinary lighting, 1/3 calibrated direct light, 2/4 leaf return only.
 // Only 3 and 4 need the directional colour transform.
-static const bool FarmCanopyReturn = FARM_LIGHT_PATH == 2 || FARM_LIGHT_PATH == 4;
+#define FARM_DIRECTIONAL (FARM_LIGHT_PATH >= 5)
+static const bool FarmCanopyReturn = FARM_LIGHT_PATH == 2 || FARM_LIGHT_PATH == 4 || FARM_LIGHT_PATH == 6;
 #if FARM_LIGHT_PATH != 0
 int FarmFloorReturn;
 #else
 static const bool FarmFloorReturn = false;
 #endif
-#if FARM_LIGHT_PATH == 1 || FARM_LIGHT_PATH == 3
+#if FARM_LIGHT_PATH == 1 || FARM_LIGHT_PATH == 3 || FARM_LIGHT_PATH == 5 || FARM_LIGHT_PATH == 7
 int FarmLineEnergy;
 int FarmLeafBeam;
 int FarmExitCanopy;
@@ -722,6 +723,67 @@ float3 FarmAir(float3 Front, float3 Back, float Distance)
     return Mean * .031 * (1. - exp(-FarmOptics.y * Distance * .001));
 }
 
+#if FARM_DIRECTIONAL
+// Sample a cosine-weighted ambient cube. Clamp within a slab before
+// addressing the packed volume so the trilinear filter cannot cross lobes.
+float3 FarmIncident(float3 P, float3 N)
+{
+    float3 U = (P - FarmOrigin) * FarmInverse;
+    uint W, H, D;
+    FarmIndirect.GetDimensions(W, H, D);
+    U.z = clamp(U.z, 3. / D, 1. - 3. / D);
+    float3 Sum = 0;
+    [unroll] for (int A = 0; A < 3; ++A)
+    {
+        float L = A + (N[A] < 0. ? 3. : 0.);
+        Sum += Square(N[A]) * FarmIndirect.SampleLevel(FarmFilter, float3(U.xy, (U.z + L) / 6.), 0).rgb;
+    }
+    return Sum;
+}
+#endif
+
+#if FARM_LIGHT_PATH == 7
+Texture2D<float4> FarmBoundary;
+float4 FarmRoom;
+float4 FarmSurfaceSize;
+float4 FarmMovingXY;
+float FarmMaxPath;
+
+// Only replace the diffuse term. The BRDF and highlights still see the live
+// lamps, and the entire beam is shaded normally around any moving occluder.
+float FarmBoundaryWeight(FFarmReceiver R, out float3 Incident)
+{
+    Incident = 0;
+    if (R.Leaf || R.Berry || R.Pane > 0. || R.Metal > .1) return 0;
+    float2 H = (R.P.xy - FarmRoom.xy) / (FarmRoom.zw - FarmRoom.xy);
+    if (any(H < -.0001) || any(H > 1.0001)) return 0;
+    float2 UV = H;
+    float2 Span = FarmSurfaceSize.xy;
+    float Row = 0.;
+    if (abs(R.P.z + .03) < .06 && R.N.z > .95)
+    {
+        // Entire floor plane at z=-0.03 cm.
+    }
+    else
+    {
+        float2 Dist = min(abs(R.P.xy - FarmRoom.xy), abs(R.P.xy - FarmRoom.zw));
+        int Axis = Dist.x < Dist.y ? 0 : 1;
+        int High = H[Axis] > .5 ? 1 : 0;
+        if (Dist[Axis] > .05 || R.N[Axis] * (1 - 2 * High) < .95) return 0;
+        UV = float2(H[1 - Axis], R.P.z / FarmSurfaceSize.w);
+        Span = float2(FarmSurfaceSize[1 - Axis], FarmSurfaceSize.z);
+        Row = FarmSurfaceSize.y + (2 * (1 - Axis) + High) * FarmSurfaceSize.z;
+    }
+    float2 Gap = max(0., max(FarmMovingXY.xy - R.P.xy, R.P.xy - FarmMovingXY.zw));
+    float Reuse = smoothstep(FarmMaxPath, FarmMaxPath + 30., length(Gap));
+    if (Reuse == 0.) return 0.;
+    float2 Texel = clamp(UV * Span, .5, Span - .5) + float2(0., Row);
+    Incident = FarmBoundary.SampleLevel(FarmFilter, Texel /
+        float2(FarmSurfaceSize.x, FarmSurfaceSize.y + 4. * FarmSurfaceSize.z), 0).rgb;
+    return Reuse;
+}
+#endif
+
 void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
 {
     Out = 0;
@@ -747,6 +809,7 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
     if (R.Leaf) R.Transmission = ExtractSubsurfaceColor(GBuffer);
     if (R.Berry) R.Transmission = .9 * ExtractSubsurfaceColor(GBuffer);
 
+#if !FARM_DIRECTIONAL
     float4 Volume = FarmIndirect.SampleLevel(FarmFilter, (R.P - FarmOrigin) * FarmInverse, 0);
 #if FARM_LIGHT_PATH >= 3
     // Approximate the upward leaf return with the receiver's cosine lobe.
@@ -759,6 +822,7 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
         float3 Neutral = Incident * (dot(Y, Volume.rgb) / max(1e-8, dot(Y, Incident)));
         Volume.rgb = lerp(Volume.rgb, Neutral, (1. - FarmUpChroma) * smoothstep(0.,.32,-R.N.z));
     }
+#endif
 #endif
     float3 Direct = 0;
     float Nearest = 1.e10, Second = 1.e10;
@@ -786,13 +850,20 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
     float Shelter = smoothstep(-22., 4., Nearest) * (1 - Ends);
     // A probe can straddle the open aisle and a recessed bed. Only the
     // ceiling return loses this part of the hemisphere behind the frame.
+#if !FARM_DIRECTIONAL
     float3 Overhead = FarmCeilingTint * Volume.a;
     if (FarmWholeSite) Overhead *= 1. - .59 * Shelter;
     float3 Indirect = Volume.rgb + Overhead;
+#endif
     // Join the two planted faces along the centre of their shared rack.
     // Outside the ends, both aisles illuminate the open turning area.
     float Blend = .5 * (1. - smoothstep(0., lerp(14., 93., Ends), Second - Nearest));
     float4 SkyAccess = 1;
+#if FARM_LIGHT_PATH == 7
+    float3 FixedE;
+    float Alpha = FarmBoundaryWeight(R, FixedE);
+    R.Diffuse *= 1. - Alpha;
+#endif
     // Projected coverage of the return survives a hand-off of the direct
     // term to MegaLights. Only leaf receivers consume the aperture here.
     if (FarmCanopyReturn ? R.Leaf : FarmFactors.x > 0)
@@ -813,7 +884,17 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
             Direct += Image * R.Pane;
         }
     }
+#if FARM_LIGHT_PATH == 7
+    R.Diffuse = GBuffer.DiffuseColor;
+    Direct += FixedE * R.Diffuse * (Alpha / PI);
+#endif
     float AO = FarmObscurance(UV, Translated, R);
+#if FARM_DIRECTIONAL
+    float3 Incoming = FarmIncident(R.P, R.N);
+    float3 Ambient = R.Diffuse * Incoming;
+    if (R.Leaf || R.Berry) Ambient += R.Transmission * FarmIncident(R.P, -R.N);
+    Ambient *= saturate(GBuffer.GBufferAO) * (FarmFactors.y / PI);
+#else
     float3 Diffuse = R.Diffuse + .08 * R.Transmission;
     float Facing = saturate(-R.N.z);
     float Floor = saturate(R.N.z) * (1 - smoothstep(0., 52., R.P.z));
@@ -910,6 +991,7 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
         Ambient *= (1. - .79 * Apron) * (1. - .64 * Blocked) * (1. - .34 * Shade.y * saturate(-R.N.x));
         Direct *= 1. - Blocked;
     }
+#endif
     // The static diffuse field does not contain the moving chassis. Use the
     // rigid-body height field to measure the local opening above the receiver.
     // This follows the recorded pose and does not bake an aircraft silhouette.
@@ -931,11 +1013,13 @@ void FarmLightingPS(float4 Pixel : SV_Position, out float4 Out : SV_Target0)
     float Distance = length(View.TranslatedWorldCameraOrigin - Translated);
     float3 Air = FarmAir(R.P + R.V * Distance, R.P, Distance);
     float Recess = 0;
+#if !FARM_DIRECTIONAL
     if (Nearest > -2. && !R.Leaf && !R.Berry)
     {
         Recess = FarmRecess(R, Primary, Volume.rgb, Overhead);
         if (Blend > 0) Recess = lerp(Recess, FarmRecess(R, Other, Volume.rgb, Overhead), Blend);
     }
+#endif
     // Calibrated on the two-sided canopy with the reduced static AO.
     float Response = R.Leaf || R.Berry ? .92 : 1.;
     float3 Light = (Direct * Response * lerp(.48, 1., AO) + Ambient * AO) * (1. - Recess) + Air;

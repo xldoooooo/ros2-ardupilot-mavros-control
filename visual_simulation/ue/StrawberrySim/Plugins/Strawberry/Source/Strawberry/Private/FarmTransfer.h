@@ -46,6 +46,26 @@ struct FFarmTransfer
     FString Key;
     int64 Bytes = 0;
     bool bHit = false;
+    // Opt-in full-site solve. The worker receives the mode before hashing.
+    bool bPlantMesh = false;
+    bool bFlux = false;
+    bool bDirectField = false;
+    bool bAllCircuits = false;
+    int32 SparseVolume = 0;
+    static constexpr int32 MaxSparseWords = 128 * 1024 * 1024;
+    // World XY extents and inward-facing boundary lightmap. Rows are
+    // floor, -Y, +Y, -X, +X. The four walls share the same Z sampling.
+    FVector4f Room = FVector4f(0, 0, 0, 0);
+    float Height = 0;
+    FIntVector Surfaces = FIntVector::ZeroValue;
+    int32 SurfaceWords() const { return Surfaces.X * (Surfaces.Y + 4*Surfaces.Z) * Inputs; }
+    int32 Bounces = 2;
+    int32 PathScale = 1;
+    // Base word per input, followed by two direction words per input for the angular solve.
+    int32 VolumeWords() const
+    {
+        return bAllCircuits ? SparseVolume : Size.X * Size.Y * Size.Z * Inputs * (bFlux ? 3 : 1);
+    }
 
     bool Solve(FFarmLightCache& Cache, const FString& Root, const FFarmMap* Map,
                TFunctionRef<bool()> Cancelled,

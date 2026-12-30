@@ -1,9 +1,11 @@
 // Static strip geometry and validation of cached per-circuit irradiance.
 #include "FarmTransfer.h"
 #include "FarmMode.h"
+#include "FarmMap.h"
 #include "FarmTransport.h"
 #include "Algo/BinarySearch.h"
 #include "Misc/SecureHash.h"
+#include "Misc/Compression.h"
 
 // Keep the baked grid identical in the editor and the /fp:fast Windows game.
 #if defined(_MSC_VER)
@@ -77,6 +79,57 @@ FString FFarmTransfer::Version() const
     return TEXT("FarmTransfer-v4-mesh2-512-1536-12/") + Signature.ToString();
 }
 
+// Sparse cells contain only contributing circuits. Keep the same half
+// precision and angular weights as the fixed layout, with no rank cutoff.
+static bool ReadSparse(FFarmTransfer& Grid, const TArray<uint8>& Data)
+{
+    if (Data.Num() <= 4) return false;
+    int32 Words;
+    FMemory::Memcpy(&Words, Data.GetData(), 4);
+    if (Words <= 0 || Words > FFarmTransfer::MaxSparseWords) return false;
+    auto& W = Grid.Weights;
+    W.SetNumUninitialized(Words);
+    if (!FCompression::UncompressMemory(NAME_Zlib, W.GetData(), 4 * Words, Data.GetData() + 4, Data.Num() - 4))
+        return false;
+    uint32 Start = 0;
+    for (int L = 0; L < (Grid.bDirectField ? 2 : 1); ++L)
+    {
+        const uint32 N = L ? Grid.SurfaceWords() / Grid.Inputs : Grid.Size.X * Grid.Size.Y * Grid.Size.Z;
+        const uint32 Stride = L ? 1 : 3;
+        if (Start + N >= uint32(Words) || W[Start] != Start + N + 1) return false;
+        for (uint32 I = Start; I < Start + N; ++I)
+        {
+            const uint32 End = W[I + 1];
+            if (End > uint32(Words) || End < W[I] || (End - W[I]) % Stride) return false;
+            int32 Previous = -1;
+            for (uint32 K = W[I]; K < End; K += Stride)
+            {
+                const uint32 Pair = W[K];
+                const int32 Circuit = Pair & 65535u;
+                if (Circuit <= Previous || Circuit >= Grid.Strips.Num() ||
+                    (Pair >> 16) == 0 || (Pair >> 16) >= 0x7c00u) return false;
+                Previous = Circuit;
+            }
+        }
+        Start = W[Start + N];
+        if (!L) Grid.SparseVolume = Start;
+    }
+    return Start == uint32(Words);
+}
+
+static bool WriteSparse(const TArray<uint32>& W, TArray<uint8>& Data)
+{
+    const int32 Words = W.Num();
+    if (!Words || Words > FFarmTransfer::MaxSparseWords) return false;
+    int32 Capacity = FCompression::CompressMemoryBound(NAME_Zlib, Words * 4);
+    Data.SetNumUninitialized(Capacity + 4);
+    FMemory::Memcpy(Data.GetData(), &Words, 4);
+    if (!FCompression::CompressMemory(NAME_Zlib, Data.GetData() + 4, Capacity, W.GetData(), Words * 4, COMPRESS_BiasSpeed))
+        return false;
+    Data.SetNum(Capacity + 4, EAllowShrinking::No);
+    return true;
+}
+
 bool FFarmTransfer::Solve(FFarmLightCache& Cache, const FString& Root, const FFarmMap* Map,
                           TFunctionRef<bool()> Cancelled,
                           TFunctionRef<void(float)> Progress, FString& Error)
@@ -110,23 +163,44 @@ bool FFarmTransfer::Solve(FFarmLightCache& Cache, const FString& Root, const FFa
     }
     Step = Range / FVector3f(Size.X - 1, Size.Y - 1, Size.Z - 1);
     if (Step.ContainsNaN() || Step.GetMin() <= 0.f) return false;
-    const int32 Words = Size.X * Size.Y * Size.Z * Inputs;
+    if (bFlux && Size.Z > 2048 / 6) return false;
+    if (bDirectField)
+    {
+        if (!Map) return false;
+        Room = FVector4f(Map->West * 100., -Map->North * 100., Map->East * 100., -Map->South * 100.);
+        Height = float(Map->Height * 100.);
+        const FVector3f Extent(Room.Z - Room.X, Room.W - Room.Y, Height);
+        if (Extent.ContainsNaN() || Extent.GetMin() <= 0.f || Extent.X < Extent.Y) return false;
+        // Budget at most twelve MB for the boundary coefficients.
+        const float Pitch = FMath::Max(6.5f, Extent.GetMax() / 2048.f);
+        Surfaces = FIntVector(FMath::CeilToInt(Extent.X / Pitch), FMath::CeilToInt(Extent.Y / Pitch),
+                              FMath::CeilToInt(Extent.Z / Pitch));
+        if (SurfaceWords() > 3000000) return false;
+    }
+    const int32 Words = VolumeWords() + SurfaceWords();
     const int32 Length = Words * sizeof(uint32);
     Key = Cache.Key;
     TArray<uint8> Raw;
     bHit = Cache.Load(Raw, Cancelled, Error);
-    if (bHit && Raw.Num() != Length)
+    if (bHit && bAllCircuits)
+    {
+        bHit = ReadSparse(*this, Raw);
+        if (!bHit) { Weights.Reset(); SparseVolume = 0; }
+    }
+    else if (bHit && Raw.Num() != Length)
     {
         UE_LOG(LogFarm, Warning, TEXT("FarmTransfer length mismatch expected=%d actual=%d"), Length, Raw.Num());
         bHit = false;
     }
     if (Cancelled()) return false;
-    if (bHit)
+    if (bHit && !bAllCircuits)
     {
         Weights.SetNumUninitialized(Words);
         FMemory::Memcpy(Weights.GetData(), Raw.GetData(), Length);
-        for (uint32 Word : Weights)
+        const int32 Primary = Size.X * Size.Y * Size.Z * Inputs;
+        for (int32 I = 0; I < Primary + SurfaceWords(); ++I)
         {
+            const uint32 Word = Weights[I < Primary ? I : VolumeWords() + I - Primary];
             // Even a matching file digest cannot guarantee safe shader indices.
             if ((Word & 65535u) >= uint32(Strips.Num()) || (Word >> 16) >= 0x7c00u)
             {
@@ -142,8 +216,16 @@ bool FFarmTransfer::Solve(FFarmLightCache& Cache, const FString& Root, const FFa
         if (!Error.IsEmpty()) UE_LOG(LogFarm, Warning, TEXT("Rebuilding lighting: %s"), *Error);
         Error.Reset();
         if (!FFarmTransport::Build(*this, Root, Map, Cancelled, Progress, Error)) return false;
-        Raw.SetNumUninitialized(Length);
-        FMemory::Memcpy(Raw.GetData(), Weights.GetData(), Length);
+        if (bAllCircuits)
+        {
+            if (!WriteSparse(Weights, Raw)) return false;
+        }
+        else
+        {
+            if (Weights.Num() != Words) return false;
+            Raw.SetNumUninitialized(Length);
+            FMemory::Memcpy(Raw.GetData(), Weights.GetData(), Length);
+        }
         if (!Cache.Save(Raw, Cancelled, Error)) return false;
     }
     Bytes = Cache.Bytes;

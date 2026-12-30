@@ -533,7 +533,27 @@ bool FFarmLightingJob::Compute(TSharedRef<FFarmTransfer> Grid, const FString& Ro
     Percentage.Store(10);
     Stage.Store(EStage::Hash);
     FFarmLightCache Cache;
-    const bool Opened = Map ? Cache.Open(*Map, Root, Grid->Version(), Cancelled, Error) :
+    FString Algorithm = Grid->Version();
+    if (Map && FParse::Param(Cmd, TEXT("FarmMeshTransport")) && FParse::Param(Cmd, TEXT("FarmHardware")) &&
+        FParse::Param(Cmd, TEXT("ExploreTiming")) && !FParse::Param(Cmd, TEXT("Research")) &&
+        (FParse::Param(Cmd, TEXT("FarmBounceCache")) || FParse::Param(Cmd, TEXT("FarmCircuitCache"))))
+    {
+        Grid->bPlantMesh = true;
+        Grid->bFlux = FParse::Param(Cmd, TEXT("FarmFluxTransport"));
+        Grid->bAllCircuits = Grid->bFlux && FParse::Param(Cmd, TEXT("FarmAllCircuits"));
+        if (Grid->bAllCircuits) Algorithm += TEXT("/sparse1");
+        Grid->bDirectField = Grid->bFlux && FParse::Param(Cmd, TEXT("FarmCircuitCache")) &&
+                             FParse::Param(Cmd, TEXT("FarmSurfaceDirect"));
+        FParse::Value(Cmd, TEXT("FarmBounces="), Grid->Bounces);
+        FParse::Value(Cmd, TEXT("FarmPathScale="), Grid->PathScale);
+        Grid->Bounces = FMath::Clamp(Grid->Bounces, 1, 4);
+        Grid->PathScale = FMath::Clamp(Grid->PathScale, 1, 8);
+        const auto& D = Map->Display;
+        Algorithm += FString::Printf(TEXT("/leaf1-%d-%d-%d-%d/%.17g/%.17g/%.17g/%.17g"),
+            int32(Grid->bFlux), int32(Grid->bDirectField), Grid->Bounces, Grid->PathScale,
+            D.FruitSet, D.BloomRate, D.Ripeness, D.LeafAge);
+    }
+    const bool Opened = Map ? Cache.Open(*Map, Root, Algorithm, Cancelled, Error) :
                               Cache.OpenSample(Root, Grid->Version(), Cancelled, Error);
     if (!Opened) return false;
     Percentage.Store(30);

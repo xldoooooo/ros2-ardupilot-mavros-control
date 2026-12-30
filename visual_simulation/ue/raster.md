@@ -251,6 +251,25 @@ foreach ($id in 'raster','rasterN','hardware','hardwareN') {
 
 独立诊断轮叠加 `-FarmSpanAudit`，仅计数，禁止写回候选索引与表头。开发版日志中 `FarmPlateGrid` 的 decks、emitters、levels 在完整富阳跨架组为 36、3665、6。分别汇总 `FarmPlateCounts` 和 `FarmPixelCounts` 的 rejected / candidates。前者按网格引用计，后者按深度缓冲中对应的像素数加权，均非实际射线数量。回读异步抽样可能含预热，禁止用诊断轮估算帧率收益。
 
+### 静态植株与灯路传输试验
+
+只在本地 Win64 硬件光追计时模式启用。沿用上节的富阳最高档参数，先保留原版作对照。下面两条路线都保留硬件反射，替换 Lumen 漫反射。混合照明和原硬件光追分别报告。
+
+- 保留实时直射用 `-FarmBounceCache -FarmCanopyReturn`。
+- 整套混合照明用 `-FarmCircuitCache -FarmLineEnergy -FarmLeafBeam`。灯带直射和动态投影走展示端着色器。
+- 两组都加 `-FarmStaticAO -FarmFloorReturn -FarmUpChroma -FarmShadowRegions -FarmRestDepth -FarmLedgeBounds` 复现旧版混合基准。开六向回光后不再使用旧回光亮度曲线与颜色补偿。
+
+|依次追加|试验内容|
+|---|---|
+|`-FarmMeshTransport`|从展示端布置计划读取实际静止植株，应用叶片姿态和花果筛选。用第一档三角网格替换均匀消光体。|
+|`-FarmFluxTransport`|保留每路的反射路径能量和正负三轴入射余弦。按像素法线和漫反射色求回光。|
+|`-FarmSurfaceDirect`|仅整套混合照明。对地面和四周墙面按灯具矩形做八点积分，查表替换固定漫反射直射项。高光继续实时计算。无人机和形变植株作用范围内恢复实时直接光计算。|
+|`-FarmAllCircuits`|两组均可用。按各受光单元的有效灯路存储，不再只保留最大的十二项。仅在调光或初次载入时将系数乘以实时功率。|
+
+`-FarmBounces=1` 至 `4` 控制漫反射次数，默认 2。`-FarmPathScale=1` 至 `8` 控制每段灯的路径数倍率，默认 1。复测用不同批号、相同的测试 `-UserDir`，通过 `FarmTransfer bake` 和 `hit` 核对首次生成与复用。测量时按完整组跑一次，再逐项停用对比。布局、几何、花果、植株和求解参数参与缓存键，功率与相机不参与。
+
+体积网格、六向插值、标量反射率和有限采样都有误差。植株静态解不随每帧形变更新，实时投影不能完全补偿间接光变化。固定直射试验仅覆盖室内地面和墙板，不覆盖所有货架和植株。子项仍有可见画质差异，未用于日常入口。
+
 ### 生成独立包
 
 在 HZ 仓库根目录运行下列命令。批次目录需要先按[场地说明](full-site.md)备好场地、样板、装配和录像。每次使用未占用的运行名。去掉 `-WinShipping` 可生成带开发日志的 Development 包。
