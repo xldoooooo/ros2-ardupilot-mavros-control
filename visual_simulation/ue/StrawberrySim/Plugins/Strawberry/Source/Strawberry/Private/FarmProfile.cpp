@@ -13,6 +13,22 @@ bool FarmRaster()
            !GRHISupportsRayTracing || !IsRayTracingEnabled();
 }
 
+int32 FarmRendererIndex()
+{
+    if (FarmRaster()) return 1;
+    const TCHAR* Cmd = FCommandLine::Get();
+    return FParse::Param(Cmd, TEXT("Explore")) && FParse::Param(Cmd, TEXT("FarmFastRT")) &&
+           !FParse::Param(Cmd, TEXT("Research")) ? 2 : 0;
+}
+
+// Set on the game thread after the new room has finished preparing.
+static bool GFastSite = false;
+
+bool FarmFastSite()
+{
+    return GFastSite;
+}
+
 bool FarmTraceTrial(const TCHAR* Switch)
 {
     const TCHAR* Cmd = FCommandLine::Get();
@@ -169,10 +185,12 @@ static FString& CurrentFarmProfile()
     return Args;
 }
 
-void SelectFarmSite(const FString& Name)
+void SelectFarmSite(const FString& Name, bool Fast)
 {
     check(IsInGameThread());
+    GFastSite = Fast;
     CurrentFarmProfile() = ExpandFarmProfile(Name);
+    if (Fast) CurrentFarmProfile() += TEXT(" -FarmNanitePlants -ExploreGrid32 -FarmAsyncBuild -SiteMotionBatch=1");
 }
 
 const TCHAR* FarmArguments()

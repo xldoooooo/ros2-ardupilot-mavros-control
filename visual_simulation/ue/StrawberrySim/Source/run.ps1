@@ -127,7 +127,12 @@ function Invoke-Render([string]$Executable, [string[]]$Flags) {
         if ($Flags -notcontains '-SharedGpu') { $Flags += '-SharedGpu' }
     }
     $Flags | Out-File -Encoding utf8 "$Output\options.txt"
-    $Process = Start-Process -FilePath $Executable -ArgumentList $Flags -PassThru -WorkingDirectory (Split-Path $Executable) `
+    # UnrealEditor-Cmd is a console executable. Without a hidden launch the
+    # default terminal takes focus on every offscreen capture, even with redirection.
+    $Presentation = @{}
+    if (!$Window) { $Presentation.WindowStyle = 'Hidden' }
+    elseif ($Executable -eq $App) { $Presentation.NoNewWindow = $true } # Keep the interactive UE viewport.
+    $Process = Start-Process @Presentation -FilePath $Executable -ArgumentList $Flags -PassThru -WorkingDirectory (Split-Path $Executable) `
         -RedirectStandardOutput "$Output\render-stdout.log" -RedirectStandardError "$Output\render-stderr.log"
     $null = $Process.Handle
     # An offscreen render shares the desktop's adapter. Change only this process's
@@ -308,6 +313,7 @@ if ($Package) {
                 if ($PlantCache) {
                     Copy-Item "$Project\Source\ExploreNanite.cmd" $Root
                     Copy-Item "$Project\Source\ExploreHardwareNanite.cmd" $Root
+                    Copy-Item "$Project\Source\ExploreFastRT.cmd" $Root
                 }
                 Copy-Item "$Project\Source\ExploreHardware.cmd" $Root
                 Copy-Item "$Project\Content\Explore\OFL.txt" "$Root\Explore-Fonts.txt"

@@ -534,12 +534,13 @@ bool FFarmLightingJob::Compute(TSharedRef<FFarmTransfer> Grid, const FString& Ro
     Stage.Store(EStage::Hash);
     FFarmLightCache Cache;
     FString Algorithm = Grid->Version();
-    if (Map && FParse::Param(Cmd, TEXT("FarmMeshTransport")) && FParse::Param(Cmd, TEXT("FarmHardware")) &&
+    const bool TrialMesh = FParse::Param(Cmd, TEXT("FarmMeshTransport")) && FParse::Param(Cmd, TEXT("FarmHardware")) &&
         FParse::Param(Cmd, TEXT("ExploreTiming")) && !FParse::Param(Cmd, TEXT("Research")) &&
-        (FParse::Param(Cmd, TEXT("FarmBounceCache")) || FParse::Param(Cmd, TEXT("FarmCircuitCache"))))
+        (FParse::Param(Cmd, TEXT("FarmBounceCache")) || FParse::Param(Cmd, TEXT("FarmCircuitCache")));
+    if (Map && (bFast || TrialMesh))
     {
         Grid->bPlantMesh = true;
-        Grid->bFlux = FParse::Param(Cmd, TEXT("FarmFluxTransport"));
+        Grid->bFlux = !bFast && FParse::Param(Cmd, TEXT("FarmFluxTransport"));
         Grid->bAllCircuits = Grid->bFlux && FParse::Param(Cmd, TEXT("FarmAllCircuits"));
         if (Grid->bAllCircuits) Algorithm += TEXT("/sparse1");
         Grid->bDirectField = Grid->bFlux && FParse::Param(Cmd, TEXT("FarmCircuitCache")) &&
@@ -764,7 +765,7 @@ bool FFarmSiteLights::Open(AActor& Owner, const FFarmMap& Map)
             }
         }
         // The transfer pass integrates the fixture haze itself.
-        if (!FarmRaster() && !FarmTraceTrial(TEXT("FarmCircuitCache")))
+        if (!FarmRaster() && !FarmFastSite() && !FarmTraceTrial(TEXT("FarmCircuitCache")))
             S->Pool.Fog = FarmSiteLight::AddHaze(Owner,Settings.Haze);
     }
     State = MoveTemp(S);
@@ -818,7 +819,7 @@ bool FFarmSiteLights::Attach(TSharedRef<FFarmRaster> Renderer, TSharedRef<FFarmT
     const auto& S = P.Settings;
     if (Grid->ThrowCm != FVector2f(S.Throw, S.InnerThrow) * 100.f) return false;
     P.Raster = Renderer;
-    P.bCachedDirect = FarmRaster() || FarmTraceTrial(TEXT("FarmCircuitCache"));
+    P.bCachedDirect = FarmRaster() || FarmFastSite() || FarmTraceTrial(TEXT("FarmCircuitCache"));
     Renderer->Install(Grid, S.Colour(false) * S.RackCd, S.Colour(true) * S.TopCd, S.Shoulder,
                       P.bCachedDirect ? S.Haze : 0.f, S.Throw, S.InnerThrow, S.Opal);
     for (auto& Circuit : State->Circuits) P.Drive(Circuit, Circuit.Value);
@@ -878,7 +879,7 @@ void FFarmSiteLights::EnableAdaptiveSampling()
     const TCHAR* Launch = FCommandLine::Get();
     if (!State || !FParse::Param(Launch, TEXT("FarmAdaptiveLighting")) ||
         FParse::Param(Launch, TEXT("NoFarmAdaptiveLighting")) || !FParse::Param(Launch, TEXT("FarmHardware")) ||
-        FarmTransferTrial() || FarmTraceTrial(TEXT("FarmLightRecovery")) || FarmTraceTrial(TEXT("FarmAOReuse"))) return;
+        FarmFastSite() || FarmTransferTrial() || FarmTraceTrial(TEXT("FarmLightRecovery")) || FarmTraceTrial(TEXT("FarmAOReuse"))) return;
     auto& Console = IConsoleManager::Get();
     auto* Budget = Console.FindConsoleVariable(TEXT("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget"));
     auto* AO = Console.FindConsoleVariable(TEXT("r.Lumen.ScreenProbeGather.ShortRangeAO.DownsampleFactor"));

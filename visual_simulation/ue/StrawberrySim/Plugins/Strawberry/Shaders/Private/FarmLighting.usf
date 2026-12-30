@@ -23,10 +23,14 @@ static const bool FarmFloorReturn = false;
 #endif
 #if FARM_LIGHT_PATH == 1 || FARM_LIGHT_PATH == 3 || FARM_LIGHT_PATH == 5 || FARM_LIGHT_PATH == 7
 int FarmLineEnergy;
+int FarmAreaShadow;
+int FarmSoftFloor;
 int FarmLeafBeam;
 int FarmExitCanopy;
 #else
 static const bool FarmLineEnergy = false;
+static const bool FarmAreaShadow = false;
+static const bool FarmSoftFloor = false;
 static const bool FarmLeafBeam = false;
 static const bool FarmExitCanopy = false;
 #endif
@@ -161,6 +165,10 @@ float3 FarmImage(FFarmReceiver R, float2 DYH, float4 B, float Loss)
     float Align = saturate(dot(Mirror,L));
     // A leaf's ridges distribute the reflected tube over a broad lobe.
     float Width = R.Leaf ? .56 + .14 * R.Rough : max(.125, R.Rough * R.Rough);
+    // Rough concrete receives a broad tube lobe. Use the room plane to
+    // avoid changing the image of the same fixture on fruit or steel.
+    bool Slab = FarmSoftFloor && !R.Leaf && !R.Berry && R.Metal < .1 && abs(R.P.z + .03) < .06 && R.N.z > .92;
+    if (Slab) Width = max(Width, .39);
     float A = Width * Width;
     float Distribution = A / Square(1 - (1 - A) * Align);
     float3 Fresnel = R.F0 + (1. - R.F0) * Pow5(1. - saturate(dot(R.N,R.V)));
@@ -302,6 +310,25 @@ float3 FarmProbe(FFarmReceiver R, float4 Lane, float Floor, float Ends)
     return Probe * Fresnel * (Blur * Weight * lerp(.19, .58, Floor));
 }
 
+// The two centroids of a long roof light otherwise give two sharp copies of
+// the propeller guards. Integrate visibility on each side of the receiver.
+float FarmRoofVisibility(float3 P, float3 D)
+{
+    if (!FarmAreaShadow || FarmShadowAircraft.w <= 0 || D.z <= 1.)
+        return FarmAircraftVisibility(P + D, P);
+    float3 Local = P - FarmShadowAircraft.xyz;
+    float T = saturate(-Local.z / D.z);
+    float2 Q = Local.xy + T * D.xy;
+    float Radius = min(abs(D.x), 110.);
+    if (abs(Q.y) >= 46. || abs(Q.x) >= 46. + Radius * T) return 1.;
+    float Span = Radius * T;
+    if (Span <= 1.) return FarmAircraftVisibility(P + D, P);
+    float Sum = 0.;
+    [loop] for (int I = -4; I <= 4; ++I)
+        Sum += FarmAircraftVisibility(P + D + float3(Radius * (I / 4.5), 0, 0), P);
+    return lerp(FarmAircraftVisibility(P + D, P), Sum / 9., smoothstep(1., 6., Span));
+}
+
 // Split the finite overhead run at the receiver. Projecting the whole
 // run to its closest point would give vertical faces along X no light.
 // Integrate both the weight and first moment of 1/(1+t^2)^2 on each side.
@@ -327,7 +354,7 @@ float3 FarmCeilingRun(FFarmReceiver R, float2 DYH, float Lateral, float4 Bank, f
     {
         float3 D = float3(X[J], DYH);
         float3 Scatter = FarmBRDF(R, normalize(D), .075) + Image;
-        Sum += max(0., Span[J]) * Scatter * FarmAircraftVisibility(R.P + D, R.P);
+        Sum += max(0., Span[J]) * Scatter * FarmRoofVisibility(R.P, D);
     }
     return Sum;
 }
@@ -513,8 +540,13 @@ float3 FarmStripLight(FFarmReceiver R, int G, float4 Source, bool Ceiling, inout
         // The opal cover spreads part of the flux across a wider lobe.
         // Its apparent brightness, unlike the crop illuminance, varies
         // with the installed diffuser.
-        if (R.Leaf || R.Metal > .1 || R.Berry || R.Rough < .43)
-            Scatter += FarmImage(R, D.yz, Bank, Power.a) * min(1.42, FarmPower[G*2+1].w * Bank.w * .053);
+        // A hard roughness cutoff makes bright flecks appear as the
+        // concrete normal map changes mip levels during translation.
+        float ImageWeight = R.Leaf || R.Metal > .1 || R.Berry ? 1. : (R.Rough < .43 ? 1. : 0.);
+        if (FarmSoftFloor && abs(R.P.z + .03) < .06 && R.N.z > .92 && R.Metal < .1 && !R.Leaf && !R.Berry)
+            ImageWeight = 1. - smoothstep(.30, .54, R.Rough);
+        if (ImageWeight > 0.)
+            Scatter += FarmImage(R, D.yz, Bank, Power.a) * min(1.42, FarmPower[G*2+1].w * Bank.w * .053) * ImageWeight;
         Sum += E * Scatter * lerp(W[J], 1., R.Berry ? .19 : .025);
     }
     return Back + Power.rgb * Sum * V * (1. - Rear);

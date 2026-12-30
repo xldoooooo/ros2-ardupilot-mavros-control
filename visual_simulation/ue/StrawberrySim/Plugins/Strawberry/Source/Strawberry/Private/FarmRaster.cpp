@@ -98,6 +98,8 @@ public:
         SHADER_PARAMETER(FVector4f, FarmFactors)
         SHADER_PARAMETER(int32, FarmFloorReturn)
         SHADER_PARAMETER(int32, FarmLineEnergy)
+        SHADER_PARAMETER(int32, FarmAreaShadow)
+        SHADER_PARAMETER(int32, FarmSoftFloor)
         SHADER_PARAMETER(int32, FarmLeafBeam)
         SHADER_PARAMETER(int32, FarmExitCanopy)
         SHADER_PARAMETER(float, FarmUpChroma)
@@ -129,6 +131,8 @@ struct FFarmRaster::FRenderState
     bool bKeepStaticAO = false;
     bool bFloorReturn = false;
     bool bLineEnergy = false;
+    bool bAreaShadow = false;
+    bool bSoftFloor = false;
     bool bLeafBeam = false;
     bool bExitCanopy = false;
     float UpChroma = 1.f;
@@ -172,7 +176,8 @@ void FFarmRaster::Install(TSharedRef<FFarmTransfer> Data, FLinearColor Rack, FLi
     State->Step = Data->Step;
     State->Optics = FVector4f(Shoulder, Haze, 100 * Throw, 100 * InnerThrow);
     const TCHAR* Cmd = FarmArguments();
-    const bool BounceOnly = FarmTraceTrial(TEXT("FarmBounceCache")) && !FarmTraceTrial(TEXT("FarmCircuitCache"));
+    const bool Fast = FarmFastSite();
+    const bool BounceOnly = !Fast && FarmTraceTrial(TEXT("FarmBounceCache")) && !FarmTraceTrial(TEXT("FarmCircuitCache"));
     State->Factors = FVector4f(!BounceOnly && !FParse::Param(Cmd, TEXT("NoFarmDirect")),
                               !FParse::Param(Cmd, TEXT("NoFarmBounce")),
                               !FParse::Param(Cmd, TEXT("NoFarmContact")),
@@ -181,12 +186,14 @@ void FFarmRaster::Install(TSharedRef<FFarmTransfer> Data, FLinearColor Rack, FLi
     // Path 6 samples the directional field directly. The legacy canopy
     // aperture is unused, but the moving airframe still occludes the return.
     State->bAircraftOnly = State->bAngular && State->bCanopyReturn && FarmTraceTrial(TEXT("FarmFlightShadow"));
-    State->bKeepStaticAO = FarmTransferTrial() && FarmTraceTrial(TEXT("FarmStaticAO"));
-    State->bFloorReturn = FarmTransferTrial() && FarmTraceTrial(TEXT("FarmFloorReturn"));
-    State->bLineEnergy = FarmTraceTrial(TEXT("FarmCircuitCache")) && FarmTraceTrial(TEXT("FarmLineEnergy"));
-    State->bLeafBeam = State->bLineEnergy && FarmTraceTrial(TEXT("FarmLeafBeam"));
+    State->bKeepStaticAO = Fast || (FarmTransferTrial() && FarmTraceTrial(TEXT("FarmStaticAO")));
+    State->bFloorReturn = Fast || (FarmTransferTrial() && FarmTraceTrial(TEXT("FarmFloorReturn")));
+    State->bLineEnergy = Fast || (FarmTraceTrial(TEXT("FarmCircuitCache")) && FarmTraceTrial(TEXT("FarmLineEnergy")));
+    State->bAreaShadow = Fast && !FarmTraceTrial(TEXT("FarmFastHard"));
+    State->bSoftFloor = Fast && !FarmTraceTrial(TEXT("FarmFastRawFloor"));
+    State->bLeafBeam = Fast || (State->bLineEnergy && FarmTraceTrial(TEXT("FarmLeafBeam")));
     State->bExitCanopy = FarmTraceTrial(TEXT("FarmCircuitCache")) && FarmTraceTrial(TEXT("FarmExitCanopy"));
-    if (FarmTransferTrial() && FarmTraceTrial(TEXT("FarmUpChroma")))
+    if (Fast || (FarmTransferTrial() && FarmTraceTrial(TEXT("FarmUpChroma"))))
     {
         State->UpChroma = .12f;
         FParse::Value(Cmd, TEXT("LeafReturnChroma="), State->UpChroma);
@@ -540,6 +547,8 @@ void FFarmRaster::PostRenderBasePassDeferred_RenderThread(FRDGBuilder& Graph, FS
     PS->FarmFactors = R.Factors;
     PS->FarmFloorReturn = R.bFloorReturn;
     PS->FarmLineEnergy = R.bLineEnergy;
+    PS->FarmAreaShadow = R.bAreaShadow;
+    PS->FarmSoftFloor = R.bSoftFloor;
     PS->FarmLeafBeam = R.bLeafBeam;
     PS->FarmExitCanopy = R.bExitCanopy;
     PS->FarmUpChroma = R.UpChroma;

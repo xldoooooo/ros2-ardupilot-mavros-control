@@ -833,7 +833,7 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
     const int32 Addresses = Binding.Indices.Num();
     auto* Indices = JointTable(Binding.Indices);
     if (!Indices) { Error = TEXT("场景关节总数超出贴图容量"); return false; }
-    if ((FarmRaster() || (!bExternal && FarmTransferTrial())) && Map.Lights)
+    if ((FarmRaster() || (!bExternal && (FarmFastSite() || FarmTransferTrial()))) && Map.Lights)
     {
         Error = TEXT("照明布局与当前场地不一致，请重新应用布局");
         if (!LightingData) return false;
@@ -1038,6 +1038,17 @@ bool FFarmSite::Build(AFarmMode& Owner, FString& Error)
                 Batch->AddInstances(Group.Transforms, false, false, false);
                 Batch->RegisterComponent();
             }
+        }
+        if (Family && Strawberry && FarmFastSite() && !FarmTraceTrial(TEXT("FarmFastFullShadow")))
+        {
+            // Only the projection atlas uses the simplified mesh. Keep all
+            // shadow views on a single level so moving a joint or turning
+            // the camera cannot switch the silhouette between frames.
+            UStaticMesh* Projected = WarmLevels > 2 ? Family->Levels[2].Component->GetStaticMesh().Get() :
+                Prototype(*Group.Part, *Library, *Geometry, Leaves, HasFruit ? Fruit : nullptr,
+                          2, Family->JointLimits.IsEmpty() ? nullptr : &Family->JointLimits, Seasons.Find(Name));
+            if (!Projected) { Error = TEXT("植株投影网格加载失败  ") + Name; return false; }
+            Family->ShadowMesh.Reset(Projected);
         }
         const int32 MeshId = Group.Part->GetIntegerField(TEXT("mesh"));
         const auto& Description = Library->GetArrayField(TEXT("meshes"))[MeshId]->AsObject();
@@ -1464,7 +1475,8 @@ void FFarmSite::Update(AFarmMode& Owner, const FVector& Eye, TConstArrayView<FVe
                         Bend = FMath::Max(Bend, 100.f * Radius + .1f);
                     }
                 }
-                Shadows.Add(Batch->GetStaticMesh(), Patch.Placement, Moving ? Patch.Base : 0.f, Patch.Circuit, Bend);
+                UStaticMesh* Projected = Family.ShadowMesh ? Family.ShadowMesh.Get() : Batch->GetStaticMesh().Get();
+                Shadows.Add(Projected, Patch.Placement, Moving ? Patch.Base : 0.f, Patch.Circuit, Bend);
             }
         }
         Raster->Aircraft(Owner.Body, Owner.Blades);

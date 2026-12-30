@@ -423,7 +423,7 @@ void FFarmTour::Tick(FFarmExplore& S)
         FJsonObject A7;
         S.Applied.Write(A7);
         A7.RemoveField(TEXT("renderer"));
-        Ok = Click(A::Back) && S.Page == P::Settings && S.Draft.Value[G::Renderer] == int32(FarmRaster()) &&
+        Ok = Click(A::Back) && S.Page == P::Settings && S.Draft.Value[G::Renderer] == FarmRendererIndex() &&
              FPaths::FileExists(S.SettingsPath) && Saved.Read(S.SettingsPath) && Legacy.Read(A7) &&
              S.bPaused && Farm.Step == Held;
         for (int32 I = 0; I < G::Count; ++I)

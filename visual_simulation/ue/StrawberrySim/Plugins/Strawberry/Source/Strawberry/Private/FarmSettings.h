@@ -24,7 +24,7 @@ struct FFarmSettings
     };
     int32 Value[Count];
     static const FFarmChoice& Field(int32 Id);
-    static bool SavedRaster();
+    static int32 SavedRenderer();
     static bool HardwareUnavailable();
     FFarmSettings();
     void SelectPreset(int32 Level);

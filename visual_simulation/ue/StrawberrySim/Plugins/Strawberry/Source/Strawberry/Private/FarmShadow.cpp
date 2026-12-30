@@ -92,7 +92,7 @@ struct FCapture
     uint32 Phases = 0;
 
     void Locate(const TArray<FZone>& Zones, FVector Eye, TConstArrayView<FVector> Others,
-                int32 Capacity, bool DrawLedges)
+                int32 Capacity, bool DrawLedges, bool Compact)
     {
         Circuits = Zones.Num();
         Windows.SetNumZeroed(Circuits);
@@ -117,9 +117,17 @@ struct FCapture
                 const double Vertical = FMath::Abs(P.Z + 24.);
                 float Fade = float((1 - FMath::SmoothStep(101., 170., Across)) *
                                    (1 - FMath::SmoothStep(115., 212., Vertical)));
+                if (Compact)
+                    Fade = float((1 - FMath::SmoothStep(75., 139., Across)) *
+                                 (1 - FMath::SmoothStep(61., 137., Vertical)));
                 if (Fade <= 0) continue;
                 float Detail = float((1 - FMath::SmoothStep(70., 128., Across)) *
                                      (1 - FMath::SmoothStep(52., 115., Vertical)));
+                // Keep full three-tube coverage around the camera and the drone.
+                // Outside it blend into the centre projection, then baked cover.
+                if (Compact)
+                    Detail = float((1 - FMath::SmoothStep(38., 86., Across)) *
+                                   (1 - FMath::SmoothStep(31., 71., Vertical)));
                 const float Priority = float(1 / (1 + .00008 * (Across * Across + Vertical * Vertical)));
                 // No camera-relative subpixel drift when walking sideways.
                 const double X = FMath::GridSnap(P.Dot(Zone.Axis), 2. * HalfLength / Width);
@@ -605,7 +613,7 @@ struct FFarmShadow::FState
 {
     bool Enabled = false, Ledges = true, Ceiling = true, ClipTubes = false;
     bool Scroll = false, MotionBounds = false;
-    bool Partial = false, StaticOnly = false, TrackMoving = false;
+    bool Partial = false, StaticOnly = false, TrackMoving = false, Compact = false;
     FarmShadow::FHistory History;
     bool CanopyOnly = false, ClipLedges = false;
     TWeakObjectPtr<UTexture2D> Motion, Indices;
@@ -624,17 +632,19 @@ void FFarmShadow::Open(UTexture2D* Table, UTexture2D* Indices)
 {
     Close();
     State->Enabled = Table && !FParse::Param(FCommandLine::Get(), TEXT("NoFarmShadow"));
-    State->Scroll = Indices && FParse::Param(FCommandLine::Get(), TEXT("FarmNanitePlants")) &&
+    const bool Fast = FarmFastSite();
+    State->Compact = Fast && !FarmTraceTrial(TEXT("FarmFastWide"));
+    State->Scroll = Indices && (Fast || FParse::Param(FCommandLine::Get(), TEXT("FarmNanitePlants"))) &&
         FParse::Param(FCommandLine::Get(), TEXT("Explore")) && !FParse::Param(FCommandLine::Get(), TEXT("Research")) &&
         !FParse::Param(FCommandLine::Get(), TEXT("NoFarmScroll"));
     State->MotionBounds = State->Scroll && !FParse::Param(FCommandLine::Get(), TEXT("NoFarmMotionBounds"));
-    State->Partial = State->MotionBounds && FarmTransferTrial() && FarmTraceTrial(TEXT("FarmShadowRegions"));
+    State->Partial = State->MotionBounds && (Fast || (FarmTransferTrial() && FarmTraceTrial(TEXT("FarmShadowRegions"))));
     State->TrackMoving = Indices && FarmTraceTrial(TEXT("FarmSurfaceDirect"));
-    State->StaticOnly = State->Partial && FarmTraceTrial(TEXT("FarmRestDepth"));
+    State->StaticOnly = State->Partial && (Fast || FarmTraceTrial(TEXT("FarmRestDepth")));
     State->CanopyOnly = Indices && FarmTraceTrial(TEXT("FarmLeafReceivers")) &&
         FarmTraceTrial(TEXT("FarmBounceCache")) && FarmTraceTrial(TEXT("FarmCanopyReturn")) &&
         !FarmTraceTrial(TEXT("FarmCircuitCache"));
-    State->ClipLedges = State->MotionBounds && FarmTransferTrial() && FarmTraceTrial(TEXT("FarmLedgeBounds"));
+    State->ClipLedges = State->MotionBounds && (Fast || (FarmTransferTrial() && FarmTraceTrial(TEXT("FarmLedgeBounds"))));
     State->Ledges = !FParse::Param(FCommandLine::Get(), TEXT("NoFarmLedge"));
     State->Ceiling = !FParse::Param(FCommandLine::Get(), TEXT("NoFarmCeilingShadow"));
     State->ClipTubes = Indices && FParse::Param(FCommandLine::Get(), TEXT("Explore")) &&
@@ -710,7 +720,7 @@ void FFarmShadow::FinishFrame(FVector Eye, TConstArrayView<FVector> Others)
     FarmShadow::FCapture Capture;
     if (Motion && (Indices || !State->Samples.IsEmpty() || !State->Parts.IsEmpty()))
     {
-        Capture.Locate(State->Zones, Eye, Others, FarmShadow::MaxRows - int32(!State->Parts.IsEmpty()), State->Ledges);
+        Capture.Locate(State->Zones, Eye, Others, FarmShadow::MaxRows - int32(!State->Parts.IsEmpty()), State->Ledges, State->Compact);
         // Do not cull by view here. An offscreen plant can still cast onto
         // a cached receiver. Invalidate the swept bounds of moving geometry.
         if (State->TrackMoving)

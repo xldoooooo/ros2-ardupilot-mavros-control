@@ -8,6 +8,9 @@ const TCHAR* FarmArguments();
 
 // Actual presentation path after RHI initialisation, including unsupported hardware.
 bool FarmRaster();
+// Stable Explore.json values: hardware, raster, high-frame-rate hardware.
+int32 FarmRendererIndex();
+bool FarmFastSite();
 
 // Process-local experiments for the built-in site benchmark only.
 bool FarmTraceTrial(const TCHAR* Switch);
@@ -20,4 +23,4 @@ void FarmRasterReflections(int32 Level);
 FVector2f FarmExploreThrow(const FString& Site);
 
 // Rebuild only the local presentation defaults before a world switch.
-void SelectFarmSite(const FString& Name);
+void SelectFarmSite(const FString& Name, bool Fast);
