@@ -6,6 +6,7 @@ from pathlib import Path
 import queue
 import subprocess
 import threading
+import time
 from unittest.mock import Mock, patch
 
 import pytest
@@ -99,7 +100,7 @@ def _videos(media):
     return [r for r in media.queue.records() if r['kind'] == 'video']
 
 
-def _queue_snapshot(media):
+def _queue_snapshot(media, *, generation=41, stamp_ns=None):
     """Exercise the actual callback and worker queue while keeping ROS offline."""
     from video_service.onboard_video_node import OnboardVideoNode, VideoCapture
 
@@ -107,11 +108,74 @@ def _queue_snapshot(media):
                 _seen_capture_keys=set(), _seen_capture_order=deque(maxlen=1024))
     command = VideoCapture(
         kind=VideoCapture.KIND_GCS_WAYPOINT, source_id='first', sequence=52,
-        mission_sequence=18, waypoint_index=1, photo_no='old',
+        mission_sequence=18, waypoint_index=1, photo_no='old', lease_generation=generation,
+    )
+    command.header.stamp.sec, command.header.stamp.nanosec = divmod(
+        time.time_ns() if stamp_ns is None else stamp_ns, 1_000_000_000,
     )
     node._shutdown.is_set.side_effect = [False, True]
     OnboardVideoNode._on_capture(node, command)
     return node
+
+
+@pytest.mark.parametrize('already_bound', [True, False])
+def test_delayed_snapshot_received_after_new_recording(media, tmp_path, already_bound):
+    """A delayed ROS callback must not take a picture from an already restarted recorder."""
+    from video_service.onboard_video_node import CommandResult, ControlStatus, OnboardVideoNode
+
+    camera = media.controller
+    old_stamp = time.time_ns()
+    camera.stop()
+    media.finish()
+    assert media.begin('onboard-flight')
+    camera.start()
+    node = _queue_snapshot(media, stamp_ns=old_stamp)
+    if already_bound:
+        status = ControlStatus(
+            control_mode=ControlStatus.MODE_WAYPOINT, lease_owner='third', lease_generation=43,
+            active_command_source_id='first', active_command_lease_generation=42, active_command_sequence=18,
+        )
+        status.header.stamp.sec, status.header.stamp.nanosec = divmod(time.time_ns(), 1_000_000_000)
+        OnboardVideoNode._on_flight_status(node, status)
+    old = CommandResult(command='waypoints', status=CommandResult.STATUS_RUNNING,
+                        source_id='first', sequence=18, lease_generation=41)
+    old.header.stamp.sec, old.header.stamp.nanosec = divmod(old_stamp, 1_000_000_000)
+    OnboardVideoNode._on_mission_result(node, old)
+    with patch.object(camera, 'request_snapshot', return_value={'path': str(tmp_path / 'new.jpg')}) as snap:
+        OnboardVideoNode._capture_loop(node)
+    snap.assert_not_called()
+    assert not node._publish_capture_result.call_args.args[1]
+    assert media.session['source_id'] == ('first' if already_bound else 'onboard-flight')
+    assert media.session.get('lease_generation', 0) == (42 if already_bound else 0)
+    assert media.session['mission_sequence'] == (18 if already_bound else 0)
+
+
+def test_reused_capture_id_and_delayed_landing_have_original_grant(media, tmp_path):
+    """A fresh capture with the same source, ticket and camera ID is a distinct operation."""
+    from video_service.onboard_video_node import CommandResult, OnboardVideoNode, VideoCapture
+
+    node = _queue_snapshot(media, generation=0)
+    command = VideoCapture(kind=VideoCapture.KIND_GCS_WAYPOINT, source_id='first', sequence=52,
+                           mission_sequence=18, waypoint_index=1, lease_generation=42)
+    command.header.stamp.sec, command.header.stamp.nanosec = divmod(time.time_ns(), 1_000_000_000)
+    OnboardVideoNode._on_capture(node, command)
+    OnboardVideoNode._on_capture(node, command)
+    assert node._capture_queue.qsize() == 2
+    node._shutdown.is_set.side_effect = [False, False, True]
+    photo = tmp_path / 'new.jpg'
+    photo.write_bytes(b'new')
+    with patch.object(media.controller, 'request_snapshot', return_value={'path': str(photo)}) as snap:
+        OnboardVideoNode._capture_loop(node)
+    snap.assert_called_once()
+    assert [call.args[1] for call in node._publish_capture_result.call_args_list] == [False, True]
+    image, = (r for r in media.queue.records() if r['kind'] == 'image')
+    assert image['metadata']['lease_generation'] == media.session['lease_generation'] == 42
+    for generation in (41, 42):
+        land = CommandResult(command='land', final=True, status=CommandResult.STATUS_SUCCEEDED,
+                             source_id='first', sequence=19, lease_generation=generation)
+        land.header.stamp.sec, land.header.stamp.nanosec = divmod(time.time_ns(), 1_000_000_000)
+        OnboardVideoNode._on_mission_result(node, land)
+        assert ('landed_at' in media.session) == (generation == 42)
 
 
 @pytest.mark.parametrize('active_at_enqueue', [True, False])

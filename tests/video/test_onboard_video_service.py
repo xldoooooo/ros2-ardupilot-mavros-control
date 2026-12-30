@@ -96,6 +96,16 @@ class _FakeCameraController:
         self.running = False
 
 
+@pytest.mark.parametrize("message_type", ["VideoCapture", "VideoCaptureResult", "CommandResult", "ControlStatus"])
+def test_stale_generated_video_interfaces_fail_before_initializing_ros(monkeypatch, message_type):
+    """未升级的生成物必须在创建 ROS 资源和媒体队列之前明确拒绝。"""
+    from video_service import onboard_video_node as video
+
+    monkeypatch.setattr(video, message_type, SimpleNamespace(get_fields_and_field_types=dict))
+    with pytest.raises(RuntimeError, match="guided_interfaces"):
+        video.OnboardVideoNode()
+
+
 def test_each_enable_refreshes_paths_before_media_admission(monkeypatch, tmp_path):
     """首次、重复及拒绝启动均先更新两条路径，只有获准的一次启动相机。"""
     from video_service import onboard_video_node as video
@@ -453,11 +463,14 @@ def test_video_node_processes_every_capture_and_survives_media_failure() -> None
             message.sequence = sequence
             message.kind = VideoCapture.KIND_UPSTREAM_WAYPOINT
             message.mission_sequence = 77
+            message.lease_generation = 41
+            message.header.stamp = probe.get_clock().now().to_msg()
             message.waypoint_index = sequence - 9
             message.photo_no = photo_no
             captures.publish(message)
         assert spin_until(lambda: len(results) == 3)
         assert [item.sequence for item in results] == [10, 11, 12]
+        assert [item.lease_generation for item in results] == [41, 41, 41]
         assert [item.success for item in results] == [True, False, True]
         assert [item.waypoint_index for item in results] == [1, 2, 3]
         assert fake.capture_calls == [
@@ -474,6 +487,8 @@ def test_video_node_processes_every_capture_and_survives_media_failure() -> None
             message.sequence = sequence
             message.kind = VideoCapture.KIND_UPSTREAM_WAYPOINT
             message.mission_sequence = 78
+            message.lease_generation = 42
+            message.header.stamp = probe.get_clock().now().to_msg()
             message.waypoint_index = sequence - 9
             message.photo_no = photo_no
             captures.publish(message)
@@ -482,6 +497,7 @@ def test_video_node_processes_every_capture_and_survives_media_failure() -> None
         assert [item.mission_sequence for item in results] == [77, 77, 77, 78, 78, 78]
         assert [item.success for item in results[3:]] == [True, False, True]
         assert [item.waypoint_index for item in results[3:]] == [1, 2, 3]
+        assert [item.lease_generation for item in results[3:]] == [42, 42, 42]
         assert fake.capture_calls[3:] == [
             ("upstream", "A"), ("upstream", "fail"), ("upstream", "C"),
         ]
@@ -494,7 +510,7 @@ def test_video_node_processes_every_capture_and_survives_media_failure() -> None
         assert spin_until(lambda: fake.stop_calls == 1)
         assert spin_until(lambda: statuses and not statuses[-1].running)
         assert len(results) == 6 and len(fake.capture_calls) == 6
-        assert statuses[-1].interface_version == "3.2"
+        assert statuses[-1].interface_version == "3.3"
         assert statuses[-1].rtsp_url == "rtsp://aircraft.test:8554/camera"
     finally:
         video_node.close()
@@ -700,7 +716,7 @@ def test_panel_ros_client_discovers_status_and_closes_without_stop_command() -> 
         )
 
         message = VideoStatus()
-        message.interface_version = "3.2"
+        message.interface_version = "3.3"
         message.service_available = True
         message.running = True
         message.state = "running"
