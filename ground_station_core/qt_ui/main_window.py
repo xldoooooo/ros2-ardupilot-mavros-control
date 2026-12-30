@@ -1681,6 +1681,8 @@ class GroundStationWindow(QMainWindow):
         """任务模块已锁定本轮航点，提交后再核对轮次归属。"""
         sequence = request.sequence
         plan = sequence.plan
+        # 发送返回时可能已交接控制权，媒体关联必须使用确认提交的原身份。
+        session = self._waypoint_session(upstream=True)
         ticket = self._send_waypoints(
             plan.waypoints,
             plan.strategy,
@@ -1692,6 +1694,7 @@ class GroundStationWindow(QMainWindow):
             local_coordinates=request.returning,
             tag_search=plan.tag_search,
             upstream=True,
+            submission_session=session,
         )
         if not self._accept_sequence_ticket(sequence, ticket):
             return
@@ -1699,7 +1702,8 @@ class GroundStationWindow(QMainWindow):
         try:
             self._upstream.begin_mission(
                 ticket, mission_kind, plan.point_indexes,
-                source_id=self._ros.source_id, command_id=plan.command_id,
+                source_id=session.source_id, lease_generation=session.lease_generation or 0,
+                command_id=plan.command_id,
                 waypoints=plan.waypoints, origin=plan.origin,
             )
         except Exception as exc:
@@ -2328,10 +2332,11 @@ class GroundStationWindow(QMainWindow):
         local_coordinates: bool = False,
         upstream: bool = False,
         tag_search: bool = False,
+        submission_session: WaypointSession | None = None,
     ) -> int | None:
         """确认组合语义后原子上传航点与三项飞行前锁定配置。"""
         client = self._ros
-        session = self._waypoint_session(upstream=upstream)
+        session = submission_session or self._waypoint_session(upstream=upstream)
         values = tuple(waypoints)
         permitted = (
             self._availability.hover

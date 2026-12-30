@@ -269,7 +269,8 @@ class _FakeUpstreamService:
 
     def begin_mission(
         self, ticket: int, kind: str, point_indexes: tuple[int, ...],
-        *, source_id: str = "", aircraft_id: str = "", command_id: str = "", waypoints=None, origin=None,
+        *, source_id: str = "", lease_generation: int = 0, aircraft_id: str = "",
+        command_id: str = "", waypoints=None, origin=None,
     ) -> None:
         """Accept mission identity while preserving existing call assertions."""
         self.mission_waypoints = waypoints
