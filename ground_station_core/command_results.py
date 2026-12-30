@@ -17,8 +17,8 @@ PendingServices = dict[int, tuple[object, CommandRequest, float | None]]
 # 这两个请求没有配套的命令结果话题，服务受理后由各自的状态回读核对。
 _SERVICE_ONLY = frozenset({"navigation_mode", "avoidance_backend"})
 
-# 增量窗口保持原容量。窗口外仅保留各命令最新票和在途、等待中的票。
-_RESULT_WINDOW = 512
+# 与机载结果发送上限和两端 DDS 历史一致。窗口外只保留最新票、在途和等待中的票。
+RESULT_WINDOW = 512
 
 
 def reconcile_gap(
@@ -84,7 +84,7 @@ class CommandResults:
         self._events = events
         self._condition = threading.Condition()
         self._sequence = 0
-        self._results: deque[CommandResult] = deque(maxlen=_RESULT_WINDOW)
+        self._results: deque[CommandResult] = deque(maxlen=RESULT_WINDOW)
         self._ticket_results: dict[int, CommandResult] = {}
         self._submitted: dict[int, tuple[str, str]] = {}
         self._waiters: Counter[int] = Counter()
@@ -106,7 +106,7 @@ class CommandResults:
     def _release_if_unused(self, ticket: int) -> None:
         """在条件锁内回收窗口外的旧票，等待线程取走后再释放其结果。"""
         result = self._ticket_results.get(ticket)
-        if (result is not None and result.sequence <= self._sequence - _RESULT_WINDOW
+        if (result is not None and result.sequence <= self._sequence - RESULT_WINDOW
                 and ticket not in self._submitted and ticket not in self._waiters
                 and ticket != self._latest_ticket.get(result.command)):
             del self._ticket_results[ticket]
@@ -216,7 +216,7 @@ class CommandResults:
                 waypoint_count,
                 source_id,
             )
-            evicted = self._results[0] if len(self._results) == _RESULT_WINDOW else None
+            evicted = self._results[0] if len(self._results) == RESULT_WINDOW else None
             self._results.append(result)
             self._ticket_results[ticket] = result
             # 界面每类操作只追踪最新一票。旧 LAND 迟到也不能替换已重发的高票号。

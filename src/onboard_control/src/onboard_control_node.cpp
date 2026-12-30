@@ -288,7 +288,7 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
   status_publisher_ = create_publisher<guided_interfaces::msg::ControlStatus>(
     interface_prefix_ + "/status", rclcpp::QoS(rclcpp::KeepLast(1)).best_effort());
   result_publisher_ = create_publisher<guided_interfaces::msg::CommandResult>(
-    interface_prefix_ + "/command_result", rclcpp::QoS(50).reliable());
+    interface_prefix_ + "/command_result", rclcpp::QoS(FlightOutputQueue::kResultDepth).reliable());
   video_control_publisher_ = create_publisher<guided_interfaces::msg::VideoControl>(
     video_prefix_ + "/control",
     rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local());

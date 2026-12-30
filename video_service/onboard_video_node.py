@@ -137,7 +137,8 @@ class OnboardVideoNode(Node):
         )
         self._mission_result_subscription = self.create_subscription(
             CommandResult, "/onboard_control/command_result", self._on_mission_result,
-            QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE),
+            # 与机载结果发送窗口一致，积压恢复时也须收到 LAND 终态。
+            QoSProfile(depth=512, reliability=ReliabilityPolicy.RELIABLE),
         )
 
         status_period = self._settings.status_period_seconds if self._settings else 1.0

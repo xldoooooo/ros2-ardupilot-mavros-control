@@ -28,6 +28,7 @@ class FlightOutputQueue
 public:
   enum class Kind {Refresh, Path, Progress, Motion, Final, Capture, Video, Frame};
   using Origin = std::array<double, 3>;  // The only variable part of odom -> fcu_local.
+  static constexpr std::size_t kResultDepth = 512;  // Ground and media DDS/history window.
   // One full 256-waypoint route fits even with two progress events per arrival.
   static constexpr std::size_t kLimit = 1024;
   static constexpr std::size_t kPathLimit = 8;  // Keep large RViz messages separate from events.
