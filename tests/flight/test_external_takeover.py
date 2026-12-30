@@ -150,7 +150,7 @@ def test_external_control_requires_connected_disarm(navigation_node):
     h.until(lambda: len(h.attitudes) > checkpoint)
 
 
-def test_takeover_retires_pending_land_and_inhibits_latched_retries(navigation_node):
+def test_takeover_retires_pending_land_and_inhibits_latched_retries(navigation_node, monkeypatch):
     """The fixture ACKs LAND without changing mode. No retry may cross handover."""
     h = navigation_node
     h.state.armed = True
@@ -167,3 +167,16 @@ def test_takeover_retires_pending_land_and_inhibits_latched_retries(navigation_n
     assert h.status[-1].control_mode == ControlStatus.MODE_IDLE
     assert [r.status for r in h.results if r.sequence == ticket and r.command == "failsafe_land"
             and r.final] == [CommandResult.STATUS_CANCELLED]
+
+    # Disarm releases the pilot latch. Missing touchdown evidence must still block a new mission,
+    # but an old LAND retry cannot follow a manual re-arm into another sortie.
+    monkeypatch.setattr(h.pubs["extended_state"], "publish", lambda _: None)
+    h.state.armed = False
+    h.until(lambda: not h.status[-1].armed)
+    assert not h.status[-1].on_ground and not h.status[-1].failsafe_reason
+    assert h.status[-1].avoidance_state == ControlStatus.AVOIDANCE_LAND
+    h.state.armed = True
+    h.until(lambda: h.status[-1].armed)
+    assert not h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+    h.spin(1.2)
+    assert h.mode_calls == ["LAND"] and not h.arm_calls
