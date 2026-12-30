@@ -170,6 +170,12 @@ def test_reused_capture_id_and_delayed_landing_have_original_grant(media, tmp_pa
     assert [call.args[1] for call in node._publish_capture_result.call_args_list] == [False, True]
     image, = (r for r in media.queue.records() if r['kind'] == 'image')
     assert image['metadata']['lease_generation'] == media.session['lease_generation'] == 42
+    # A late callback can carry a fresh publication stamp, but it cannot switch a bound owner.
+    late = CommandResult(command='waypoints', status=CommandResult.STATUS_RUNNING,
+                         source_id='first', sequence=18, lease_generation=41)
+    late.header.stamp.sec, late.header.stamp.nanosec = divmod(time.time_ns(), 1_000_000_000)
+    OnboardVideoNode._on_mission_result(node, late)
+    assert media.session['lease_generation'] == 42
     for generation in (41, 42):
         land = CommandResult(command='land', final=True, status=CommandResult.STATUS_SUCCEEDED,
                              source_id='first', sequence=19, lease_generation=generation)

@@ -181,11 +181,22 @@ def test_generation_aware_http_failure_cannot_fall_back_to_legacy_action(tmp_pat
         reader.fail_delivery(dict(identity, error='current'))
         pending, = reader._pending_failures.values()
         assert pending['action'] == 'fail_mission'
+
+        def legacy(handler):
+            payload = json.loads(handler.rfile.read(int(handler.headers['Content-Length'])))
+            if payload.get('action') != 'fail':
+                return handler._json({'error': 'Unsupported delivery action'}, 400)
+            handler._json(handler.server.media.fail_delivery(payload))
+
+        with patch.object(MediaHandler, 'do_POST', legacy):
+            assert reader._flush_failures(url)
+        assert list(reader._pending_failures.values()) == [pending]
         with pytest.raises(HTTPError) as rejected:
             post(url, dict(identity, action='fail', error='old action'), 'delivery')
         assert rejected.value.code == 400
         assert media.delivery_status('uav002', 'now')['state'] == 'waiting'
         assert not reader._flush_failures(url)
+        assert not reader._pending_failures
         assert media.delivery_status('uav002', 'now')['error'] == 'current'
 
 
