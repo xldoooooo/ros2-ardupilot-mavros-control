@@ -24,6 +24,7 @@ from correction_interfaces.msg import (
 from guided_interfaces.msg import CommandResult, ControlStatus, TrackingSample
 
 from ..coordinates import leg_progress, rpy
+from . import STATION_DRIVERS
 from .feed import Feed
 
 
@@ -86,6 +87,13 @@ class Observer(Node):
         ):
             self.create_subscription(cls, topic, callback, qos)
         experiment = rec.manifest["experiment"]
+        if rec.manifest.get("driver") in STATION_DRIVERS:
+            from guided_interfaces.msg import VideoCapture
+
+            self.station_capture = None
+            # Match the onboard capture queue. The independent automatic driver has its own subscriber.
+            capture_qos = QoSProfile(depth=256, reliability=ReliabilityPolicy.RELIABLE)
+            self.create_subscription(VideoCapture, "/video_service/capture", self._station_capture, capture_qos)
         if experiment["correction"] != "off":
             self.create_subscription(CorrectionStatus, "/correction_service/status", self._tag, 32)
             self.create_subscription(CorrectionResult, "/correction_service/result", self._result, 16)
@@ -105,6 +113,16 @@ class Observer(Node):
             self.channel = self.create_publisher(AvoidanceResult, "/onboard_control/avoidance_result", 1)
             self.create_subscription(AvoidanceRequest, "/onboard_control/avoidance_request", self._channel, 1)
             self.create_timer(0.5, self._channel)
+
+    def _station_capture(self, msg):
+        """Pass only the original onboard trigger to the mission thread, never a media result."""
+        send = self.station_capture  # The station can detach concurrently during shutdown.
+        if send is not None:
+            arrival_ns = time.time_ns()
+            row = {key: getattr(msg, key) for key in (
+                "kind", "waypoint_index", "source_id", "lease_generation", "mission_sequence", "photo_no", "sequence",
+            )}
+            send((_stamp(msg), arrival_ns, row))
 
     def _channel(self, request=None):
         """Simulate CHECK_LINE clear/blocked replies, without giving the controller truth."""

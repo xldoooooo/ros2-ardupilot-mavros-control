@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from collections import deque
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
@@ -25,6 +26,7 @@ from ground_station_core.models import (
     WaypointTrackingController,
 )
 from ground_station_core.process_manager import CleanupReport
+from ground_station_core.upstream.models import SimulationCapture
 from ground_station_core.waypoint_io import Waypoint
 from ground_station_core.waypoint_submission import validate_calibration
 
@@ -34,7 +36,7 @@ from .preflight import describe, prepare
 from .recording import ROOT, write_json
 from .sitl import station_packets
 from .sitl.isolation import DOMAIN, spawn, worker_result
-from .sitl.station_link import check_profile, route_rows, strategies
+from .sitl.station_link import CaptureRoute, check_profile, route_rows, strategies
 
 # Match the production ControlStatus timeout. Result-only packets never extend it.
 _STATUS_STALE_SECONDS = 2.5
@@ -80,18 +82,23 @@ class Session:
         self.strategies = strategies(self.options)
         self._budget = None
         self.path = self.channel = self.worker = self.viewer = None
+        self._launched = False
         self.thread = None
         self.lock = threading.RLock()
         self._snapshot = VehicleSnapshot()
         self.event_log = EventLog()
         self._results = CommandResults(self.event_log)
         self._pending = {}
+        self._capture_routes = {}
+        self._captures = deque()
+        self._last_capture_task = 0
         self._preview = deque(maxlen=4)  # Same bounded pose history as VehicleTelemetry.
         self._received_at = None
         self.client_instance = self.connection_generation = 0
         self.number = self._first_request = 0
         self.busy = self.stopping = False
-        self.error = self.terminal = self.capture = ""
+        self.error = self.terminal = self.archive_status = self.capture = ""
+        self.landed = None
         self.truth = None
         self.elapsed = 0.0
 
@@ -148,6 +155,13 @@ class Session:
                 return ()
             return tuple(sample for sample in self._preview if sample[0] > after)
 
+    def take_captures(self) -> tuple[SimulationCapture, ...]:
+        """Drain verified triggers once, independently of command and display cursors."""
+        with self.lock:
+            events = tuple(self._captures)
+            self._captures.clear()
+            return events
+
     def summary(self, missing=None):
         """Present the exact inputs that will be handed to the isolated worker."""
         if not missing:
@@ -171,7 +185,9 @@ class Session:
                 return False
             self.busy = True
             self.stopping = False
-            self.error = self.terminal = self.capture = ""
+            self._launched = False
+            self.error = self.terminal = self.archive_status = self.capture = ""
+            self.landed = None
             self.id = uuid4().hex
             self.path = self.root / self.id
             self.draft = None
@@ -181,6 +197,9 @@ class Session:
             self.truth = None
             self.elapsed = 0.0
             self._pending.clear()
+            self._capture_routes.clear()
+            self._captures.clear()
+            self._last_capture_task = 0
             self._preview.clear()
             self._received_at = None
             self.client_instance = self.connection_generation = 0
@@ -204,10 +223,36 @@ class Session:
                 self.busy = False
             done(False, self.error)
 
+    def _accept_capture(self, frame):
+        """Verify the worker mapping against this client's frozen submission before delivery."""
+        row = frame["capture_task"] if "capture_task" in frame else frame["capture"]
+        ticket, raw = row["ticket"], row["mission_sequence"]
+        if type(ticket) is not int or type(raw) is not int or ticket not in self._capture_routes:
+            return
+        grant, route = self._capture_routes[ticket]
+        if (row["source_id"] != self.source_id or type(row["lease_generation"]) is not int
+                or row["lease_generation"] != grant):
+            return
+        if "capture_task" in frame:
+            if not route.mission_sequence and raw > self._last_capture_task:
+                self._last_capture_task = route.mission_sequence = raw
+            return
+        if (row["session_id"] != self.id or type(frame["point_no"]) is not int
+                or row["waypoint_index"] not in route.remaining
+                or frame["point_no"] != route.remaining[row["waypoint_index"]][1]):
+            return
+        if route.claim(row, self.source_id, grant):
+            self._captures.append(SimulationCapture(**row))
+            if not route.remaining:
+                del self._capture_routes[ticket]
+
     def _accept(self, frame):
         """Ingest a receipt or atomically replace the current display and command context."""
         if frame["session"] != self.id:
             raise ValueError("仿真工作进程会话不一致")
+        if "capture_task" in frame or "capture" in frame:
+            self._accept_capture(frame)
+            return
         if "result" in frame:
             row = dict(frame["result"])
             row.pop("sequence", None)  # This side owns an independent contiguous cursor.
@@ -223,6 +268,8 @@ class Session:
             self._results.record(**row)
             if row["final"]:
                 del self._pending[ticket]
+                if not row["success"]:
+                    self._capture_routes.pop(ticket, None)
             return
         snapshot = decode_snapshot(frame["snapshot"])
         instance, generation, grant = frame["client_instance"], frame["connection_generation"], frame["lease_generation"]
@@ -253,6 +300,46 @@ class Session:
             self._results.record(ticket, op, False, reason, final=False)
         status(LogLevel.WARN, f"{reason} · {len(pending)} 条请求")
 
+    def _read_terminal(self, code):
+        """Read the reaped worker's record without inferring landing from archive completion."""
+        result, code = worker_result(self.path, code)
+        if result is None:
+            raise ValueError("缺少本轮 manifest.json")
+        if result.get("station_id", self.id) != self.id:
+            raise ValueError("仿真工作进程终态记录与本轮会话不符")
+        self.terminal = result.get("status", "")
+        landed = result.get("landed")
+        self.landed = landed if isinstance(landed, bool) else None
+        timeline = result.get("timeline_writer") or {}
+        # The final writer flush can fail after Stack.archive() reported completion.
+        writer_error = timeline.get("error")
+        self.archive_status = "failed" if writer_error else result.get("archive_status", "")
+        self.capture = capture_line(result.get("rig_capture"), final=True, timeline=timeline)
+
+        problems = []
+        if self.archive_status and self.archive_status != "complete":
+            archive = "归档失败" if self.archive_status == "failed" else "归档未完成"
+            problems.append(("已确认落地停桨，" if self.landed is True else "") + archive)
+            if writer_error:
+                problems.append(str(writer_error))
+        if self._snapshot.armed and self.landed is not True:
+            problems.append("仿真停止时未确认落地和解除武装")
+        cancelled = self.terminal == "cancelled" and code in (0, 130)
+        orderly = self.stopping and (cancelled or (self.terminal == "complete" and code == 0))
+        if not orderly or problems:
+            reason = result.get("error")
+            if reason and reason != writer_error:
+                problems.append(str(reason))
+            elif not orderly and not reason and not writer_error:
+                problems.append(f"仿真进程意外断开 · 退出码 {code}")
+            self.error = " · ".join(filter(None, (self.error, *problems)))
+
+    def _register_worker(self, worker):
+        """Take ownership before the spec write, even when STOP is already pending."""
+        with self.lock:
+            self.worker = worker
+            self._launched = True
+
     def _receive(self, status, done):
         """Receive display data outside the Qt thread, retaining every command outcome."""
         notified = False
@@ -260,11 +347,13 @@ class Session:
         try:
             status(LogLevel.INFO, f"ground_station 手动 · 隔离 SITL 预检 · 等待 EKF 和传感器 · {self.path}")
             spec = dict(self.spec, path=str(self.path), station_id=self.id)
-            self.channel, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-            with peer, self.lock:
+            with self.lock:
                 if self.stopping:
                     return
-                self.worker = spawn(spec, control=peer)
+                self.channel, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with peer:
+                if spawn(spec, control=peer, register=self._register_worker) is None:
+                    return
             while True:
                 if not self.stopping:
                     try:
@@ -295,28 +384,20 @@ class Session:
                 self._received_at = None
                 self._preview.clear()
                 self._settle_unknown(status)
+                self._capture_routes.clear()
                 if self.channel:
                     self.channel.close()
                     self.channel = None
             if self.worker:
                 status(LogLevel.INFO, "ground_station 手动 · 控制通道已关闭，正在结算本轮仿真记录")
-                self.worker.stdin.close()
+                # A buffered close can repeat a failed write to an early-exiting worker.
+                with suppress(BrokenPipeError):
+                    self.worker.stdin.close()
                 code = self.worker.wait()
-                # Only a reaped worker can no longer update this manifest.
                 try:
-                    manifest, code = worker_result(self.path, code)
-                    result = manifest or {}
-                    self.terminal = result.get("status", "")
-                    self.capture = capture_line(result.get("rig_capture"), final=True,
-                                                timeline=result.get("timeline_writer"))
-                    if result.get("station_id", self.id) != self.id:
-                        self.error = "仿真工作进程终态记录与本轮会话不符"
-                    elif not self.stopping or self.terminal not in ("complete", "cancelled") or (
-                        code and not (code == 130 and self.terminal == "cancelled")
-                    ):
-                        self.error = self.error or result.get("error") or f"仿真进程意外断开 · 退出码 {code}"
-                except (OSError, ValueError) as exc:
-                    self.error = self.error or f"仿真断开，终态记录不可用 · {exc}"
+                    self._read_terminal(code)
+                except (OSError, ValueError, TypeError, AttributeError) as exc:
+                    self.error = " · ".join(filter(None, (self.error, f"仿真断开，终态记录不可用 · {exc}")))
             self._close_viewer()
             with self.lock:
                 self._snapshot = VehicleSnapshot()
@@ -327,30 +408,36 @@ class Session:
             if self.error and (not self.stopping or capacity_stop):
                 done(False, self.error)
 
-    def _send(self, op, *, confirmed_generation=None, confirmed_lease_generation=None,
-              confirmed_navigation=None, **data):
+    def _packet(self, op, number, *, confirmed_generation=None, confirmed_lease_generation=None,
+                confirmed_navigation=None, **data):
+        """Validate and encode under the session lock. A dry run never allocates a ticket."""
+        grant = None
+        if op != "stop":
+            if not self.ready or not self.channel:
+                raise ValueError("隔离会话未就绪")
+            if op == "takeoff" and self._budget is not None:
+                self._budget.check(next_round=True)
+            snapshot, instance, generation, grant = self.command_context()
+            if (confirmed_generation is None) != (confirmed_lease_generation is None):
+                raise ValueError("缺少确认时的连接或持权代次")
+            if (not instance or not generation or not grant
+                    or (confirmed_generation is not None and confirmed_generation != generation)
+                    or (confirmed_lease_generation is not None and confirmed_lease_generation != grant)):
+                raise ValueError("隔离连接或持权代次已改变，请重新确认")
+            data.update(client_instance=instance, connection_generation=generation, lease_generation=grant)
+            if op in ("takeoff", "waypoints"):
+                navigation = snapshot.navigation_frame, snapshot.navigation_map
+                if confirmed_navigation is not None and confirmed_navigation != navigation:
+                    raise ValueError("导航坐标系或地图已改变，请重新确认")
+                data["navigation"] = navigation
+        request = dict(session=self.id, number=number, op=op, **data)
+        return station_packets.encode(self.channel, request), grant
+
+    def _send(self, op, **data):
         """Bind the exact grant and request number before the first byte is sent."""
         with self.lock:
-            if op != "stop":
-                if not self.ready or not self.channel:
-                    raise ValueError("隔离会话未就绪")
-                if op == "takeoff" and self._budget is not None:
-                    self._budget.check(next_round=True)
-                snapshot, instance, generation, grant = self.command_context()
-                if (confirmed_generation is None) != (confirmed_lease_generation is None):
-                    raise ValueError("缺少确认时的连接或持权代次")
-                if (not instance or not generation or not grant
-                        or (confirmed_generation is not None and confirmed_generation != generation)
-                        or (confirmed_lease_generation is not None and confirmed_lease_generation != grant)):
-                    raise ValueError("隔离连接或持权代次已改变，请重新确认")
-                data.update(client_instance=instance, connection_generation=generation, lease_generation=grant)
-                if op in ("takeoff", "waypoints"):
-                    navigation = snapshot.navigation_frame, snapshot.navigation_map
-                    if confirmed_navigation is not None and confirmed_navigation != navigation:
-                        raise ValueError("导航坐标系或地图已改变，请重新确认")
-                    data["navigation"] = navigation
             number = self.number + 1
-            packet = station_packets.encode(self.channel, dict(session=self.id, number=number, op=op, **data))
+            packet, grant = self._packet(op, number, **data)
             try:
                 self.channel.send(packet, socket.MSG_DONTWAIT)
             except OSError as exc:
@@ -367,22 +454,61 @@ class Session:
             check_profile(profile, self.strategies, self.snapshot())
             return self._send("takeoff", height=altitude, profile=profile, **confirmed)
 
+    def _waypoint_data(self, waypoints, profile, photo_nos, *, local_coordinates, route_tags, tag_search,
+                       point_indexes, command_id, staged_command_id, profile_version):
+        """Build the same flight-only payload for preflight and the actual request."""
+        points = tuple(waypoints)
+        if self.options["native_planner"] and any(point.is_calibration for point in points):
+            raise ValueError("原生规划会话不支持校准航点")
+        validate_calibration(points, self.calibration_mode, tag_search)
+        if tag_search and not self.options["tag_search"]:
+            raise ValueError("本轮未启用自动寻码能力")
+        indexes = tuple(point_indexes)
+        photos = tuple(str(value) for value in photo_nos)
+        route = CaptureRoute(points, photos, indexes)
+        if any(value is not None and not isinstance(value, str)
+               for value in (command_id, staged_command_id, profile_version)):
+            raise ValueError("巡检命令编号和适配版本必须为文本")
+        return route, {
+            "points": points, "profile": profile, "tags": route_tags or {},
+            "photo_nos": photos, "search": tag_search, "local_coordinates": local_coordinates,
+            "point_indexes": indexes, "command_id": command_id, "staged_command_id": staged_command_id,
+            "profile_version": profile_version,
+        }
+
+    def validate_inspection(self, plan):
+        """Reject a known unsendable 03 before takeoff. The worker checks the final grant again."""
+        profile = plan.strategy, plan.reference_generator, plan.tracking_controller
+        with self.lock:
+            check_profile(profile, self.strategies, self.snapshot())
+            _, data = self._waypoint_data(
+                plan.waypoints, profile, plan.photo_nos, local_coordinates=False, route_tags=dict(plan.route_tags),
+                tag_search=plan.tag_search, point_indexes=plan.point_indexes, command_id=plan.command_id,
+                staged_command_id=plan.staged_command_id, profile_version=plan.profile_version,
+            )
+            # The next two requests are takeoff and the frozen waypoints.
+            self._packet("waypoints", self.number + 2, **data)
+
     def request_waypoints(self, waypoints, strategy=0, reference_generator=0, tracking_controller=0,
-                          photo_nos=(), *, local_coordinates=False, route_tags=None, tag_search=False, **confirmed):
+                          photo_nos=(), *, local_coordinates=False, route_tags=None, tag_search=False,
+                          point_indexes=(), command_id="", staged_command_id="", profile_version="",
+                          confirmed_navigation=None, confirmed_generation=None, confirmed_lease_generation=None):
         """Freeze this submission as a single datagram, independent of later editor changes."""
         profile = (strategy, reference_generator, tracking_controller)
         with self.lock:
             check_profile(profile, self.strategies, self.snapshot(), armed=True)
-            points = tuple(waypoints)
-            if self.options["native_planner"] and any(point.is_calibration for point in points):
-                raise ValueError("原生规划会话不支持校准航点")
-            validate_calibration(points, self.calibration_mode, tag_search)
-            if tag_search and not self.options["tag_search"]:
-                raise ValueError("本轮未启用自动寻码能力")
-            return self._send(
-                "waypoints", points=points, profile=profile, tags=route_tags or {},
-                photo_nos=tuple(photo_nos), search=tag_search, local_coordinates=local_coordinates, **confirmed,
+            route, data = self._waypoint_data(
+                waypoints, profile, photo_nos, local_coordinates=local_coordinates, route_tags=route_tags,
+                tag_search=tag_search, point_indexes=point_indexes, command_id=command_id,
+                staged_command_id=staged_command_id, profile_version=profile_version,
             )
+            ticket = self._send(
+                "waypoints", **data, confirmed_navigation=confirmed_navigation,
+                confirmed_generation=confirmed_generation, confirmed_lease_generation=confirmed_lease_generation,
+            )
+            if route.remaining:
+                self._capture_routes[ticket] = self._pending[ticket][1], route
+            return ticket
 
     def request_land(self, **confirmed):
         return self._send("land", **confirmed)
@@ -455,8 +581,8 @@ class Session:
         with self.lock:
             first_request = not self.stopping
             self.stopping = True
-            worker, thread = self.worker, self.thread
-            if self.channel and worker and first_request:
+            thread = self.thread
+            if self.channel and first_request:
                 try:
                     self._send("stop")
                 except ValueError as exc:
@@ -469,15 +595,18 @@ class Session:
                     errors.append(f"隔离会话关闭失败 · {exc}")
         if thread and thread is not threading.current_thread():
             thread.join(75)
-            if thread.is_alive() and worker:
+            if thread.is_alive():
                 # Once the peer has closed, landing, UE shutdown and archiving
                 # each have their own lifetime. Never cut an archive off mid-write.
                 with self.lock:
-                    if self.channel is not None:
-                        worker.kill()
+                    if self.channel is not None and self.worker is not None:
+                        self.worker.kill()
                         errors.append("隔离仿真未响应停止请求，已终止所属命名空间")
                 thread.join()
-        return CleanupReport(managed_stopped=int(worker is not None), errors=tuple(errors))
+        # Explicit STOP suppresses done(False). Its caller still needs the final record outcome.
+        if self.error:
+            errors.append(self.error)
+        return CleanupReport(managed_stopped=int(self._launched), errors=tuple(errors))
 
     def stop(self):
         if self.worker or self.busy:

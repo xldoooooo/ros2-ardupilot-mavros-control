@@ -159,6 +159,27 @@ def test_original_station_switch_and_reopen_are_scoped_to_client(station, tmp_pa
     assert not any(name == "stop" for name, _ in w._upstream.calls)
 
 
+def test_timed_session_keeps_the_visual_draft_and_original_strategy(station, tmp_path, monkeypatch):
+    """同一场地从视觉巡线改成无图时，只改变本次可选策略。"""
+    w, old = station
+    launch = Mock(return_value=True)
+    session, _ = _session(tmp_path, monkeypatch, launch)
+    draft = {
+        "points": [[.42, 0., 1.1, 0., True, True, 2, False]],
+        "tags": {"2": [0, 0, 0, 0, .15]}, "altitude": 1.1, "strategy": 3,
+        "generator": 2, "tracker": 1, "controls": [0, 0, 0],
+    }
+    w._simulation.preferences.write_text(json.dumps({"options": {}, "drafts": {"fuyang": draft}}))
+    w._simulation.choose()
+    _wait_for(lambda: w._ros is session)
+    launch.call_args.args[1](True, "模拟就绪")
+    assert w.waypoints.selected_strategy() == 0 and w.operations.takeoff_altitude() == 1.1
+    assert w.waypoints.waypoints[0].x == .42 and set(w.waypoints.route.tags) == {2}
+    w._stop_simulation()
+    _wait_for(lambda: w._ros is old)
+    assert json.loads(w._simulation.preferences.read_text())["drafts"]["fuyang"] == draft
+
+
 def test_setup_failure_after_cleanup_stays_idle(station, tmp_path, monkeypatch):
     w, old = station
     backend = w._environment

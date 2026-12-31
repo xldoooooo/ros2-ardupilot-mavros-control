@@ -36,6 +36,109 @@ def _observe_grant(client, generation):
     ))
 
 
+@pytest.mark.parametrize("operation", ["takeoff", "motion", "waypoints"])
+def test_station_stop_revokes_only_unsent_tickets(operation):
+    """停止遇到组包和排队中的票时保留真实在途结果，收尾仍可单独提交 LAND。"""
+    from builtin_interfaces.msg import Time
+
+    from guided_interfaces.msg import MotionIntent, Waypoint
+    from guided_interfaces.srv import ExecuteWaypoints, FlightCommand
+
+    client = GroundStationRosController(source_id="station")
+    guard = client.guard_dispatch(lambda: False)
+    client.enable_control()
+    _observe_grant(client, 41)
+    assembling, release = threading.Event(), threading.Event()
+    sent = []
+
+    def stamp():
+        if sent:
+            assembling.set()
+            assert release.wait(5)
+        return Time(sec=12)
+
+    def transmit(request):
+        sent.append(request.sequence)
+        return Future()
+
+    service = SimpleNamespace(service_is_ready=lambda: True, call_async=transmit)
+    transport = client._command_transport(CommandEndpoints(
+        node=_clock(stamp), motion_type=MotionIntent, motion_publisher=SimpleNamespace(publish=transmit),
+        flight=ServiceEndpoint(service, FlightCommand.Request),
+        waypoints=ServiceEndpoint(service, ExecuteWaypoints.Request), waypoint_type=Waypoint,
+    ))
+    first = client.request_land()
+    transport.send_one()
+    assert sent == [first]
+    if operation == "takeoff":
+        active = client.request_takeoff(1.25)
+    elif operation == "motion":
+        active = client.adjust_velocity(.1, 0, 0, 0)
+    else:
+        active = client.request_waypoints([(1., 0., 1.25, 0.)])
+    worker = threading.Thread(target=transport.send_one)
+    worker.start()
+    try:
+        assert assembling.wait(5)
+        queued = client.request_land()
+        guard.revoke()
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive() and sent == [first]
+    for ticket in (active, queued):
+        result = client.wait_for_result(ticket, 0)
+        assert result.final and not result.success and "未发送" in result.message
+    assert client.wait_for_result(first, 0) is None and list(transport.pending_deadlines()) == [first]
+    with pytest.raises(ValueError, match="已停止"):
+        client.request_hover()
+    with pytest.raises(ValueError, match="已停止"):
+        client.request_land(confirmed_generation=client.connection_generation, confirmed_lease_generation=41)
+    cleanup = client.request_land()
+    transport.send_one()
+    assert sent == [first, cleanup]
+    client._command_results.ingest(SimpleNamespace(
+        sequence=first, command="land", source_id=client.source_id, lease_generation=41, message="已落地",
+    ), True)
+    transport.poll_services()
+    assert client.wait_for_result(first, 0).success
+    assert list(transport.pending_deadlines()) == [cleanup]
+
+
+def test_station_stop_cannot_miss_a_ticket_between_assignment_and_enqueue(monkeypatch):
+    """已经分配但尚未 put 的旧票必须落在同一个撤销边界里。"""
+    client = GroundStationRosController(source_id="station")
+    guard = client.guard_dispatch(lambda: False)
+    assigning, stopping, release = threading.Event(), threading.Event(), threading.Event()
+    put = client._command_queue.put
+
+    def delayed_put(command):
+        assigning.set()
+        assert release.wait(5)
+        put(command)
+
+    def revoke():
+        stopping.set()
+        guard.revoke()
+
+    monkeypatch.setattr(client._command_queue, "put", delayed_put)
+    producer, consumer = threading.Thread(target=client.request_hover), threading.Thread(target=revoke)
+    producer.start()
+    try:
+        assert assigning.wait(5)
+        consumer.start()
+        assert stopping.wait(5)
+    finally:
+        release.set()
+        producer.join(5)
+        if consumer.ident:
+            consumer.join(5)
+    assert not producer.is_alive() and not consumer.is_alive()
+    result, = client.results_after(0)
+    assert not result.success and result.final and result.ticket == 1
+    assert client._command_queue.empty()
+
+
 def test_ticket_assignment_and_dispatch_share_one_order(monkeypatch):
     """G9：暂停第一张票的投递，维护线程和界面 LAND 必须按取号顺序发送。"""
     client = GroundStationRosController(source_id="local")

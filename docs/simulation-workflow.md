@@ -1,7 +1,7 @@
 <!-- V2.2 上位机接入与地面站独立 SITL 媒体模拟的使用、维护入口。 -->
 # 上位机仿真巡检（V2.2）
 
-本文描述原轻量入口。[原窗口隔离仿真](../visual_simulation/station.md#在原窗口启动)可通过应用菜单右键操作或 `--isolated-simulation` 显式选择。开发机需要真实校准链、虚拟双相机和无界面批次时，见[隔离巡检仿真](../visual_simulation/integration.md)。
+本文描述原轻量入口。[原窗口隔离巡检](../visual_simulation/station.md#原窗口上位机巡检)可通过应用菜单右键操作或 `--isolated-simulation` 显式选择，两者共用宿主上位机和样例媒体。开发机需要真实校准链、虚拟双相机和无界面批次时，见[隔离巡检仿真](../visual_simulation/integration.md)。
 
 地面站复用实机的起飞、航点、降落和任务结果流程；SITL 使用样例媒体，校准行为替换为保持目标等待5秒。无需启动飞机。
 
@@ -51,7 +51,11 @@
 
 起飞后由独立后台线程按文件路径排序循环播放视频，每次仿真从第一个开始，通过 FFmpeg 发布到现有 MediaMTX 的 `rtsp://127.0.0.1:8554/uav002/rectified`，不去畸变。整份列表由同一个 FFmpeg 进程通过 concat 输入连续循环，切换片段时不重建 RTSP 连接。视频需具有相同编码、分辨率及流参数，H.264 直接复制，其他同编码视频转为 H.264。落地或关闭仿真后停止本模块的发布进程。
 
-从其他机器播放或下载时，使用当前地面站 `config/ground/media.json` 的 `public_host`，默认 RTSP 端口为 8554，匿名只读 FTP 端口为 2121。仿真与实机媒体同用一台地面站时，先确认不会同时发布到同一个 RTSP 路径。媒体服务的配置及安装入口见[地面站部署指南](ground-station-deployment.md)。
+从其他机器播放或下载时，使用当前地面站 `config/ground/media.json` 的 `public_host`，默认 RTSP 端口为 8554，匿名只读 FTP 端口为 2121。媒体服务的配置及安装入口见[地面站部署指南](ground-station-deployment.md)。
+
+推流仅支持本机发布。发布前通过本机 MediaMTX v3 管理接口检查监听端口、路径空闲和 `overridePublisher: false`。地面媒体服务已提供该配置，管理端口默认 9997。无法确认独占时只告警并停用推流，已有发布者不受影响。
+
+独立测试可用 `SIMULATION_MEDIA_CONFIG` 指定完整 JSON，填写 `root` 或 `public_root`、带端口的回环 `rtsp_url` 和 `mediamtx_api_port`。该文件不会从现场配置补缺。若使用远端 FTP 前缀，还需在该文件设置 `remote_ftp.enabled` 和 `remote_ftp.path_prefix`。自动化验收用[私有回环对端](../tests/support/simulation_peer.py)启动临时目录与服务，详见[测试指南](../tests/README.md)。
 
 巡检点到达后，`09.pointPic` 随机引用 `/examples/pictures/` 下的一张现有图片。可靠落地后，`08.videoPath` 随机引用 `/examples/videos/` 下的一个文件，`JPGPath` 为图片目录。路径均相对于 FTP 虚拟根。缺图时该点不发空路径 09。结算时缺少必需的样例图片或视频会告警并回报 `0D`，已发出的 09 保留。详见[巡检终态](websocket/上位机-WebSocket%20对接.md#巡检终态)。
 

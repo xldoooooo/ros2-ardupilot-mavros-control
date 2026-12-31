@@ -4,6 +4,7 @@ import json
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from ground_station_core.config import INTERFACE_VERSION
 from ground_station_core.models import VehicleSnapshot
 from ground_station_core.waypoint_io import Waypoint
 from visual_simulation import session
+from visual_simulation.sitl import isolation
 from visual_simulation.sitl import station_link as link
 
 _GRANT = {"client_instance": 23, "connection_generation": 4, "lease_generation": 63, "navigation": ["odom", ""]}
@@ -215,6 +217,85 @@ def test_active_stop_signals_a_pending_gate_and_reaches_the_command_loop_once(tm
         assert left.recv(1024) == b"final receipts still accepted"
 
 
+@pytest.mark.parametrize("phase", ["versions", "popen", "write"])
+def test_stop_is_visible_while_station_launch_is_blocked(tmp_path, monkeypatch, phase):
+    """Pause each launch boundary. STOP must reach the socket before the blocked call returns."""
+    visual = session.Session(tmp_path, experiment="timed")
+    monkeypatch.setattr(session, "session_storage", lambda *_: nullcontext(Mock()))
+    monkeypatch.setattr(isolation, "CONTROL_LOCK", tmp_path / "control.lock")
+    blocked, resume, sent = threading.Event(), threading.Event(), threading.Event()
+    worker, done = Mock(), Mock()
+    peer = None
+
+    def pause(step):
+        if step == phase:
+            blocked.set()
+            assert resume.wait(5)
+
+    def paths(_backend):
+        pause("versions")
+        return tmp_path, {}, []
+
+    def create(*_args, pass_fds, **_kwargs):
+        nonlocal peer
+        peer = socket.fromfd(pass_fds[0], socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        peer.settimeout(3)
+        pause("popen")
+        return worker
+
+    def write(_spec):
+        with peer:
+            pause("write")
+            assert visual.worker is worker
+            assert json.loads(peer.recv(4096))["op"] == "stop" and peer.recv(4096) == b""
+        visual.path.mkdir()
+        data = {"station_id": visual.id, "status": "cancelled", "archive_status": "complete"}
+        (visual.path / "manifest.json").write_text(json.dumps(data))
+
+    def send_stop(op):
+        number = session.Session._send(visual, op)
+        sent.set()
+        return number
+
+    worker.stdin.write.side_effect = write
+    worker.wait.return_value = 130
+    monkeypatch.setattr(visual, "_send", send_stop)
+    monkeypatch.setattr(isolation, "runtime_paths", paths)
+    monkeypatch.setattr(isolation.subprocess, "Popen", create)
+    assert visual.initialize_simulation(Mock(), done) and blocked.wait(3)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        final = executor.submit(visual.cleanup)
+        try:
+            assert sent.wait(3)
+            assert not visual.ready and not visual.initialize_simulation(Mock(), Mock())
+        finally:
+            resume.set()
+        report = final.result(timeout=3)
+    assert report.success and report.managed_stopped == int(phase != "versions")
+    assert (peer is None) == (phase == "versions")
+    assert worker.wait.call_count == int(phase != "versions")
+    assert not visual.worker and not visual.channel and not visual._budget
+    worker.kill.assert_not_called()
+    done.assert_not_called()
+
+
+def test_station_spec_pipe_failure_reaps_registered_worker_once(tmp_path, monkeypatch):
+    visual = session.Session(tmp_path, experiment="timed")
+    worker, done = Mock(), Mock()
+    worker.stdin.write.side_effect = worker.stdin.close.side_effect = BrokenPipeError("spec pipe closed")
+    worker.wait.return_value = 1
+    monkeypatch.setattr(session, "session_storage", lambda *_: nullcontext(Mock()))
+    monkeypatch.setattr(isolation, "CONTROL_LOCK", tmp_path / "control.lock")
+    monkeypatch.setattr(isolation, "runtime_paths", lambda _: (tmp_path, {}, []))
+    monkeypatch.setattr(isolation.subprocess, "Popen", Mock(return_value=worker))
+    assert visual.initialize_simulation(Mock(), done)
+    visual.thread.join(3)
+    worker.wait.assert_called_once()
+    done.assert_called_once_with(False, visual.error)
+    assert "spec pipe closed" in visual.error and not visual.cleanup().success
+    assert not visual.worker and not visual.channel and not visual._budget
+
+
 def test_standby_capacity_failure_requests_stop_and_drains_peer(tmp_path, monkeypatch):
     """The receiver owns the budget even before the first display packet."""
     visual, worker, budget, done = session.Session(tmp_path, experiment="timed"), Mock(), Mock(), Mock()
@@ -223,8 +304,9 @@ def test_standby_capacity_failure_requests_stop_and_drains_peer(tmp_path, monkey
     ready = threading.Event()
     peer = None
 
-    def spawn(spec, *, control):
+    def spawn(spec, *, control, register):
         nonlocal peer
+        register(worker)
         peer = control.dup()
         peer.settimeout(3)
         ready.set()
@@ -253,7 +335,9 @@ def test_worker_failure_shows_final_reason_and_cleans_observer(tmp_path, monkeyp
     viewer.poll.return_value = None
     visual.viewer = viewer
 
-    def spawn(spec, *, control):
+    def spawn(spec, *, control, register):
+        register(worker)
+
         def finish():
             visual.path.mkdir()
             (visual.path / "manifest.json").write_text(json.dumps({"error": "缺少校准服务"}))
@@ -275,7 +359,8 @@ def test_stop_does_not_hide_an_interrupted_record_or_reuse_a_control_endpoint(tm
     worker = Mock()
     worker.wait.return_value = 1
 
-    def spawn(spec, *, control):
+    def spawn(spec, *, control, register):
+        register(worker)
         visual.path.mkdir()
         manifest = {"station_id": spec["station_id"], "status": "running"}
         (visual.path / "manifest.json").write_text(json.dumps(manifest))
@@ -286,5 +371,81 @@ def test_stop_does_not_hide_an_interrupted_record_or_reuse_a_control_endpoint(tm
     assert visual.initialize_simulation(Mock(), Mock())
     visual.thread.join(3)
     assert visual.terminal == "interrupted" and "异常退出" in visual.error
+    report = visual.cleanup()
+    assert not report.success and "异常退出" in report.errors[0]
     assert json.loads((visual.path / "manifest.json").read_text())["status"] == "interrupted"
     assert not visual.ready and not visual.worker and not visual.channel
+
+
+def test_late_timeline_failure_does_not_erase_landing_evidence(tmp_path):
+    visual = session.Session(tmp_path, experiment="timed")
+    visual.path, visual.id, visual.stopping = tmp_path, "test", True
+    (tmp_path / "manifest.json").write_text(json.dumps({
+        "station_id": "test", "status": "failed", "landed": True, "archive_status": "complete",
+        "timeline_writer": {"error": "时间线写入失败"}, "error": "初始化、飞行或命令执行中结束会话",
+    }))
+    visual._read_terminal(1)
+    assert visual.landed is True and visual.archive_status == "failed"
+    error, = visual.cleanup().errors
+    assert "已确认落地" in error and "归档失败" in error and "时间线写入失败" in error
+
+
+def test_complete_archive_cannot_confirm_an_interrupted_landing(tmp_path):
+    visual = session.Session(tmp_path, experiment="timed")
+    visual.path, visual.id, visual.stopping = tmp_path, "test", True
+    visual._snapshot = _snapshot(0)
+    (tmp_path / "manifest.json").write_text(json.dumps({
+        "station_id": "test", "status": "cancelled", "landed": False, "archive_status": "complete",
+    }))
+    visual._read_terminal(130)
+    assert visual.archive_status == "complete" and visual.landed is False
+    assert "未确认落地" in visual.cleanup().errors[0]
+
+
+@pytest.mark.parametrize(("manifest", "code", "problem"), [
+    ({"status": "complete", "archive_status": "complete", "landed": True}, 0, ""),
+    ({"status": "cancelled", "archive_status": "complete", "landed": False, "error": "初始化取消"}, 130, ""),
+    ({"status": "failed", "archive_status": "failed", "landed": True, "error": "空间不足"}, 1, "空间不足"),
+    ({"status": "cancelled", "archive_status": "failed", "landed": True}, 130, "归档失败"),
+    ({"status": "failed", "archive_status": "complete", "error": "飞行栈异常"}, 1, "飞行栈异常"),
+    ({"status": "complete", "archive_status": "complete"}, -9, "退出码"),
+    (None, 0, "manifest.json"),
+])
+def test_cleanup_waits_for_archive_and_reports_final_failure(tmp_path, monkeypatch, manifest, code, problem):
+    """Production STOP and read-half drain must report failures to the caller of cleanup()."""
+    visual = session.Session(tmp_path, experiment="timed")
+    worker, done, spawned = Mock(), Mock(), threading.Event()
+    monkeypatch.setattr(session, "session_storage", lambda *_: nullcontext(Mock()))
+    peer = None
+
+    def spawn(spec, *, control, register):
+        nonlocal peer
+        register(worker)
+        peer = control.dup()
+        peer.settimeout(3)
+        spawned.set()
+        return worker
+
+    def finish():
+        if manifest:
+            visual.path.mkdir()
+            (visual.path / "manifest.json").write_text(json.dumps(dict(manifest, station_id=visual.id)))
+        return code
+
+    monkeypatch.setattr(session, "spawn", spawn)
+    worker.wait.side_effect = finish
+    assert visual.initialize_simulation(Mock(), done) and spawned.wait(3)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        final = executor.submit(visual.cleanup)
+        with peer:
+            assert json.loads(peer.recv(4096))["op"] == "stop" and peer.recv(4096) == b""
+            assert not final.done()
+        report = final.result(timeout=3)
+    done.assert_not_called()
+    worker.kill.assert_not_called()
+    assert report.managed_stopped == 1 and report.success == (not problem)
+    assert report.errors == visual.cleanup().errors
+    if problem:
+        assert problem in report.errors[0]
+    if manifest:
+        assert visual.landed is manifest.get("landed") and visual.archive_status == manifest["archive_status"]

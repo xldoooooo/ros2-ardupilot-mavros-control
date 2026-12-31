@@ -339,7 +339,7 @@ class StationWindow(GroundStationWindow):
 def run(root, scene, experiment, seed, watch):
     """Launch exclusively in simulation mode, without bootstrapping real services."""
     session = Session(root, scene, experiment, seed)
-    missing = resources(session.spec)
+    missing = resources(session.spec, manual=True)
     print(session.summary(missing), flush=True)
     if missing:
         raise ValueError("ground_station 预检未通过 · " + " · ".join(missing))
@@ -665,7 +665,7 @@ def choose_session(owner):
                                       imaging=imaging.currentData(), rig=rig.currentData(),
                                       search=search.isChecked(), shared=shared.isChecked())
             candidate = Session(ROOT / "visual_simulation/local/stations", scenes.currentData(), options)
-            missing = resources(candidate.spec)
+            missing = resources(candidate.spec, manual=True)
             review.setPlainText(candidate.summary(missing))
             review.show()
             if missing:

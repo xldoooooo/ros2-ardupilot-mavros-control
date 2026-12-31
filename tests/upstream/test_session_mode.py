@@ -26,12 +26,59 @@ def _service(tmp_path):
     return service
 
 
+def test_business_panel_keeps_its_own_station_and_never_reconnects_the_default(tmp_path, monkeypatch):
+    """隔离巡检改地址、关闭面板、再开仿真均不得写回普通面板的偏好。"""
+    for name in ("UPSTREAM_WS_URL", "UPSTREAM_CLIENT_NO"):
+        monkeypatch.delenv(name, raising=False)
+    target = tmp_path / "upstream.json"
+    original = {"url": "ws://field.invalid/ws", "client_no": "UAV01", "extra": 3}
+    target.write_text(json.dumps(original))
+    service = UpstreamCommunicationService(
+        event_log=EventLog(), on_command=Mock(), auto_connect=False, config_path=target,
+    )
+    service.start = Mock()
+    service.set_session_mode("offline")
+    service.set_session_mode("sample")
+    service.connect("ws://127.0.0.1:1/ws", "SIM")
+    service.save_configuration("ws://127.0.0.1:2/ws", "NEXT")
+    service.set_session_mode("normal")
+    regular = service.snapshot()
+    assert not regular.desired_connected and not regular.connected
+    assert (regular.url, regular.client_no) == (original["url"], original["client_no"])
+    assert json.loads(target.read_text()) == original
+    service.set_session_mode("off")
+    simulated = service.snapshot()
+    assert not simulated.desired_connected
+    assert (simulated.url, simulated.client_no) == ("ws://127.0.0.1:2/ws", "NEXT")
+    service.start.assert_called_once_with()
+
+
+def test_switch_stops_unconnected_field_retry_and_restores_simulation_preferences(tmp_path, monkeypatch):
+    """现场自动重试还没握手，不能代替操作者连接仿真业务。"""
+    for name in ("UPSTREAM_WS_URL", "UPSTREAM_CLIENT_NO"):
+        monkeypatch.delenv(name, raising=False)
+    target = tmp_path / "upstream.json"
+    target.write_text(json.dumps({"url": "ws://field.invalid/ws", "client_no": "UAV01"}))
+    target.with_suffix(".simulation.json").write_text(json.dumps({"url": "ws://127.0.0.1:1/ws", "client_no": "SIM"}))
+    service = UpstreamCommunicationService(event_log=EventLog(), on_command=Mock(), auto_connect=True, config_path=target)
+    assert service.snapshot().desired_connected
+    old_revision = service._revision
+    service.set_session_mode("sample")
+    state = service.snapshot()
+    assert not state.desired_connected and not state.connected and service._revision > old_revision
+    assert (state.url, state.client_no) == ("ws://127.0.0.1:1/ws", "SIM")
+    service.set_session_mode("normal")
+    assert service.snapshot().client_no == "UAV01" and not service.snapshot().desired_connected
+
+
 def test_offline_before_start_and_reenable_without_reconnecting(tmp_path):
     """首帧前禁止自动连接，所有手动飞行回调不得采集或投影。"""
     service = _service(tmp_path)
     service._run_session = AsyncMock()
     service._projector = Mock(wraps=service._projector)
     service.set_session_mode("offline")
+    service._projector.set_ground_media_enabled.assert_called_once_with(False)
+    service._projector.reset_mock()
     service.start()
     try:
         state = service.snapshot()

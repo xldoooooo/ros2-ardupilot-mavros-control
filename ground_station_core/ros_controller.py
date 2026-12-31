@@ -10,7 +10,9 @@ import time
 import uuid
 
 from . import command_results
-from .command_transport import CommandEndpoints, CommandTransport, check_confirmed_navigation, check_line_protocol
+from .command_transport import (
+    CommandEndpoints, CommandTransport, DispatchGuard, check_confirmed_navigation, check_line_protocol,
+)
 from .config import (
     HARDWARE_DOMAIN_ID,
     INTERFACE_VERSION,
@@ -64,6 +66,7 @@ class GroundStationRosController:
         self._command_queue: queue.Queue[CommandRequest] = queue.Queue()
         self._preview = WaypointPreview(self._events)
         self._ticket_lock = threading.Lock()
+        self._dispatch_guard: DispatchGuard | None = None
         self._next_ticket = 1
         self._command_results = command_results.CommandResults(self._events)
         self._video = VideoTelemetry(clock=time.monotonic)
@@ -386,6 +389,16 @@ class GroundStationRosController:
         """请求机载端向其本机 MAVROS 发布 GPS 原点。"""
         return self._enqueue("set_gp_origin", (latitude, longitude, altitude))
 
+    def guard_dispatch(self, owner_closed) -> DispatchGuard:
+        """隔离工作进程启动前绑定控制端；实机和自动实验无需安装。"""
+        with self._ticket_lock:
+            if self._session.running or self.domain_id == HARDWARE_DOMAIN_ID:
+                raise RuntimeError("只能在隔离控制客户端启动前绑定控制端")
+            self._dispatch_guard = DispatchGuard(
+                self._command_queue, self._command_results, self._ticket_lock, owner_closed,
+            )
+            return self._dispatch_guard
+
     def _enqueue(
         self, name: str, argument=None, *, confirmed_navigation: tuple[str, str] | None = None,
         connection_generation: int | None = None, lease_generation: int | None = None,
@@ -400,6 +413,10 @@ class GroundStationRosController:
         else:
             generation, grant = captured or (self.connection_generation, self.lease_generation)
         with self._ticket_lock:
+            # 关闭后仅允许工作进程收尾时重新请求的保护降落，不能沿用旧界面确认。
+            if (self._dispatch_guard and self._dispatch_guard.stopped and self.domain_id != HARDWARE_DOMAIN_ID
+                    and (confirmed or name != "land")):
+                raise ValueError("隔离控制会话已停止")
             # 入队时拒绝已过期的确认，排队后仍由传输层持原代次再次核对。
             if confirmed:
                 _, _, current, active = self.command_context()
@@ -434,6 +451,7 @@ class GroundStationRosController:
             hardware=self.domain_id == HARDWARE_DOMAIN_ID, commands=self._command_queue,
             results=self._command_results, events=self._events, lease=self._lease,
             read_snapshot=self._state.snapshot, read_backend=self._backend.snapshot,
+            guard=self._dispatch_guard if self.domain_id != HARDWARE_DOMAIN_ID else None,
         )
 
     def _spin(self, domain_id: int) -> None:

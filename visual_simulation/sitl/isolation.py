@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -22,9 +23,15 @@ STACK = ROOT / "visual_simulation/local/stack"
 CONTROL_LOCK = STACK.parent / ".sitl-control.lock"
 # Keep even the ROS shared-memory transport private. No non-loopback devices exist.
 PRIVATE_TMP = "/dev/shm/sitl-tmp"  # Recreated inside each worker's mount namespace.
-_BOOT = f"""
+_NAMESPACE = (
+    "unshare", "--map-root-user", "--net", "--ipc", "--mount", "--pid", "--fork",
+    "--kill-child", "--mount-proc", "--", "bash", "-ec",
+)
+_PRIVATE_MOUNTS = """
 ip link set lo up
 mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+"""
+_BOOT = _PRIVATE_MOUNTS + f"""
 export TMPDIR={PRIVATE_TMP}
 mkdir -m 700 "$TMPDIR"
 source /opt/ros/jazzy/setup.bash
@@ -37,6 +44,16 @@ exec "$1" -P -m visual_simulation.sitl.mission
 def workspace():
     """Use one consistent overlay including its Python source and native sidecars."""
     return Path(os.environ.get("VISUAL_SIM_STACK") or STACK).expanduser().resolve()
+
+
+def probe_namespace():
+    """Exercise the worker's actual sandbox only on explicit CLI diagnosis, without ROS or SITL."""
+    result = subprocess.run(
+        [*_NAMESPACE, _PRIVATE_MOUNTS], env=local_env(), capture_output=True, text=True, check=False,
+    )
+    if result.returncode:
+        detail = result.stderr.strip() or f"unshare 退出码 {result.returncode}"
+        raise RuntimeError(f"无法建立私有用户、网络或共享内存命名空间，请核对本机权限和 AppArmor 策略 · {detail}")
 
 
 def planner_available():
@@ -179,14 +196,17 @@ class BatchWorkers:
             self._lease.close()
 
 
-def spawn(spec, *, control=None, _lease=None):
-    """Pass resolved inputs to a worker in private network, IPC, mount and PID namespaces."""
+def spawn(spec, *, control=None, _lease=None, register=None):
+    """Launch a private worker. A registered owner reaps it even if the spec pipe fails."""
     if control is not None and _lease is not None:
         raise ValueError("ground_station 手动控制不能加入自动批次")
     if "path" in spec and Path(spec["path"]).resolve().is_relative_to("/dev/shm"):
         raise ValueError("隔离 SITL 拥有私有 /dev/shm，记录目录请放在其他路径")
     env = local_env()
     base, paths, missing = runtime_paths(spec["experiment"]["video"]["backend"])
+    # Only STOP or a half-close can arrive before the station receives its first grant.
+    if control is not None and select.select([control], [], [], 0)[0]:
+        return None
     if missing:
         raise FileNotFoundError(" · ".join(missing))
     env.update(paths)
@@ -194,23 +214,7 @@ def spawn(spec, *, control=None, _lease=None):
         # Isolate renderer and tool preferences, including UE's Saved/Config.
         env["HOME"] = PRIVATE_TMP
     spec["ardupilot"] = str(base)
-    cmd = [
-        "unshare",
-        "--map-root-user",
-        "--net",
-        "--ipc",
-        "--mount",
-        "--pid",
-        "--fork",
-        "--kill-child",
-        "--mount-proc",
-        "--",
-        "bash",
-        "-ec",
-        _BOOT,
-        "sitl",
-        sys.executable,
-    ]
+    cmd = [*_NAMESPACE, _BOOT, "sitl", sys.executable]
     inherited = ()
     if control is not None:
         inherited = (control.fileno(),)
@@ -220,11 +224,17 @@ def spawn(spec, *, control=None, _lease=None):
     with (_control_lock() if _lease is None else nullcontext(_lease)) as lock:
         process = subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.PIPE,
                                    start_new_session=True, pass_fds=(*inherited, lock.fileno()))
-    # A closed pipe, including a disappearing GUI, requests orderly simulation shutdown.
+    # Publish the handle before a large spec can block on the worker's imports.
+    registered = False
     try:
+        if register is not None:
+            register(process)
+            registered = True
         process.stdin.write((json.dumps(spec, allow_nan=False) + "\n").encode())
         process.stdin.flush()
     except BaseException:
+        if registered:
+            raise
         try:
             process.stdin.close()
         except BrokenPipeError:
@@ -357,7 +367,5 @@ class StopRequested(Exception):
 
 def check_stop():
     """Observe the launcher's pipe during both sensor startup and mission execution."""
-    import select
-
     if select.select([sys.stdin], [], [], 0)[0]:
         raise StopRequested

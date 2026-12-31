@@ -24,6 +24,7 @@ from ground_station_core.models import (
 from ground_station_core.models import (
     WaypointTrackingController as Tracker,
 )
+from ground_station_core.waypoint_io import Waypoint
 from ground_station_core.waypoint_submission import (
     validate_calibration,
     validate_tag_search,
@@ -33,6 +34,41 @@ from ground_station_core.waypoint_submission import (
 from ..experiment import calibration_mode
 from . import STATION_DRIVER, station_packets
 from .isolation import verify_sockets
+
+
+class CaptureRoute:
+    """A frozen waypoint-to-photo mapping retained independently of the flight result cursor."""
+
+    def __init__(self, points, photos, indexes):
+        if photos and len(photos) != len(points):
+            raise ValueError("photoNo 数量必须与航点数量一致")
+        if indexes and (len(indexes) != len(points) or any(type(i) is not int or i < 0 for i in indexes)):
+            raise ValueError("业务点号必须与执行航点逐点对应")
+        # VideoCapture.KIND_UPSTREAM_WAYPOINT / KIND_GCS_WAYPOINT follow command_codec.has_photo_no.
+        # An explicit empty photo number still belongs to an upstream command.
+        self.kind = 2 if photos else 1
+        self.remaining = {}
+        for index, values in enumerate(points, 1):
+            if Waypoint(*values).is_inspection:
+                point_no = indexes[index - 1] if indexes else index
+                if not point_no:
+                    raise ValueError("巡检点缺少原始业务点号")
+                self.remaining[index] = (photos[index - 1] if photos else "", point_no)
+        self.mission_sequence = 0
+        self.seen = set()
+
+    def claim(self, event, source_id, grant):
+        """Consume one matching row. A revisit, duplicate trigger or unrelated owner cannot claim it."""
+        index = event["waypoint_index"]
+        if (any(type(event[key]) is not int or event[key] <= 0 for key in (
+                "mission_sequence", "sequence", "lease_generation", "kind", "waypoint_index"))
+                or event["mission_sequence"] != self.mission_sequence
+                or event["lease_generation"] != grant or event["source_id"] != source_id
+                or event["kind"] != self.kind or event["sequence"] in self.seen
+                or index not in self.remaining or event["photo_no"] != self.remaining[index][0]):
+            return None
+        self.seen.add(event["sequence"])
+        return self.remaining.pop(index)[1]
 
 
 def strategies(options):
@@ -230,8 +266,6 @@ def _check_layout_path(rec, snapshot, rows, *, search=False):
 
 def _dispatch(mission, command, channel):
     """Keep motion requests on the production ground_station controller. Never dispatch arbitrary RPC."""
-    from ground_station_core.waypoint_io import Waypoint
-
     ctrl, node, rec = mission.ctrl, mission.node, mission.rec
     if select.select([channel], [], [], 0)[0]:
         mission.poll_control()
@@ -328,6 +362,13 @@ class _Stop(Exception):
     """The host is cancelling and still owns the response half of the socket."""
 
 
+_TAKEOVER = {
+    "motion": ("takeoff", "waypoints"),
+    "hover": ("takeoff", "waypoints", "motion"),
+    "land": ("takeoff", "waypoints", "motion"),
+}
+
+
 class _Link:
     """The mission thread services this same queue during both idle time and ROS waits."""
 
@@ -336,15 +377,23 @@ class _Link:
         self.ctrl, self.rec = mission.ctrl, mission.rec
         self.last = self.cursor = 0
         self.started = False
+        self.cancelled_dispatch = False
         self.active = None
         self.queue = deque()
         self.tickets = {}  # Raw controller ticket to the frozen station request.
+        self.capture_routes = {}  # An arrival can outlive the final waypoints result.
+        self.captures = deque()
+        mission.node.station_capture = self.captures.append
         self.outcomes = []
         self.replies = deque()
         self.next_frame = self.last_pose = 0.0
         self.stamp_ns = 0
         self.hangup = select.poll()
         self.hangup.register(channel, select.POLLRDHUP)
+        # The ROS thread checks EOF / half-close independently of the mission thread's read loop.
+        delivery = select.poll()
+        delivery.register(channel, select.POLLRDHUP)
+        self.guard = self.ctrl.guard_dispatch(lambda: bool(delivery.poll(0)))
 
     def _drain(self):
         """Read through queued requests before dispatch. A STOP takes priority over all of them."""
@@ -369,7 +418,7 @@ class _Link:
             if not self.started:
                 self._reject(request, "隔离会话尚未就绪")
                 continue
-            if request["op"] in ("hover", "motion", "land"):
+            if request["op"] in _TAKEOVER:
                 try:
                     _authorized(self.ctrl, request)
                 except ValueError as exc:
@@ -380,10 +429,11 @@ class _Link:
 
     def _preempt(self, op):
         """Only an authorized takeover can discard an older preflight or unsent movement."""
+        names = _TAKEOVER[op]
+        self.guard.revoke(names)
         retained = deque()
         for queued in self.queue:
-            if (queued["op"] in ("takeoff", "waypoints")
-                    or (queued["op"] == "motion" and op != "motion")):
+            if queued["op"] in names:
                 self._reject(queued, "已收到接管指令，旧命令未发送")
             else:
                 retained.append(queued)
@@ -409,8 +459,38 @@ class _Link:
         if request["op"] not in ("inject", "motion", "hover"):
             self.outcomes.append(dict(result, ticket=None, number=request["number"]))
 
+    def _bind_capture(self, ticket, request, route):
+        """Publish the authoritative ticket mapping before any queued ROS arrival can be drained."""
+        route.mission_sequence = ticket
+        self.capture_routes[ticket] = route, request
+        binding = {"ticket": request["number"], "mission_sequence": ticket, "source_id": self.ctrl.source_id,
+                   "lease_generation": request["lease_generation"]}
+        self.replies.append(station_packets.encode(self.channel, {"session": self.session, "capture_task": binding}))
+
+    def _captures(self):
+        """Record the source timestamp, not the time of a later camera or UI callback."""
+        while self.captures:
+            stamp_ns, arrival_ns, observed = self.captures.popleft()
+            raw = observed["mission_sequence"]
+            route, request = self.capture_routes.get(raw, (None, None))
+            point_no = route and route.claim(observed, self.ctrl.source_id, request["lease_generation"])
+            if not point_no:
+                self.rec.event("ignored_capture", "抓拍与本轮巡检不匹配或重复", stamp_ns=stamp_ns, **observed)
+                continue
+            event = dict(observed, session_id=self.session, ticket=request["number"])
+            self.rec.event(
+                "gimbal_capture", "机载到点抓拍", t=self.rec.seconds(stamp_ns), stamp_ns=stamp_ns,
+                arrival_ns=arrival_ns, point_no=point_no, command_id=request["command_id"],
+                staged_command_id=request["staged_command_id"], profile_version=request["profile_version"], **event,
+            )
+            frame = {"session": self.session, "capture": event, "point_no": point_no}
+            self.replies.append(station_packets.encode(self.channel, frame))
+            if not route.remaining:
+                del self.capture_routes[raw]
+
     def _receipts(self):
         """Recover missing final results by controller ticket, then translate only UI copies."""
+        self._captures()
         gap, results = reconcile_gap(
             self.cursor, self.ctrl.results_after(self.cursor), tuple(self.tickets), self.ctrl.wait_for_result,
         )
@@ -432,6 +512,11 @@ class _Link:
             self._reply(dict(raw, ticket=request["number"]))
             if result.final:
                 del self.tickets[result.ticket]
+                # STOP may reach the ROS sender before this loop reads the socket.
+                if not remote and (self.guard.stopped or self.hangup.poll(0)):
+                    self.cancelled_dispatch = True
+                if not result.success:
+                    self.capture_routes.pop(result.ticket, None)
                 if result.command not in ("motion", "hover"):
                     self.outcomes.append(dict(raw, number=request["number"]))
                 if result.success and result.command == "land":
@@ -483,9 +568,8 @@ class _Link:
             self._drain()
         if self.active:
             _authorized(self.ctrl, self.active)
-            if (self.active["op"] in ("takeoff", "waypoints")
-                    and any(r["op"] in ("hover", "land", "motion") for r in self.queue)):
-                raise ValueError("预检期间收到接管指令，旧命令未发送")
+            if any(self.active["op"] in _TAKEOVER.get(request["op"], ()) for request in self.queue):
+                raise ValueError("投递前收到接管指令，旧命令未发送")
 
     def run(self):
         """Dispatch fixed operations on the production client, never a generic RPC."""
@@ -504,6 +588,9 @@ class _Link:
                 continue
             self.active = request = self.queue.popleft()
             try:
+                route = None
+                if request["op"] == "waypoints":
+                    route = CaptureRoute(request["points"], request["photo_nos"], request["point_indexes"])
                 if request["op"] == "inject":
                     _authorized(self.ctrl, request)
                 ticket = _dispatch(mission, request, self.channel)
@@ -512,15 +599,24 @@ class _Link:
             else:
                 if ticket is not None:
                     self.tickets[ticket] = request
+                    if route and route.remaining:
+                        self._bind_capture(ticket, request, route)
                 elif request["op"] == "inject":
                     self._reply({"ticket": request["number"], "command": "inject", "success": True,
                                  "final": True, "message": "已排入仿真扰动"})
+                mapping = {}
+                if request["op"] == "waypoints":
+                    mapping = {key: request[key] for key in (
+                        "point_indexes", "photo_nos", "command_id", "staged_command_id", "profile_version",
+                    )}
                 self.rec.event("request", request["op"], ticket=ticket, number=request["number"],
-                               profile=request.get("profile"))
+                               profile=request.get("profile"), source_id=self.ctrl.source_id,
+                               lease_generation=request["lease_generation"], **mapping)
             self.active = None
 
     def stop(self):
         """Settle delivered results. Missing onboard evidence remains unknown on cancellation."""
+        self.guard.revoke()
         self.rec.event("stop", "ground_station 主动停止仿真")
         if self.active:
             self.queue.appendleft(self.active)
@@ -536,7 +632,7 @@ class _Link:
             if self.replies and not select.select([], [self.channel], [], 2.5)[1]:
                 self.rec.event("unresolved", "回执通道已阻塞，未送达终态见时间线", count=len(self.replies))
                 return "cancelled", "停止时回执未全部送达"
-        if not self.started or self.queue or self.tickets or self.ctrl.snapshot().armed:
+        if not self.started or self.queue or self.tickets or self.cancelled_dispatch or self.ctrl.snapshot().armed:
             return "cancelled", "ground_station 在初始化、飞行或命令执行中结束会话"
         return "complete", None
 
@@ -555,6 +651,8 @@ def serve(mission, fd, session):
         except _Stop:
             return link.stop()
         finally:
+            link.guard.revoke()
+            mission.node.station_capture = None
             mission.poll_control = previous
             if link.outcomes:
                 mission.rec.update(task_results=link.outcomes)

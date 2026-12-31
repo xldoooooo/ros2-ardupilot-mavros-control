@@ -4,15 +4,18 @@
 set -Eeuo pipefail
 
 ground_setup_usage() {
-  echo "Usage: scripts/ground/setup_ground_station.sh [--ui ground_station] [--with-sitl]"
+  echo "Usage: scripts/ground/setup_ground_station.sh [--ui ground_station] [--with-sitl] [--without-mavproxy]"
   echo "--with-sitl also builds the private Jazzy flight stack from this checkout."
+  echo "--without-mavproxy skips dependencies for the legacy GPS and demo launchers."
 }
 
 with_sitl=false
+requirements=requirements-gui.txt
 while (( $# )); do
   case "$1" in
     --help|-h) ground_setup_usage; exit 0 ;;
     --with-sitl) with_sitl=true; shift ;;
+    --without-mavproxy) requirements=requirements-gui-core.txt; shift ;;
     --ui)
       [[ "${2:-}" == ground_station || "${2:-}" == v5 ]] || { ground_setup_usage >&2; exit 2; }
       shift 2 ;;
@@ -93,7 +96,7 @@ if [[ ! -x "${project_root}/.venv/bin/python3" ]]; then
   echo "[ground-setup] creating project Python environment: .venv"
   python3 -m venv --system-site-packages "${project_root}/.venv"
 fi
-"${project_root}/.venv/bin/python3" -m pip install -r requirements-gui.txt
+"${project_root}/.venv/bin/python3" -m pip install -r "$requirements"
 ./scripts/ground/build_free_flight.sh
 # GPU drivers are host-specific; the relay can run with its software fallback.
 echo "[ground-setup] GPU video driver setup: video_service/deploy/GROUND_VIDEO_DEPLOYMENT.md"

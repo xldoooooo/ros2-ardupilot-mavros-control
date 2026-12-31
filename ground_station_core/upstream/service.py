@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from ..waypoint_confirmation import WaypointSession
 from ..waypoint_io import WaypointCollection
 from ..event_log import EventLog
 from ..ground_media_reader import GroundMediaReader
@@ -33,6 +34,7 @@ from .mapping import (
 from .models import (
     CommandOrigin,
     RejectedRoute,
+    SimulationCapture,
     UpstreamCommand,
     UpstreamConnectionSnapshot,
     UpstreamStandbyPolicy,
@@ -47,7 +49,7 @@ from .protocol import (
     subscribe_envelope,
 )
 from .status_projector import UpstreamStatusProjector
-from .simulation_media import SimulationMedia
+from .simulation_media import SampleFiles, SimulationMedia
 
 
 class UpstreamCommunicationService:
@@ -78,6 +80,9 @@ class UpstreamCommunicationService:
         """读取可覆盖配置；构造本身不创建线程或网络连接。"""
         self._events = event_log
         self._config_path = self._resolve_config_path(config_path)
+        self._simulation_config = self._config_path.with_suffix(".simulation.json")
+        self._explicit_station = bool(url or client_no or os.getenv("UPSTREAM_WS_URL") or os.getenv("UPSTREAM_CLIENT_NO"))
+        self._normal_station: tuple[str, str, bool] | None = None
         saved = self._load_saved_configuration()
         configured_url = (
             url
@@ -128,6 +133,7 @@ class UpstreamCommunicationService:
         self._state_lock = threading.RLock()
         self._coordinate_frame = "odom"
         self._connection_mode = ""
+        self._flight_session: WaypointSession | None = None
         self._session_mode = "normal"
         self._url = configured_url.strip()
         self._client_no = configured_client.strip()
@@ -187,12 +193,34 @@ class UpstreamCommunicationService:
         """选择常规、离线手动、样例巡检或关闭媒体的仿真会话，保留旧轮待交付结果。"""
         if mode not in {"normal", "offline", "sample", "off"}:
             raise ValueError(f"不支持的上位机会话模式：{mode}")
+        # 投影器会反向发布状态，不在持通讯锁时等待投影锁。
+        self._projector.set_ground_media_enabled(mode == "normal")
         with self._state_lock:
             if self._session_mode == mode:
                 return
+            disconnect = mode == "offline"
+            if mode in ("sample", "off"):
+                if self._normal_station is None:
+                    self._normal_station = self._url, self._client_no, self._connected
+                    # 沿用已连接站点，停止未完成的现场重试。恢复输入框不触发建连。
+                    disconnect = not self._connected
+                    if disconnect and not self._explicit_station:
+                        saved = self._load_saved_configuration(self._simulation_config)
+                        if saved:
+                            try:
+                                self._validate_configuration(saved.get("url", ""), saved.get("client_no", ""))
+                                self._url, self._client_no = saved["url"], saved["client_no"]
+                            except (ValueError, UpstreamProtocolError) as exc:
+                                self._events.warn("upstream", f"仿真上位机偏好不可用 · {exc}")
+            elif self._normal_station is not None:
+                url, client, desired = self._normal_station
+                disconnect = disconnect or not desired or (url, client) != (self._url, self._client_no)
+                self._url, self._client_no = url, client
+                self._normal_station = None
             self._session_mode = mode
             # 只有新客户端的权威快照能重新开启收件。切换不调用退出专用的 close。
             self._connection_mode = ""
+            self._flight_session = None
             self._simulation_media.stop()
             if mode != "normal":
                 self._media_reader.pause()
@@ -201,14 +229,14 @@ class UpstreamCommunicationService:
                 self._media_updated = 0.0
             elif self._thread is not None and self._thread.is_alive() and not self._stopping:
                 self._media_reader.start()
-            if mode == "offline":
+            if disconnect:
                 self._desired_connected = False
                 self._connected = False
                 self._connection_failures = 0
                 self._state = "已断开"
                 self._detail = "可手动连接上位机"
                 self._revision += 1
-        if mode == "offline":
+        if disconnect:
             self._signal_loop()
 
     def start(self) -> None:
@@ -279,8 +307,9 @@ class UpstreamCommunicationService:
     def save_configuration(self, url: str, client_no: str) -> None:
         """持久化面板最后填入的有效 URL 和无人机编号。"""
         self._validate_configuration(url, client_no)
+        target = self._simulation_config if self._normal_station is not None else self._config_path
         try:
-            payload = json.loads(self._config_path.read_text(encoding="utf-8"))
+            payload = json.loads(target.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             payload = {}
         if not isinstance(payload, dict):
@@ -290,7 +319,6 @@ class UpstreamCommunicationService:
             "url": url.strip(),
             "client_no": client_no.strip(),
         })
-        target = self._config_path
         temporary = target.with_name(
             f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         )
@@ -432,6 +460,12 @@ class UpstreamCommunicationService:
             return False
         return self._projector.report_waypoints_staged(command_id, origin=origin)
 
+    def freeze_samples(self) -> SampleFiles:
+        """仅在本轮巡检明确启用样例时允许绑定，关闭媒体须在起飞前拒绝。"""
+        if self._session_mode != "sample":
+            raise ValueError("本轮仿真已关闭巡检媒体，请选择样例文件后重新启动仿真")
+        return self._simulation_media.freeze()
+
     def begin_mission(
         self,
         ticket: int,
@@ -444,6 +478,9 @@ class UpstreamCommunicationService:
         command_id: str = "",
         waypoints: WaypointCollection | None = None,
         origin: CommandOrigin | None = None,
+        simulation_session: str = "",
+        photo_nos: tuple[str, ...] = (),
+        sample_files: SampleFiles | None = None,
     ) -> None:
         """绑定原始航点类型与可靠 ticket，避免普通点被当成巡检点。"""
         if self._session_mode == "offline":
@@ -454,6 +491,7 @@ class UpstreamCommunicationService:
             ticket, kind, point_indexes, source_id=source_id, lease_generation=lease_generation,
             aircraft_id=aircraft_id,
             command_id=command_id, waypoints=waypoints, origin=origin or self._current_origin(),
+            simulation_session=simulation_session, photo_nos=photo_nos, sample_files=sample_files,
         )
 
     def begin_landing(self, ticket: int, command_id: str = "", *, origin: CommandOrigin | None = None) -> None:
@@ -468,6 +506,8 @@ class UpstreamCommunicationService:
         connection_mode: str,
         *,
         can_takeoff: bool = False,
+        session: WaypointSession | None = None,
+        sample_files: SampleFiles | None = None,
     ) -> bool:
         """投影权威快照；仅在 WebSocket 在线时开放低电量动作触发。"""
         with self._state_lock:
@@ -476,12 +516,17 @@ class UpstreamCommunicationService:
                 return False
             if mode != "normal" and connection_mode != "simulation":
                 self._connection_mode = ""
+                self._flight_session = None
                 self._simulation_media.stop()
                 return False
             self._coordinate_frame = snapshot.navigation_frame
             self._connection_mode = connection_mode if snapshot.connected and snapshot.onboard_available else ""
+            self._flight_session = session if self._connection_mode else None
             if mode != "off" and connection_mode == "simulation" and snapshot.armed and not snapshot.on_ground:
-                self._simulation_media.start()
+                if mode == "sample" and sample_files is not None:
+                    self._simulation_media.start(sample_files)
+                else:
+                    self._simulation_media.start()
             else:
                 self._simulation_media.stop()
         low_power_return_required = self._projector.observe_vehicle(
@@ -505,6 +550,11 @@ class UpstreamCommunicationService:
         """关联逐条抓拍结果，下载路径随后由地面处理结果提供。"""
         if self._session_mode != "offline":
             self._projector.observe_video_capture(event)
+
+    def observe_simulation_capture(self, event: SimulationCapture) -> None:
+        """仅接受隔离区机载触发，不把它作为现场视频完成事件。"""
+        if self._session_mode == "sample":
+            self._projector.observe_simulation_capture(event)
 
     def _observe_ground_media(
         self, records: tuple[dict[str, Any], ...], error: str
@@ -530,6 +580,7 @@ class UpstreamCommunicationService:
         """仿真或实机会话断开后清空任务事件关联。"""
         with self._state_lock:
             self._connection_mode = ""
+            self._flight_session = None
         self._simulation_media.stop()
         self._projector.reset_runtime()
 
@@ -795,11 +846,15 @@ class UpstreamCommunicationService:
                             continue
                         coordinate_frame = self._coordinate_frame
                         connection_mode = self._connection_mode
+                        session = self._flight_session
                     if connection_mode not in {"simulation", "hardware"}:
                         continue
                     origin = CommandOrigin(station_url, client_no, int(connection_mode == "simulation"))
                     try:
-                        command = replace(parse_command(data, client_no, coordinate_frame), station_url=station_url)
+                        command = replace(
+                            parse_command(data, client_no, coordinate_frame),
+                            station_url=station_url, received_session=session,
+                        )
                     except InvalidRoute as exc:
                         if data.get("type", 0) == int(connection_mode == "simulation"):
                             self._events.warn("upstream", f"拒绝 02 航线：{exc}")
@@ -810,7 +865,7 @@ class UpstreamCommunicationService:
                                 ), station_url)
                                 # 与合法命令共用同一 Qt 通道，确保下一条 03 在撤销之后处理。
                                 try:
-                                    self._on_command(RejectedRoute(origin, str(exc)))
+                                    self._on_command(RejectedRoute(origin, str(exc), session))
                                 except Exception as error:
                                     self._events.error("upstream", f"无效 02 撤销通知投递失败：{error}")
                         continue
@@ -963,10 +1018,10 @@ class UpstreamCommunicationService:
         root = Path(xdg_root).expanduser() if xdg_root else Path.home() / ".config"
         return root / "ros2-ardupilot-ground-station" / "upstream.json"
 
-    def _load_saved_configuration(self) -> dict[str, str]:
+    def _load_saved_configuration(self, path: Path | None = None) -> dict[str, str]:
         """读取上次面板配置；损坏文件只禁用本次恢复。"""
         try:
-            raw = json.loads(self._config_path.read_text(encoding="utf-8"))
+            raw = json.loads((path or self._config_path).read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
         except (OSError, json.JSONDecodeError) as exc:

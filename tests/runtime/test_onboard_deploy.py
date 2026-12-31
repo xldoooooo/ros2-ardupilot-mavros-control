@@ -989,6 +989,11 @@ def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None
     assert result.returncode == 0, result.stderr
     assert probes.read_text().splitlines() == ["tf2_ros"]
     assert "ground_station.py --check-environment" in result.stdout
+    assert "-m pip install -r requirements-gui.txt" in result.stdout
+    minimal = run_setup("--without-mavproxy")
+    assert minimal.returncode == 0, minimal.stderr
+    assert "-m pip install -r requirements-gui-core.txt" in minimal.stdout
+    assert "-m pip install -r requirements-gui.txt" not in minimal.stdout
     assert "start_ground_station.sh" in result.stdout and "v5" not in result.stdout.lower()
     assert run_setup("--ui", "v5", missing="tf2_ros").returncode == 1
     default = run_setup(missing="rviz2")

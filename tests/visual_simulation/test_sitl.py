@@ -17,6 +17,17 @@ from visual_simulation.sitl import isolation
 from visual_simulation.sitl.parameters import write_configs
 
 
+def test_cli_namespace_probe_reports_host_policy_denial(monkeypatch):
+    def denied(args, **kwargs):
+        assert "--map-root-user" in args and "--net" in args and "--ipc" in args
+        assert "tmpfs /dev/shm" in args[-1] and "mission" not in args[-1]
+        return SimpleNamespace(returncode=1, stderr="unshare: /proc/self/uid_map: Operation not permitted")
+
+    monkeypatch.setattr(isolation.subprocess, "run", denied)
+    with pytest.raises(RuntimeError, match="AppArmor.*uid_map"):
+        isolation.probe_namespace()
+
+
 def test_no_inherited_network_options_or_direct_worker(monkeypatch):
     for key in (
         "ROS_STATIC_PEERS",

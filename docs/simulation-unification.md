@@ -1,6 +1,6 @@
 # 地面站与仿真系统合并方案及开发计划
 
-**第一阶段开发期间保留原默认入口。** 本文统一维护合并范围、开发顺序和验收条件。分阶段结果见[验收记录](simulation-acceptance.md)，保留项与调用方见[旧链清单](simulation-legacy.md)。当前用法见[轻量仿真](simulation-workflow.md)、[隔离手动仿真](../visual_simulation/station.md)和[综合工作台](../visual_simulation/workbench/README.md)。[早期整合计划](simulation-integration-plan.md)仅供查阅历史验收。
+**第一阶段保留原默认入口。** 本文统一维护合并范围、开发顺序和验收条件。分阶段结果见[验收记录](simulation-acceptance.md)，保留项与调用方见[旧链清单](simulation-legacy.md)。当前用法见[轻量仿真](simulation-workflow.md)、[原窗口隔离仿真与巡检](../visual_simulation/station.md)和[综合工作台](../visual_simulation/workbench/README.md)。[早期整合计划](simulation-integration-plan.md)仅供查阅历史验收。
 
 **第一阶段交付 P0～P4。** 操作者在原 `ground_station` 窗口启动一次隔离 SITL，即可手动操纵、编辑并执行航点、接收上位机巡检、连续完成两轮样例交付，最后在原窗口终止会话。默认直线飞行、校准点停留 5 秒、使用样例媒体，无需虚拟相机、GPU、UE、规划器或板卡。
 
@@ -8,7 +8,7 @@
 
 ## 范围与操作方式
 
-原窗的[切换适配](../ground_station_core/qt_ui/simulation_session.py)和[设置预检](../visual_simulation/station_settings.py)已接入，详见[原窗口操作](../visual_simulation/station.md#在原窗口启动)。默认点击保留轻量环境，桌面右键操作及 `--isolated-simulation` 从启动即隔离外部连接。带科研装配、寻码与扰动的旧子窗单独保留。
+原窗的[切换适配](../ground_station_core/qt_ui/simulation_session.py)、[设置预检](../visual_simulation/station_settings.py)和[上位机巡检](../visual_simulation/station.md#原窗口上位机巡检)已接入。默认点击保留轻量环境，桌面右键操作及 `--isolated-simulation` 从启动即隔离现场自动连接。可选[核心安装](ground-station-deployment.md#媒体与本地仿真)不要求 MAVProxy。带科研装配、寻码与扰动的旧子窗单独保留。
 
 | 场景 | 目标行为 |
 | --- | --- |

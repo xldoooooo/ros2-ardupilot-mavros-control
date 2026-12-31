@@ -1255,7 +1255,7 @@ class WaypointPanel(QWidget):
         tip = "\n".join(filter(None, (context, self.progress_summary, self._progress_detail, self._result_note)))
         set_tooltip_if_changed(self.execution_card, tip)
 
-    def update_progress(self, snapshot: VehicleSnapshot) -> None:
+    def update_progress(self, snapshot: VehicleSnapshot, *, preserve_strategy: bool = False) -> None:
         """同步机载锁定配置，按关联的目标索引推算已完成数量。"""
         available = snapshot.onboard_available and not snapshot.endpoint_conflict
         self._locked_configuration = available and snapshot.armed and snapshot.waypoint_configuration_locked
@@ -1265,7 +1265,7 @@ class WaypointPanel(QWidget):
             strategy = (WaypointFlightStrategy(snapshot.flight_strategy)
                         if snapshot.flight_strategy in tuple(WaypointFlightStrategy) else None)
             for combo, value in (
-                (self.strategy_combo, strategy),
+                (self.strategy_combo, None if preserve_strategy else strategy),
                 (self.reference_combo, WaypointReferenceGenerator.from_value(snapshot.locked_reference_generator)),
                 (self.tracking_combo, WaypointTrackingController.from_value(snapshot.locked_tracking_controller)),
             ):

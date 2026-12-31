@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections.abc import Mapping
@@ -25,26 +26,30 @@ class AdaptedRoute:
     waypoints: WaypointCollection
     point_indexes: tuple[int, ...]
     photo_nos: tuple[str, ...]
+    profile_version: str = ""
 
 
-def _load_profile(route_id: object, directory: Path) -> Mapping:
+def _read_profile(path: Path) -> tuple[Mapping, str]:
+    """摘要和规则来自同一次读取。02 以后修改配置只影响下一轮任务。"""
+    data = path.read_bytes()
+    profile = yaml.safe_load(data.decode("utf-8"))
+    if not isinstance(profile, Mapping):
+        raise ValueError(f"{path.name} 必须是 YAML 对象")
+    return profile, hashlib.sha256(data).hexdigest()
+
+
+def _load_profile(route_id: object, directory: Path) -> tuple[Mapping, str]:
     """选取唯一专用配置，否则使用 default.yaml；配置错误明确返回给操作者。"""
     selected = None
     for path in sorted(directory.glob("*.yaml")):
         if path.name == "default.yaml":
             continue
-        profile = yaml.safe_load(path.read_text(encoding="utf-8"))
-        if not isinstance(profile, Mapping):
-            raise ValueError(f"{path.name} 必须是 YAML 对象")
+        profile, version = _read_profile(path)
         if str(route_id) in tuple(str(value) for value in profile.get("route_ids", ())):
             if selected is not None:
                 raise ValueError(f"航线 {route_id!r} 匹配多份适配配置")
-            selected = profile
-    if selected is None:
-        selected = yaml.safe_load((directory / "default.yaml").read_text(encoding="utf-8"))
-    if not isinstance(selected, Mapping):
-        raise ValueError("航线适配配置必须是 YAML 对象")
-    return selected
+            selected = profile, version
+    return selected or _read_profile(directory / "default.yaml")
 
 
 def _attributes(point: Waypoint, values: Mapping) -> Waypoint:
@@ -78,7 +83,7 @@ def adapt_route(
 ) -> AdaptedRoute:
     """从原始列表生成一次执行副本；所有锚点始终引用原始 index，first 表示首行。"""
     try:
-        profile = _load_profile(route_id, directory or PROFILE_DIRECTORY)
+        profile, version = _load_profile(route_id, directory or PROFILE_DIRECTORY)
         original = list(waypoints)
         if not original or len(original) != len(point_indexes) or len(original) != len(photo_nos):
             raise ValueError("原始航点、业务点号和照片编号必须逐点对应")
@@ -127,6 +132,7 @@ def adapt_route(
             raise ValueError(f"适配后的航点数超过 {MAX_WAYPOINT_COUNT}")
         return AdaptedRoute(
             name=str(profile.get("name", "本地航线适配")),
+            profile_version=version,
             waypoints=tuple(entry[0] for entry in entries),
             point_indexes=tuple(entry[1] for entry in entries),
             photo_nos=tuple(entry[2] for entry in entries),

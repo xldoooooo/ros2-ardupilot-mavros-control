@@ -71,15 +71,17 @@ def prepare(mode, scene, camera, experiment, seed, *, manual=False):
             "experiment": opts, "seed": seed}
 
 
-def resources(spec):
+def resources(spec, *, manual=False):
     """Collect missing resources for this choice only, including UE's actual native binding."""
     if spec["mode"] != "sitl":
         return []
     from .sitl.isolation import planner_available, runtime_paths
+    from .sitl.versions import visual_issues
 
     options = spec["experiment"]
     backend = options["video"]["backend"]
     _, paths, missing = runtime_paths(backend)
+    missing.extend(visual_issues(Path(paths["VISUAL_SIM_STACK"]), options, manual=manual))
     if options["native_planner"] and not planner_available():
         missing.append("未找到原生规划器和桥，请以 VISUAL_SIM_AVOIDANCE=1 构建隔离副本")
     world = spec["scene"].get("world", {})
@@ -162,6 +164,6 @@ def describe(spec, *, manual=False, output=None, missing=None):
             lines.append(f"下视物理与算法标定差异 · {', '.join(different)}")
     lines.append(storage_summary(spec, output, manual=manual))
     if missing is None:
-        missing = resources(spec)
+        missing = resources(spec, manual=manual)
     lines.extend(f"缺项 · {item}" for item in missing)
     return "\n".join(lines)

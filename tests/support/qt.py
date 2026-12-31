@@ -276,7 +276,7 @@ class _FakeUpstreamService:
         )
 
     def observe_vehicle(
-        self, snapshot: object, mode: str, *, can_takeoff: bool = False
+        self, snapshot: object, mode: str, *, can_takeoff: bool = False, session=None, sample_files=None,
     ) -> bool:
         self.calls.append(("vehicle", (snapshot, mode, can_takeoff)))
         return self.low_power_return_required

@@ -14,7 +14,11 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMenu, QPushBut
 from ..config import MAX_WAYPOINT_COUNT, PROJECT_ROOT
 from ..connection_workflow import StationSource
 from ..event_log import LogLevel
-from ..models import WaypointReferenceGenerator, WaypointTrackingController
+from ..models import (
+    WaypointFlightStrategy,
+    WaypointReferenceGenerator,
+    WaypointTrackingController,
+)
 from ..waypoint_io import RouteTag, normalize_waypoint
 
 
@@ -57,7 +61,7 @@ class _Draft:
             raise ValueError("航点列表无效")
         draft.points = tuple(normalize_waypoint(point) for point in draft.points)
         draft.tags = {int(key): RouteTag(*values) for key, values in draft.tags.items()}
-        if (draft.strategy not in session.strategies.values()
+        if (draft.strategy not in tuple(WaypointFlightStrategy)
                 or draft.generator not in range(4) or draft.tracker not in range(2)
                 or not 0.1 <= draft.altitude <= 50 or len(draft.controls) != 3):
             raise ValueError("飞行设置与本轮能力不符")
@@ -161,7 +165,14 @@ class IsolatedSimulation:
             return
         w = self.window
         if w._upstream_route is None and not w._upstream_route_error:
-            self._drafts[self.options["scene"]] = asdict(_Draft.current(w))
+            scene = self.options["scene"]
+            draft = _Draft.current(w)
+            # 无图场次只能选直线，不能借此覆盖同一场地下次视觉飞行的选择。
+            previous = self._drafts.get(scene)
+            if (isinstance(previous, dict) and previous.get("strategy") == WaypointFlightStrategy.LINE_FOLLOW
+                    and WaypointFlightStrategy.LINE_FOLLOW not in self.session.strategies.values()):
+                draft.strategy = WaypointFlightStrategy.LINE_FOLLOW.value
+            self._drafts[scene] = asdict(draft)
         try:
             data = json.dumps({"options": self.options, "drafts": self._drafts}, allow_nan=False)
             self.preferences.parent.mkdir(parents=True, exist_ok=True)
@@ -198,7 +209,7 @@ class IsolatedSimulation:
             from visual_simulation.station_settings import select_session
 
             self._load()
-            choice = select_session(w, self.root, self.options)
+            choice = select_session(w, self.root, self.options, business_available=True)
             if not choice or operation is not w._workflow.operation or not self.can_switch():
                 return
             if (w._environment_active or w._ros.ready) and not w._confirm_action(
@@ -224,6 +235,10 @@ class IsolatedSimulation:
         except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as exc:
             self._warn(f"仿真草稿不可用，载入场地航线 · {exc}")
             draft = _Draft.simulation(session, None)
+        if draft.strategy not in session.strategies.values():
+            strategy = session.strategies[session.options["strategy"]]
+            self._warn(f"本轮不支持原草稿策略，已保留航线和标记，本次选择{strategy.label}")
+            draft.strategy = strategy.value
         preview = {"scene": _LocalScene(session, w.preview.layer_actions["cloud"]), "tags": _Tags(session)}
         self._original = _Draft.current(w)
         self._origin = w.operations.origin()
@@ -232,12 +247,12 @@ class IsolatedSimulation:
             w.waypoints.tag_search, w.waypoints.backend_combo, w.operations.origin_summary,
         )}
         self._detached = {k for k, action in w._detached_actions.items() if action.isChecked()}
-        # 先校验上位机可安全离线，避免模块缺失时只切走半套环境。
-        w._upstream.set_session_mode("offline")
+        # 旧上位机面板关闭时会保存输入，须在切换偏好文件前完成。
+        w._dispose_tools()
+        w._upstream.set_session_mode(options["media_source"] if options["business"] else "offline")
         self.pending = session, options, draft, preview, HOME[:3]
         self.auto_paused = True
         w._auto_connect_timer.stop()
-        w._dispose_tools()
         if w._environment_active or w._ros.ready:
             w._clean_source("正在清理原连接，随后启动隔离仿真…")
         else:
@@ -255,6 +270,7 @@ class IsolatedSimulation:
         try:
             w._workflow.bind_source(StationSource(session, session), w.preview.bind_source, **preview)
             self.session, self.options = session, options
+            w.upstream_panel_button.setEnabled(not self.blocks_commands)
             w._page_buttons["flight"].actions()[0].setChecked(True)
             w._show_flight()
             w.operations.takeoff_altitude_input.setDecimals(2)
@@ -307,21 +323,31 @@ class IsolatedSimulation:
 
     def _resume(self):
         w = self.window
+        w._upstream.set_session_mode("offline" if self.only else "normal")
         if not self.only:
-            w._upstream.set_session_mode("normal")
             w._auto_connect_timer.start()
             if w.auto_connect_checkbox.isChecked():
                 w.auto_connect_checkbox.setToolTip("实机自动连接已暂停。重新勾选后恢复。")
 
-    def leave(self, error=""):
-        """保留回放路径和仿真草稿，切回空闲的原客户端并保持自动连接暂停。"""
-        w, session = self.window, self.session
-        self.save()
-        if session.path and (session.path / "manifest.json").is_file():
+    def record_outcome(self):
+        """飞行证据与归档状态各自显示，均不推断上位机交付结果。"""
+        session = self.session
+        if not session.path:
+            return
+        landed = {True: "已落地", False: "未落地", None: "落地未确认"}[session.landed]
+        archive = session.archive_status or "未确认"
+        detail = f"仿真结束 · {session.terminal or '状态未知'} · {landed} · 归档 {archive} · {session.path}"
+        self.window._events.info("simulation", detail)
+        if (session.path / "manifest.json").is_file():
             self.last_record = session.path
             self.replay.setEnabled(True)
-            self.replay.setToolTip(str(self.last_record))
-            w._events.info("simulation", f"仿真归档 · {session.terminal or '未完成'} · {self.last_record}")
+            self.replay.setToolTip(detail)
+
+    def leave(self, error=""):
+        """保留回放路径和仿真草稿，切回空闲的原客户端并保持自动连接暂停。"""
+        w = self.window
+        self.save()
+        self.record_outcome()
         w._dispose_tools()
         w._workflow.bind_source(w._primary, w.preview.bind_source)
         w.setWindowTitle(self._title)

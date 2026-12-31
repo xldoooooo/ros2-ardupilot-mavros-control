@@ -106,9 +106,9 @@ def test_inspection_cannot_borrow_authority_gained_during_refresh(granted):
     window._handle_upstream_command(_command("02"))
     refresh = window._refresh
 
-    def reacquire():
+    def reacquire(**options):
         ros.lease_generation += 1
-        refresh()
+        refresh(**options)
 
     window._refresh = reacquire
     window._handle_upstream_command(_command("03"))

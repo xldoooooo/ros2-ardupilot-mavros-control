@@ -39,7 +39,9 @@ GitHub 直连不可用时，可在与远端核对过 `main` 的开发机用 `git
 
 ## 媒体与本地仿真
 
-隔离飞行栈是可选组件。先准备下文的 ArduCopter 和默认参数，首次安装可直接执行 `bash scripts/ground/setup_ground_station.sh --with-sitl`。已安装地面站时，只需运行以下两步。仅在运行隔离仿真的机器上构建，勿复制其他主机的二进制。
+隔离飞行栈是可选组件。先准备本机的 `build/sitl/bin/arducopter` 和 `Tools/autotest/default_params/copter.parm`。在 ROS 2 Jazzy 上首次安装可执行 `bash scripts/ground/setup_ground_station.sh --with-sitl`。不需要旧 GPS 和旧演示启动链时，追加 `--without-mavproxy`，此时使用 [核心依赖](../requirements-gui-core.txt)，不安装 MAVProxy 和它依赖的 future。该选项不会卸载原有软件包。使用桌面右键的「隔离仿真」入口。
+
+已有地面站时只需运行以下两步。仅在运行隔离仿真的机器上构建，勿复制其他主机的二进制。
 
 ```bash
 bash visual_simulation/build_sitl.sh --source
@@ -47,6 +49,8 @@ bash visual_simulation/build_sitl.sh --source
 ```
 
 第一步将本机源码构建到新的 `visual_simulation/local/stack-*`，成功后才切换 `local/stack`。有 Git 时省略 `--source` 使用 HEAD，也可指定版本。无 Git 的部署目录默认使用本地源码。第二步只读核对宿主及所选隔离栈的接口、Python 模块、机载程序、原生 extnav 桥、ArduCopter 与默认参数，无需启动 ROS 图。可用 `VISUAL_SIM_STACK` 选择已构建目录，`ARDUPILOT_ROOT` 直接指定 ArduPilot 根目录。Linux 需允许非特权用户创建私有命名空间，详见[仿真依赖](../visual_simulation/README.md#按需安装)。
+
+诊断命令还以当前用户实际创建一次临时命名空间、启用回环并检查私有 `/dev/shm`，随诊断进程退出释放。若出现 `unshare`、`uid_map` 权限错误，请在与桌面启动相同的用户和安全策略下核对主机授权。授权不可用时保留原站功能，隔离入口不能运行。不要关闭系统级防护或改用宿主 ROS 图。
 
 - 更新本工作区原样生成的应用菜单可执行 `.venv/bin/python -m ground_station_core.startup`。右击图标选择「隔离仿真」，或直接运行 `bash scripts/ground/start_ground_station.sh --isolated-simulation`。用法见[原窗口启动](../visual_simulation/station.md#在原窗口启动)。默认菜单与登录自启仍按原配置启动。
 - 集中媒体接收、HTTP/FTP 与 RTSP 由独立的 `ground-media.service` 提供。运行 `bash video_service/deploy/install_ground_media.sh` 安装并启动。核对新生成的 `config/ground/media.json` 的媒体根与 `public_host`。GPU 准备和实际解码验收见[地面视频部署](../video_service/deploy/GROUND_VIDEO_DEPLOYMENT.md)。

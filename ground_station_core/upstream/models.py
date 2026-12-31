@@ -9,6 +9,8 @@ from datetime import datetime
 from enum import Enum
 from typing import Any
 
+from ..waypoint_confirmation import WaypointSession
+
 
 class UpstreamAction(str, Enum):
     """上位机命令转换后的地面站高层动作。"""
@@ -36,6 +38,7 @@ class RejectedRoute:
 
     origin: CommandOrigin
     reason: str
+    received_session: WaypointSession | None = None
 
 
 @dataclass(frozen=True)
@@ -56,6 +59,8 @@ class UpstreamCommand:
     timestamp_ms: int | None = None
     # 直接调用解析器的本地工具没有 WebSocket 地址。
     station_url: str = ""
+    # 收件时的飞行身份随 Qt 事件一起排队，不能在执行时绑定到另一轮。
+    received_session: WaypointSession | None = None
 
     @property
     def origin(self) -> CommandOrigin:
@@ -111,3 +116,18 @@ class UpstreamStandbyPolicy:
             or self.inspection_delay_seconds < 0.0
         ):
             raise ValueError("巡检后待机延时必须是非负有限数")
+
+
+@dataclass(frozen=True)
+class SimulationCapture:
+    """隔离区真实机载抓拍事件，保留原始任务序号与宿主票号。"""
+
+    session_id: str
+    ticket: int
+    mission_sequence: int
+    source_id: str
+    lease_generation: int
+    waypoint_index: int
+    photo_no: str
+    kind: int
+    sequence: int

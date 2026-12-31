@@ -7,6 +7,7 @@ import sys
 import pytest
 
 from ground_station_core.config import INTERFACE_VERSION
+from visual_simulation.experiment import load_experiment
 from visual_simulation.preflight import resources
 from visual_simulation.sitl import isolation, versions
 
@@ -52,6 +53,56 @@ def test_missing_overlay_never_substitutes_the_host(monkeypatch, tmp_path):
     monkeypatch.setattr(isolation, "STACK", tmp_path / "missing")
     assert isolation.workspace() == tmp_path / "missing"
     assert any("build_sitl.sh" in item for item in isolation.runtime_paths("none")[2])
+
+
+def test_missing_flight_profiles_and_stale_transport_reject_setup(tmp_path, monkeypatch):
+    """Both flight configurations come from the selected prefix, even with no camera."""
+    root = tmp_path / "stack"
+    _file(root / "install/local_setup.bash")
+    for package in ("guided_interfaces", "onboard_control"):
+        _manifest(root, package, INTERFACE_VERSION)
+    monkeypatch.setattr("ground_station_core.ros_connection.require_flight_interfaces", lambda fields: None)
+    monkeypatch.setattr(versions, "_generated_fields", lambda _: {"VideoCapture": {"lease_generation": "uint64"}})
+    with pytest.raises(ValueError, match=r"control\.yaml.*mavros/apm_config\.yaml"):
+        versions.check_stack(root)
+    for name in ("control.yaml", "mavros/apm_config.yaml"):
+        _file(root / "config/aircraft/simulation" / name)
+    checksums = []
+    for name in (versions.ONBOARD, versions.EXTNAV):
+        program = _file(root / name, executable=True)
+        checksums.append(f"{versions.file_digest(program)}  {name}")
+    _file(root / "flight.sha256", "\n".join(checksums))
+    monkeypatch.setattr(versions, "ROOT", tmp_path / "host")
+    for name in ("config.py", "models.py", "ros_connection.py", "ros_controller.py", "command_results.py",
+                 "command_transport.py", "waypoint_submission.py"):
+        _file(versions.ROOT / "ground_station_core" / name)
+        _file(root / "ground_station_core" / name)
+    versions.check_stack(root)
+    (root / "ground_station_core/command_transport.py").write_text("# stale")
+    with pytest.raises(ValueError, match="command_transport"):
+        versions.check_stack(root)
+
+
+def test_only_selected_visual_consumers_require_camera_and_line_modules(tmp_path, monkeypatch):
+    monkeypatch.setattr(isolation, "runtime_paths", lambda _: (None, {"VISUAL_SIM_STACK": str(tmp_path)}, []))
+    spec = {"mode": "sitl", "scene": {}, "experiment": load_experiment("timed")}
+    assert not resources(spec, manual=True)
+    spec["experiment"] = load_experiment({"correction": "off"})
+    assert "correction/general_settings.yaml" in " ".join(resources(spec))
+    _file(tmp_path / "config/aircraft/simulation/correction/general_settings.yaml")
+    assert not resources(spec)
+    manual = " ".join(resources(spec, manual=True))
+    assert "line_follow/worker.py" in manual and "_correction_native" in manual
+    spec["experiment"]["strategy"] = "line"
+    assert "line_follow/worker.py" in " ".join(resources(spec))
+    for name in ("__init__.py", "worker.py", "config.py", "geometry.py", "detector.py"):
+        _file(tmp_path / "line_follow" / name)
+    _file(tmp_path / "install/correction_native" / versions.PYTHON_SITE / "_correction_native.so")
+    assert not resources(spec)
+    spec["experiment"]["shared_camera"] = True
+    assert "line_follow/camera.py" in " ".join(resources(spec))
+    spec["experiment"] = load_experiment("multi")
+    assert "correction_service/node.py" in " ".join(resources(spec))
 
 
 def test_station_ardupilot_path_default_parameters_and_explicit_override(monkeypatch, tmp_path):

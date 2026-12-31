@@ -11,6 +11,7 @@ import pytest
 
 from ground_station_core.command_results import CommandResults, poll_services
 from ground_station_core.models import CommandRequest, CommandResult, FlightMode
+from ground_station_core.process_manager import CleanupReport
 from ground_station_core.upstream.service import UpstreamCommunicationService
 from tests.support.qt import _close_window, _operational_snapshot, _window, _window_factory
 
@@ -186,6 +187,62 @@ def test_switch_after_receipt_before_delivery_cannot_launch(staged):
     assert _events(service) == [("0D", *STATION_A, uid)]
 
 
+@pytest.mark.parametrize("changed", ["id", "connection_generation", "lease_generation"])
+def test_queued_execution_cannot_use_a_new_authorization(staged, changed):
+    """同址、同客户端和同域也不能将旧命令交给重开的仿真或重新持权的控制器。"""
+    window, ros, service, receive = staged
+    identity = window._task.inspection.command.received_session
+    assert identity and identity.authorized
+    new = "new-simulation" if changed == "id" else getattr(ros, changed) + 1
+    uid = receive("03", before_delivery=lambda: setattr(ros, changed, new))
+    assert not ros.calls and window._upstream_sequence is None
+    assert _events(service) == [("0D", *STATION_A, uid)]
+    window._refresh()
+    receive("03", id=uid)
+    assert not ros.calls and _events(service) == [("0D", *STATION_A, uid)]
+
+
+def test_new_grant_before_receipt_ends_the_staged_route_once(staged):
+    """失权重获先于 03 收件时，沿用 02 的身份结算并阻止旧表复飞。"""
+    window, ros, service, receive = staged
+    uid = window._task.inspection.command.command_id
+    ros.lease_generation += 1
+    window._refresh()
+    receive("03")
+    assert _events(service) == [("0D", *STATION_A, uid)]
+    assert not ros.calls and window._task.inspection.command is None
+
+
+def test_grant_changes_between_dispatch_and_recheck(staged, monkeypatch):
+    """即便取过快照后持权马上变化，也不能在下一次读取时把旧 03 重新绑定。"""
+    window, ros, service, receive = staged
+    original = ros.command_context
+
+    def change_after_read():
+        result = original()
+        ros.lease_generation += 1
+        monkeypatch.setattr(ros, "command_context", original)
+        return result
+
+    monkeypatch.setattr(ros, "command_context", change_after_read)
+    uid = receive("03")
+    assert not ros.calls and window._upstream_sequence is None
+    assert _events(service) == [("0D", *STATION_A, uid)]
+
+
+@pytest.mark.parametrize("number", ["02", "03"])
+def test_cleanup_cannot_discard_acknowledged_commands(staged, number):
+    window, ros, service, receive = staged
+    try:
+        point = {"index": 1, "x": 1, "y": 0, "z": 1, "forwardAngle": 0, "cameraAngle": 0, "photoNo": "A"}
+        requests = {"taskPoints": [point]} if number == "02" else {}
+        uid = receive(number, before_delivery=lambda: setattr(window, "_cleanup_thread", object()), **requests)
+        assert not ros.calls and window._upstream_sequence is None
+        assert _events(service) == [("0D", *STATION_A, uid)]
+    finally:
+        window._cleanup_thread = None
+
+
 @pytest.mark.parametrize("number", ["01", "03", "06"])
 def test_switch_during_upstream_countdown_cancels_unsent_command(staged, number):
     """G3：收件后进入倒计时的动作在切站时取消，已经提交的动作另按 G1 追踪。"""
@@ -236,7 +293,7 @@ def test_unusable_replacement_from_other_station_does_not_revoke_route(staged, m
     previous = window._task.inspection.command
     _switch(service, STATION_B)
 
-    def reject(*args):
+    def reject(*args, **kwargs):
         """模拟缺少原始点号。"""
         raise ValueError("无法适配")
 
@@ -359,3 +416,30 @@ def test_late_events_keep_the_executing_station(launched, switch_at):
         dict(media, kind="video", ftp_path="/round/mission.mp4"),
     ), "")
     assert _events(service) == [(status, *STATION_A, uid) for status in ("07", "09", "08")]
+
+
+def test_shutdown_settles_reliable_landing_received_during_cleanup(launched, monkeypatch):
+    """退出期间送达的最终票仍能交付，不能先按退出生成 0D。"""
+    window, ros, service, uid = launched
+    window._refresh()
+    ros.results.append(CommandResult(2, 2, "waypoints", True, "巡检完成"))
+    window._refresh()
+    assert ros.calls[-1][0] == "land"
+    media = {
+        "mission_sequence": 2, "lease_generation": ros.lease_generation,
+        "metadata": {"source_id": ros.source_id}, "state": "ready", "variant": "experiment",
+    }
+    service._observe_ground_media((
+        dict(media, kind="image", waypoint_index=1, photo_no="23", ftp_path="/round/23.jpg"),
+        dict(media, kind="video", ftp_path="/round/mission.mp4"),
+    ), "")
+
+    def finish_landing():
+        ros.current_snapshot = _operational_snapshot(armed=False)
+        ros.results.append(CommandResult(3, 3, "land", True, "降落完成"))
+        return CleanupReport()
+
+    monkeypatch.setattr(window._environment, "cleanup", finish_landing)
+    assert window.finalize_process_exit().success
+    assert window.finalize_process_exit().success
+    assert _events(service) == [(status, *STATION_A, uid) for status in ("09", "07", "08")]

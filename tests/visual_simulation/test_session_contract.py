@@ -12,8 +12,11 @@ from ground_station_core.command_results import (
     CommandResults,
     reconcile_gap,
 )
+from ground_station_core.command_transport import CommandEndpoints, ServiceEndpoint
+from ground_station_core.config import INTERFACE_VERSION
 from ground_station_core.event_log import EventLog
 from ground_station_core.models import CommandResult, VehicleSnapshot
+from ground_station_core.ros_controller import GroundStationRosController
 from ground_station_core.waypoint_io import Waypoint
 from visual_simulation.session import Session
 from visual_simulation.sitl import station_link as link
@@ -173,6 +176,120 @@ def test_tag_transaction_checks_authority_before_save_and_while_waiting(pair, mo
 def _finish(server):
     """Drive the same serve loop with the test thread acting as its private operator."""
     return link.serve(server.mission, server.channel.detach(), server.session)
+
+
+@pytest.fixture
+def dispatch(pair):
+    """Install a real queue behind the private socket, with in-memory ROS endpoints only."""
+    from builtin_interfaces.msg import Time
+
+    from guided_interfaces.msg import ControlStatus
+    from guided_interfaces.srv import FlightCommand
+
+    client, previous = pair
+    ctrl = GroundStationRosController(source_id=client.source_id)
+    previous.mission.ctrl = ctrl
+    server = link._Link(previous.mission, previous.channel, client.id)
+    previous.mission.poll_control = server.poll
+    server.started = True
+    ctrl._session._generation = 3
+    ctrl._session._active_domain_id = 229
+    ctrl.enable_control()
+    ctrl._state.update(ControlStatus(
+        interface_version=INTERFACE_VERSION, lease_active=True, lease_owner=ctrl.source_id,
+        lease_generation=45, lease_client_instance=ctrl.client_instance, lease_grant_sequence=ctrl._lease.next_sequence(),
+    ))
+    server._display()
+    client._accept(packets.receive(client.channel))
+    node, service = Mock(), Mock()
+    node.get_clock().now().to_msg.return_value = Time(sec=12)
+    ports = CommandEndpoints(node=node, flight=ServiceEndpoint(service, FlightCommand.Request))
+    return client, server, ports
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("end", ["stop", "saturated_stop", "eof"])
+def test_socket_close_blocks_ros_before_mission_thread_reads_it(dispatch, end):
+    client, server, ports = dispatch
+    ticket = client.request_land()
+    request = packets.receive(server.channel)
+    raw = link._dispatch(server.mission, request, server.channel)
+    server.tickets[raw] = request
+
+    def close_at_stamp():
+        if end == "stop":
+            client.cleanup()
+        elif end == "saturated_stop":
+            client.channel.shutdown(socket.SHUT_WR)
+        else:
+            client.channel.close()
+        return stamp.return_value
+
+    stamp = ports.node.get_clock().now().to_msg
+    stamp.side_effect = close_at_stamp
+    server.ctrl._command_transport(ports).send_one()
+    stamp.assert_called_once()
+    ports.flight.client.call_async.assert_not_called()
+    assert not server.ctrl.wait_for_result(raw, 0).success
+    if end == "eof":
+        with pytest.raises(ConnectionError):
+            server._drain()
+        return
+    with pytest.raises(link._Stop):
+        server._drain()
+    assert server.stop()[0] == "cancelled"
+    client._accept(packets.receive(client.channel))
+    result = client.wait_for_result(ticket, 0)
+    assert not result.success and "未发送" in result.message and not client._pending
+
+
+@pytest.mark.integration
+def test_only_current_authority_can_preempt_the_controller_queue(dispatch):
+    client, server, ports = dispatch
+    ctrl = server.ctrl
+    takeoff = ctrl.request_takeoff(1.25)
+    land = ctrl.request_land()
+    velocity = ctrl.adjust_velocity(.1, 0., 0., 0.)
+    ctrl._session._generation += 1  # Same domain, a new connection. The station still holds the old generation.
+    client.request_hover()
+    server._drain()
+    assert not server.queue and not ctrl.results_after(0)
+    transport = ctrl._command_transport(ports)
+    transport.send_one()
+    assert "切换" in ctrl.wait_for_result(takeoff, 0).message
+    ports.flight.client.call_async.assert_not_called()
+    server._display()
+    client._accept(packets.receive(client.channel))
+    current_land = ctrl.request_land()
+    route = ctrl.request_waypoints([(1., 0., 1.25, 0.)])
+    client.request_hover()
+    server._drain()
+    for ticket in (velocity, route):
+        assert "接管" in ctrl.wait_for_result(ticket, 0).message
+    hover = link._dispatch(server.mission, server.queue.popleft(), server.channel)
+    for _ in range(3):
+        transport.send_one()
+    assert "切换" in ctrl.wait_for_result(land, 0).message
+    assert [call.args[0].sequence for call in ports.flight.client.call_async.call_args_list] == [current_land, hover]
+
+
+@pytest.mark.parametrize("takeover", ["hover", "land", "motion"])
+def test_takeover_between_pop_and_controller_enqueue(pair, takeover):
+    client, server = pair
+    client.adjust_velocity(.1, 0., 0., 0.)
+    server._drain()
+    server.active = server.queue.popleft()
+    if takeover == "motion":
+        # Two consecutive deltas are additive, so neither of them can replace the other.
+        client.adjust_velocity(.2, 0., 0., 0.)
+        link._dispatch(server.mission, server.active, server.channel)
+        server.ctrl.adjust_velocity.assert_called_once()
+    else:
+        getattr(client, f"request_{takeover}")()
+        with pytest.raises(ValueError, match="接管"):
+            link._dispatch(server.mission, server.active, server.channel)
+        server.ctrl.adjust_velocity.assert_not_called()
+    assert [request["op"] for request in server.queue] == [takeover]
 
 
 def test_queued_takeoff_followed_by_stop_is_cancelled_and_settled(pair):

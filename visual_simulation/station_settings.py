@@ -57,7 +57,7 @@ def _preflight(root, options):
         "timed_calibration": mode == "timed",
     }
     candidate = Session(root, options["scene"], experiment, options["seed"])
-    missing = resources(candidate.spec)
+    missing = resources(candidate.spec, manual=True)
     if missing:
         raise ValueError("\n".join(missing))
     return candidate, candidate.summary(missing)

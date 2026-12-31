@@ -240,12 +240,16 @@ def test_simulation_upstream_03_preserves_existing_straight_default(strategy) ->
         window.waypoints.strategy_combo.setCurrentIndex(strategy)
         command = parse_command({"clientNo": "UAV01001", "type": 1, "commandNo": "03"}, "UAV01001")
         window._handle_upstream_command(command)
-        assert window.waypoints.selected_strategy() == 0
+        assert window.waypoints.selected_strategy() == strategy
         assert ros.calls[-1] == ("takeoff", (0.3, 0, 2, 1))
-        ros.current_snapshot = _operational_snapshot(armed=True)
+        ros.current_snapshot = replace(
+            _operational_snapshot(armed=True), waypoint_configuration_locked=True,
+            flight_strategy=0, locked_reference_generator=2, locked_tracking_controller=1,
+        )
         ros.results.append(CommandResult(1, 1, "takeoff", True, "起飞完成"))
         window._refresh()
         assert ros.calls[-1][0] == "waypoints" and ros.calls[-1][1][1:4] == (0, 2, 1)
+        assert window.waypoints.selected_strategy() == strategy
     finally:
         _close_window(window)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from enum import Enum, auto
+from typing import TYPE_CHECKING
 
 from ..models import (
     CommandResult,
@@ -19,6 +20,9 @@ from .admission import FlightGates
 from .inspection import Failure, Inspection, InspectionState, failure_summary, interruption_reason
 from .models import CommandOrigin, RejectedRoute, UpstreamAction, UpstreamCommand
 from .route_adapter import AdaptedRoute
+
+if TYPE_CHECKING:
+    from .simulation_media import SampleFiles
 
 
 @dataclass(frozen=True)
@@ -58,6 +62,8 @@ class ExecutionPlan:
     station_url: str = ""
     # 本地执行没有 02；协议允许无业务编号的 02，须区分 None 与空串。
     staged_command_id: str | None = None
+    profile_version: str = ""
+    sample_files: SampleFiles | None = None
 
     @property
     def origin(self) -> CommandOrigin | None:
@@ -80,6 +86,7 @@ class ExecutionPlan:
             session=session, coordinate_frame=coordinate_frame, client_no=command.client_no, flight_type=command.flight_type,
             station_url=command.station_url, navigation_map=navigation_map,
             staged_command_id=staged.command_id if staged and staged.command_no == "02" else None,
+            profile_version=state.route.profile_version if state.route is not None else "",
             command_id=command.command_id, waypoints=waypoints, point_indexes=indexes, photo_nos=photos,
             strategy=strategy, reference_generator=reference_generator, tracking_controller=tracking_controller,
             tag_search=tag_search,
@@ -540,12 +547,18 @@ class StationTask:
                 self.discard(sequence.phase)
             yield from self.abort(detail)
 
-    def observe(self, snapshot: VehicleSnapshot) -> Iterator[Notice]:
+    def observe(
+        self, snapshot: VehicleSnapshot, *, session: WaypointSession | None = None,
+    ) -> Iterator[Notice]:
         """由调用方先投影可靠终态，再处理可能永远没有终态的中断。"""
-        if self._inspection.state.command is None:
+        command = self._inspection.state.command
+        if command is None:
             return
         phase = self._sequence.phase if self.inspecting else None
         reason = interruption_reason(snapshot, phase)
+        if (not reason and command.command_no == "02" and command.received_session is not None
+                and session is not None and command.received_session != session):
+            reason = "飞行会话或持权已变化", "原航线授权已失效，请重新下发 02"
         if reason is not None:
             # 断联可能先于清理完成。巡检接管会释放当前票，需在此处保留身份。
             sequence = self._sequence

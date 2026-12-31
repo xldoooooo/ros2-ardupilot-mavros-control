@@ -285,7 +285,7 @@ def test_ground_station_refuses_busy_owner_and_reopens_original_window(monkeypat
         return dialog.result()
 
     monkeypatch.setattr(station.QDialog, "exec", approve)
-    monkeypatch.setattr(station, "resources", lambda _spec: [])
+    monkeypatch.setattr(station, "resources", lambda _spec, *, manual: [])
     monkeypatch.setattr(station, "ROOT", tmp_path)
     monkeypatch.setattr(station.StationWindow, "_initialize_simulation", lambda w: started.append(w.session))
     try:

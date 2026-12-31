@@ -169,7 +169,7 @@ def test_upstream_commands_route_only_to_active_environment_and_sync_gui(strateg
         ignored_logs = [
             event
             for event in window.event_log.snapshot()
-            if "photoNo 已随航点" in event.message
+            if "已保存点号和 photoNo" in event.message
         ]
         assert len(ignored_logs) == 1
 
@@ -684,7 +684,25 @@ def test_upstream_draft_does_not_override_active_identity_or_validation_error(mo
         panel.close()
 
 
-def test_connection_buttons_apply_only_on_request_and_keep_disconnect_separate() -> None:
+@pytest.mark.parametrize("embedded", [False, True])
+def test_closing_unedited_panel_never_persists_runtime_station(embedded) -> None:
+    """切换会话销毁面板时，临时地址和编号不能覆盖原有偏好。"""
+    _application()
+    service = _FakeUpstreamService()
+    panel = UpstreamCommunicationPanel(service, embedded=embedded)
+    panel.show()
+    try:
+        if embedded:
+            panel.url_input.setText("ws://example.invalid/ws")
+            panel.url_input.setText(service.snapshot().url)
+        panel._poll()
+    finally:
+        panel.close()
+    assert not service.calls
+
+
+@pytest.mark.parametrize("edit_again", [False, True])
+def test_connection_buttons_apply_only_on_request_and_keep_disconnect_separate(edit_again) -> None:
     """草稿编辑不触发重连。连接、重启和断开只调用对应的通讯服务入口。"""
     _application()
     service = _FakeUpstreamService()
@@ -701,9 +719,11 @@ def test_connection_buttons_apply_only_on_request_and_keep_disconnect_separate()
         panel.restart_button.click()
         panel.disconnect_button.click()
         assert service.calls == [("connect", draft), ("restart", draft), ("disconnect", None)]
+        if edit_again:
+            panel.client_no_input.setText("NEXT")
     finally:
         panel.close()
-    assert service.calls[-1] == ("save", draft)
+    assert service.calls[3:] == ([("save", (draft[0], "NEXT"))] if edit_again else [])
 
 
 def test_raw_frame_click_selection_and_embedded_shortcut_isolation(monkeypatch) -> None:

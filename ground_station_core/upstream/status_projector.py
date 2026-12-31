@@ -11,10 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
 
-from .models import CommandOrigin, UpstreamStandbyPolicy
-from .protocol import make_status
 from ..config import HARDWARE_LOW_VOLTAGE
-from ..waypoint_io import WaypointCollection, normalize_waypoint
 from ..event_log import EventLog
 from ..ground_media_reader import processed_download
 from ..models import (
@@ -24,11 +21,17 @@ from ..models import (
     VideoCaptureEvent,
     VideoServiceSnapshot,
 )
+from ..waypoint_io import WaypointCollection, normalize_waypoint
+from .models import CommandOrigin, SimulationCapture, UpstreamStandbyPolicy
+from .protocol import make_status
+from .simulation_media import SampleFiles
 
 # 这些状态已明确不能交付处理文件；传输 retry 仍可恢复，继续等待。
 MEDIA_FAILURE_STATES = frozenset({"error", "processing_error", "deleted", "missing"})
 # 兼容现有 CommandResult 线格式。旧端没有本票回读进度时，仅凭可靠成功终态确认。
 _LAND_CONFIRMED = "飞控已回读 LAND，等待落地和解除武装"
+# guided_interfaces/VideoCapture.KIND_UPSTREAM_WAYPOINT，不能由本地拍照触发业务回报。
+_UPSTREAM_CAPTURE = 2
 
 
 @dataclass
@@ -44,6 +47,12 @@ class _MissionState:
     lease_generation: int = 0
     aircraft_id: str = ""
     command_id: str = ""
+    simulation_session: str = ""
+    photo_nos: tuple[str, ...] = ()
+    sample_files: SampleFiles | None = None
+    # 隔离区原票与宿主请求号不同，抓拍序号在本轮内唯一。
+    onboard_ticket: int = 0
+    capture_sequences: set[int] = field(default_factory=set)
     simulated_photos: dict[int, str] = field(default_factory=dict)
     started: bool = False
     reported_points: int = 0
@@ -52,7 +61,8 @@ class _MissionState:
     flight_completed: bool = False
     landing_completed: bool = False
     media_error: str = ""
-    landed_at: float | None = None
+    delivery_started_at: float | None = None
+    media_paused_at: float | None = None
     completion_payload: dict[str, str] | None = None
     delivery_failed: bool = False
     capture_failed: bool = False
@@ -99,6 +109,7 @@ class UpstreamStatusProjector:
         self._standby_blocked = False
         self._standby_reported = False
         self._generic_state_notice_logged = False
+        self._ground_media_enabled = True
         self._media_records: tuple[Mapping[str, Any], ...] = ()
         self._has_delivery_policy = False
         self._has_failed_images = False
@@ -154,12 +165,23 @@ class UpstreamStatusProjector:
         command_id: str = "",
         waypoints: WaypointCollection | None = None,
         origin: CommandOrigin | None = None,
+        simulation_session: str = "",
+        photo_nos: tuple[str, ...] = (),
+        sample_files: SampleFiles | None = None,
     ) -> None:
-        """绑定 ticket、原始点号与点位类型；旧巡检调用省略类型时仍全部视为巡检。"""
+        """冻结票据、点号与点位类型，隔离巡检还须明确会话、抓拍映射和授权。"""
         points = None if waypoints is None else tuple(normalize_waypoint(point) for point in waypoints)
         if points is not None and len(points) != len(point_indexes):
             raise ValueError("上位机任务点位类型数量必须与点号数量一致")
         with self._lock:
+            if simulation_session and kind == "inspection":
+                origin = origin or CommandOrigin("", self._client_no(), 1)
+                if origin.flight_type != 1 or not source_id or lease_generation <= 0 or ticket <= 0:
+                    raise ValueError("隔离巡检缺少有效的仿真来源、票据或持权代次")
+                if points is None or len(photo_nos) != len(points):
+                    raise ValueError("隔离巡检必须逐点绑定航点类型与照片号")
+                # 已确认的 07 在独立队列中保留，旧 LAND 票不能结算新一轮。
+                self._landing_ticket = None
             self._mission = _MissionState(
                 ticket=int(ticket),
                 kind=str(kind),
@@ -170,11 +192,21 @@ class UpstreamStatusProjector:
                 aircraft_id=aircraft_id,
                 origin=origin or CommandOrigin("", self._client_no(), self._flight_type),
                 command_id=command_id,
+                simulation_session=simulation_session,
+                photo_nos=tuple(photo_nos),
+                sample_files=sample_files,
             )
 
     def begin_landing(self, ticket: int, command_id: str = "", *, origin: CommandOrigin | None = None) -> None:
         """记录降落票，重发不能沿用旧票的请求或回读证据。"""
         with self._lock:
+            mission = self._mission
+            if mission and mission.simulation_session and mission.kind == "inspection":
+                if (not mission.flight_completed or ticket <= 0
+                        or (origin is not None and origin != mission.origin)
+                        or (command_id and command_id != mission.command_id)):
+                    raise ValueError("隔离巡检降落关联与已完成的航点任务不符")
+                command_id, origin = mission.command_id, mission.origin
             self._landing_ticket = int(ticket)
             self._landing_command_id = command_id
             self._landing_origin = origin or CommandOrigin("", self._client_no(), self._flight_type)
@@ -245,9 +277,11 @@ class UpstreamStatusProjector:
             return low_power_return_required
 
     def connection_restored(self) -> None:
-        """新订阅建立后由下一帧权威状态重新确认01，不重放旧待机。"""
+        """重试尚未入队的业务状态，01 仍由下一帧权威状态重新确认。"""
         with self._lock:
             self._standby_reported = False
+            self._flush_landing()
+            self._flush_media()
 
     def _confirm_landing(self) -> None:
         """已经确认的 07 独立保留原站和命令 ID，重发或重连不覆盖。"""
@@ -266,6 +300,12 @@ class UpstreamStatusProjector:
     def observe_result(self, result: CommandResult) -> None:
         """用同一可靠终态驱动 GUI 完成态与上位机 08，杜绝推测完成。"""
         with self._lock:
+            mission = self._mission
+            # 本地拒绝可能没有机载身份，成功终态必须与本轮授权完全一致。
+            if (mission and mission.simulation_session
+                    and (result.success or result.source_id or result.lease_generation)
+                    and (result.source_id, result.lease_generation) != (mission.source_id, mission.lease_generation)):
+                return
             if result.command == "land" and result.ticket == self._landing_ticket:
                 if (result.success and not result.final and result.source_id and result.lease_generation
                         and result.message == _LAND_CONFIRMED):
@@ -273,7 +313,6 @@ class UpstreamStatusProjector:
                 if result.success and result.final:
                     self._confirm_landing()
                     self._flush_landing()
-                mission = self._mission
                 if (
                     result.final
                     and result.success
@@ -283,13 +322,15 @@ class UpstreamStatusProjector:
                 ):
                     # 飞行阶段结束；08仍等待本轮成品视频和点位回报。
                     mission.landing_completed = True
-                    mission.landed_at = time.monotonic()
+                    mission.delivery_started_at = time.monotonic()
                 if result.final:
                     self._landing_ticket = None
+                    if mission and mission.simulation_session and not result.success:
+                        # 0D 由组合动作统一回报，接管后的降落不能再补 08。
+                        self._mission = None
                 self._finish_completed_mission()
                 return
 
-            mission = self._mission
             if (
                 result.command != "waypoints"
                 or mission is None
@@ -324,11 +365,38 @@ class UpstreamStatusProjector:
                 self._events.error("upstream", f"巡检视频服务：{error}")
             self._video_error = error
 
+    def set_ground_media_enabled(self, enabled: bool) -> None:
+        """暂停时丢弃现场目录。重新启用只允许读取，旧任务等新目录到达再继续。"""
+        with self._lock:
+            self._ground_media_enabled = enabled
+            if enabled:
+                return
+            self._media_records = ()
+            self._has_delivery_policy = self._has_failed_images = False
+            self._media_error = ""
+            now = time.monotonic()
+            for mission in (self._mission, *self._completed_missions, *self._photo_missions):
+                if mission and mission.origin.flight_type == 0 and mission.media_paused_at is None:
+                    mission.media_paused_at = now
+
     def observe_ground_media(
         self, records: tuple[Mapping[str, Any], ...], error: str = ""
     ) -> None:
         """接收后台目录，按巡检顺序发送可通过FTP下载的最终结果。"""
         with self._lock:
+            if not self._ground_media_enabled:
+                return
+            # 成功读取空库也有 delivery_policy。读失败的空回调不能解除暂停。
+            if records:
+                now = time.monotonic()
+                for mission in (self._mission, *self._completed_missions, *self._photo_missions):
+                    if mission is None or mission.media_paused_at is None:
+                        continue
+                    if mission.delivery_started_at is not None:
+                        # 保留暂停前已消耗的等待时间，不把仿真和等待目录恢复计入超时。
+                        started = max(mission.media_paused_at, mission.delivery_started_at)
+                        mission.delivery_started_at += now - started
+                    mission.media_paused_at = None
             self._flush_landing()
             self._media_records = records
             # 可读目录中的全局告警也可能来自其他航次，由通信服务单独报告。
@@ -353,13 +421,47 @@ class UpstreamStatusProjector:
                         and mission.reported_points < len(mission.point_indexes)
                         and (self._has_failed_images or mission.pending_photo_failures)):
                     self._check_photo_failures(mission)
-            if self._mission is not None:
-                self._report_points(self._mission)
-            for mission in tuple(self._photo_missions):
-                self._report_points(mission)
-                if mission.reported_points >= len(mission.point_indexes):
-                    self._photo_missions.remove(mission)
-            self._flush_completed_missions()
+            self._flush_media()
+
+    def _flush_media(self) -> None:
+        """隔离会话没有现场目录轮询，重连也要能独立补发 09 和终态。"""
+        if self._mission is not None:
+            self._report_points(self._mission)
+        for mission in tuple(self._photo_missions):
+            self._report_points(mission)
+            if mission.reported_points >= len(mission.point_indexes):
+                self._photo_missions.remove(mission)
+        self._flush_completed_missions()
+
+    def observe_simulation_capture(self, event: SimulationCapture) -> None:
+        """只接受隔离区已做票据映射的机载抓拍，按本轮业务顺序投影。"""
+        if (not event.session_id or event.kind != _UPSTREAM_CAPTURE
+                or event.mission_sequence <= 0 or event.sequence <= 0):
+            return
+        with self._lock:
+            index = event.waypoint_index
+            missions = (self._mission, *reversed(self._completed_missions), *reversed(self._photo_missions))
+            mission = next((item for item in missions if (
+                item is not None and item.kind == "inspection"
+                and item.simulation_session == event.session_id and item.ticket == event.ticket
+                and item.source_id == event.source_id and item.lease_generation == event.lease_generation
+            )), None)
+            if (mission is None or mission.delivery_failed
+                    or mission.onboard_ticket not in (0, event.mission_sequence)
+                    or mission.waypoints is None or not 1 <= index <= len(mission.waypoints)
+                    or not mission.waypoints[index - 1].is_inspection
+                    or event.photo_no != mission.photo_nos[index - 1]
+                    or event.sequence in mission.capture_sequences or index in mission.simulated_photos):
+                return
+            mission.onboard_ticket = event.mission_sequence
+            mission.capture_sequences.add(event.sequence)
+            # 乱序到达也只在首次抓拍时取图，缺项不能因较早的点还没回报而漏过结算。
+            mission.simulated_photos[index] = mission.sample_files.photo_path() if mission.sample_files else ""
+            self._photo_failed(mission, index, self._point_media(mission, index))
+            self._advance_points(mission, index)
+            if mission.reported_points == len(mission.point_indexes) and mission in self._photo_missions:
+                self._photo_missions.remove(mission)
+            self._finish_completed_mission()
 
     def observe_video_capture(self, event: VideoCaptureEvent) -> None:
         """按任务与 1-based 航点索引关联真实截图结果，乱序结果可先缓存。"""
@@ -367,7 +469,8 @@ class UpstreamStatusProjector:
             missions = [self._mission, *reversed(self._completed_missions),
                         *reversed(self._photo_missions)]
             mission = next((item for item in missions if (
-                item is not None and item.kind == "inspection"
+                item is not None and item.kind == "inspection" and not item.simulation_session
+                and item.media_paused_at is None
                 and event.mission_sequence == item.ticket
                 and event.lease_generation == item.lease_generation
                 and (not item.source_id or event.source_id == item.source_id)
@@ -396,13 +499,17 @@ class UpstreamStatusProjector:
         """0D 已接管当前飞行终态。已落地的其他轮次仍可独立交付。"""
         with self._lock:
             if self._mission and self._mission.kind == "inspection":
+                if self._mission.simulation_session:
+                    self._landing_ticket = None
                 self._mission = None
 
     def finish_on_shutdown(self) -> None:
         """退出时不再有媒体轮询，为未完成交付的巡检生成终态。"""
         with self._lock:
             for mission in self._completed_missions:
-                if mission.completion_payload is None:
+                if mission.completion_payload is None or (
+                    mission.media_paused_at is not None and mission.pending_photo_failures and not mission.delivery_failed
+                ):
                     mission.delivery_failed = True
                     mission.completion_payload = {"reason": "地面站退出"}
             self._flush_completed_missions()
@@ -423,7 +530,8 @@ class UpstreamStatusProjector:
     def _observe_mission(self, snapshot: VehicleSnapshot) -> None:
         """按机载 current-target 索引计算已完成格数，与 GUI 采用同一规则。"""
         mission = self._mission
-        if (mission is None or snapshot.active_command_lease_generation != mission.lease_generation
+        if (mission is None or (mission.simulation_session and self._flight_type != 1)
+                or snapshot.active_command_lease_generation != mission.lease_generation
                 or (mission.lease_generation and snapshot.active_command_source_id != mission.source_id)):
             return
         if (
@@ -438,6 +546,10 @@ class UpstreamStatusProjector:
                 or snapshot.active_command_sequence != mission.ticket):
             return
         if mission.kind != "inspection":
+            return
+        if mission.simulation_session:
+            # 目标索引和校准状态均不能代替真实机载抓拍。
+            self._report_points(mission)
             return
         completed = max(0, int(snapshot.waypoint_index) - 1)
         # 途中预检测即使见到正确 ID，也不能提前触发组合点的 09。
@@ -458,7 +570,7 @@ class UpstreamStatusProjector:
 
     def _mission_records(self, mission: _MissionState) -> list[Mapping[str, Any]]:
         """用客户端身份和任务编号隔离多飞机、重启前后的同号任务。"""
-        if not mission.source_id:
+        if mission.simulation_session or not mission.source_id:
             return []
         records = []
         conflicts = set()
@@ -511,9 +623,11 @@ class UpstreamStatusProjector:
         self, mission: _MissionState, index: int, mission_records: list[Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """关联真实抓拍编号与地面处理结果，不信任机载本地路径。"""
-        if mission.origin.flight_type == 1 and self._simulation_media is not None:
+        if mission.simulation_session or (mission.origin.flight_type == 1 and self._simulation_media is not None):
             # 一次到点只选择一次图片，重连重试不改变媒体身份。
             if index not in mission.simulated_photos:
+                if mission.simulation_session:
+                    return {"path": "", "state": "pending"}
                 mission.simulated_photos[index] = self._simulation_media.photo_path()
             path = mission.simulated_photos[index]
             return {"path": path, "state": "ready" if path else "missing",
@@ -550,7 +664,8 @@ class UpstreamStatusProjector:
 
     def _check_photo_failures(self, mission: _MissionState) -> None:
         """独立于09顺序检查失败候选，仍用本轮抓拍身份和可用备份判定。"""
-        if mission.delivery_failed or (mission.origin.flight_type == 1 and self._simulation_media is not None):
+        if (mission.delivery_failed or mission.media_paused_at is not None or mission.simulation_session
+                or (mission.origin.flight_type == 1 and self._simulation_media is not None)):
             return
         photos: dict[str, list[Mapping[str, Any]]] = {}
         for record in self._mission_records(mission):
@@ -611,7 +726,7 @@ class UpstreamStatusProjector:
     def _report_points(self, mission: _MissionState) -> None:
         """处理图可下载后按顺序发送旧协议09；明确失败仅保留本地日志。"""
         # 航点索引不变时仍可能等照片或重试09，只在没有待报点时跳过目录扫描。
-        if mission.reported_points >= mission.completed_points:
+        if mission.media_paused_at is not None or mission.reported_points >= mission.completed_points:
             return
         if mission.delivery_failed or any(
             record.get("kind") == "delivery" and record.get("state") == "failed"
@@ -640,6 +755,11 @@ class UpstreamStatusProjector:
             }
             if not self._send_mission(mission, "09", payload):
                 return
+            if mission.simulation_session:
+                self._events.info(
+                    "upstream", f"仿真样例图09已排队 (ticket={mission.ticket}, pointNo={point}, "
+                    f"photoNo={mission.photo_nos[index - 1]})：{media['path']}",
+                )
             mission.reported_points += 1
 
     def _finish_completed_mission(self) -> None:
@@ -653,18 +773,25 @@ class UpstreamStatusProjector:
 
     def _flush_completed_missions(self) -> None:
         """每轮成品仅发送一次08，后续重建或目录变化不再补发。"""
-        # 即使前轮暂时无法发送08，后轮超时也必须及时终止后台处理。
-        for mission in self._completed_missions:
-            self._prepare_completed_media(mission)
-        while self._completed_missions:
-            mission = self._completed_missions[0]
-            if mission.completion_payload is not None:
+        # 保持现场交付顺序，但暂停轮询的现场任务不能阻塞独立的仿真样例交付。
+        field_blocked = False
+        for mission in tuple(self._completed_missions):
+            # 冻结终态仍按原站补发，未决现场任务不能因仿真刷新或重连而超时。
+            if mission.media_paused_at is None:
+                self._prepare_completed_media(mission)
+            elif mission.completion_payload is None or (mission.pending_photo_failures and not mission.delivery_failed):
+                continue
+            if field_blocked and not mission.simulation_session:
+                continue
+            if mission.completion_payload is not None and mission.media_paused_at is None:
                 for index in tuple(mission.pending_photo_failures):
                     self._confirm_photo_failure(mission, index)
             self._report_points(mission)
             if not self._report_completed_media(mission):
-                return
-            self._completed_missions.pop(0)
+                if not mission.simulation_session:
+                    field_blocked = True
+                continue
+            self._completed_missions.remove(mission)
             if (not mission.delivery_failed
                     and mission.reported_points < len(mission.point_indexes)):
                 self._photo_missions.append(mission)
@@ -673,11 +800,21 @@ class UpstreamStatusProjector:
         """冻结实时/后备成品或失败结果，终态与上位机在线状态无关。"""
         if mission.completion_payload is not None:
             return
-        if mission.origin.flight_type == 1 and self._simulation_media is not None:
-            mission.completion_payload = self._simulation_media.completion_payload()
-            if not all(mission.completion_payload.values()):
+        if mission.simulation_session or (mission.origin.flight_type == 1 and self._simulation_media is not None):
+            if mission.simulation_session:
+                files = mission.sample_files
+                payload = files.completion_payload(required_photos=mission.simulated_photos.values()) if files else {}
+            else:
+                payload = self._simulation_media.completion_payload()
+            if payload.get("videoPath") and payload.get("JPGPath"):
+                mission.completion_payload = payload
+            else:
                 mission.delivery_failed = True
                 mission.completion_payload = {"reason": "仿真媒体不可用"}
+                missing = "、".join(
+                    name for key, name in (("videoPath", "视频"), ("JPGPath", "图片")) if not payload.get(key)
+                )
+                self._events.error("upstream", f"仿真巡检缺少样例{missing}，结算为0D (ticket={mission.ticket})")
             return
         records = self._mission_records(mission)
         videos = [r for r in records if r.get("kind") == "video"]
@@ -701,8 +838,8 @@ class UpstreamStatusProjector:
             log = self._events.warn if video_path and video.get("state") == "incomplete" else self._events.error
             log("upstream", f"巡检媒体状态 (ticket={mission.ticket})：{error}")
         mission.media_error = error
-        expired = (mission.landed_at is not None
-                   and time.monotonic() - mission.landed_at >= self._delivery_timeout_seconds)
+        expired = (mission.delivery_started_at is not None
+                   and time.monotonic() - mission.delivery_started_at >= self._delivery_timeout_seconds)
         # 后台已明确终结时，即使旧目录中仍有文件也不改变失败结果。
         failed = delivery.get("state") == "failed"
         if not failed and video_path:
@@ -742,7 +879,10 @@ class UpstreamStatusProjector:
             return self._send_mission(mission, "0D", mission.completion_payload)
         sent = self._send_mission(mission, "08", mission.completion_payload)
         if sent:
-            self._events.info("upstream", f"巡检08已排队 (ticket={mission.ticket})：{mission.completion_payload['videoPath']}")
+            label = "仿真样例视频" if mission.simulation_session else "巡检"
+            self._events.info(
+                "upstream", f"{label}08已排队 (ticket={mission.ticket})：{mission.completion_payload['videoPath']}"
+            )
         return sent
 
     def _send_mission(

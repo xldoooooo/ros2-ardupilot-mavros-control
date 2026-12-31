@@ -70,6 +70,11 @@ insert_points:
     assert [point.is_inspection for point in route.waypoints] == [False, False, True, False, True]
     assert route.point_indexes == (41, 0, 50, 0, 99)
     assert route.photo_nos == ("photo-A", "", "new-photo", "", "photo-B")
+    previous = route.profile_version
+    (tmp_path / "workshop.yaml").write_text("name: next\nroute_ids: [B]\n", encoding="utf-8")
+    updated = adapt_route(task.waypoints, task.point_indexes, task.photo_nos, "B", directory=tmp_path)
+    assert previous and previous == route.profile_version != updated.profile_version
+    assert route.name == "workshop" and updated.point_indexes == task.point_indexes
 
 
 def test_new_adaptation_failure_prevents_old_route_execution(monkeypatch, make_window):

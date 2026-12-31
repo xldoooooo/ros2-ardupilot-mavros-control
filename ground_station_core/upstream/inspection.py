@@ -74,7 +74,9 @@ class InspectionState:
     def accepts_execution(self, command: UpstreamCommand) -> bool:
         """03 可以选本地草稿，但不能认领另一来源的 02。"""
         staged = self.command
-        return not staged or staged.command_no != "02" or staged.origin == command.origin
+        return not staged or staged.command_no != "02" or (
+            staged.origin == command.origin and staged.received_session == command.received_session
+        )
 
     def mapping(self, count: int) -> tuple[tuple[int, ...], tuple[str, ...]]:
         """适配副本使用自己的点号和照片，否则按编辑表长度分别检查。"""
@@ -125,6 +127,10 @@ class Inspection:
                 and self._state.accepts_execution(command)):
             self.execute(command)
             return self.fail("航点检查未通过" if "预检失败" in detail else "起飞检查未通过", detail)
+        if (command.command_no == "03" and current is None and not self._state.route_error
+                and command.received_session and command.received_session.session_id):
+            # 隔离巡检可以直接使用本地草稿，此时首个业务身份就是 03。
+            return Failure(command, "起飞检查未通过", detail, False)
         return None
 
     def fail(self, summary: str, detail: str) -> Failure | None:

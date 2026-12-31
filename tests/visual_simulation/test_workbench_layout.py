@@ -327,7 +327,8 @@ def test_ground_station_selector_preserves_valid_map_after_bad_import_and_resolv
     monkeypatch.setattr("visual_simulation.station.QFileDialog.getOpenFileName", lambda *_a: (str(next(choices)), ""))
     selected = []
 
-    def check_resources(spec):
+    def check_resources(spec, *, manual):
+        assert manual
         selected.append(spec)
         return ["VISUAL_SIM_UE"] if spec["experiment"]["video"]["backend"] == "ue" else []
 

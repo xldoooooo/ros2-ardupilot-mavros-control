@@ -179,6 +179,8 @@ class UpstreamCommunicationPanel(ShadowWindowChromeMixin, QWidget):
         self.client_no_input.setObjectName("upstreamClientNoInput")
         self.client_no_input.setAccessibleName("待应用的无人机编号")
         self.client_no_input.setPlaceholderText("无人机编号")
+        # 运行时快照可能来自环境变量或上一会话，不能因关闭面板写回偏好。
+        self._draft_baseline = self._connection_draft()
         self.active_url = _readout("生效地址")
         self.active_client = _readout("生效编号")
         self.active_command = _readout("生效控制主题")
@@ -203,8 +205,8 @@ class UpstreamCommunicationPanel(ShadowWindowChromeMixin, QWidget):
             grid.addWidget(applied, row, 1)
             grid.addWidget(draft, row, 2)
         box.addLayout(grid)
-        exit_hint = ("切页保持通讯，退出地面站时保存有效输入供下次启动。"
-                     if self._embedded else "关闭本窗保持通讯，并保存有效输入供下次启动。")
+        exit_hint = ("切页保持通讯，关闭面板时保存修改过的有效输入。"
+                     if self._embedded else "关闭本窗保持通讯，并保存修改过的有效输入。")
         help_text = _label(f"点击「连接」或「重启连接」应用输入。{exit_hint}")
         help_text.setWordWrap(True)
         box.addWidget(help_text)
@@ -255,14 +257,16 @@ class UpstreamCommunicationPanel(ShadowWindowChromeMixin, QWidget):
         layout.addStretch()
         return card
 
+    def _connection_draft(self) -> tuple[str, str]:
+        return self.url_input.text().strip(), self.client_no_input.text().strip()
+
     def _draft_changed(self) -> None:
         """错误只随输入修改或再次提交消除，不受轮询覆盖。"""
         self.configuration_notice.hide()
         self._update_pending()
 
     def _update_pending(self) -> None:
-        changed = (self.url_input.text().strip() != self.active_url.text()
-                   or self.client_no_input.text().strip() != self.active_client.text())
+        changed = self._connection_draft() != (self.active_url.text(), self.active_client.text())
         if set_text_if_changed(self.pending_label, "编辑预览 · 未生效" if changed else "编辑预览"):
             self.pending_label.setStyleSheet(f"color: {COLORS['warning']};" if changed else "")
 
@@ -354,12 +358,14 @@ class UpstreamCommunicationPanel(ShadowWindowChromeMixin, QWidget):
     def _apply_connection(self, *, restart: bool) -> None:
         """原服务负责参数校验和连接生命周期，草稿不改变生效标识。"""
         apply = self._service.restart if restart else self._service.connect
+        draft = self._connection_draft()
         try:
-            apply(self.url_input.text().strip(), self.client_no_input.text().strip())
+            apply(*draft)
         except (TypeError, ValueError) as exc:
             self.configuration_notice.setText(f"配置无效 · {exc}")
             self.configuration_notice.show()
         else:
+            self._draft_baseline = draft
             self.configuration_notice.hide()
             self._poll()
 
@@ -471,12 +477,13 @@ class UpstreamCommunicationPanel(ShadowWindowChromeMixin, QWidget):
         super().hideEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """关闭面板时保存最后有效输入，不断开现有会话。"""
-        try:
-            self._service.save_configuration(
-                self.url_input.text().strip(),
-                self.client_no_input.text().strip(),
-            )
-        except (TypeError, ValueError, UpstreamProtocolError):
-            pass
+        """只保存尚未应用的有效改动，不断开现有会话。"""
+        draft = self._connection_draft()
+        if draft != self._draft_baseline:
+            try:
+                self._service.save_configuration(*draft)
+            except (TypeError, ValueError):
+                pass
+            else:
+                self._draft_baseline = draft
         super().closeEvent(event)

@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+from importlib.machinery import EXTENSION_SUFFIXES
 from importlib.util import find_spec
 from pathlib import Path
 from xml.etree import ElementTree
@@ -18,6 +19,9 @@ from ..recording import ROOT, file_digest
 # These are the two native programs launched by Stack.start_ros, not the field services.
 ONBOARD = "install/onboard_control/lib/onboard_control/onboard_control_node"
 EXTNAV = "build/test-extnav/install/extnav_bridge/lib/extnav_bridge/extnav_to_vision_pose_native"
+# write_configs reads only the simulation profile in the selected snapshot.
+PROFILE = Path("config/aircraft/simulation")
+PYTHON_SITE = Path(f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages")
 
 
 def host_issues():
@@ -42,8 +46,7 @@ def host_issues():
 
 def _generated_fields(root):
     """Read rosidl's literal class dictionaries without executing an overlay in the GUI."""
-    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
-    package = root / f"install/guided_interfaces/lib/{version}/site-packages/guided_interfaces"
+    package = root / "install/guided_interfaces" / PYTHON_SITE / "guided_interfaces"
     result = {}
     for group in ("msg", "srv"):
         for path in (package / group).glob("_*.py"):
@@ -70,6 +73,43 @@ def _generated_fields(root):
     return result
 
 
+def _missing_files(root, paths):
+    """Report a missing or unreadable file in the selected snapshot, never a host fallback."""
+    return [str(path) for path in paths if not (root / path).is_file() or not os.access(root / path, os.R_OK)]
+
+
+def visual_issues(root, options, *, manual):
+    """Check only the consumers selected by write_configs, Stack.start_ros and Feed."""
+    if options["video"]["backend"] == "none":
+        return []
+    required = [PROFILE / "correction/general_settings.yaml"]
+    # Manual visual sessions preload line vision even if takeoff later selects straight.
+    line = options["strategy"] == "line" or (manual and not options["native_planner"])
+    correction = options["correction"] != "off"
+    shared = options["shared_camera"]
+    if line:
+        required.extend(Path("line_follow") / name for name in (
+            "__init__.py", "worker.py", "config.py", "geometry.py", "detector.py"))
+        if shared:
+            required.append("line_follow/camera.py")
+    if correction:
+        required.append("correction_service/correction_service/node.py")
+    if correction or shared:
+        required.append("correction_service/correction_service/shared_camera.py")
+    missing = _missing_files(root, required)
+    if correction or shared or line:
+        native = root / "install/correction_native" / PYTHON_SITE
+        if not any((native / f"_correction_native{suffix}").is_file() for suffix in EXTENSION_SUFFIXES):
+            missing.append("_correction_native")
+    issues = []
+    if missing:
+        issues.append(f"隔离栈 {root} 缺少 {', '.join(missing)} · 请运行 bash visual_simulation/build_sitl.sh")
+    adapter = ROOT / "visual_simulation/line/ros_input.py"
+    if line and (not adapter.is_file() or not os.access(adapter, os.X_OK)):
+        issues.append(f"请检查虚拟巡线入口及执行权限 {adapter}")
+    return issues
+
+
 def check_stack(root):
     """Validate the selected overlay before leaving a working session, without a subprocess."""
     from ground_station_core.config import INTERFACE_VERSION
@@ -90,6 +130,9 @@ def check_stack(root):
     require_flight_interfaces(fields)
     if fields.get("VideoCapture", {}).get("lease_generation") != "uint64":
         raise ValueError("VideoCapture 缺少任务持权代次")
+    missing = _missing_files(root, (PROFILE / "control.yaml", PROFILE / "mavros/apm_config.yaml"))
+    if missing:
+        raise ValueError(f"缺少仿真配置 {', '.join(missing)}")
     binaries = []
     for relative in (ONBOARD, EXTNAV):
         program = root / relative
@@ -102,7 +145,7 @@ def check_stack(root):
         raise ValueError("机载程序或 extnav 与本次隔离构建不匹配")
     # Ignore changes to the UI, docs and long-running research scripts.
     for name in ("config.py", "models.py", "ros_connection.py", "ros_controller.py",
-                 "command_results.py", "waypoint_submission.py"):
+                 "command_results.py", "command_transport.py", "waypoint_submission.py"):
         relative = Path("ground_station_core") / name
         if file_digest(root / relative) != file_digest(ROOT / relative):
             raise ValueError(f"{relative} 与宿主控制客户端不匹配")
@@ -161,11 +204,17 @@ def main():
     """Print the host and selected stack, including the actual flight executables and defaults."""
     from ground_station_core.config import INTERFACE_VERSION
 
-    from .isolation import runtime_paths
+    from .isolation import probe_namespace, runtime_paths
 
     base, paths, missing = runtime_paths("none")
     stack = Path(paths["VISUAL_SIM_STACK"])
     print(f"宿主 {ROOT} · 飞行接口 {INTERFACE_VERSION} · {sys.executable}")
+    try:
+        probe_namespace()
+    except (OSError, RuntimeError) as exc:
+        missing.append(str(exc))
+    else:
+        print("私有用户、网络、IPC、PID、挂载命名空间和 /dev/shm 检查通过")
     for name, root in (("宿主", ROOT), ("隔离栈", stack)):
         print(f"{name} {root}")
         try:

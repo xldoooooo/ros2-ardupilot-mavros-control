@@ -12,7 +12,8 @@ mkdir -p "$work"/{home,standalone,ardupilot/ArduCopter,ardupilot/Tools,ardupilot
 revision="$(git rev-parse --verify "${1:-HEAD}^{commit}")"
 printf '%s\n' "$revision" > "$work/commit"
 git archive "$revision" src ground_station_core config/aircraft/simulation project_configuration.py \
-    video_service scripts tests/build_native.sh tests/flight/sitl_avoidance_scenarios.py requirements-gui.txt |
+    video_service scripts tests/build_native.sh tests/flight/sitl_avoidance_scenarios.py \
+    'requirements-gui*.txt' |
     tar -xf - -C "$work/standalone"
 cp -a "$ap/Tools/autotest" "$work/ardupilot/Tools/"
 cp "$ap/build/sitl/bin/arducopter" "$work/ardupilot/build/sitl/bin/"

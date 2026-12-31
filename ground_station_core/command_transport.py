@@ -76,6 +76,66 @@ def _blocked(snapshot: VehicleSnapshot, lease: ControlLease) -> str:
     return ""
 
 
+class DispatchGuard:
+    """隔离会话专用。取件、撤销和实际投递与控制器取号共用一把锁，耗时组包留在锁外。"""
+
+    def __init__(self, commands, results, lock, owner_closed: Callable[[], bool]):
+        self._commands, self._results, self._lock = commands, results, lock
+        self._owner_closed = owner_closed
+        self._assembling: CommandRequest | None = None
+
+    @property
+    def stopped(self) -> bool:
+        return self._owner_closed is None
+
+    def take(self) -> CommandRequest:
+        """单一 ROS 线程每次只会在组装一票。"""
+        with self._lock:
+            self._assembling = None
+            self._assembling = self._commands.get_nowait()
+            return self._assembling
+
+    def revoke(self, names: tuple[str, ...] | None = None) -> None:
+        """接管只撤销指定类型；停止时收回全部旧票，不碰已交给 ROS 的命令。"""
+        cancelled = []
+        with self._lock:
+            if self.stopped:
+                return
+            if names is None:
+                self._owner_closed = None
+            if self._assembling and (names is None or self._assembling.name in names):
+                cancelled.append(self._assembling)
+                self._assembling = None
+            # 重连也可能清队列，不依赖 qsize。接管时保留的票按原次序回队。
+            retained = []
+            while True:
+                try:
+                    command = self._commands.get_nowait()
+                except queue.Empty:
+                    break
+                self._commands.task_done()
+                if names is None or command.name in names:
+                    cancelled.append(command)
+                else:
+                    retained.append(command)
+            for command in retained:
+                self._commands.put(command)
+        reason = "隔离会话已停止，命令未发送" if names is None else "已收到接管指令，旧命令未发送"
+        for command in cancelled:
+            self._results.record(command.ticket, command.name, False, reason)
+
+    def deliver(self, command: CommandRequest, send: Callable[[], None]) -> None:
+        """即便任务线程还未读取 STOP，写端关闭也能在 ROS 调用前阻止发送。"""
+        with self._lock:
+            if self._assembling is not command:
+                return
+            self._assembling = None
+            if self._owner_closed and self._owner_closed():
+                self._results.record(command.ticket, command.name, False, "隔离控制端已断开，命令未发送")
+                return
+            send()
+
+
 class CommandTransport:
     """只在当前 executor 上轮询。跨连接的队列、授权与结果仍由客户端独占。"""
 
@@ -84,7 +144,7 @@ class CommandTransport:
         commands: queue.Queue[CommandRequest], results: command_results.CommandResults,
         events: EventLog, lease: ControlLease, read_snapshot: Callable[[], VehicleSnapshot],
         read_backend: Callable[[], AvoidanceBackendSnapshot],
-        connection_generation: int = 0,
+        connection_generation: int = 0, guard: DispatchGuard | None = None,
     ):
         """每个发送器只处理所属连接的请求。"""
         self._ports = endpoints
@@ -92,6 +152,7 @@ class CommandTransport:
         self._source_id = source_id
         self._hardware = hardware
         self._commands = commands
+        self._guard = guard
         self._events = events
         self._queue_waits: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=_WAIT_WINDOW))
         self._results = results
@@ -131,7 +192,7 @@ class CommandTransport:
     def send_one(self) -> None:
         """新命令先抢占正在核对的 Tag，发送前始终重读权威快照。"""
         try:
-            command = self._commands.get_nowait()
+            command = self._guard.take() if self._guard else self._commands.get_nowait()
         except queue.Empty:
             command = None
         if command is not None and command.connection_generation != self._connection_generation:
@@ -190,9 +251,7 @@ class CommandTransport:
                 raise RuntimeError("巡线需要机载飞行命令和航点服务均已就绪")
         if command.name == "motion":
             message = command_codec.motion_intent(ports.motion_type, command, self._source_id, ports.stamp)
-            self._results.submitted(command, self._source_id)
-            ports.motion_publisher.publish(message)
-            self._results.record(command.ticket, command.name, True, "运动意图已发送，等待机载确认", final=False)
+            self._deliver(command, ports.motion_publisher.publish, message)
             return
 
         if command.name == "avoidance_backend":
@@ -223,9 +282,22 @@ class CommandTransport:
         # 组装期间也可能收到 LAND 或断开，必须在实际发送前复查。
         if tags_verified and (not self._commands.empty() or not self._lease.enabled):
             raise RuntimeError("Tag 已保存，收到接管或断开请求，航点未发送")
-        self._results.submitted(command, self._source_id)
-        future = port.client.call_async(request)
-        command_results.track_service(self._pending, command, future)
+        self._deliver(command, port.client.call_async, request)
+
+    def _deliver(self, command: CommandRequest, transmit: Callable, request) -> None:
+        """真实发布和服务调用共用提交边界，只有隔离手动会话安装撤销规则。"""
+        def send():
+            self._results.submitted(command, self._source_id)
+            future = transmit(request)
+            if command.name == "motion":
+                self._results.record(command.ticket, command.name, True, "运动意图已发送，等待机载确认", final=False)
+            else:
+                command_results.track_service(self._pending, command, future)
+
+        if self._guard:
+            self._guard.deliver(command, send)
+        else:
+            send()
 
     def _check_backend(self, snapshot: VehicleSnapshot, choice: str) -> None:
         if (snapshot.armed or not snapshot.on_ground or snapshot.reboot_in_progress

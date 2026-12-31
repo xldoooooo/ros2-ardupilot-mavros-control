@@ -19,7 +19,11 @@ def destination(tmp_path, monkeypatch):
     def capacity(spec, output, *, manual):
         assert manual and output == root and spec["mode"] == "sitl"
 
-    monkeypatch.setattr(settings, "resources", lambda spec: [])
+    def check_resources(spec, *, manual):
+        assert manual and spec["mode"] == "sitl"
+        return []
+
+    monkeypatch.setattr(settings, "resources", check_resources)
     monkeypatch.setattr("visual_simulation.session.check_storage", capacity)
     yield root
     assert not root.exists()
@@ -87,7 +91,7 @@ def test_failed_version_or_capacity_keeps_start_disabled(destination, monkeypatc
     try:
         assert not dialog.fields["business"].isEnabled() and not dialog._current()["business"]
         assert "上位机巡检 → 离线手动" in dialog.review.toPlainText()
-        monkeypatch.setattr(settings, "resources", lambda spec: ["请重建隔离栈"])
+        monkeypatch.setattr(settings, "resources", lambda spec, *, manual: ["请重建隔离栈"])
         dialog.check.click()
         _wait_for(dialog.check.isEnabled)
         assert not dialog.confirm.isEnabled() and "重建隔离栈" in dialog.review.toPlainText()
@@ -95,7 +99,7 @@ def test_failed_version_or_capacity_keeps_start_disabled(destination, monkeypatc
         def insufficient_space(*args, **kwargs):
             raise ValueError("容量不足")
 
-        monkeypatch.setattr(settings, "resources", lambda spec: [])
+        monkeypatch.setattr(settings, "resources", lambda spec, *, manual: [])
         monkeypatch.setattr("visual_simulation.session.check_storage", insufficient_space)
         dialog.check.click()
         _wait_for(dialog.check.isEnabled)
@@ -110,7 +114,7 @@ def test_pending_preflight_is_revoked_on_cancel_or_edit_even_after_revert(destin
     app = _application()
     running, release = Event(), Event()
 
-    def slow_resources(spec):
+    def slow_resources(spec, *, manual):
         running.set()
         assert release.wait(5)
         return []

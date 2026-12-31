@@ -1,7 +1,7 @@
 """Loopback station acceptance peer. No ROS, flight controls or field configuration.
 
-Use the returned environment for the station process and pass media_config to
-SimulationMedia, profile_dir to the adapter and root / "startup.json" to Qt.
+Use the returned environment for the station process and pass root / "startup.json"
+to Qt. Explicit media and route overrides never read the operator's sample files.
 """
 
 import json
@@ -139,6 +139,8 @@ class SimulationPeer:
             "UPSTREAM_WS_AUTO_CONNECT": "0", "UPSTREAM_WS_URL": self.url, "UPSTREAM_CLIENT_NO": self.client,
             "UPSTREAM_CONFIG_PATH": str(self.root / "upstream.json"),
             "GROUND_MEDIA_CONFIG": str(self.media_config),
+            "SIMULATION_MEDIA_CONFIG": str(self.media_config),
+            "SIMULATION_ROUTE_PROFILES": str(self.profile_dir),
             "NO_PROXY": _HOST, "no_proxy": _HOST,
         }
 
