@@ -13,6 +13,7 @@ from ground_station_core.models import CommandResult
 from ground_station_core.process_manager import CleanupReport
 from ground_station_core.waypoint_io import RouteTag, Waypoint
 from tests.support.qt import (
+    _application,
     _close_window,
     _operational_snapshot,
     _wait_for,
@@ -38,12 +39,12 @@ def station(tmp_path, monkeypatch):
         _close_window(window)
 
 
-def _session(tmp_path, monkeypatch, launch):
+def _session(tmp_path, monkeypatch, launch, experiment="timed"):
     """仅使用真实客户端的配置、编辑器及本地状态，绝不启动仿真进程。"""
-    session = Session(tmp_path, experiment="timed")
+    session = Session(tmp_path, experiment=experiment)
     monkeypatch.setattr(session, "initialize_simulation", launch)
     monkeypatch.setattr(session, "cleanup", lambda: CleanupReport())
-    select = Mock(return_value=(session, {"scene": "fuyang", "calibration": "timed", "business": False,
+    select = Mock(return_value=(session, {"scene": "fuyang", "calibration": experiment, "business": False,
                                          "media_source": "sample", "seed": 42}))
     monkeypatch.setattr(station_settings, "select_session", select)
     return session, select
@@ -88,6 +89,27 @@ def test_failed_setup_import_and_state_change_during_selection_preserve_old_bind
     assert w._ros is old and w._environment is backend and not backend.cleanup_calls
     assert not launch.called and not w._simulation.active
     w._upstream.set_session_mode.assert_not_called()
+
+
+@pytest.mark.parametrize(("mode", "summary"), [("timed", "定时 5 秒"), ("multi", "视觉多码")])
+def test_simulation_header_fits_before_and_after_resizing(station, tmp_path, monkeypatch, mode, summary):
+    """最小宽度启动时自检不被页签遮住，恢复大窗能看到完整的校准信息。"""
+    w, _ = station
+    w.resize(820, 550)
+    launch = Mock(return_value=True)
+    session, select = _session(tmp_path, monkeypatch, launch, mode)
+    select.return_value[1]["business"] = True
+    w._simulation.choose()
+    _wait_for(lambda: w._ros is session)
+    launch.call_args.args[1](True, "模拟就绪")
+    for width in (820, 1170, 1490, 820):
+        w.resize(width, 550)
+        _application().processEvents()
+        assert w.nav_left.geometry().right() < w.window_controls.x()
+        assert "上位机" in w._simulation.badge.text()
+        assert summary in w._simulation.info.toolTip()
+        if width == 1490:
+            assert summary in w._simulation.badge.text()
 
 
 def test_original_station_switch_and_reopen_are_scoped_to_client(station, tmp_path, monkeypatch):

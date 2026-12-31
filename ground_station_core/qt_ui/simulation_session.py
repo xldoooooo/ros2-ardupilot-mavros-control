@@ -134,6 +134,7 @@ class IsolatedSimulation:
         self.info.setMenu(menu)
         self.badge = QLabel()
         self.badge.setObjectName("simulationMode")
+        self.badge.setContentsMargins(4, 0, 4, 0)
         self.badge.hide()
         w.nav_left.layout().addWidget(self.badge)
         w.operations.hardware_slot.addWidget(self.info)
@@ -287,7 +288,7 @@ class IsolatedSimulation:
             w.operations.origin_summary.setToolTip("仿真 Home 由本轮 SITL 参数固定")
             self._strategies(session.strategies.values())
             draft.apply(w, session.scene["name"])
-            self._set_details()
+            self.update_details()
             self.save()
             w._start_simulation()
         except Exception as exc:  # noqa: BLE001 - 旧环境已断开，失败后仅恢复空闲界面。
@@ -307,10 +308,12 @@ class IsolatedSimulation:
             item.setEnabled(enabled)
             item.setToolTip("" if enabled else "本轮未启用对应的视觉或规划能力")
 
-    def _set_details(self):
+    def update_details(self):
+        """窄窗顶栏仅显示业务模式，完整配置始终保留在仿真详情中。"""
         session = self.session
         mode = {"multi": "视觉多码", "timed": "定时 5 秒", "off": "校准关闭"}[session.calibration_mode]
-        sensor = "无图" if session.options["video"]["backend"] == "none" else "下视 OpenCV"
+        camera = session.options["video"]["backend"] != "none"
+        sensor = "下视 OpenCV" if camera else "无图"
         media = "离线手动" if self.blocks_commands else (
             "上位机 · 样例媒体" if self.options["media_source"] == "sample" else "上位机 · 媒体关闭"
         )
@@ -319,7 +322,10 @@ class IsolatedSimulation:
         self.detail_lines[0].setText(title)
         self.detail_lines[1].setText("仅私有回环 · 域 231 · Odin 外部定位")
         self.detail_lines[2].setText("飞行策略 · " + " / ".join(s.label for s in session.strategies.values()))
-        self.badge.setText(f"{sensor} · {mode} · " + ("离线" if self.blocks_commands else "上位机"))
+        channel = "离线" if self.blocks_commands else "上位机"
+        compact = self.window.station_identity.title.isHidden()
+        short_sensor = "下视" if camera else "无图"
+        self.badge.setText(channel if compact else f"{short_sensor} · {mode} · {channel}")
         self.badge.setToolTip(title)
         self.window.auto_connect_checkbox.hide()
         self.window.login_autostart_checkbox.hide()

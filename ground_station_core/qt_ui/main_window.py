@@ -483,6 +483,8 @@ class GroundStationWindow(QMainWindow):
             compact = event.size().width() < 1170
             if self.station_identity.title.isHidden() != compact:
                 self.station_identity.title.setHidden(compact)
+                if self._simulation.active:
+                    self._simulation.update_details()
                 self.station_identity.layout().activate()
                 self.nav_left.layout().setSpacing(2 if compact else 8)
                 self.login_autostart_checkbox.setText("自启" if compact else "开机自启")
