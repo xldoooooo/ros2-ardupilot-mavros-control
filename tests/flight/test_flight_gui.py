@@ -27,7 +27,7 @@ from ground_station_core.config import (
     VELOCITY_SCALE,
 )
 from ground_station_core.event_log import LogLevel
-from ground_station_core.models import FlightMode, VehicleSnapshot
+from ground_station_core.models import CommandResult, FlightMode, VehicleSnapshot
 from ground_station_core.qt_ui.odin_readout import OdinReading
 from ground_station_core.qt_ui.state import derive_availability
 
@@ -796,6 +796,97 @@ def test_virtual_sticks_reset_and_isolate_classic_flight_commands() -> None:
         _close_window(window)
 
 
+def test_live_sticks_require_new_input_and_end_on_reset_or_lease_change() -> None:
+    """持权后还需明确启用，混合杆量定时续发，回中不抢占下一会话。"""
+    window, ros = _window(_operational_snapshot(armed=True))
+    try:
+        window._environment_active = True
+        window._connection_mode = "simulation"
+        window._refresh()
+        window.activateWindow()
+        window.manual_button.click()
+        panel = window.operations
+        panel.layout_button.click()
+        _application().processEvents()
+        sticks, control = panel.virtual_sticks, panel.stick_control
+        assert not control.isEnabled()
+        QTest.keyPress(sticks, Qt.Key.Key_W)
+        ros.current_snapshot = replace(ros.snapshot(), stick_available=True)
+        window._refresh()
+        control.click()
+        assert control.isChecked() and sticks.hasFocus() and sticks.left.offset.isNull()
+        QTest.keyRelease(sticks, Qt.Key.Key_W)
+        assert not ros.calls
+        QTest.keyPress(sticks, Qt.Key.Key_W)
+        assert ros.calls == [("stick", ((0., 0., .6, 0.), True))]
+        QTest.mousePress(sticks.right, Qt.MouseButton.LeftButton, pos=sticks.right.rect().center())
+        QTest.mouseMove(sticks.right, QPoint(sticks.right.width() + 10, sticks.right.rect().center().y()))
+        QTest.qWait(115)
+        assert ros.calls[-1] == ("stick", ((0., -1., .6, 0.), False))
+        QTest.keyRelease(sticks, Qt.Key.Key_W)
+        QTest.qWait(65)
+        assert ros.calls[-1] == ("stick", ((0., -1., 0., 0.), False))
+        QTest.mouseRelease(sticks.right, Qt.MouseButton.LeftButton)
+        centered = ("stick", ((0., 0., 0., 0.), False))
+        assert ros.calls[-1] == centered
+        QTest.keyPress(sticks, Qt.Key.Key_D)
+        window.preview.canvas.setFocus()
+        assert ros.calls[-2:] == [("stick", ((0., 0., 0., -.6), True)), centered]
+        QTest.keyRelease(sticks, Qt.Key.Key_D)
+        sticks.setFocus()
+        QTest.keyPress(sticks, Qt.Key.Key_I)
+        panel.layout_button.click()
+        assert ros.calls[-1] == centered and not control.isChecked()
+        panel.layout_button.click()
+        control.click()
+        QTest.keyPress(sticks, Qt.Key.Key_J)
+        assert ros.calls[-1] == ("stick", ((0., .6, 0., 0.), True))
+        count = len(ros.calls)
+        ros.lease_generation += 1
+        QTest.qWait(100)
+        assert not control.isChecked() and sticks.right.offset.isNull() and len(ros.calls) == count
+    finally:
+        _close_window(window)
+
+
+def test_live_stick_brake_and_rejection_stop_held_input() -> None:
+    """在带阻尼的档位制动或被机载拒绝，保持按键也不得恢复运动。"""
+    window, ros = _window(replace(_operational_snapshot(armed=True), stick_available=True))
+    try:
+        window._environment_active = True
+        window._connection_mode = "simulation"
+        window._refresh()
+        window.activateWindow()
+        window.manual_button.click()
+        panel = window.operations
+        panel.layout_button.click()
+        _application().processEvents()
+        sticks = panel.virtual_sticks
+        panel.feel_group.button(2).click()
+        panel.stick_control.click()
+        QTest.keyPress(sticks, Qt.Key.Key_W)
+        QTest.qWait(110)
+        axes, start = ros.calls[0][1]
+        assert start and 0 < axes[2] < .6
+        QTest.keyClick(sticks, Qt.Key.Key_Space)
+        assert ros.calls[-1] == ("hover", None) and sticks.left.offset.isNull()
+        count = len(ros.calls)
+        QTest.qWait(100)
+        assert len(ros.calls) == count
+        QTest.keyRelease(sticks, Qt.Key.Key_W)
+        QTest.keyPress(sticks, Qt.Key.Key_K)
+        QTest.qWait(110)
+        assert ros.calls[-1][1][0][0] < 0
+        ros.results.append(CommandResult(1, ros._ticket, "stick", False, "摇杆已中断", True))
+        window._refresh()
+        assert not panel.stick_control.isChecked() and sticks.right.offset.isNull()
+        count = len(ros.calls)
+        QTest.qWait(100)
+        assert len(ros.calls) == count
+    finally:
+        _close_window(window)
+
+
 def test_virtual_sticks_layout_restores_and_fits_short_screen() -> None:
     """重开后只恢复布局，窄屏不滚动即可拖动两个圆盘和切回按键。"""
     window, _ = _window(VehicleSnapshot())
@@ -814,7 +905,7 @@ def test_virtual_sticks_layout_restores_and_fits_short_screen() -> None:
         assert sticks.isVisible() and sticks.left.offset.isNull() and sticks.right.offset.isNull()
         assert window.workspace.pages.currentWidget().horizontalScrollBar().maximum() == 0
         for item in (panel.layout_button, panel.key_strength, *panel.feel_group.buttons(),
-                     panel.trial_note, sticks.left, sticks.right):
+                     panel.stick_control, sticks.left, sticks.right):
             assert item.visibleRegion().contains(item.rect().center())
     finally:
         _close_window(window)

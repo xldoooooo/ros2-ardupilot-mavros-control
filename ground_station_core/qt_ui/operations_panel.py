@@ -488,8 +488,8 @@ class OperationsPanel(QWidget):
         card = Card(
             "手动操纵",
             "经典按键按次增加期望速度，可选机体坐标或本地 ENU。\n"
-            "虚拟摇杆仅供试操，按住圆盘拖动或使用 WASD、IJKL，松手回中。\n"
-            "切换布局不会制动，原有制动按钮和空格快捷键仍按飞行条件生效。",
+            "虚拟摇杆默认仅试杆。持权且飞行条件允许时，点击「启用操纵」后推杆接管。\n"
+            "WASD、IJKL 或拖动圆盘。右杆跟随机头方向，两杆均松开时请求悬停。",
         )
         card.content_layout.setSpacing(7)
         card.layout().setStretch(1, 1)
@@ -542,7 +542,7 @@ class OperationsPanel(QWidget):
         self.layout_button.setObjectName("manualLayoutSwitch")
         self.layout_button.setCheckable(True)
         self.layout_button.setProperty("compact", True)
-        self.layout_button.setToolTip("在经典按键和虚拟摇杆试操之间切换")
+        self.layout_button.setToolTip("在经典按键和虚拟摇杆之间切换")
         card.title_row.insertWidget(2, self.layout_button)
         self.key_strength = DownwardComboBox()
         self.key_strength.setAccessibleName("虚拟摇杆键盘杆量")
@@ -576,11 +576,16 @@ class OperationsPanel(QWidget):
         self.feel_group.button(0).setChecked(True)
         self.feel_switch.hide()
         card.title_row.insertWidget(4, self.feel_switch)
-        self.trial_note = QLabel("试杆 · 不发运动指令")
-        self.trial_note.setObjectName("manualStatusChip")
-        self.trial_note.setProperty("tone", "good")
-        self.trial_note.hide()
-        card.title_row.addWidget(self.trial_note)
+        self.stick_control = QPushButton("仅试杆")
+        self.stick_control.setCheckable(True)
+        self.stick_control.setEnabled(False)
+        self.stick_control.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.stick_control.setProperty("compact", True)
+        self.stick_control.setStyleSheet(
+            f"QPushButton:checked {{ background: {COLORS['success']}; color: white; }}"
+        )
+        self.stick_control.hide()
+        card.title_row.addWidget(self.stick_control)
 
         self.manual_status_chip_group = QWidget()
         # 让卡片先收到窄屏尺寸，避免长模式名撑起最小宽度而永远无法换行。
@@ -701,6 +706,7 @@ class OperationsPanel(QWidget):
         card.content_layout.addWidget(self.classic_sticks, 1)
         self.virtual_sticks = VirtualSticks()
         self.virtual_sticks.hide()
+        self.virtual_sticks.deactivated.connect(lambda: self.stick_control.setChecked(False))
         card.content_layout.addWidget(self.virtual_sticks, 1)
         self.key_strength.currentIndexChanged.connect(self._set_key_strength)
         self.key_strength.activated.connect(lambda: self.virtual_sticks.setFocus())
@@ -777,19 +783,34 @@ class OperationsPanel(QWidget):
         self.virtual_sticks.strength = self.key_strength.currentData()
 
     def _arrange_trial_header(self) -> None:
-        """窄栏为三档手感让出标题位置，始终保留试杆提示。"""
+        """窄栏为三档手感让出标题位置，始终保留操纵状态。"""
         compact = self._manual_status_wrapped and self.layout_button.isChecked()
         self.manual_card.title_label.setVisible(not compact)
         self.feel_label.setVisible(not compact)
-        self.trial_note.setText("不发指令" if compact else "试杆 · 不发运动指令")
+
+    def set_stick_availability(self, ready: bool, reason: str = "") -> None:
+        """试杆一直可用，切换布局和恢复连接均不得自动开始发送。"""
+        button = self.stick_control
+        if not ready:
+            button.setChecked(False)
+        button.setEnabled(ready)
+        if button.isChecked():
+            text, hint = "操纵已启用", "按机体方向操纵，松开双杆悬停。点击退出操纵。"
+        elif ready:
+            text, hint = "启用操纵", "当前仅试杆。点击后重新推杆将接管飞行，右杆按机体方向平移。"
+        else:
+            text, hint = "仅试杆", reason
+        set_text_if_changed(button, text)
+        set_tooltip_if_changed(button, hint)
 
     def _switch_manual_layout(self, trial: bool) -> None:
-        """试操只显示本地杆量。控制权和电池等状态仍来自机载快照。"""
+        """仅记忆布局，重新进入虚拟摇杆时须显式启用发送。"""
+        self.stick_control.setChecked(False)
         self.layout_button.setText("切回按键" if trial else "虚拟摇杆")
         self.manual_card.title_label.setText("虚拟摇杆" if trial else "手动操纵")
         for widget in (self.classic_sticks, self.coordinate_status_group, self.keyboard_hint, self.manual_summary_panel):
             widget.setVisible(not trial)
-        for widget in (self.virtual_sticks, self.key_strength, self.feel_switch, self.trial_note):
+        for widget in (self.virtual_sticks, self.key_strength, self.feel_switch, self.stick_control):
             widget.setVisible(trial)
         self._arrange_trial_header()
         self.manual_card.setFocusProxy(self.virtual_sticks if trial else None)
@@ -1027,13 +1048,14 @@ class OperationsPanel(QWidget):
     def trigger_motion(self, name: str, *, pulse: bool = True) -> None:
         """让鼠标和键盘通过同一路径生成摇杆增量并更新反馈。"""
         button = self.motion_buttons.get(name)
-        # 点击卡片以外区域时窗口仍可能收到旧快捷键，试操期间禁止穿透到增量接口。
+        # 点击卡片以外区域时窗口仍可能收到旧快捷键，虚拟摇杆禁止穿透到增量接口。
         if self.virtual_sticks.isVisible() or button is None or not button.isEnabled():
             return
         if pulse:
             self._set_motion_feedback(name, True)
             QTimer.singleShot(
                 160,
+                button,
                 lambda action=name: self._set_motion_feedback(action, False),
             )
         self.motion_requested.emit(*self._command_for(name))

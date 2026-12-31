@@ -1,4 +1,4 @@
-"""虚拟双摇杆的本地试操。只绘制当前输入，不依赖飞行状态或发送接口。"""
+"""虚拟双摇杆的输入、手感和回显。仅在主窗口明确启用后输出双杆采样。"""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import math
 from time import monotonic
 from typing import NamedTuple
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QRadialGradient
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QWidget
 
@@ -40,6 +40,8 @@ STICK_FEELS = (
 class _Stick(QWidget):
     """单杆的鼠标捕获、按键合成与圆盘反馈。屏幕坐标向右、向下为正。"""
 
+    input_changed = Signal()
+
     def __init__(self, name: str, keys: str, labels: tuple[str, ...]) -> None:
         super().__init__()
         self.setAccessibleName(name)
@@ -63,11 +65,16 @@ class _Stick(QWidget):
         """终止当前手势，后续移动和按键自动重复不能重新激活它。"""
         self._dragging = False
         self._held.clear()
-        self._timer.stop()
         self._input = QPointF()
+        self.finish_response()
+        self.unsetCursor()
+        self.input_changed.emit()
+
+    def finish_response(self) -> None:
+        """立即消除阻尼余量，保留仍按下但正好互相抵消的按键。"""
+        self._timer.stop()
         self._target = QPointF()
         self.offset = QPointF()
-        self.unsetCursor()
         self.update()
 
     def _set_input(self, raw: QPointF) -> None:
@@ -85,6 +92,7 @@ class _Stick(QWidget):
                 self._last_tick = monotonic()
                 self._timer.start()
         self.update()
+        self.input_changed.emit()
 
     def _advance(self) -> None:
         """用一阶响应的精确时间步进，切换目标时从当前杆位连续过渡。"""
@@ -257,10 +265,13 @@ class _Stick(QWidget):
 class VirtualSticks(QWidget):
     """两杆共用一个键盘焦点。鼠标拖动只接管所在杆，另一杆仍接受按键。"""
 
+    sample = Signal(tuple, bool)
+    deactivated = Signal()
+
     def __init__(self) -> None:
         super().__init__()
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setAccessibleName("虚拟双摇杆试操")
+        self.setAccessibleName("虚拟双摇杆")
         self.left = _Stick("左杆", "WASD", ("上升", "左转", "下降", "右转"))
         self.right = _Stick("右杆", "IJKL", ("前进", "左移", "后退", "右移"))
         self.strength = 0.6  # 默认按键杆量，拖动始终使用全行程。
@@ -273,6 +284,46 @@ class VirtualSticks(QWidget):
         divider.setStyleSheet(f"background: {COLORS['border']}")
         row.addWidget(divider)
         row.addWidget(self.right, 1)
+        self._live = False
+        self._sent = False
+        self._stream = QTimer(self)
+        self._stream.setTimerType(Qt.TimerType.PreciseTimer)
+        self._stream.setInterval(50)  # 20 Hz 合并两杆，机载超时窗口内允许连续多次更新。
+        self._stream.timeout.connect(self._sample)
+        self.left.input_changed.connect(self._input_changed)
+        self.right.input_changed.connect(self._input_changed)
+
+    def set_live(self, enabled: bool) -> None:
+        """启用时丢弃试杆输入，退出时只结束正在发送的手势。"""
+        self.reset()
+        self._live = enabled
+        if enabled:
+            self.setFocus()
+
+    def _input_changed(self) -> None:
+        """首帧和回中即时处理。两杆都松开时直接制动，无需等待阻尼衰减。"""
+        if not self._live:
+            return
+        if self.left._input.isNull() and self.right._input.isNull():
+            self._stream.stop()
+            # 回中已请求悬停，不能把旧杆量带入下一次快速反向推杆。
+            self.left.finish_response()
+            self.right.finish_response()
+            if self._sent:
+                self._sent = False
+                self.sample.emit((0., 0., 0., 0.), False)
+        elif not self._stream.isActive():
+            self._stream.start()
+            self._sample()
+
+    def _sample(self) -> None:
+        """屏幕向右、向下为正，机体系按前、左、上、左转为正。"""
+        left, right = self.left.offset, self.right.offset
+        if left.isNull() and right.isNull():
+            return  # 阻尼起始时尚未产生非零杆量。
+        start = not self._sent
+        self._sent = True
+        self.sample.emit((-right.y(), -right.x(), -left.y(), -left.x()), start)
 
     def reset(self) -> None:
         self.left.reset()
@@ -289,6 +340,8 @@ class VirtualSticks(QWidget):
         kind = event.type()
         if kind in (QEvent.Type.WindowDeactivate, QEvent.Type.FocusOut, QEvent.Type.Hide):
             self.reset()
+            if kind != QEvent.Type.FocusOut and self._live:
+                self.deactivated.emit()
         elif kind in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
             if kind != QEvent.Type.KeyRelease and event.modifiers():
                 return super().event(event)

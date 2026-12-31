@@ -230,6 +230,16 @@ class GroundStationRosController:
             connection_generation=confirmed_generation, lease_generation=confirmed_lease_generation,
         )
 
+    def send_stick(
+        self, axes, *, start: bool, sampled_at: float,
+        confirmed_generation: int, confirmed_lease_generation: int,
+    ) -> int:
+        """双杆使用同一票，保留界面采样时间以拒绝排队过久的输入。"""
+        return self._enqueue(
+            "stick", (axes, start, sampled_at),
+            connection_generation=confirmed_generation, lease_generation=confirmed_lease_generation,
+        )
+
     def request_hover(
         self, *, confirmed_generation: int | None = None, confirmed_lease_generation: int | None = None,
     ) -> int:

@@ -30,6 +30,7 @@
 #include <guided_interfaces/msg/control_status.hpp>
 #include <guided_interfaces/msg/tracking_sample.hpp>
 #include <guided_interfaces/msg/motion_intent.hpp>
+#include <guided_interfaces/msg/stick_intent.hpp>
 #include <guided_interfaces/msg/video_capture.hpp>
 #include <guided_interfaces/msg/video_control.hpp>
 #include <guided_interfaces/msg/waypoint.hpp>
@@ -162,6 +163,10 @@ private:
     const geographic_msgs::msg::GeoPointStamped::SharedPtr message);
   void on_heartbeat(const guided_interfaces::msg::ControlHeartbeat::SharedPtr message);
   void on_motion_intent(const guided_interfaces::msg::MotionIntent::SharedPtr message);
+  void on_stick_intent(const guided_interfaces::msg::StickIntent::SharedPtr message);
+  void apply_manual_input(
+    const CommandIdentity & command, const builtin_interfaces::msg::Time & stamp,
+    std::uint32_t ttl_ms, Eigen::Vector3d velocity, double yaw_rate, bool start);
 
   // High-level services are the only ground-station command entry points.
   void on_acquire_control(
@@ -646,6 +651,7 @@ private:
 
   // Timer diagnostics and publisher-conflict protection.
   SteadyTime last_control_tick_{};
+  SteadyTime stick_deadline_{};  // Independent of heartbeat renewal. Only applies to stick motion.
   double measured_control_rate_hz_{0.0};
   double max_jitter_ms_{0.0};
   std::uint64_t deadline_miss_count_{0};
@@ -672,6 +678,7 @@ private:
     global_origin_subscription_;
   rclcpp::Subscription<guided_interfaces::msg::ControlHeartbeat>::SharedPtr heartbeat_subscription_;
   rclcpp::Subscription<guided_interfaces::msg::MotionIntent>::SharedPtr motion_subscription_;
+  rclcpp::Subscription<guided_interfaces::msg::StickIntent>::SharedPtr stick_subscription_;
 
   rclcpp::Service<AcquireControl>::SharedPtr acquire_service_;
   rclcpp::Service<FlightCommand>::SharedPtr flight_command_service_;

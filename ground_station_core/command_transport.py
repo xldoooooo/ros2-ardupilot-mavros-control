@@ -41,6 +41,8 @@ class CommandEndpoints:
     motion_publisher: object | None = None
     motion_type: Callable | None = None
     waypoint_type: Callable | None = None
+    stick_publisher: object | None = None
+    stick_type: Callable | None = None
 
     def stamp(self):
         """实际装配消息时才取发送戳。"""
@@ -160,6 +162,7 @@ class CommandTransport:
         self._read_snapshot = read_snapshot
         self._read_backend = read_backend
         self._pending: command_results.PendingServices = {}
+        self._stick_deadlines: deque[tuple[int, float]] = deque()
         self._tags = RouteTagTransfer(endpoints.node, tag_source, events, results)
 
     def pending_deadlines(self) -> dict[int, float | None]:
@@ -188,6 +191,10 @@ class CommandTransport:
     def poll_services(self) -> None:
         """服务回执与先到的话题按票合并。"""
         self._results.poll_services(self._pending)
+        # 高频输入不能无限积压未决票。已收到机载终态的票会被 service_result 忽略。
+        while self._stick_deadlines and self._stick_deadlines[0][1] <= time.monotonic():
+            ticket, _ = self._stick_deadlines.popleft()
+            self._results.service_result(ticket, "stick", False, "摇杆未收到机载回执，请重新启用", final=True)
 
     def send_one(self) -> None:
         """新命令先抢占正在核对的 Tag，发送前始终重读权威快照。"""
@@ -249,6 +256,18 @@ class CommandTransport:
                 port.client.service_is_ready() for port in (ports.flight, ports.waypoints)
             ):
                 raise RuntimeError("巡线需要机载飞行命令和航点服务均已就绪")
+        if command.name == "stick":
+            if (not snapshot.stick_available or ports.stick_publisher is None
+                    or ports.stick_publisher.get_subscription_count() != 1):
+                raise ValueError("未发现唯一的机载摇杆接收端")
+            if not snapshot.armed or snapshot.active_mode not in (FlightMode.HOVER, FlightMode.KEYBOARD, FlightMode.WAYPOINT):
+                raise ValueError("当前飞行模式不允许摇杆操纵")
+            age = time.monotonic() - command.argument[2]
+            if not 0 <= age < ports.stick_type.TIMEOUT_MS / 1000:
+                raise ValueError("摇杆输入已过期")
+            message = command_codec.stick_intent(ports.stick_type, command, self._source_id, ports.stamp)
+            self._deliver(command, ports.stick_publisher.publish, message)
+            return
         if command.name == "motion":
             message = command_codec.motion_intent(ports.motion_type, command, self._source_id, ports.stamp)
             self._deliver(command, ports.motion_publisher.publish, message)
@@ -289,7 +308,9 @@ class CommandTransport:
         def send():
             self._results.submitted(command, self._source_id)
             future = transmit(request)
-            if command.name == "motion":
+            if command.name == "stick":
+                self._stick_deadlines.append((command.ticket, time.monotonic() + 1.0))
+            elif command.name == "motion":
                 self._results.record(command.ticket, command.name, True, "运动意图已发送，等待机载确认", final=False)
             else:
                 command_results.track_service(self._pending, command, future)

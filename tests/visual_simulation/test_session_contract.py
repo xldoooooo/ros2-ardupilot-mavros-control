@@ -1,6 +1,7 @@
 """Station / isolated worker contract over the real socket type, without ROS or an aircraft."""
 
 import socket
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -62,6 +63,17 @@ def pair(tmp_path):
         server._display()
         client._accept(packets.receive(local))
         yield client, server
+
+
+def test_stick_release_cannot_cancel_a_subsequent_route(pair):
+    client, server = pair
+    client._send("waypoints")
+    client.send_stick((0., 0., 0., 0.), start=False, sampled_at=time.monotonic(), **_CONFIRM)
+    server._drain()
+    assert [row["op"] for row in server.queue] == ["waypoints", "stick"]
+    client.request_hover()
+    server._drain()
+    assert [row["op"] for row in server.queue] == ["hover"]
 
 
 def test_capacity_refuses_new_round_but_allows_takeover_and_landing(pair):
@@ -399,6 +411,43 @@ def test_socket_close_blocks_ros_before_mission_thread_reads_it(dispatch, end):
     client._accept(packets.receive(client.channel))
     result = client.wait_for_result(ticket, 0)
     assert not result.success and "未发送" in result.message and not client._pending
+
+
+@pytest.mark.integration
+def test_stick_sample_keeps_both_axes_grant_and_age_across_worker(dispatch):
+    """Exercise the actual station socket, controller queue and generated stick message."""
+    from guided_interfaces.msg import ControlStatus, StickIntent
+
+    client, server, ports = dispatch
+    ctrl = server.ctrl
+    ctrl._state.update(ControlStatus(
+        interface_version=INTERFACE_VERSION, lease_active=True, lease_owner=ctrl.source_id,
+        lease_generation=45, lease_client_instance=ctrl.client_instance, lease_grant_sequence=ctrl._lease.next_sequence(),
+        fcu_connected=True, armed=True, control_mode=ControlStatus.MODE_HOVER, autopilot_mode="GUIDED",
+    ), stick_available=True)
+    publisher = Mock()
+    publisher.get_subscription_count.return_value = 1
+    transport = ctrl._command_transport(replace(ports, stick_publisher=publisher, stick_type=StickIntent))
+    axes = (.25, -.5, .75, -.125)
+
+    def sample(age):
+        client.send_stick(axes, start=True, sampled_at=time.monotonic() - age, **_CONFIRM)
+        server._drain()
+        raw = link._dispatch(server.mission, server.queue.popleft(), server.channel)
+        transport.send_one()
+        return raw
+
+    stale = sample(1.)
+    assert "过期" in ctrl.wait_for_result(stale, 0).message
+    publisher.publish.assert_not_called()
+    ticket = sample(0.)
+    publisher.publish.assert_called_once()
+    message = publisher.publish.call_args.args[0]
+    assert (message.sequence, message.source_id, message.lease_generation) == (ticket, ctrl.source_id, 45)
+    assert message.start and (message.forward, message.left, message.up, message.yaw_left) == axes
+    publisher.get_subscription_count.return_value = 0
+    assert not ctrl.wait_for_result(sample(0.), 0).success
+    publisher.publish.assert_called_once()
 
 
 @pytest.mark.integration

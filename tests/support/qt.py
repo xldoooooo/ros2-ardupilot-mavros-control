@@ -126,6 +126,10 @@ class _FakeRosController:
     def adjust_velocity(self, *values: float, confirmed_generation: int, confirmed_lease_generation: int) -> int:
         return self._record("motion", values)
 
+    def send_stick(self, axes, *, start, sampled_at, confirmed_generation, confirmed_lease_generation):
+        assert (confirmed_generation, confirmed_lease_generation) == (self.connection_generation, self.lease_generation)
+        return self._record("stick", (axes, start))
+
     def request_waypoints(
         self,
         waypoints: object,

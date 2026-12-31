@@ -334,6 +334,10 @@ def _dispatch(mission, command, channel):
         return ctrl.request_hover(**confirmed)
     if op == "motion":
         return ctrl.adjust_velocity(*command["velocity"], **confirmed)
+    if op == "stick":
+        return ctrl.send_stick(
+            command["axes"], start=command["start"], sampled_at=command["sampled_at"], **confirmed,
+        )
     if op == "clear_abnormal":
         return ctrl.request_clear_abnormal(**confirmed)
     if op != "waypoints":
@@ -394,10 +398,18 @@ class _Stop(Exception):
 
 
 _TAKEOVER = {
-    "motion": ("takeoff", "waypoints"),
-    "hover": ("takeoff", "waypoints", "motion"),
-    "land": ("takeoff", "waypoints", "motion"),
+    "motion": ("takeoff", "waypoints", "stick"),
+    "stick": ("takeoff", "waypoints", "motion"),
+    "hover": ("takeoff", "waypoints", "motion", "stick"),
+    "land": ("takeoff", "waypoints", "motion", "stick"),
 }
+
+
+def _preempted(request):
+    """A stick continuation or release belongs to an older gesture and cannot preempt a new route."""
+    if request["op"] == "stick" and not request["start"]:
+        return ()
+    return _TAKEOVER.get(request["op"], ())
 
 
 class _Link:
@@ -452,7 +464,7 @@ class _Link:
             if not self.started:
                 self._reject(request, "隔离会话尚未就绪")
                 continue
-            if request["op"] in _TAKEOVER:
+            if _preempted(request):
                 try:
                     _authorized(self.ctrl, request)
                 except ValueError as exc:
@@ -490,7 +502,7 @@ class _Link:
                   "message": reason, "final": True}
         self.rec.event("rejected", reason, request=request)
         self._reply(result)
-        if request["op"] not in (*SCENE_COMMANDS, "motion", "hover"):
+        if request["op"] not in (*SCENE_COMMANDS, "motion", "stick", "hover"):
             self.outcomes.append(dict(result, ticket=None, number=request["number"]))
 
     def _bind_capture(self, ticket, request, route):
@@ -549,13 +561,13 @@ class _Link:
                 if (result.success and result.command != "clear_abnormal"
                         and (self.confirmed is None or request["number"] > self.confirmed[1]["number"])):
                     self.confirmed = result.ticket, request
-                    self._manual_pending = result.command in ("motion", "hover")
+                    self._manual_pending = result.command in ("motion", "stick", "hover")
                 # STOP may reach the ROS sender before this loop reads the socket.
                 if not remote and (self.guard.stopped or self.hangup.poll(0)):
                     self.cancelled_dispatch = True
                 if not result.success:
                     self.capture_routes.pop(result.ticket, None)
-                if result.command not in ("motion", "hover"):
+                if result.command not in ("motion", "stick", "hover"):
                     self.outcomes.append(dict(raw, number=request["number"]))
                 if result.success and result.command == "land":
                     self.mission.sorties += 1
@@ -658,7 +670,7 @@ class _Link:
             self._drain()
         if self.active:
             _authorized(self.ctrl, self.active)
-            if any(self.active["op"] in _TAKEOVER.get(request["op"], ()) for request in self.queue):
+            if any(self.active["op"] in _preempted(request) for request in self.queue):
                 raise ValueError("投递前收到接管指令，旧命令未发送")
 
     def run(self):

@@ -31,6 +31,19 @@ def motion_intent(message_type, command: CommandRequest, source_id: str, send_st
     return message
 
 
+def stick_intent(message_type, command: CommandRequest, source_id: str, send_stamp):
+    """四轴均为归一化机体系输入，独立于经典按键增量。"""
+    axes, start, _ = command.argument
+    message = message_type()
+    message.header.stamp = send_stamp()
+    message.source_id = source_id
+    message.sequence = command.ticket
+    message.lease_generation = command.lease_generation
+    message.start = start
+    message.forward, message.left, message.up, message.yaw_left = map(float, axes)
+    return message
+
+
 def backend_request(request_type, command: CommandRequest):
     """独立后端只接收 SetBool，不使用飞行命令头。"""
     request = request_type()

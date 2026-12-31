@@ -208,12 +208,17 @@ class VehicleTelemetry:
             deadline_miss_count=message.deadline_miss_count,
         )
 
-    def update(self, message, *, line_interfaces_valid: bool = False, tag_search_valid: bool = False) -> None:
+    def update(
+        self, message, *, line_interfaces_valid: bool = False, tag_search_valid: bool = False,
+        stick_available: bool = False,
+    ) -> None:
         """用一条 ControlStatus 原子替换完整快照。"""
         mode = _REMOTE_MODE_MAP.get(int(message.control_mode), FlightMode.IDLE)
         with self._lock:
             endpoint_conflict = self._endpoint_conflict
         snapshot = self._decode(message, mode, endpoint_conflict, line_interfaces_valid, tag_search_valid)
+        if stick_available:
+            snapshot = replace(snapshot, stick_available=True)
         if snapshot.control_authority and not self._authorized(snapshot):
             snapshot = replace(snapshot, control_authority=False)
         stamp = getattr(getattr(message, "header", None), "stamp", None)

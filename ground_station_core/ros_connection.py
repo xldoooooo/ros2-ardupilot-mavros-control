@@ -135,6 +135,13 @@ class RosConnection:
         motion_publisher = node.create_publisher(
             MotionIntent, f"{INTERFACE_PREFIX}/motion_intent", 20
         )
+        # 旧 overlay 仍能使用经典按键。绝不把连续杆量降级成速度增量。
+        from guided_interfaces import msg
+        stick_type = getattr(msg, "StickIntent", None)
+        stick_publisher = (
+            node.create_publisher(stick_type, f"{INTERFACE_PREFIX}/stick_intent", 5)
+            if stick_type is not None else None
+        )
         navigation = node.create_client(SetNavigationMode, f"{INTERFACE_PREFIX}/set_navigation_mode")
         lease = node.create_client(AcquireControl, f"{INTERFACE_PREFIX}/acquire_control")
         flight = node.create_client(FlightCommand, f"{INTERFACE_PREFIX}/flight_command")
@@ -147,7 +154,8 @@ class RosConnection:
 
         def status_callback(message: ControlStatus) -> None:
             telemetry.update(
-                message, line_interfaces_valid=line_interfaces_valid, tag_search_valid=tag_search_valid,
+                message, stick_available=stick_publisher is not None and stick_publisher.get_subscription_count() == 1,
+                line_interfaces_valid=line_interfaces_valid, tag_search_valid=tag_search_valid,
             )
             after_status(telemetry.snapshot(), message)
 
@@ -210,6 +218,7 @@ class RosConnection:
             origin=ServiceEndpoint(origin, SetGpsOrigin.Request),
             navigation=ServiceEndpoint(navigation, SetNavigationMode.Request), backend=backend_endpoint,
             motion_publisher=motion_publisher, motion_type=MotionIntent, waypoint_type=Waypoint,
+            stick_publisher=stick_publisher, stick_type=stick_type,
         )
         return commands, LeaseEndpoints(node, lease, AcquireControl, ControlHeartbeat, heartbeat_publisher)
 

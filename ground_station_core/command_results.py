@@ -258,7 +258,7 @@ class CommandResults:
             self._events.warn("command", detail)
         elif not success:
             self._events.error("command", detail)
-        elif final or command != "motion":
+        elif command != "stick" and (final or command != "motion"):
             self._events.info("command", detail)
         else:
             self._events.debug("command", detail)

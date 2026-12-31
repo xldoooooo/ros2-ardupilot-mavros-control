@@ -251,6 +251,47 @@ def test_start_failure_latches_until_new_task_and_disarm_releases_configuration(
 
 @pytest.mark.parametrize("avoidance_node", [{
     "max_velocity_xy": .5, "max_velocity_z": .25, "max_yaw_rate": .4,
+}], indirect=True)
+def test_stick_absolute_rates_release_and_watchdog(avoidance_node):
+    """Repeated deflections never add up. Neither timeout nor an explicit stop can be undone by a tail packet."""
+    from guided_interfaces.msg import CommandResult, ControlStatus, StickIntent
+    from guided_interfaces.srv import FlightCommand
+
+    h = avoidance_node
+    publisher = h.node.create_publisher(StickIntent, "/avoidance_executor_double_onboard/stick_intent", 5)
+    h.until(lambda: publisher.get_subscription_count() == 1)
+    assert h.command(FlightCommand.Request.COMMAND_HOVER).accepted
+
+    def send(*, start=False, centered=False, forward=.3):
+        h.sequence += 1
+        message = StickIntent(source_id="avoidance-test", lease_generation=h.lease_generation,
+                              sequence=h.sequence, start=start)
+        message.header.stamp = h.node.get_clock().now().to_msg()
+        if not centered:
+            message.forward, message.left, message.up, message.yaw_left = forward, -.4, .6, -.5
+        publisher.publish(message)
+        h.until(lambda: any(r.sequence == message.sequence for r in h.results))
+        return next(r.status for r in h.results if r.sequence == message.sequence)
+
+    assert send(start=True, forward=1.2) == CommandResult.STATUS_REJECTED
+    assert send(start=True) == send() == CommandResult.STATUS_SUCCEEDED
+    accepted = h.results[-1].sequence  # Lease heartbeats advance the fixture's shared counter.
+    h.until(lambda: h.status[-1].active_command_sequence == accepted)
+    snapshot = h.status[-1]
+    v = snapshot.target_velocity
+    assert (v.x, v.y, v.z, snapshot.target_yaw_rate) == pytest.approx((.15, -.2, .15, -.2))
+    assert send(centered=True) == CommandResult.STATUS_SUCCEEDED
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_HOVER)
+    assert send() == CommandResult.STATUS_REJECTED
+    assert send(start=True) == CommandResult.STATUS_SUCCEEDED
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_MOTION)
+    h.until(lambda: h.status[-1].control_mode == ControlStatus.MODE_HOVER)
+    assert h.status[-1].lease_active and h.status[-1].target_velocity.x == h.status[-1].target_yaw_rate == 0.
+    assert send() == CommandResult.STATUS_REJECTED
+
+
+@pytest.mark.parametrize("avoidance_node", [{
+    "max_velocity_xy": .5, "max_velocity_z": .25, "max_yaw_rate": .4,
     "max_reference_error_xy": .15, "max_reference_error_z": .12,
 }], indirect=True)
 def test_motion_integrates_each_control_sample_and_hover_reanchors(avoidance_node):

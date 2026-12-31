@@ -17,6 +17,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/ControlStatus.msg"
   "msg/TrackingSample.msg"
   "msg/MotionIntent.msg"
+  "msg/StickIntent.msg"
   "msg/PolynomialSegment.msg"
   "msg/VideoCapture.msg"
   "msg/VideoCaptureResult.msg"

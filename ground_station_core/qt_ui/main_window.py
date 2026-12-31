@@ -1118,6 +1118,10 @@ class GroundStationWindow(QMainWindow):
         self.operations.land_requested.connect(self._land)
         self.operations.hover_requested.connect(self._hover)
         self.operations.motion_requested.connect(self._send_motion)
+        self._stick_session: WaypointSession | None = None
+        self._stick_first_ticket: int | None = None
+        self.operations.stick_control.toggled.connect(self._toggle_stick_control)
+        self.operations.virtual_sticks.sample.connect(self._send_stick)
         self.operations.coordinate_mode_changed.connect(
             self._log_coordinate_mode_change
         )
@@ -2533,6 +2537,68 @@ class GroundStationWindow(QMainWindow):
             self._refresh()
         return ticket
 
+    def _stick_blocked(self, snapshot: VehicleSnapshot, session: WaypointSession | None) -> str:
+        """发送限于集成飞行页，保留主窗制动快捷键和既有手动许可。"""
+        if not snapshot.onboard_available:
+            return "离线试杆，不发送运动指令"
+        if not snapshot.stick_available:
+            return "未发现唯一的摇杆接收端，请核对两端接口和机载服务版本"
+        if self.workspace.isWindow() or self._active_page != "flight":
+            return "请将飞行控制集成到主窗口后启用操纵"
+        if session is None or not session.authorized or "land" in self._pending_commands:
+            return "未持权或正在结束飞行"
+        if not self._availability.motion or snapshot.autopilot_mode != "GUIDED":
+            return "等待允许手动操纵的 GUIDED 飞行状态"
+        return ""
+
+    def _toggle_stick_control(self, enabled: bool) -> None:
+        """明确启用时绑定本次持权。关闭时只允许旧手势发出一次回中。"""
+        if enabled:
+            snapshot, session = self._command_context()
+            reason = self._stick_blocked(snapshot, session)
+            if reason or not self.operations.virtual_sticks.isVisible():
+                self.operations.set_stick_availability(False, reason)
+                return
+            self._stick_session = session
+            self._stick_first_ticket = None
+        self.operations.virtual_sticks.set_live(enabled)
+        if not enabled:
+            self._stick_session = None
+        self.operations.set_stick_availability(True)
+
+    def _send_stick(self, axes: tuple[float, ...], start: bool) -> None:
+        """一帧包含两杆。首帧接管，后续只在同一连接、持权和运动许可下续发。"""
+        client, session = self._ros, self._stick_session
+        if session is None:
+            return
+        sampled_at = time.monotonic()
+        if start:
+            self._cancel_waypoint_confirmation("虚拟摇杆已接管")
+        snapshot, current = self._command_context()
+        try:
+            if client is not self._ros or current != session or self._stick_session != session:
+                raise ValueError("控制会话或持权已改变，请重新启用摇杆")
+            # 切页和失焦产生的最后一帧回中仍要发给原会话。
+            if any(axes):
+                if reason := self._stick_blocked(snapshot, current):
+                    raise ValueError(reason)
+                if not self.operations.virtual_sticks.hasFocus():
+                    raise ValueError("摇杆已失去焦点")
+            gates = self._flight_availability(snapshot)
+            if not gates.motion:
+                raise ValueError(gates.flight_reason)
+            ticket = client.send_stick(axes, start=start, sampled_at=sampled_at, **session.confirmed_options())
+        except ValueError as exc:
+            self._stick_session = None
+            self.operations.stick_control.setChecked(False)
+            self._events.warn("operator", f"摇杆已停用：{exc}")
+            self.activity_banner.set_message(str(exc), LogLevel.WARN)
+            return
+        if start:
+            self._stick_first_ticket = ticket
+            self._apply_task_notices(self._task.interrupt("地面站手动接管", "虚拟摇杆"))
+        self.operations.mark_manual_command()
+
     def _send_motion(self, vx: float, vy: float, vz: float, yaw_rate: float) -> None:
         """发送一次速度/偏航增量，持续状态仍由机载端持有。"""
         if not self._availability.motion or not self._manual_takeover((vx, vy, vz, yaw_rate)):
@@ -3104,6 +3170,11 @@ class GroundStationWindow(QMainWindow):
 
         cleanup_active = self._cleanup_thread is not None
         self._availability = self._flight_availability(snapshot)
+        stick_reason = self._stick_blocked(snapshot, session)
+        if self._stick_session is not None and (session != self._stick_session or stick_reason):
+            self._stick_session = None  # 旧杆量及回中都不能转交新会话。
+            self.operations.stick_control.setChecked(False)
+        self.operations.set_stick_availability(not stick_reason, stick_reason)
         self._check_waypoint_confirmation(snapshot, self._availability)
         self.reboot_fcu_button.setEnabled(self._can_reboot_fcu(snapshot, self._availability))
         route_locked = self._task.inspecting or self._waypoint_confirmation is not None
@@ -3235,6 +3306,14 @@ class GroundStationWindow(QMainWindow):
             self._events.warn("command", f"命令结果增量缺失 {gap.start}–{gap.stop - 1}，未查到的票仍待确认")
         for result in results:
             current = self._task.receive(result)
+            if result.command == "stick":
+                # 连续杆量通过盘面反馈。拒绝时退出发送，旧手势的回执不打断新手势。
+                if (not result.success and self._stick_first_ticket is not None
+                        and result.ticket >= self._stick_first_ticket):
+                    self._stick_first_ticket = None
+                    self.operations.stick_control.setChecked(False)
+                    self.activity_banner.set_message(result.message, LogLevel.ERROR, state="error")
+                continue
             if current and result.command == "navigation_mode" and result.final and not result.success:
                 self._navigation_restart.clear()
             if current and result.command == "avoidance_backend" and result.final and not result.success:

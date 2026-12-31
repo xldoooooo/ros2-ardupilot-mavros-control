@@ -552,6 +552,10 @@ class Session:
     def adjust_velocity(self, vx, vy, vz, yaw_rate, **confirmed):
         return self._send("motion", velocity=(vx, vy, vz, yaw_rate), **confirmed)
 
+    def send_stick(self, axes, *, start, sampled_at, **confirmed):
+        """Both processes share the same monotonic clock. Never restamp a queued gesture."""
+        return self._send("stick", axes=axes, start=start, sampled_at=sampled_at, **confirmed)
+
     def request_clear_abnormal(self, **confirmed):
         return self._send("clear_abnormal", **confirmed)
 

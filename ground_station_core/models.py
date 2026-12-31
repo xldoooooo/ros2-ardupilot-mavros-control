@@ -208,6 +208,7 @@ class VehicleSnapshot:
     lease_generation: int = 0
     lease_grant_sequence: int = 0
     control_authority: bool = False
+    stick_available: bool = False  # 当前连接已发现独立的双杆接收端。
     active_command_sequence: int = 0
     active_command_source_id: str = ""
     active_command_lease_generation: int = 0

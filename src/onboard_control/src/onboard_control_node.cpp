@@ -13,6 +13,7 @@
 #include <random>
 #include <unistd.h>
 
+#include <Eigen/Geometry>
 #include <tf2/LinearMath/Matrix3x3.h>
 #include <tf2/utils.hpp>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
@@ -355,6 +356,9 @@ OnboardControlNode::OnboardControlNode(const rclcpp::NodeOptions & options)
   motion_subscription_ = create_subscription<guided_interfaces::msg::MotionIntent>(
     interface_prefix_ + "/motion_intent", rclcpp::QoS(20).reliable(),
     std::bind(&OnboardControlNode::on_motion_intent, this, std::placeholders::_1));
+  stick_subscription_ = create_subscription<guided_interfaces::msg::StickIntent>(
+    interface_prefix_ + "/stick_intent", rclcpp::QoS(5).reliable(),
+    std::bind(&OnboardControlNode::on_stick_intent, this, std::placeholders::_1));
 
   acquire_service_ = create_service<AcquireControl>(
     interface_prefix_ + "/acquire_control",
@@ -731,9 +735,29 @@ const char * OnboardControlNode::land_lock_reason() const
 void OnboardControlNode::on_motion_intent(
   const guided_interfaces::msg::MotionIntent::SharedPtr message)
 {
+  const auto & delta = message->velocity_delta;
+  apply_manual_input(
+    {message->source_id, message->sequence, "motion", message->lease_generation},
+    message->header.stamp, message->ttl_ms, {delta.x, delta.y, delta.z}, message->yaw_rate_delta, true);
+}
+
+/** Keep absolute stick samples on a separate topic so legacy nodes cannot accumulate them. */
+void OnboardControlNode::on_stick_intent(
+  const guided_interfaces::msg::StickIntent::SharedPtr message)
+{
+  apply_manual_input(
+    {message->source_id, message->sequence, "stick", message->lease_generation},
+    message->header.stamp, message->TIMEOUT_MS, {message->forward, message->left, message->up},
+    message->yaw_left, message->start);
+}
+
+/** Share all flight checks and ordering across classic increments and live sticks. */
+void OnboardControlNode::apply_manual_input(
+  const CommandIdentity & command, const builtin_interfaces::msg::Time & stamp,
+  std::uint32_t ttl_ms, Eigen::Vector3d velocity, double yaw_rate, bool start)
+{
   std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  CommandIdentity command{message->source_id, message->sequence, "motion", message->lease_generation};
   const auto refusal = land_latch_ != LandLatch::kNone ? land_lock_reason() :
     odin_failure(SteadyClock::now(), !flight_.engaged());
   if (refusal) {
@@ -742,7 +766,7 @@ void OnboardControlNode::on_motion_intent(
   }
   std::string reason;
   if (!authorize_command(
-      message->header.stamp, {message->source_id, message->sequence, message->ttl_ms, message->lease_generation}, reason))
+      stamp, {command.source, command.sequence, ttl_ms, command.lease_generation}, reason))
   {
     publish_result(
       command, guided_interfaces::msg::CommandResult::STATUS_REJECTED, true, reason);
@@ -760,9 +784,7 @@ void OnboardControlNode::on_motion_intent(
       "尚未确认 GUID_OPTIONS=8，拒绝姿态/推力控制");
     return;
   }
-  const Eigen::Vector3d delta(
-    message->velocity_delta.x, message->velocity_delta.y, message->velocity_delta.z);
-  if (!delta.allFinite() || !std::isfinite(message->yaw_rate_delta)) {
+  if (!velocity.allFinite() || !std::isfinite(yaw_rate)) {
     publish_result(
       command, guided_interfaces::msg::CommandResult::STATUS_REJECTED, true,
       "运动意图包含非有限数值");
@@ -776,24 +798,55 @@ void OnboardControlNode::on_motion_intent(
   }
 
   // Release and reacquisition can both arrive before the next safety tick.
-  const bool entering_motion = flight_.mode() != FlightMode::kMotion ||
+  const bool stick = command.name == "stick";
+  const bool entering_motion = (stick && start) || flight_.mode() != FlightMode::kMotion ||
+    flight_.command().name != command.name ||
     flight_.command().lease_generation != command.lease_generation;
-  cancel_active_task("航点任务已被新的键盘运动意图覆盖");
+  if (stick) {
+    const auto now = SteadyClock::now();
+    const bool centered = velocity.isZero(0.) && yaw_rate == 0.;
+    const auto mode = flight_.mode();
+    if ((mode != FlightMode::kHover && mode != FlightMode::kMotion && mode != FlightMode::kWaypoint) ||
+      (!start && (entering_motion || now >= stick_deadline_)) || (start && centered) ||
+      velocity.head<2>().norm() > 1. + 1e-9 || std::hypot(velocity.z(), yaw_rate) > 1. + 1e-9)
+    {
+      publish_result(command, guided_interfaces::msg::CommandResult::STATUS_REJECTED, true,
+        "摇杆输入超限或已中断，请回中后重新推杆");
+      return;
+    }
+    if (centered) {
+      flight_.manual_takeover(command);
+      enter_hover("摇杆回中，已切换悬停");
+      publish_result(command, guided_interfaces::msg::CommandResult::STATUS_SUCCEEDED, true,
+        "摇杆回中，已切换悬停");
+      return;
+    }
+    // Use measured heading at receipt, even while yaw and translation change together.
+    const double yaw = measurements_.attitude().yaw;
+    velocity.head<2>() = Eigen::Rotation2Dd(yaw) * velocity.head<2>() * max_velocity_xy_;
+    velocity.z() *= max_velocity_z_;
+    yaw_rate *= max_yaw_rate_;
+    stick_deadline_ = now + std::chrono::milliseconds(ttl_ms);
+  }
+  if (!stick || entering_motion) {
+    cancel_active_task("航点任务已被手动运动意图覆盖");
+  }
   if (entering_motion) {
     reference_state_.hover_at(measurements_.motion().position, measurements_.attitude().yaw);
     reset_waypoint_reference_state();
     activate_tracking_controller(TrackingControllerType::kPositionPdDob);
   }
 
-  reference_state_.add_motion(
-    delta, message->yaw_rate_delta, max_velocity_xy_, max_velocity_z_, max_yaw_rate_);
+  // Preserve integrated position/yaw, replacing only the rates for a stick sample.
+  if (stick) {reference_state_.hold_target();}
+  reference_state_.add_motion(velocity, yaw_rate, max_velocity_xy_, max_velocity_z_, max_yaw_rate_);
   flight_.motion(command);
   clear_failsafe_locked();
 
   std::ostringstream stream;
-  const auto & velocity = reference_state_.current().velocity;
-  stream << "运动意图已接受：V=(" << velocity.x() << ", "
-         << velocity.y() << ", " << velocity.z()
+  const auto & target = reference_state_.current().velocity;
+  stream << "运动意图已接受：V=(" << target.x() << ", "
+         << target.y() << ", " << target.z()
          << ") m/s, yaw_rate=" << reference_state_.yaw_rate() << " rad/s";
   set_status_message(stream.str(), StatusLogLevel::kDebug);
   publish_result(
@@ -1749,6 +1802,12 @@ void OnboardControlNode::control_tick()
   record_slow_operation("control_dispatch", now, reference_started);
   if (flight_.task() == ActiveTask::kWaypoint && waypoint_task_.start_pending()) {
     update_waypoint_start(now);
+  }
+  // Run after normal failsafes. A live lease does not prove the GUI still processes input.
+  if (flight_.mode() == FlightMode::kMotion && flight_.command().name == "stick" &&
+    now >= stick_deadline_)
+  {
+    enter_hover("摇杆输入中断，已切换悬停");
   }
   if (flight_.mode() == FlightMode::kMotion) {
     reference_state_.integrate_motion(
