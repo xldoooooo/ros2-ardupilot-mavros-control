@@ -11,8 +11,8 @@ from tests.support.qt import (
 import math
 from dataclasses import replace
 from unittest.mock import patch
-from PySide6.QtCore import QPoint, QPointF, Qt
-from PySide6.QtGui import QWheelEvent
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtGui import QKeyEvent, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
 from ground_station_core.config import (
@@ -27,7 +27,7 @@ from ground_station_core.config import (
     VELOCITY_SCALE,
 )
 from ground_station_core.event_log import LogLevel
-from ground_station_core.models import FlightMode
+from ground_station_core.models import FlightMode, VehicleSnapshot
 from ground_station_core.qt_ui.odin_readout import OdinReading
 from ground_station_core.qt_ui.state import derive_availability
 
@@ -629,6 +629,127 @@ def test_input_focus_blocks_keyboard_flight_shortcut() -> None:
         _wait_for(card.hasFocus)
         QTest.keyClick(card, Qt.Key.Key_W)
         assert ros.calls == [("motion", (0.0, 0.0, 0.2, 0.0))] * 2
+    finally:
+        _close_window(window)
+
+
+def test_virtual_sticks_mix_mouse_and_keyboard_offline() -> None:
+    """离线双手操作、同杆优先级和越界释放均不依赖飞行门控。"""
+    window, ros = _window(VehicleSnapshot())
+    try:
+        window.activateWindow()
+        window.manual_button.click()
+        panel = window.operations
+        assert not panel.layout_button.isChecked() and not panel.motion_buttons["up"].isEnabled()
+        QTest.mouseClick(panel.layout_button, Qt.MouseButton.LeftButton)
+        _application().processEvents()
+        sticks = panel.virtual_sticks
+        left, right = sticks.left, sticks.right
+        assert sticks.hasFocus() and not panel.classic_sticks.isVisible()
+        QTest.keyPress(sticks, Qt.Key.Key_W)
+        QTest.keyPress(sticks, Qt.Key.Key_D)
+        assert left.offset.x() > 0 and left.offset.y() == -left.offset.x()
+        assert math.isclose(math.hypot(left.offset.x(), left.offset.y()), 0.6)
+
+        outside = QPoint(right.width() + 20, -10)
+        QTest.mousePress(right, Qt.MouseButton.LeftButton)
+        QTest.mouseMove(right, outside)
+        assert right.offset.x() > 0 and right.offset.y() < 0
+        assert math.isclose(math.hypot(right.offset.x(), right.offset.y()), 1.0)
+        QTest.keyRelease(sticks, Qt.Key.Key_D)
+        assert left.offset == QPointF(0, -0.6)
+        QTest.keyRelease(sticks, Qt.Key.Key_W)
+        assert left.offset.isNull() and not right.offset.isNull()
+        QTest.mouseRelease(right, Qt.MouseButton.LeftButton, pos=outside)
+        assert right.offset.isNull()
+
+        # 鼠标接管左杆时不恢复旧按键，右杆仍能同时按键。
+        panel.key_strength.setCurrentIndex(0)
+        QTest.keyPress(sticks, Qt.Key.Key_A)
+        assert left.offset == QPointF(-0.3, 0)
+        QTest.mousePress(left, Qt.MouseButton.LeftButton, pos=left.rect().center() + QPoint(15, 0))
+        dragged = left.offset
+        QTest.keyPress(sticks, Qt.Key.Key_I)
+        QTest.keyRelease(sticks, Qt.Key.Key_A)
+        assert left.offset == dragged and left.offset.x() > 0 and right.offset == QPointF(0, -0.3)
+        QTest.mouseRelease(left, Qt.MouseButton.LeftButton)
+        assert left.offset.isNull() and right.offset == QPointF(0, -0.3)
+        QTest.keyRelease(sticks, Qt.Key.Key_I)
+        assert right.offset.isNull() and not ros.calls
+    finally:
+        _close_window(window)
+
+
+def test_virtual_sticks_reset_and_isolate_classic_flight_commands() -> None:
+    """模拟持权时，试杆不提交运动，制动仍可用，切回后经典快捷键可重新启用。"""
+    window, ros = _window(_operational_snapshot(armed=True))
+    try:
+        window._environment_active = True
+        window._connection_mode = "simulation"
+        window._refresh()
+        window.activateWindow()
+        window.manual_button.click()
+        panel = window.operations
+        panel.layout_button.click()
+        _application().processEvents()
+        sticks = panel.virtual_sticks
+        assert panel.motion_buttons["up"].isEnabled()
+        QTest.keyPress(sticks, Qt.Key.Key_W)
+        QTest.mousePress(sticks.right, Qt.MouseButton.LeftButton, pos=sticks.right.rect().center() + QPoint(15, 0))
+        assert not sticks.left.offset.isNull() and not sticks.right.offset.isNull()
+        window.preview.canvas.setFocus()
+        assert sticks.left.offset.isNull() and sticks.right.offset.isNull()
+        QTest.mouseRelease(sticks.right, Qt.MouseButton.LeftButton)
+        sticks.setFocus()
+        QApplication.sendEvent(sticks, QKeyEvent(
+            QEvent.Type.KeyPress, Qt.Key.Key_W, Qt.KeyboardModifier.NoModifier, "w", True,
+        ))
+        assert sticks.left.offset.isNull()
+        QTest.keyRelease(sticks, Qt.Key.Key_W)
+        window.setFocus()
+        QTest.keyClick(window, Qt.Key.Key_D)
+        assert not ros.calls
+        sticks.setFocus()
+        QTest.keyPress(sticks, Qt.Key.Key_J)
+        QTest.keyClick(sticks, Qt.Key.Key_Space)
+        assert ros.calls == [("hover", None)] and sticks.right.offset.isNull()
+        QTest.keyRelease(sticks, Qt.Key.Key_J)
+        QTest.keyPress(sticks, Qt.Key.Key_S)
+        window.manual_button.click()
+        assert sticks.left.offset.isNull()
+        QTest.keyRelease(sticks, Qt.Key.Key_S)
+        window.manual_button.click()
+        assert sticks.hasFocus()
+        QTest.keyPress(sticks, Qt.Key.Key_L)
+        panel.layout_button.click()
+        assert sticks.right.offset.isNull() and panel.classic_sticks.isVisible()
+        QTest.keyRelease(sticks, Qt.Key.Key_L)
+        panel.manual_card.setFocus()
+        QTest.keyClick(panel.manual_card, Qt.Key.Key_W)
+        assert ros.calls == [("hover", None), ("motion", (0.0, 0.0, VELOCITY_SCALE, 0.0))]
+    finally:
+        _close_window(window)
+
+
+def test_virtual_sticks_layout_restores_and_fits_short_screen() -> None:
+    """重开后只恢复布局，窄屏不滚动即可拖动两个圆盘和切回按键。"""
+    window, _ = _window(VehicleSnapshot())
+    try:
+        window.manual_button.click()
+        window.operations.layout_button.click()
+    finally:
+        _close_window(window)
+    window, _ = _window(VehicleSnapshot())
+    try:
+        window.resize(911, 512)
+        window.manual_button.click()
+        QTest.qWait(30)
+        panel = window.operations
+        sticks = panel.virtual_sticks
+        assert sticks.isVisible() and sticks.left.offset.isNull() and sticks.right.offset.isNull()
+        assert window.workspace.pages.currentWidget().horizontalScrollBar().maximum() == 0
+        for item in (panel.layout_button, panel.key_strength, panel.trial_note, sticks.left, sticks.right):
+            assert item.visibleRegion().contains(item.rect().center())
     finally:
         _close_window(window)
 

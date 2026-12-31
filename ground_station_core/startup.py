@@ -46,14 +46,15 @@ def load_preferences(path: Path = PREFERENCES_PATH) -> dict[str, object]:
 
 def save_preferences(
     auto_connect: bool, origin: tuple[float, float, float], path: Path = PREFERENCES_PATH,
-    *, detached_pages: tuple[str, ...] = (),
+    *, detached_pages: tuple[str, ...] = (), virtual_sticks: bool = False,
 ) -> None:
-    """原子保存连接、原点和独立窗口偏好。"""
+    """原子保存连接、原点、独立窗口和手操布局偏好。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(
         json.dumps({
             "auto_connect_aircraft": auto_connect, "origin": origin, "detached_pages": detached_pages,
+            "virtual_sticks": virtual_sticks,
         }, indent=2)
         + "\n",
         encoding="utf-8",

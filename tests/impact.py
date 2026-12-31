@@ -203,6 +203,7 @@ RULES = {
     "ground_station_core/qt_ui/navigation_restart.py": ("ground-gui",),
     "ground_station_core/navigation_restart.py": ("ground-gui",),
     "ground_station_core/qt_ui/operations_panel.py": ("ground-gui",),
+    "ground_station_core/qt_ui/virtual_sticks.py": ("ground-gui",),
     "ground_station_core/qt_ui/flight_details.py": ("ground-gui",),
     "ground_station_core/qt_ui/flight_checks.py": ("ground-gui",),
     "ground_station_core/qt_ui/state.py": ("ground-gui",),

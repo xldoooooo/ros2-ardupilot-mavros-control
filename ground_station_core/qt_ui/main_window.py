@@ -257,6 +257,8 @@ class GroundStationWindow(QMainWindow):
         if "origin" in self._startup_preferences:
             self.operations.set_origin(self._startup_preferences["origin"])
         self._build_menu_bar()
+        self.operations.layout_button.setChecked(self._startup_preferences.get("virtual_sticks") is True)
+        self.operations.layout_button.toggled.connect(self._save_startup_preferences)
         self._connect_signals()
         self._setup_shortcuts()
         self._module_buttons = (
@@ -886,6 +888,7 @@ class GroundStationWindow(QMainWindow):
             "键盘控制说明",
             "W/S：升降    I/K：前后    J/L：左右\n"
             "A/D：偏航    Space：悬停\n\n"
+            "手动页切到虚拟摇杆后，方向键位只用于试杆，空格仍可制动。\n"
             "航线预览画布聚焦时，空格复位视角，飞行快捷键停用。\n"
             "点击手动操纵卡片的空白处可恢复键盘焦点。\n"
             "当输入框、下拉框、表格、日志、按钮或弹窗获得焦点时，飞行快捷键停用。",
@@ -1045,6 +1048,8 @@ class GroundStationWindow(QMainWindow):
         manual = checked or not self.workspace.isVisible()
         self._show_flight()
         self.workspace.show_page(3 if manual else 0)
+        if manual and self.operations.layout_button.isChecked():
+            self.operations.virtual_sticks.setFocus()
 
     def _open_camera_panel(self) -> None:
         self._show_page("camera")
@@ -1169,6 +1174,8 @@ class GroundStationWindow(QMainWindow):
         hint = "键盘快捷键已启用" if enabled else "点击卡片空白处使用快捷键"
         if self.workspace.isWindow():
             hint = "飞行页集成后可用快捷键"
+        if self.operations.manual_card.width() < 560:
+            hint = "键盘已启用" if enabled else "键盘未启用"
         set_text_if_changed(self.operations.keyboard_hint, hint)
 
     def _start_ros(self) -> None:
@@ -1209,6 +1216,7 @@ class GroundStationWindow(QMainWindow):
                 self.operations.origin(),
                 self._startup_preferences_path,
                 detached_pages=tuple(key for key, action in self._detached_actions.items() if action.isChecked()),
+                virtual_sticks=self.operations.layout_button.isChecked(),
             )
         except OSError as exc:
             message = f"保存启动偏好失败，仅本次会话生效：{exc}"
@@ -3614,9 +3622,11 @@ class GroundStationWindow(QMainWindow):
 
     def _shortcut_hover(self) -> None:
         """Space 只在非输入焦点且悬停可用时生效。"""
-        if self._active_page != "flight" or self._focus_is_input() or not self.operations.hover_button.isEnabled():
+        if self._active_page != "flight" or self._focus_is_input():
             return
-        self._hover()
+        self.operations.virtual_sticks.reset()
+        if self.operations.hover_button.isEnabled():
+            self._hover()
 
     def _confirm_action(
         self, title: str, message: str, critical: bool = False,

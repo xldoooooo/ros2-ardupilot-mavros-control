@@ -51,6 +51,7 @@ from ..models import VehicleSnapshot
 from .flight_details import FlightDetails
 from .state import UiAvailability
 from .theme import COLORS, CONTROL_HEIGHT
+from .virtual_sticks import VirtualSticks
 from .widgets import (
     Card,
     DownwardComboBox,
@@ -484,15 +485,17 @@ class OperationsPanel(QWidget):
         """创建带双摇杆反馈、状态摘要和折叠工程信息的手动区。"""
         card = Card(
             "手动操纵",
-            "美国手双摇杆布局；可选择机体坐标或本地 ENU，左右摇杆\n"
-            "分别调整单次输入灵敏度，机载 100 Hz C++ PD+DOB 执行。",
+            "经典按键按次增加期望速度，可选机体坐标或本地 ENU。\n"
+            "虚拟摇杆仅供试操，按住圆盘拖动或使用 WASD、IJKL，松手回中。\n"
+            "切换布局不会制动，原有制动按钮和空格快捷键仍按飞行条件生效。",
         )
         card.content_layout.setSpacing(7)
         card.layout().setStretch(1, 1)
         card.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-        self.keyboard_hint = QLabel("点击卡片空白处使用快捷键")
+        self.keyboard_hint = ElidedLabel("点击卡片空白处使用快捷键")
+        self.keyboard_hint.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.keyboard_hint.setObjectName("mutedLabel")
-        card.title_row.addWidget(self.keyboard_hint)
+        card.title_row.addWidget(self.keyboard_hint, 8)
         self.motion_buttons: dict[str, QPushButton] = {}
         self._motion_vectors: dict[
             str, tuple[float, float, float, float]
@@ -533,6 +536,25 @@ class OperationsPanel(QWidget):
         coordinate_layout.addWidget(coordinate_label)
         coordinate_layout.addWidget(self.coordinate_mode_combo)
         card.title_row.insertWidget(2, self.coordinate_status_group)
+        self.layout_button = QPushButton("虚拟摇杆")
+        self.layout_button.setObjectName("manualLayoutSwitch")
+        self.layout_button.setCheckable(True)
+        self.layout_button.setProperty("compact", True)
+        self.layout_button.setToolTip("在经典按键和虚拟摇杆试操之间切换")
+        card.title_row.insertWidget(2, self.layout_button)
+        self.key_strength = DownwardComboBox()
+        self.key_strength.setAccessibleName("虚拟摇杆键盘杆量")
+        self.key_strength.setToolTip("键盘推杆幅度，鼠标拖动仍可使用全部行程")
+        for percent in (30, 60, 100):
+            self.key_strength.addItem(f"键盘 {percent}%", percent / 100)
+        self.key_strength.setCurrentIndex(1)
+        self.key_strength.hide()
+        card.title_row.insertWidget(3, self.key_strength)
+        self.trial_note = QLabel("试杆 · 不发运动指令")
+        self.trial_note.setObjectName("manualStatusChip")
+        self.trial_note.setProperty("tone", "good")
+        self.trial_note.hide()
+        card.title_row.addWidget(self.trial_note)
 
         self.manual_status_chip_group = QWidget()
         # 让卡片先收到窄屏尺寸，避免长模式名撑起最小宽度而永远无法换行。
@@ -633,7 +655,9 @@ class OperationsPanel(QWidget):
 
         # 外侧弹性留白与底盘按 1:4 分配剩余宽度，中缝保持紧凑；窄屏不贴边，
         # 宽屏优先放大底盘，达到最大宽度后再自然增加两侧留白。
-        stick_row = QHBoxLayout()
+        self.classic_sticks = QWidget()
+        stick_row = QHBoxLayout(self.classic_sticks)
+        stick_row.setContentsMargins(0, 0, 0, 0)
         stick_row.setSpacing(0)
         stick_row.addStretch(1)
         stick_row.addWidget(
@@ -648,7 +672,13 @@ class OperationsPanel(QWidget):
             Qt.AlignmentFlag.AlignVCenter,
         )
         stick_row.addStretch(1)
-        card.content_layout.addLayout(stick_row, 1)
+        card.content_layout.addWidget(self.classic_sticks, 1)
+        self.virtual_sticks = VirtualSticks()
+        self.virtual_sticks.hide()
+        card.content_layout.addWidget(self.virtual_sticks, 1)
+        self.key_strength.currentIndexChanged.connect(self._set_key_strength)
+        self.key_strength.activated.connect(lambda: self.virtual_sticks.setFocus())
+        self.layout_button.toggled.connect(self._switch_manual_layout)
         card.content_layout.addWidget(self.manual_status_chip_group)
 
         self.hover_button = self._button(
@@ -657,6 +687,7 @@ class OperationsPanel(QWidget):
         self.hover_button.setToolTip(_HOVER_TOOLTIP)
         self.hover_button.setProperty("baseToolTip", _HOVER_TOOLTIP)
         self.hover_button.setAccessibleDescription(_HOVER_TOOLTIP)
+        self.hover_button.clicked.connect(self.virtual_sticks.reset)
         self.hover_button.clicked.connect(self.hover_requested)
         self.hover_button.setProperty("role", "primary")
         # 实际量常驻飞行条，手动区仅显示三个指令量。
@@ -713,6 +744,22 @@ class OperationsPanel(QWidget):
         self.engineering_toggle.setToolTip("查看飞控与 Odin 位姿对照、机载链路、控制诊断、安全门控及操纵配置")
         self.engineering_toggle.toggled.connect(self._set_engineering_visible)
         return card
+
+    def _set_key_strength(self) -> None:
+        """只改变试操的按键杆量，保留经典布局的左右杆独立设置。"""
+        self.virtual_sticks.strength = self.key_strength.currentData()
+
+    def _switch_manual_layout(self, trial: bool) -> None:
+        """试操只显示本地杆量。控制权和电池等状态仍来自机载快照。"""
+        self.layout_button.setText("切回按键" if trial else "虚拟摇杆")
+        self.manual_card.title_label.setText("虚拟摇杆" if trial else "手动操纵")
+        for widget in (self.classic_sticks, self.coordinate_status_group, self.keyboard_hint, self.manual_summary_panel):
+            widget.setVisible(not trial)
+        for widget in (self.virtual_sticks, self.key_strength, self.trial_note):
+            widget.setVisible(trial)
+        self.manual_card.setFocusProxy(self.virtual_sticks if trial else None)
+        if trial and self.virtual_sticks.isVisible():
+            self.virtual_sticks.setFocus()
 
     def _build_motion_group(
         self,
@@ -945,7 +992,8 @@ class OperationsPanel(QWidget):
     def trigger_motion(self, name: str, *, pulse: bool = True) -> None:
         """让鼠标和键盘通过同一路径生成摇杆增量并更新反馈。"""
         button = self.motion_buttons.get(name)
-        if button is None or not button.isEnabled():
+        # 点击卡片以外区域时窗口仍可能收到旧快捷键，试操期间禁止穿透到增量接口。
+        if self.virtual_sticks.isVisible() or button is None or not button.isEnabled():
             return
         if pulse:
             self._set_motion_feedback(name, True)
