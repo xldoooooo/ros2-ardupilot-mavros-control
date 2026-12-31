@@ -3,6 +3,8 @@
  */
 #include <gtest/gtest.h>
 
+#include <algorithm>
+
 #include "onboard_control/waypoint_segment.hpp"
 
 namespace onboard_control
@@ -98,6 +100,28 @@ TEST(MotionGuard, EnforcedPositionStepCannotPulseAtTheFullControllerLimit)
       } else {
         EXPECT_GT(forward, limits.max_acceleration_xy);
       }
+    }
+  }
+}
+
+TEST(MotionGuard, PositionStepChecksOnlyTravelAttainableDuringAcceleration)
+{
+  ReferenceGeneratorParameters limits;
+  limits.s_curve.max_velocity_xy = 1.;
+  limits.s_curve.max_acceleration_xy = .35;
+  for (const bool frozen : {false, true}) {
+    MotionGuard guard;
+    ControlReference ref;
+    ref.position = 13. * kAxis;
+    guard.begin(Mode::kEnforce, Method::kStepPosition, Eigen::Vector3d::Zero(), ref.position, limits);
+    GuidanceInput input{kDt};
+    for (int i = 0; i <= 60; ++i) {
+      // Healthy step response in SITL travels about 1.7 cm in the first half-second.
+      const double t = frozen ? 0. : std::max(0., i * kDt - .2);
+      input.measured.velocity = .35 * t * kAxis;
+      input.measured.position = .5 * .35 * t * t * kAxis;
+      const auto decision = guard.update(input, ref);
+      ASSERT_EQ(decision.brake, frozen && i >= 50);
     }
   }
 }

@@ -129,12 +129,20 @@ MotionGuard::Decision MotionGuard::update(const GuidanceInput & input, const Con
   Decision action;
   if (axis_.isZero(0.) || (mode_ == MotionGuardMode::kOff && !path_)) {return action;}
   const bool enforce = mode_ == MotionGuardMode::kEnforce;
+  const double dt = observation_time(input.dt);
   const double velocity = axis_.dot(input.measured.velocity.head<2>());
   const double lead = axis_.dot((ref.position - input.measured.position).head<2>());
   // A step encodes its entire leg in position. It has neither a time lead nor a speed profile.
   const double nominal_speed = axis_.dot(ref.velocity.head<2>());
   const bool position_only = !path_ && std::abs(lead) > kMismatch && (step_ || nominal_speed == 0.);
   double requested = position_only ? std::copysign(cruise_, lead) : nominal_speed;
+  if (step_ && position_only && !stopped_) {
+    // Use the same ramp as the forward limit. Expecting the full cruise speed
+    // from rest would reject a healthy step during its first observation window.
+    if (direction_ * requested <= 0.) {step_speed_ = 0.;}
+    step_speed_ = std::min(cruise_, step_speed_ + acceleration_ * dt);
+    requested = std::copysign(step_speed_, requested);
+  }
   if (settling_) {requested = std::max(0., -velocity);}
   const bool moving = std::abs(requested) > 0.;
   const bool conflict = input.position_error && *input.position_error > kMismatch;
@@ -144,7 +152,6 @@ MotionGuard::Decision MotionGuard::update(const GuidanceInput & input, const Con
   const bool raw_live = input.stationary_seconds && !repeated;
   const bool preview = repeated && moving && std::abs(velocity) > kSpeedMargin;
   const bool too_fast = std::abs(velocity) > cruise_ + kSpeedMargin;
-  const double dt = observation_time(input.dt);
   speed_time_ = too_fast ? speed_time_ + dt : 0.;
   conflict_time_ = conflict ? conflict_time_ + dt : 0.;
   // During a real retreat the FCU speed can lag the turn-around. Require the same

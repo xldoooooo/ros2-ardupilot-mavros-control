@@ -54,6 +54,7 @@ private:
   Eigen::Vector2d axis_{Eigen::Vector2d::Zero()}, start_{Eigen::Vector2d::Zero()};
   Eigen::Vector2d goal_{Eigen::Vector2d::Zero()};
   double cruise_{}, acceleration_{}, deceleration_{};
+  double step_speed_{};  // Attainable m/s for the stall check only. A position step has no profile.
   double origin_{}, resolution_{}, stalled_time_{}, direction_{};
   double external_travel_{};  // Signed speed integral over this window, in the requested direction.
   bool reverse_in_window_{};  // A corroborated velocity reversal can precede the position turn.
