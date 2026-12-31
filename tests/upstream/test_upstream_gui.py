@@ -12,7 +12,7 @@ from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
 
 from ground_station_core.config import LINE_FOLLOW_PROTOCOL
-from ground_station_core.models import CommandResult, FlightMode
+from ground_station_core.models import CommandResult, FlightMode, MotionGuardMode
 from ground_station_core.qt_ui.upstream_panel import (
     RawFramePanel,
     UpstreamCommunicationPanel,
@@ -130,8 +130,8 @@ def test_inspection_standby_locks_takeoff_until_sequence_really_completes(
         _close_window(window)
 
 
-@pytest.mark.parametrize("strategy", [0, 3])
-def test_upstream_commands_route_only_to_active_environment_and_sync_gui(strategy) -> None:
+@pytest.mark.parametrize("strategy, guard", [(0, MotionGuardMode.MONITOR), (3, MotionGuardMode.ENFORCE)])
+def test_upstream_commands_route_only_to_active_environment_and_sync_gui(strategy, guard) -> None:
     """03 按可靠终态推进巡检；05 与 07 共用紧急降落和待机阶段。"""
     window, ros = _window(replace(_operational_snapshot(armed=False), line_follow_protocol=LINE_FOLLOW_PROTOCOL))
     upstream = window._upstream
@@ -162,6 +162,8 @@ def test_upstream_commands_route_only_to_active_environment_and_sync_gui(strateg
 
         _connect_simulation(window)
         window.waypoints.strategy_combo.setCurrentIndex(strategy)
+        combo = window.waypoints.motion_guard_combo
+        combo.setCurrentIndex(combo.findData(guard))
         window._handle_upstream_command(task)
         assert window.waypoints.table.rowCount() == 1
         assert window.waypoints.waypoints[0][:3] == (1.0, 2.0, 1.5)
@@ -178,7 +180,7 @@ def test_upstream_commands_route_only_to_active_environment_and_sync_gui(strateg
         window._handle_upstream_command(execute)
         assert ros.calls[-1] == (
             "takeoff",
-            (window.operations.takeoff_altitude(), strategy, 2, 1),
+            (window.operations.takeoff_altitude(), strategy, 2, 1, guard),
         )
         assert not any(call[0] == "waypoints" for call in ros.calls)
         assert window._upstream_sequence is not None
@@ -196,12 +198,13 @@ def test_upstream_commands_route_only_to_active_environment_and_sync_gui(strateg
         ros.results.append(CommandResult(1, 1, "takeoff", True, "起飞完成"))
         ros.current_snapshot = replace(
             _operational_snapshot(armed=True), active_command_sequence=1, line_follow_protocol=LINE_FOLLOW_PROTOCOL,
-            flight_strategy=strategy,
+            flight_strategy=strategy, locked_motion_guard=guard,
         )
         window._refresh()
         assert ros.calls[-1][0] == "waypoints"
         assert ros.calls[-1][1][1] == strategy
         assert ros.calls[-1][1][4] == ("1", "", "")
+        assert ros.calls[-1][1][5] == guard
         assert window._waypoint_running
         assert ("mission", (2, "inspection", (8, 0, 0))) in upstream.calls
         assert upstream.mission_waypoints == window._upstream_sequence.plan.waypoints

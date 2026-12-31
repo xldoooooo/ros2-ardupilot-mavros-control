@@ -40,8 +40,10 @@ public:
   /** 修正目标几何后再投影。地图平移的导数不能成为前向追赶指令。 */
   GeneratedReference advance(const GuidanceInput & input, NavigationReferenceJoin & join) override
   {
-    const auto goal = join.update(goal_, input.dt);
-    const auto yaw = limit_yaw_reference(sample_.control.yaw, goal.control.yaw, input.dt, yaw_limit_);
+    // 制动仍按实际周期减速，地图接续与偏航暂停，防止中途改变制动方向。
+    const double geometry_dt = input.pause ? 0. : input.dt;
+    const auto goal = join.update(goal_, geometry_dt);
+    const auto yaw = limit_yaw_reference(sample_.control.yaw, goal.control.yaw, geometry_dt, yaw_limit_);
     sample_ = {};
     auto & out = sample_.control;
     out.yaw = yaw.yaw;

@@ -258,4 +258,26 @@ TEST(MotionGuard, OnASlopeAFrozenStationCannotDriveTheHeightReference)
     }
   }
 }
+
+TEST(MotionGuard, AMapCorrectionCannotRotateTheBrakingDirection)
+{
+  auto leg = begin(Method::kPathFollow, Mode::kEnforce);
+  auto input = cruise(leg);
+  input.stationary_seconds = .6;
+  input.position_error = 1.;
+  ASSERT_TRUE(leg.advance(input).control.along_track.braking);
+  leg.join_target({10. * kAxis + .2 * kLeft, .2}, .25);
+  for (int i = 0; i < 70; ++i) {
+    const auto sample = leg.advance(input);
+    ASSERT_TRUE(sample.control.along_track.braking);
+    ASSERT_NEAR(kLeft.head<2>().dot(sample.control.along_track.tangent), 0., 1.e-9);
+    ASSERT_DOUBLE_EQ(sample.control.yaw, 0.);
+  }
+  input.stationary_seconds = input.position_error = 0.;
+  GeneratedReference resumed;
+  for (int i = 0; i < 80; ++i) {resumed = leg.advance(input);}
+  EXPECT_FALSE(resumed.control.along_track.braking);
+  EXPECT_GT(kLeft.head<2>().dot(resumed.control.along_track.tangent), .01);
+  EXPECT_NEAR(resumed.control.yaw, .2, 1.e-9);
+}
 }  // namespace onboard_control
