@@ -88,6 +88,7 @@ class Session:
         self._snapshot = VehicleSnapshot()
         self.event_log = EventLog()
         self._results = CommandResults(self.event_log)
+        self._results.keep_until_read()
         self._pending = {}
         self._capture_routes = {}
         self._captures = deque()

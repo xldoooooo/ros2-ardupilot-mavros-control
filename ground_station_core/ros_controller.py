@@ -394,6 +394,7 @@ class GroundStationRosController:
         with self._ticket_lock:
             if self._session.running or self.domain_id == HARDWARE_DOMAIN_ID:
                 raise RuntimeError("只能在隔离控制客户端启动前绑定控制端")
+            self._command_results.keep_until_read()
             self._dispatch_guard = DispatchGuard(
                 self._command_queue, self._command_results, self._ticket_lock, owner_closed,
             )

@@ -442,6 +442,48 @@ def test_reconcile_both_receipt_windows_without_inventing_a_final(pair):
     assert all(result.ticket != 2 for result in results)
 
 
+@pytest.mark.parametrize("operation", ["hover", "stop"])
+def test_revoked_burst_keeps_every_pending_final_until_both_readers_advance(pair, operation):
+    """A real ROS command queue can cancel more than one history window in a single poll."""
+    client, original = pair
+    ctrl = GroundStationRosController(source_id=client.source_id)
+    server = link._Link(Mock(ctrl=ctrl, sorties=0), original.channel, client.id)
+    count = RESULT_WINDOW + 1
+    if operation == "stop":
+        # A successful LAND and a later cancelled retry must keep separate identities.
+        for _ in range(2):
+            raw = ctrl.request_land()
+            server.tickets[raw] = {"op": "land", "number": raw, "lease_generation": 45}
+            client._pending[raw] = "land", 45
+        sent = server.guard.take()
+        server.guard.deliver(sent, lambda: ctrl._command_results.record(
+            sent.ticket, "land", True, "落地", source_id=ctrl.source_id, lease_generation=45,
+        ))
+    for _ in range(count - len(server.tickets)):
+        raw = ctrl.adjust_velocity(.1, 0, 0, 0)
+        server.tickets[raw] = {"op": "motion", "number": raw, "lease_generation": 45}
+        client._pending[raw] = "motion", 45
+    if operation == "stop":
+        server.guard.revoke()
+    else:
+        server._preempt(operation)
+    server._receipts()
+    assert not server.tickets and len(server.replies) == count
+    for _ in range(count):
+        server._flush()
+        client._accept(packets.receive(client.channel))
+    assert not client._pending
+    tickets = tuple(range(1, count + 1))
+    gap, results = reconcile_gap(0, client.results_after(0), tickets, client.wait_for_result)
+    assert list(gap) == [1] and tuple(r.ticket for r in results) == tickets
+    assert [r.ticket for r in results if r.success] == ([1] if operation == "stop" else [])
+    assert all(r.final for r in results)
+    assert server.mission.sorties == int(operation == "stop")
+    # Acknowledged overflow must not grow into a second history.
+    assert not ctrl.results_after(server.cursor) and not ctrl.wait_for_result(1, 0)
+    assert not client.results_after(results[-1].sequence) and not client.wait_for_result(1, 0)
+
+
 def test_seqpacket_limits_and_output_backpressure(pair, monkeypatch):
     client, server = pair
     client.channel.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)

@@ -17,7 +17,7 @@ PendingServices = dict[int, tuple[object, CommandRequest, float | None]]
 # 这两个请求没有配套的命令结果话题，服务受理后由各自的状态回读核对。
 _SERVICE_ONLY = frozenset({"navigation_mode", "avoidance_backend"})
 
-# 与机载结果发送上限和两端 DDS 历史一致。窗口外只保留最新票、在途和等待中的票。
+# 与机载结果发送上限和两端 DDS 历史一致。未读终态按票补查，不用加大增量窗口。
 RESULT_WINDOW = 512
 
 
@@ -89,6 +89,14 @@ class CommandResults:
         self._submitted: dict[int, tuple[str, str, int]] = {}
         self._waiters: Counter[int] = Counter()
         self._latest_ticket: dict[str, int] = {}
+        self._read_through: int | None = None
+        self._unread: dict[int, int] = {}
+
+    def keep_until_read(self) -> None:
+        """仅隔离链两端各自的单一游标使用。普通 ROS 客户端可能没有增量读者。"""
+        with self._condition:
+            if self._read_through is None:
+                self._read_through = self._sequence
 
     def submitted(self, command: CommandRequest, source_id: str) -> None:
         """在实际发送边界登记来源和命令，等待 Tag 或仍排队的票不接收回执。"""
@@ -109,6 +117,10 @@ class CommandResults:
         if (result is not None and result.sequence <= self._sequence - RESULT_WINDOW
                 and ticket not in self._submitted and ticket not in self._waiters
                 and ticket != self._latest_ticket.get(result.command)):
+            # 一次接管可撤销超过整个窗口的请求，先让读者按未决票补查终态。
+            if result.final and self._read_through is not None and result.sequence > self._read_through:
+                self._unread[ticket] = result.sequence
+                return
             del self._ticket_results[ticket]
 
     def service_result(self, ticket: int, command: str, success: bool, message: str, *, final: bool) -> None:
@@ -141,6 +153,13 @@ class CommandResults:
     def results_after(self, sequence: int) -> list[CommandResult]:
         """返回指定本地结果序号之后的增量事件。"""
         with self._condition:
+            # 传入的游标表示上次已经消费的位置，本次返回的增量仍可能需要补查。
+            if self._read_through is not None and sequence > self._read_through:
+                self._read_through = min(sequence, self._sequence)
+                for ticket, index in tuple(self._unread.items()):
+                    if index <= self._read_through:
+                        del self._unread[ticket]
+                        self._release_if_unused(ticket)
             return [result for result in self._results if result.sequence > sequence]
 
     def wait_for_result(
