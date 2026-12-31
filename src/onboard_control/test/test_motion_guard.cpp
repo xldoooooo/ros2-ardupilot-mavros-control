@@ -168,6 +168,33 @@ TEST(MotionGuard, TimedResumeCancelsReverseDriftBeforeStartingTheRemainingLeg)
   EXPECT_EQ(leg.guard().state(), State::kNormal);
 }
 
+TEST(MotionGuard, PassingTheGoalWhileCancellingDriftDoesNotDemandForwardProgress)
+{
+  // After crossing the endpoint the remaining leg points back. The FCU may still
+  // report the original direction while external velocity has just changed sign.
+  auto leg = begin(Method::kTrapezoidalProfile, Mode::kEnforce);
+  auto input = cruise(leg);
+  input.stationary_seconds = .6;
+  for (int i = 0; i < 180; ++i) {leg.advance(input);}
+  input.stationary_seconds = 0.;
+  input.measured.position = 10.1 * kAxis;
+  input.measured.velocity = .32 * kAxis;
+  input.external_velocity = .15 * kAxis.head<2>();
+  for (int i = 0; i < 50; ++i) {leg.advance(input);}
+  ASSERT_EQ(leg.guard().state(), State::kNormal);
+  input.external_velocity = -.05 * kAxis.head<2>();
+  for (int i = 0; i < 80; ++i) {
+    input.measured.position += kDt * input.measured.velocity;
+    const auto sample = leg.advance(input);
+    ASSERT_FALSE(sample.control.along_track.braking);
+    ASSERT_TRUE(sample.control.along_track.active());
+    ASSERT_DOUBLE_EQ(sample.control.along_track.forward_limit, 0.);
+    ASSERT_FALSE(sample.finished);
+  }
+  input.stationary_seconds = .6;
+  ASSERT_TRUE(leg.advance(input).control.along_track.braking);
+}
+
 TEST(MotionGuard, ASecondFreezeDuringReverseDriftCannotKeepApplyingThrust)
 {
   auto leg = begin(Method::kJerkLimitedSCurve, Mode::kEnforce);
@@ -247,6 +274,36 @@ TEST(MotionGuard, ABriefFreezeDoesNotBrakeAndABackwardsEstimateCannotIncreaseThr
       if (tick >= 50) {ASSERT_TRUE(sample.control.along_track.braking);}
     }
   }
+}
+
+TEST(MotionGuard, ThePositionTurningPointMayFollowACorroboratedVelocityReversal)
+{
+  MotionGuard guard;
+  guard.begin(Mode::kEnforce, Method::kPathFollow, Eigen::Vector3d::Zero(), 10. * kAxis, {});
+  GuidanceInput input{kDt};
+  input.position_error = .006;
+  input.stationary_seconds = 0.;
+  input.velocity_consistent = true;
+  input.measured.position = 10.05 * kAxis;
+  ControlReference reference;
+  reference.velocity = -.05 * kAxis;
+  guard.update(input, reference);
+  // During the final correction, velocity changes sign before the position turns.
+  // There is little net travel over 0.5 s, but both parts of the turn are real.
+  for (int i = 0; i < 50; ++i) {
+    input.measured.position += (i < 20 ? .00025 : -.0002) * kAxis;
+    input.measured.velocity = (i < 6 ? .01 : -.02) * kAxis;
+    input.external_velocity = input.measured.velocity.head<2>();
+    ASSERT_FALSE(guard.update(input, reference).brake);
+  }
+  // At the same distance from the endpoint a real freeze must still be detected.
+  input.measured.velocity.setZero();
+  input.external_velocity->setZero();
+  for (int i = 1; i <= 55; ++i) {
+    input.stationary_seconds = i * kDt;
+    guard.update(input, reference);
+  }
+  ASSERT_EQ(guard.state(), State::kBraking);
 }
 
 TEST(MotionGuard, OneSchedulingGapDoesNotCertifyAConflictOrARecovery)

@@ -54,6 +54,7 @@ private:
   Eigen::Vector2d goal_{Eigen::Vector2d::Zero()};
   double cruise_{}, acceleration_{}, deceleration_{};
   double origin_{}, resolution_{}, stalled_time_{}, direction_{};
+  bool reverse_in_window_{};  // A corroborated velocity reversal can precede the position turn.
   double conflict_time_{}, clear_time_{}, speed_time_{};
   bool stopped_{}, need_raw_{}, need_aux_{}, need_velocity_{}, holding_clock_{};
   bool wait_for_progress_{}, settling_{};  // Cancel residual retreat before starting a timed leg.

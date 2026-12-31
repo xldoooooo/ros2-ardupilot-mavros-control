@@ -82,6 +82,7 @@ bool MotionGuard::stalled(const GuidanceInput & input, double requested, bool ve
     direction_ = std::copysign(1., requested);
     origin_ = position;
     stalled_time_ = resolution_ = 0.;
+    reverse_in_window_ = false;
     return false;
   }
   if (!waiting) {
@@ -94,14 +95,22 @@ bool MotionGuard::stalled(const GuidanceInput & input, double requested, bool ve
   // Re-anchor a real retreat before the aircraft starts moving forward again. Keep
   // the full-window threshold for reverse motion so jitter cannot move both anchors.
   const double retreat = std::max(resolution_, kProgressRatio * std::abs(requested) * kConfirmation);
-  if (progress >= resolution_ || (verified_reverse && progress <= -retreat) ||
+  // During drift cancellation the clock is paused. Travel in either direction is
+  // evidence of motion. Otherwise a turn needs support in this same observation window.
+  const bool corroborated = !waiting && input.velocity_consistent && input.local_progressing &&
+    input.external_velocity && input.stationary_seconds && *input.stationary_seconds < kDebounce &&
+    input.position_error && *input.position_error < kReleaseRatio * kMismatch;
+  const bool retreating = settling_ || verified_reverse || (corroborated && reverse_in_window_);
+  if (progress >= resolution_ || (retreating && progress <= -retreat) ||
     std::abs(remaining) <= kCaptureDistance)
   {
     origin_ = position;
     stalled_time_ = resolution_ = 0.;
+    reverse_in_window_ = false;
   } else if (waiting && progress <= -resolution_) {
     origin_ = position;
   }
+  reverse_in_window_ = corroborated && (reverse_in_window_ || verified_reverse);
   return stalled_time_ >= kConfirmation;
 }
 
