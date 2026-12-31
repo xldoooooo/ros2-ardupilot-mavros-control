@@ -10,6 +10,8 @@ import math
 
 import numpy as np
 
+from ..flight_log import open_log
+from ..flight_rows import timed_columns
 from ..metrics import resolution, stats
 from .parameters import HOME
 
@@ -44,39 +46,39 @@ def _angle(a, b):
 
 
 def _dataflash(path):
-    from pymavlink import mavutil
-
+    """Read full-rate SIM truth and external poses. Axis conversion belongs to this study."""
     files = sorted((path / "sitl/logs").glob("*.BIN"))
     if not files:
         raise FileNotFoundError("缺少本次 SITL 的 DataFlash BIN，无法独立核验")
-    sim, sim2, vision = [], [], []
+    fields = {
+        "SIM": ("TimeUS", "Q1", "Q2", "Q3", "Q4"),
+        "SIM2": ("TimeUS", "PE", "PN", "PD", "VE", "VN", "VD"),
+        "VISP": ("TimeUS", "RTimeUS", "CTimeMS", "Ign", "PY", "PX", "PZ", "PErr", "AErr"),
+    }
+    tables = {name: [] for name in fields}
     for file in files:
-        log = mavutil.mavlink_connection(str(file))
-        try:
-            while (row := log.recv_match(type=["SIM", "SIM2", "VISP"])) is not None:
-                if row.get_type() == "SIM2":
-                    sim2.append([row.TimeUS, row.PE, row.PN, -row.PD, row.VE, row.VN, -row.VD])
-                elif row.get_type() == "SIM":
-                    sim.append([row.TimeUS, row.Q1, row.Q2, row.Q3, row.Q4])
-                else:
-                    vision.append(
-                        [
-                            row.TimeUS,
-                            row.RTimeUS,
-                            row.CTimeMS,
-                            row.Ign,
-                            row.PY,
-                            row.PX,
-                            -row.PZ,
-                            row.PErr,
-                            row.AErr,
-                        ]
-                    )
-        finally:
-            log.close()
-    if not sim or not sim2 or not vision:
+        with open_log(file, allow_truncated_tail=True) as log:
+            for name, labels in fields.items():
+                if name not in log.counts:
+                    continue
+                previous = int(tables[name][-1]["TimeUS"][-1]) if tables[name] else None
+                try:
+                    columns = timed_columns(log, name, labels, previous_us=previous)
+                except ValueError as exc:
+                    raise ValueError(f"{file.name} · {exc}") from exc
+                for down in ("PD", "VD", "PZ"):
+                    if down in columns:
+                        columns[down] *= -1
+                tables[name].append(columns)
+    if not all(tables.values()):
         raise ValueError("本次日志缺少 SIM、SIM2 或 VISP 记录")
-    return np.asarray(sim), np.asarray(sim2), np.asarray(vision)
+    # Keep integer timestamps separate from float samples until matching is complete.
+    def join(parts):
+        if len(parts) == 1:
+            return parts[0]
+        return {key: np.concatenate([p[key] for p in parts]) for key in parts[0]}
+
+    return tuple(join(parts) for parts in tables.values())
 
 
 def _sim_state(stream, truth, wall, position):
@@ -141,6 +143,8 @@ def _sim_state(stream, truth, wall, position):
 
 def _cross_check(sim, sim2, source_us, position, quaternion, tick_us):
     """SIM2 is written inside fill_fdm before stop_clock. SIM records current HAL time."""
+    sim = np.column_stack(tuple(sim.values()))
+    sim2 = np.column_stack(tuple(sim2.values()))
 
     def error(rows, shift, values):
         stamps = rows[:, 0] + shift
@@ -174,22 +178,23 @@ def _vision(rows, streams, truth):
     """Match FCU VISP.RTimeUS to actual MAVROS source stamps, not to receipt time."""
     mapping = {r["stamp_ns"] // 1000: r["source_s"] for r in truth}
     sent = {r["stamp_ns"] // 1000: r["pose"] for r in streams["extnav"]}
-    paired = [r for r in rows if r[1] in mapping and r[1] in sent]
+    remote = rows["RTimeUS"].tolist()
+    paired = [i for i, stamp in enumerate(remote) if stamp in mapping and stamp in sent]
     out = {
-        "total": len(rows),
-        "not_ignored": int(sum(rows[:, 3] == 0)),
+        "total": len(remote),
+        "not_ignored": int(np.count_nonzero(rows["Ign"] == 0)),
         "paired": len(paired),
-        "position_noise_m": stats(rows[:, 7]),
-        "yaw_noise_rad": stats(rows[:, 8]),
+        "position_noise_m": stats(rows["PErr"]),
+        "yaw_noise_rad": stats(rows["AErr"]),
     }
     if paired:
-        source = np.asarray([mapping[r[1]] for r in paired])
-        expected = np.asarray([sent[r[1]][:3] for r in paired])
-        actual = np.asarray(paired)
+        source = np.asarray([mapping[remote[i]] for i in paired])
+        expected = np.asarray([sent[remote[i]][:3] for i in paired])
+        actual = np.column_stack([rows[key][paired] for key in ("PY", "PX", "PZ")])
         out.update(
-            receive_minus_source_ms=stats(actual[:, 0] * 0.001 - source * 1e3),
-            corrected_minus_source_ms=stats(actual[:, 2] - source * 1e3),
-            xyz_m=stats(np.linalg.norm(expected - actual[:, 4:7], axis=1)),
+            receive_minus_source_ms=stats(rows["TimeUS"][paired] * 0.001 - source * 1e3),
+            corrected_minus_source_ms=stats(rows["CTimeMS"][paired] - source * 1e3),
+            xyz_m=stats(np.linalg.norm(expected - actual, axis=1)),
         )
     return out
 

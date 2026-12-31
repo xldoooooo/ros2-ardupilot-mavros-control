@@ -128,8 +128,9 @@ def _dataflash(record):
     """Reuse the P7 primary-lane motion and VISP method, strictly within each ARM interval."""
     truth, external = record.streams["truth"], record.streams["extnav"]
     flights, errors = [], []
-    sources = np.fromiter((r["stamp_ns"] // 1000 for r in truth), dtype=np.int64)
-    sent = np.fromiter((r["stamp_ns"] // 1000 for r in external), dtype=np.int64)
+    # Match the unsigned wire clock on both sides. Mixed int64/uint64 comparisons lose precision.
+    sources = np.fromiter((r["stamp_ns"] // 1000 for r in truth), dtype=np.uint64)
+    sent = np.fromiter((r["stamp_ns"] // 1000 for r in external), dtype=np.uint64)
     for path in sorted((record.path / "sitl/logs").glob("*.BIN")):
         try:
             if not path.resolve().is_relative_to(record.path):
@@ -142,7 +143,7 @@ def _dataflash(record):
                 # Same microsecond pairing as sitl.study._vision. Never subtract
                 # wall-clock RTimeUS directly from FCU-local TimeUS.
                 vision = [v for v in flight.extnav if v["valid"] and v.get("remote_us")]
-                remote = np.fromiter((v["remote_us"] for v in vision), dtype=np.int64)
+                remote = np.fromiter((v["remote_us"] for v in vision), dtype=np.uint64)
                 i, j = _matches(sent, remote)
                 k, p = _matches(sources, remote[j])
                 delays, distances, times = [], [], []

@@ -66,6 +66,7 @@ from .world_panel import WorldPanel, preview_pose
 FILE_ERRORS = (OSError, ValueError, TypeError, IndexError, KeyError, AttributeError, yaml.YAMLError)
 # These are entry points only. The record keeps the original run mode and imaging backend.
 QUICK, FIDELITY, EXPLORE, BATCH = ("快速仿真", "高保真仿真", "场景探索", "后台实验")
+LOG_INTERVALS = "读取飞控日志区间"  # This child lists boundaries only, without rendering.
 
 
 def _summary(text):
@@ -85,6 +86,8 @@ def _mode_name(manifest):
         return "样例 · 无 EKF 和校准服务"
     if manifest["mode"] == "flight":
         flight = manifest["flight"]
+        if "segment" in flight:
+            return f"实飞轨迹 · {Path(flight['file']).name} · EV 空中片段 {flight['segment']}"
         return f"实飞轨迹 · {Path(flight['file']).name} · 第 {flight['number']} 航次"
     options = manifest["experiment"]
     strategy = STRATEGY.get(strategy_key(options), "未知策略")
@@ -990,13 +993,26 @@ class WorkbenchWindow(QMainWindow):
         self.examples.setEnabled(not self.examples.isEmpty())
 
     def pick_log(self):
-        """Render a local BIN on the current scene, independent of SITL or ROS."""
+        """Read the small ARM/EV catalog in a child, keeping the editor responsive."""
         path, _ = QFileDialog.getOpenFileName(self, "选择飞控日志", "", "DataFlash (*.BIN *.bin)")
         if path:
-            number, ok = QInputDialog.getInt(self, "生成实飞轨迹回放",
-                                              "航次编号（从 1 开始）\n沿用当前场景与镜头，仅生成虚拟画面。", 1, 1)
+            self.log_intervals = Path(self.temp.name) / f"{run_name()}.json"
+            self._start(Path(path), ["from-log", path, "--intervals", "--output", str(self.log_intervals)],
+                        job=LOG_INTERVALS)
+
+    def _pick_interval(self, path):
+        """Offer recorded identities instead of guessing an ARM number for a missing start."""
+        try:
+            choices = json.loads(self.log_intervals.read_text(encoding="utf-8"))
+            items = {item["label"]: item for item in choices}
+            label, ok = QInputDialog.getItem(self, "生成实飞轨迹回放",
+                                             "ARM 航次与 EV 空中片段独立编号。沿用当前场景和镜头。",
+                                             list(items), 0, False)
             if ok:
-                self.launch(flight=(path, number))
+                item = items[label]
+                self.launch(flight=(path, item["number"], item["kind"]))
+        except FILE_ERRORS as exc:
+            self.warn(f"无法读取航次目录  {exc}")
 
     def pick_video(self):
         path, _ = QFileDialog.getOpenFileName(self, "打开实拍录像", "", "录像 (*.mkv *.mp4 *.mov)")
@@ -1622,6 +1638,9 @@ class WorkbenchWindow(QMainWindow):
             details(self, job, self.evidence.log.toPlainText())
         elif code:
             self.warn(self.experiment.last_line or f"{job} 退出码 {code}")
+        elif job == LOG_INTERVALS:
+            if not self.closing:
+                self._pick_interval(output)
         elif job == EXPLORE:
             self.tip.setText("场景探索已结束。请通过场景菜单导入 UE 导出的布局。")
         else:

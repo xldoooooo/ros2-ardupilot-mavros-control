@@ -1,0 +1,2 @@
+# 仅隔离 SITL 工作进程的实时遥测及 MAVLink 协议测试需要。
+pymavlink>=2.4,<3

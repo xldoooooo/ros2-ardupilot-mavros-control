@@ -26,7 +26,9 @@ bash scripts/ground/setup_ground_station.sh
 
 默认安装 `ground_station`，无需指定界面版本，也无需 RViz2 和 robot_state_publisher。
 
-安装脚本创建 `.venv`、构建接口、模型与校准相关的五个 ROS 包，执行包级测试并安装菜单入口。宿主无需构建机载控制器或 Odin 驱动。[GUI 依赖](../requirements-gui.txt)直接声明 `pymavlink`，用于遥测和 BIN 导入。`correction_native` 使用 Ubuntu 的 `python3-opencv` 和匹配的开发头文件与动态库。
+安装脚本创建 `.venv`、构建接口、模型与校准相关的五个 ROS 包，执行包级测试并安装菜单入口。宿主无需构建机载控制器或 Odin 驱动。`correction_native` 使用 Ubuntu 的 `python3-opencv` 和匹配的开发头文件与动态库。
+
+默认安装会在本机编译[离线 BIN 索引器](../visual_simulation/flight_log/README.md)。升级后可在项目根目录单独运行 `.venv/bin/python -m visual_simulation.flight_log.build`。构建失败时仍可打开已有记录。[GUI 依赖](../requirements-gui.txt)不含 pymavlink，只有选择 `--with-sitl` 才会安装[隔离遥测依赖](../visual_simulation/sitl/requirements.txt)。
 地面站安装同时构建[自由飞行离线预览](free-flight.md)的 C++ 扩展。已有地面站可单独运行 `bash scripts/ground/build_free_flight.sh` 后重开，机载端无需安装。
 
 GitHub 直连不可用时，可在与远端核对过 `main` 的开发机用 `git bundle create project.bundle main` 生成源码包，在目标用 `git clone -b main project.bundle <项目目录>` 安装，并把 `origin` 改回项目的 GitHub URL。构建仍在目标机执行。
@@ -54,6 +56,7 @@ bash scripts/ground/setup_ground_station.sh --with-sitl
 ```bash
 source scripts/lib/runtime_common.bash
 runtime_source_environment_file "$PWD/config/host.local.env"
+.venv/bin/python -m pip install -r visual_simulation/sitl/requirements.txt
 bash visual_simulation/build_sitl.sh --source
 .venv/bin/python -B -m visual_simulation.sitl.versions
 ```

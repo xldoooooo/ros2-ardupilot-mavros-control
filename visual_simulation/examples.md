@@ -32,17 +32,23 @@ d=$v/local/examples/tag13
 
 ## 从本机飞控日志生成轨迹和画面
 
-导入依赖 `pymavlink`，[地面站依赖](../requirements-gui.txt)已包含此包。仅离线导入可在项目虚拟环境安装 `pymavlink`。用本机 ArduPilot DataFlash BIN，`--list` 只列航次，`--flight 1` 选第一段，`--all` 生成全部可用航次。可将 `tag13` 换成已重建的[现场底图 field](field/README.md)。
+选择已停止写入的本机 ArduPilot DataFlash BIN。首次使用或更新索引器后运行[构建命令](flight_log/README.md)。`--intervals` 快速列出 ARM 航次和 EV 空中片段，`--list` 计算历史航次的轨迹摘要。两者都不生成画面。可将 `tag13` 换成已重建的[现场底图 field](field/README.md)。
 
 ```bash
 log=/path/to/00000045.BIN
 d=visual_simulation/local/examples/flight45
+.venv/bin/python -m visual_simulation.flight_log.build
+.venv/bin/python -m visual_simulation from-log "$log" --intervals
 .venv/bin/python -m visual_simulation from-log "$log" --list
 .venv/bin/python -m visual_simulation from-log "$log" --all --scene tag13 --output "$d"
 .venv/bin/python -m visual_simulation workbench --record "$d/flight-01"
+
+# 只回放第一个有离地标记的片段，即使日志开头没有 ARM
+.venv/bin/python -m visual_simulation from-log "$log" --segment 1 --scene tag13 --output "$d/ev-01"
 ```
 
-- [导入器](flight.py)只读本机文件，按 `ARM` 开始记录从 1 编号，使用 `XKF4.PI` 指定的 `XKF1.C`。每段写入独立目录，附 `track.csv`、时间线、虚拟下视帧及复现命令。`VISP` 可用时单独保留，忽略标志会中断有效轨迹。
+- [导入器](flight.py)保留 `--flight 1`、`--all` 和科研复算 `file.BIN#1` 的 ARM 编号。`--segment` 独立按 EV 28 离地顺序从 1 编号，以 EV 18 标记落地。缺 ARM 起点、未记录离地或未闭合会在目录中注明。
+- 每段使用 `XKF4.PI` 指定的 `XKF1.C`，写入独立目录，附 `track.csv`、时间线、虚拟下视帧及复现命令。`VISP` 可用时单独保留，忽略标志会中断有效轨迹。
 - 沿用 EKF 局部原点，按 NED/FRD 转 ENU/FLU。先确认场景与记录的原点、轴向和地面高度适配。导入器不会自动平移、旋转或缩放到航线。回放按日志位姿生成虚拟画面，实拍录像请走「打开实拍录像」。
 - 记录按原采样时间保存主 EKF 位姿和速度。画面取到期后首个有效位姿，不补造曝光或 Odin raw。光心低于地面时保留轨迹并注明缺帧。实飞估计没有独立真值，不参与仿真误差评分，也不执行校准或重新控制。
 - 「回放 → 本机示例」列出 `local/examples/tag13/<组名>` 和 `local/examples/<日志名>/flight-XX` 中已有的记录。`local/` 里的现场纹理、原始资料与生成记录仅保存在本机。

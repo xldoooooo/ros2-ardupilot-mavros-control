@@ -174,6 +174,29 @@ def test_tag_examples_and_log_import_are_separate_from_launch(window, tmp_path, 
         w._done(130)
 
 
+def test_log_picker_lists_intervals_before_rendering_an_ev_segment(window, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog, QInputDialog
+
+    from visual_simulation.workbench import processes
+
+    calls = []
+    monkeypatch.setattr(processes, "RUNS", tmp_path)
+    monkeypatch.setattr(processes.Child, "start", lambda self, program, args: calls.append(args))
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: ("local.BIN", ""))
+    monkeypatch.setattr(QInputDialog, "getItem", lambda parent, title, prompt, items, *_: (items[1], True))
+    window.pick_log()
+    listing, = calls
+    assert listing[2:5] == ["from-log", "local.BIN", "--intervals"]
+    catalog = [{"kind": "ARM", "number": 1, "label": "ARM 1"},
+               {"kind": "EV", "number": 1, "label": "EV 1 · 缺少 ARM 起点"}]
+    Path(listing[listing.index("--output") + 1]).write_text(json.dumps(catalog))
+    window._done(0)
+    try:
+        assert len(calls) == 2 and calls[1][2:6] == ["from-log", "local.BIN", "--segment", "1"]
+    finally:
+        window._done(130)
+
+
 def test_motion_compares_truth_at_each_source_time_and_marks_unsampled_gaps(window, tmp_path):
     w = window
     camera = load_camera("standard")

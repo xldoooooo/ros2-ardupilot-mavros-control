@@ -29,8 +29,11 @@ def test_custom_gui_python_does_not_mask_a_missing_worker_dependency(monkeypatch
     monkeypatch.setattr(versions, "ROOT", tmp_path)
     monkeypatch.setattr(versions, "find_spec", lambda name: object())
     worker = _file(tmp_path / ".venv/bin/python", "#!/bin/sh\nexit 1\n", executable=True)
-    assert any(str(worker) in issue and "pymavlink" in issue and "requirements-gui.txt" in issue
+    assert any(str(worker) in issue and "pymavlink" in issue and "sitl/requirements.txt" in issue
                for issue in versions.host_issues())
+    _file(worker, "#!/bin/sh\nexit 0\n", executable=True)
+    monkeypatch.setattr(versions, "find_spec", lambda name: None)
+    assert not any("pymavlink" in issue for issue in versions.host_issues())
 
 
 def test_stale_generated_lease_fields_fail_before_switch_without_imports(monkeypatch, tmp_path):

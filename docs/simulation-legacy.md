@@ -22,7 +22,7 @@
 
 ## 依赖和外部调用方
 
-- 原 ArduPilot `5390960a9d` 通过 MAVProxy 占用 TCP 5760，默认转发 UDP 14550，仓内未找到依赖该转发或控制台的业务。隔离栈以 Telemetry 接 5760，MAVROS 接 5762，关闭 GCS 转发。仅保留 [pymavlink](../requirements-gui.txt) 供遥测、[BIN 导入](../visual_simulation/flight.py)、[离线复核](../visual_simulation/sitl/study.py)和参数测试使用。旧脚本路径仅用于推导 ArduPilot 根目录，优先设置 `ARDUPILOT_ROOT`，见[安装说明](ground-station-deployment.md#媒体与本地仿真)。
+- 原 ArduPilot `5390960a9d` 通过 MAVProxy 占用 TCP 5760，默认转发 UDP 14550，仓内未找到依赖该转发或控制台的业务。隔离栈以 Telemetry 接 5760，MAVROS 接 5762，关闭 GCS 转发。[pymavlink](../visual_simulation/sitl/requirements.txt) 仅用于隔离遥测和参数协议测试。[BIN 导入](../visual_simulation/flight.py)和[离线复核](../visual_simulation/sitl/study.py)共用[本地读取器](../visual_simulation/flight_log/README.md)。旧脚本路径仅用于推导 ArduPilot 根目录，优先设置 `ARDUPILOT_ROOT`，见[安装说明](ground-station-deployment.md#媒体与本地仿真)。
 - [桌面和登录项](../ground_station_core/startup.py)、`start_ground_all.sh` 和 `start_ground_v5.sh` 都进入[公共启动壳](../scripts/ground/start_ground_station.sh)。信号发给本次 GUI 并等候收尾。升级前已运行的壳若在退出时传入原清理参数，程序直接退出，避免重新开窗或扫描其他实例。
 - HZ 的 `F:\WSL\HZ-Ground.cmd` 转发到 `HZ-SITL.cmd ground`，再由 `hz_sitl.py` 取得 F 盘预留、加载 WSL 环境并进入 `scripts/ground/start_ground_v5.sh`。后者将参数原样转交公共启动壳。普通命令通过 `-m visual_simulation` 进入 CLI。两条调用链和 `--watch` 参数均须保留。
 - mini2 的 `mini2-stability.service` 调用外部 `~/.local/lib/mini2-stability/exercise.py`。P6 已将脚本改为只识别原窗口的隔离巡检会话，通过 Alt+1 / Alt+2 和「临时连接」访问专用回环站点。要求人工先打开已升级的[隔离巡检](../visual_simulation/station.md)并断开上位机。旧桌面或实机窗口会被拒绝。退出仅断开压测自己的连接，保留操作者的窗口及持久配置。脚本不随仓库部署，核验时用户级压测服务为 `static`、`inactive`。

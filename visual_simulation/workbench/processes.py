@@ -61,8 +61,9 @@ def prepare_run(scene, camera, mode, options, seed, parent=None, *, flight=None)
     output = base / "record"
     command = ["run", "--mode", mode]
     if flight:
-        path, number = flight
-        command = ["from-log", str(path), "--flight", str(number)]
+        path, number, kind = (*flight, "ARM") if len(flight) == 2 else flight
+        option = {"ARM": "--flight", "EV": "--segment"}[kind]
+        command = ["from-log", str(path), option, str(number)]
     command.extend(["--scene", str(scene_file)])
     if "camera" in inputs:
         command.extend(["--camera", str(base / "camera.yaml")])
