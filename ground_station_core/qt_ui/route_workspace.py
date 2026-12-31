@@ -153,7 +153,6 @@ class RouteWorkspace(QWidget):
         elif self.width() < 1030:
             self.splitter.setSizes((380, 620))
         else:
-            # 默认宽度仍能在手动页并排显示五个状态块。
             self.splitter.setSizes((550, 450))
 
     def resizeEvent(self, event):

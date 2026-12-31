@@ -391,24 +391,12 @@ def test_manual_tooltips_and_detailed_increment_state() -> None:
         assert details.metrics["俯仰"].text() == "-4.2°"
         assert details.metrics["滚转"].text() == "+7.6°"
 
-        # 宽屏的五个状态块按指定顺序展示。
-        status_chips = (
-            panel.control_authority_chip,
-            panel.autopilot_mode_chip,
-            panel.battery_status_chip,
-            panel.communication_rate_chip,
-            panel.last_manual_command_chip,
-        )
-        chip_positions = [
-            chip.mapTo(panel.manual_card, QPoint(0, 0)).x() for chip in status_chips
-        ]
-        assert chip_positions == sorted(chip_positions)
-        assert panel.autopilot_mode_chip.text() == "飞控模式 · GUIDED"
-        assert panel.battery_status_chip.text() == "电池 · 74%"
-        assert panel.battery_status_chip.property("tone") == "good"
-        assert panel.communication_rate_chip.text() == "通讯频率 · 9.98 Hz"
-        assert panel.communication_rate_chip.property("tone") == "good"
-        assert "age" not in panel.communication_rate_chip.text()
+        assert not panel.manual_card.findChildren(QLabel, "manualStatusChip")
+        assert panel.mode_summary_value.text() == "GUIDED"
+        assert panel.battery_summary_value.text() == "74"
+        assert panel.battery_summary_value.property("tone") == "good"
+        assert panel.rate_summary_value.text() == "9.98"
+        assert panel.rate_summary_value.property("tone") == "good"
 
         # 实测量常驻顶部，指令量保留在手动操纵区。
         assert [
@@ -455,8 +443,8 @@ def test_manual_tooltips_and_detailed_increment_state() -> None:
         _close_window(window)
 
 
-def test_manual_status_chip_thresholds_and_battery_mode_format() -> None:
-    """通讯与电池状态块使用可调阈值，仿真/实机不混显单位。"""
+def test_flight_header_thresholds_and_manual_layout() -> None:
+    """顶部电池、状态频率保留阈值与单位，窄屏手操控件不裁切。"""
     snapshot = replace(
         _operational_snapshot(armed=True),
         battery_valid=True,
@@ -464,7 +452,6 @@ def test_manual_status_chip_thresholds_and_battery_mode_format() -> None:
         battery_percentage=SIMULATION_BATTERY_GOOD_PERCENTAGE,
         status_rate_hz=STATUS_RATE_TARGET_HZ,
     )
-    from tests.support.qt import _wait_for
 
     window, ros = _window(snapshot)
     try:
@@ -483,9 +470,9 @@ def test_manual_status_chip_thresholds_and_battery_mode_format() -> None:
         for voltage, tone in hardware_cases:
             ros.current_snapshot = replace(snapshot, battery_voltage=voltage)
             window._refresh()
-            assert panel.battery_status_chip.text() == f"电池 · {voltage:.2f} V"
-            assert panel.battery_status_chip.property("tone") == tone
-            assert "%" not in panel.battery_status_chip.text()
+            assert panel.battery_summary_value.text() == f"{voltage:.2f}"
+            assert panel.battery_summary_value.property("tone") == tone
+            assert panel.battery_unit.text() == "V"
 
         window._connection_mode = "simulation"
         simulation_cases = (
@@ -500,11 +487,9 @@ def test_manual_status_chip_thresholds_and_battery_mode_format() -> None:
                 battery_percentage=percentage,
             )
             window._refresh()
-            assert panel.battery_status_chip.text() == (
-                f"电池 · {percentage * 100.0:.0f}%"
-            )
-            assert panel.battery_status_chip.property("tone") == tone
-            assert " V" not in panel.battery_status_chip.text()
+            assert panel.battery_summary_value.text() == f"{percentage * 100.0:.0f}"
+            assert panel.battery_summary_value.property("tone") == tone
+            assert panel.battery_unit.text() == "%"
 
         rate_cases = (
             (STATUS_RATE_TARGET_HZ - STATUS_RATE_TOLERANCE_HZ, "good"),
@@ -515,68 +500,9 @@ def test_manual_status_chip_thresholds_and_battery_mode_format() -> None:
         for rate, tone in rate_cases:
             ros.current_snapshot = replace(snapshot, status_rate_hz=rate)
             window._refresh()
-            assert panel.communication_rate_chip.text() == (f"通讯频率 · {rate:.2f} Hz")
-            assert panel.communication_rate_chip.property("tone") == tone
-            assert "age" not in panel.communication_rate_chip.text()
+            assert panel.rate_summary_value.text() == f"{rate:.2f}"
+            assert panel.rate_summary_value.property("tone") == tone
 
-        # 常见的 9.xx/10.xx 位数变化不得改变组件或后续状态块的位置。
-        ros.current_snapshot = replace(snapshot, status_rate_hz=10.0)
-        window._refresh()
-        window.resize(1600, 920)
-        _wait_for(lambda: window.width() == 1600 and window.height() == 920)
-        # 原生桌面还会投递布局请求；稳定后再测数值位数变化是否引发移动。
-        QTest.qWait(30)
-        stable_widths = []
-        following_chip_positions = []
-        for rate in (10.00, 9.99, 10.00, 9.98):
-            ros.current_snapshot = replace(snapshot, status_rate_hz=rate)
-            window._refresh()
-            _application().processEvents()
-            stable_widths.append(panel.communication_rate_chip.width())
-            following_chip_positions.append(
-                panel.last_manual_command_chip.mapTo(
-                    panel.manual_card, QPoint(0, 0)
-                ).x()
-            )
-        assert len(set(stable_widths)) == 1
-        assert len(set(following_chip_positions)) == 1
-
-        # 最小宽度不是固定/最大宽度，异常的更长内容仍能响应式扩展。
-        ros.current_snapshot = replace(snapshot, status_rate_hz=100.0)
-        window._refresh()
-        _application().processEvents()
-        assert panel.communication_rate_chip.width() > stable_widths[0]
-        assert (
-            panel.communication_rate_chip.width()
-            >= panel.communication_rate_chip.sizeHint().width()
-        )
-
-        # 最小窗口使用较长实机文字时也不裁字。
-        window._connection_mode = "hardware"
-        ros.current_snapshot = replace(
-            snapshot,
-            autopilot_mode="STABILIZE",
-            battery_voltage=HARDWARE_BATTERY_GOOD_VOLTAGE - 0.05,
-        )
-        window._refresh()
-        panel.last_manual_command_chip.setText("最近指令 · 355.7 s")
-        window.resize(1180, 700)
-        QTest.qWait(30)
-        chips = (
-            panel.control_authority_chip,
-            panel.autopilot_mode_chip,
-            panel.battery_status_chip,
-            panel.communication_rate_chip,
-            panel.last_manual_command_chip,
-        )
-        assert panel._manual_status_wrapped is True
-        chip_bounds = []
-        for chip in chips:
-            bounds = chip.rect().translated(chip.mapTo(panel.manual_card, QPoint()))
-            assert panel.manual_card.rect().contains(bounds)
-            assert not any(bounds.intersects(other) for other in chip_bounds)
-            chip_bounds.append(bounds)
-            assert chip.width() >= chip.sizeHint().width()
         # 分数缩放下坐标选择和两组方向键同时可用，不用左右滚动切换摇杆。
         window.resize(911, 512)
         QTest.qWait(60)
@@ -904,7 +830,8 @@ def test_virtual_sticks_layout_restores_and_fits_short_screen() -> None:
         panel = window.operations
         sticks = panel.virtual_sticks
         assert sticks.isVisible() and sticks.left.offset.isNull() and sticks.right.offset.isNull()
-        assert window.workspace.pages.currentWidget().horizontalScrollBar().maximum() == 0
+        page = window.workspace.pages.currentWidget()
+        assert page.horizontalScrollBar().maximum() == page.verticalScrollBar().maximum() == 0
         for item in (panel.layout_button, panel.key_strength, *panel.feel_group.buttons(),
                      panel.stick_control, sticks.left, sticks.right):
             assert item.visibleRegion().contains(item.rect().center())
@@ -1078,8 +1005,7 @@ def test_operations_layout_and_us_mode_manual_controls() -> None:
         # 实际位姿常驻，目标位姿、jitter/miss 等工程信息默认折叠。
         assert panel.manual_summary_panel.isVisible()
         assert panel.altitude_summary_value.text() == "+0.00"
-        assert panel.control_authority_chip.text() == "控制权 · 已取得"
-        assert "尚未发送" in panel.last_manual_command_chip.text()
+        assert window.link_badge.value_label.text() == "已取得控制权"
         assert not panel.engineering_panel.isVisible()
         panel.engineering_toggle.click()
         _application().processEvents()
@@ -1158,7 +1084,6 @@ def test_manual_coordinate_modes_and_independent_stick_sensitivity() -> None:
         QTest.keyClick(window, Qt.Key.Key_I)
         _application().processEvents()
         assert ros.calls[-1][1] == (VELOCITY_SCALE * 0.5, 0.0, 0.0, 0.0)
-        assert "尚未发送" not in panel.last_manual_command_chip.text()
     finally:
         _close_window(window)
 

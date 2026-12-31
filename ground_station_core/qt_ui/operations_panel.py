@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-import time
 
 from PySide6.QtCore import QEvent, QPointF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
@@ -208,8 +207,8 @@ class OperationsPanel(QWidget):
 
     # 齿轮与 Wi-Fi 均使用紧凑正方形，给最小窗口下的两个文字按钮保留宽度。
     _AUXILIARY_BUTTON_SIZE = CONTROL_HEIGHT
-    # 窄窗口改用两行状态布局，避免五个状态块文字被裁切。
-    _STATUS_WRAP_WIDTH = 690
+    # 窄栏收紧手操卡片和经典底盘，虚拟双杆优先保留手感切换。
+    _COMPACT_MANUAL_WIDTH = 690
     # 跨行时给连接控件和动态条保留约 820 个逻辑像素。
     _TALL_ACTIONS_WIDTH = 1210
 
@@ -230,7 +229,7 @@ class OperationsPanel(QWidget):
         super().__init__(parent)
         self._origin = tuple(DEFAULT_GPS_ORIGIN)
         self._latest_yaw = 0.0
-        self._last_manual_command_at: float | None = None
+        self._compact_manual: bool | None = None
         root = QGridLayout(self)
         root.setColumnStretch(0, 1)
         root.setContentsMargins(0, 0, 0, 0)
@@ -242,7 +241,7 @@ class OperationsPanel(QWidget):
         manual_layout.setContentsMargins(0, 0, 0, 0)
         self.manual_card = self._build_manual_card()
         manual_layout.addWidget(self.manual_card)
-        self._arrange_manual_status(wrapped=False)
+        self._arrange_manual_card(compact=False)
         self.flight_card = self._build_flight_card()
         self.engineering_panel = FlightDetails(
             self.origin_summary, self.takeoff_speed_input, self.land_speed_input,
@@ -306,7 +305,7 @@ class OperationsPanel(QWidget):
     def eventFilter(self, watched, event):  # noqa: N802
         """手动面板与常驻飞行条的宽度独立变化。"""
         if watched is self.manual_card and event.type() == QEvent.Type.Resize:
-            self._arrange_manual_status(event.size().width() < self._STATUS_WRAP_WIDTH)
+            self._arrange_manual_card(event.size().width() < self._COMPACT_MANUAL_WIDTH)
         if watched is self.telemetry_summary and event.type() == QEvent.Type.Resize:
             width = event.size().width()
             # 最长带符号坐标占 8 个等宽字符。单位放标题行，窄屏仍保留两位小数。
@@ -320,26 +319,21 @@ class OperationsPanel(QWidget):
                     repolish(label)
         return super().eventFilter(watched, event)
 
-    def _arrange_manual_status(self, wrapped: bool) -> None:
-        """先让两个底盘并排可用，次要状态在下方按三列或五列排布。"""
-        if self._manual_status_wrapped is wrapped:
+    def _arrange_manual_card(self, compact: bool) -> None:
+        """窄栏减少留白，保持八个动作按钮的位置和大小。"""
+        if self._compact_manual is compact:
             return
-        self._manual_status_wrapped = wrapped
-        self._arrange_trial_header()
-        layout = self.manual_status_chip_group.layout()
-        columns = 3 if wrapped else 5
-        for index, chip in enumerate(self._manual_chips):
-            layout.addWidget(chip, index // columns, index % columns, Qt.AlignmentFlag.AlignLeft)
-        # 矮屏缩小留白和回中指示器，八个动作按钮的高度、含义和布置不变。
-        self.manual_card.layout().setContentsMargins(6, 2 if wrapped else 9, 6, 6)
-        self.manual_card.layout().setSpacing(2 if wrapped else 8)
+        self._compact_manual = compact
+        self._arrange_stick_header()
+        self.manual_card.layout().setContentsMargins(6, 2 if compact else 9, 6, 6)
+        self.manual_card.layout().setSpacing(2 if compact else 8)
         for group in (self.left_stick_group, self.right_stick_group):
             grid = group.layout()
-            margins = (3, 2, 3, 2) if wrapped else (12, 11, 12, 11)
+            margins = (3, 2, 3, 2) if compact else (12, 11, 12, 11)
             grid.setContentsMargins(*margins)
-            grid.setSpacing(2 if wrapped else 7)
+            grid.setSpacing(2 if compact else 7)
         for indicator in set(self._motion_indicators.values()):
-            indicator.setFixedHeight(16 if wrapped else 26)
+            indicator.setFixedHeight(16 if compact else 26)
 
     def _build_environment_card(self) -> QFrame:
         """让启动与停止共用同一按钮位置，仍由原有独立信号和门控驱动。"""
@@ -587,61 +581,6 @@ class OperationsPanel(QWidget):
         self.stick_control.hide()
         card.title_row.addWidget(self.stick_control)
 
-        self.manual_status_chip_group = QWidget()
-        # 让卡片先收到窄屏尺寸，避免长模式名撑起最小宽度而永远无法换行。
-        self.manual_status_chip_group.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        chip_layout = QGridLayout(self.manual_status_chip_group)
-        chip_layout.setColumnStretch(5, 1)
-        chip_layout.setContentsMargins(0, 0, 0, 0)
-        chip_layout.setSpacing(4)
-        self.control_authority_chip = QLabel("控制权 · 未取得")
-        self.control_authority_chip.setObjectName("manualStatusChip")
-        self.control_authority_chip.setProperty("tone", "bad")
-        self.autopilot_mode_chip = QLabel("飞控模式 · --")
-        self.autopilot_mode_chip.setObjectName("manualStatusChip")
-        self.autopilot_mode_chip.setProperty("tone", "neutral")
-        self.battery_status_chip = QLabel("电池 · --")
-        self.battery_status_chip.setObjectName("manualStatusChip")
-        self.battery_status_chip.setProperty("tone", "warning")
-        self.battery_status_chip.setToolTip(
-            f"实机显示电压：≥ {HARDWARE_BATTERY_GOOD_VOLTAGE:.1f} V 正常，"
-            f"≥ {HARDWARE_BATTERY_WARNING_VOLTAGE:.1f} V 告警，更低为危险；"
-            f"仿真显示百分比：≥ {SIMULATION_BATTERY_GOOD_PERCENTAGE * 100:.0f}% "
-            f"正常，≥ {SIMULATION_BATTERY_WARNING_PERCENTAGE * 100:.0f}% 告警"
-        )
-        # 按正常范围所需整数位数预留宽度，避免 9.99/10.00 Hz 往返时推挤相邻状态块。
-        # 这里只设置最小宽度；更长文本仍可扩展，窄窗口的两行响应布局也保持不变。
-        normal_rate_ceiling = STATUS_RATE_TARGET_HZ + STATUS_RATE_TOLERANCE_HZ
-        normal_integer_digits = max(
-            1, len(str(int(math.ceil(normal_rate_ceiling))))
-        )
-        nominal_rate_text = (
-            f"通讯频率 · {'8' * normal_integer_digits}.88 Hz"
-        )
-        self.communication_rate_chip = QLabel(nominal_rate_text)
-        self.communication_rate_chip.setObjectName("manualStatusChip")
-        self.communication_rate_chip.setProperty("tone", "warning")
-        self.communication_rate_chip.setToolTip(
-            f"按 ControlStatus 实际到达时间计算最近 5 秒频率；"
-            f"{STATUS_RATE_TARGET_HZ:.0f} ± {STATUS_RATE_TOLERANCE_HZ:.0f} Hz 显示为正常"
-        )
-        self.communication_rate_chip.ensurePolished()
-        self.communication_rate_chip.setMinimumWidth(
-            self.communication_rate_chip.sizeHint().width()
-        )
-        self.communication_rate_chip.setText("通讯频率 · -- Hz")
-        self.last_manual_command_chip = QLabel("最近指令 · 尚未发送")
-        self.last_manual_command_chip.setObjectName("manualStatusChip")
-        self.last_manual_command_chip.setProperty("tone", "neutral")
-        self._manual_chips = (
-            self.control_authority_chip,
-            self.autopilot_mode_chip,
-            self.battery_status_chip,
-            self.communication_rate_chip,
-            self.last_manual_command_chip,
-        )
-        self._manual_status_wrapped: bool | None = None
-
         # 左摇杆：W/S 控制升降，A/D 控制偏航。
         left_definitions = (
             ("up", "上升  W", 0, 1, (0.0, 0.0, VELOCITY_SCALE, 0.0)),
@@ -712,7 +651,6 @@ class OperationsPanel(QWidget):
         self.key_strength.activated.connect(lambda: self.virtual_sticks.setFocus())
         self.feel_group.idClicked.connect(self.virtual_sticks.set_feel)
         self.layout_button.toggled.connect(self._switch_manual_layout)
-        card.content_layout.addWidget(self.manual_status_chip_group)
 
         self.hover_button = self._button(
             "制动", "success", "hoverButton"
@@ -761,8 +699,16 @@ class OperationsPanel(QWidget):
         self.compact_mode.setObjectName("flightFact")
         self.compact_mode.setTextFormat(Qt.TextFormat.PlainText)
         self.battery_unit = self.battery_summary_value.parentWidget().findChild(QLabel, "manualSummaryUnit")
-        self.battery_summary_value.setToolTip(self.battery_status_chip.toolTip())
-        self.rate_summary_value.setToolTip(self.communication_rate_chip.toolTip())
+        self.battery_summary_value.setToolTip(
+            f"实机显示电压：≥ {HARDWARE_BATTERY_GOOD_VOLTAGE:.1f} V 正常，"
+            f"≥ {HARDWARE_BATTERY_WARNING_VOLTAGE:.1f} V 告警，更低为危险；"
+            f"仿真显示百分比：≥ {SIMULATION_BATTERY_GOOD_PERCENTAGE * 100:.0f}% "
+            f"正常，≥ {SIMULATION_BATTERY_WARNING_PERCENTAGE * 100:.0f}% 告警"
+        )
+        self.rate_summary_value.setToolTip(
+            f"按 ControlStatus 实际到达时间计算最近 5 秒频率；"
+            f"{STATUS_RATE_TARGET_HZ:.0f} ± {STATUS_RATE_TOLERANCE_HZ:.0f} Hz 显示为正常"
+        )
         card.content_layout.addWidget(self.manual_summary_panel)
 
         self.engineering_toggle = QToolButton()
@@ -782,9 +728,9 @@ class OperationsPanel(QWidget):
         """只改变试操的按键杆量，保留经典布局的左右杆独立设置。"""
         self.virtual_sticks.strength = self.key_strength.currentData()
 
-    def _arrange_trial_header(self) -> None:
+    def _arrange_stick_header(self) -> None:
         """窄栏为三档手感让出标题位置，始终保留操纵状态。"""
-        compact = self._manual_status_wrapped and self.layout_button.isChecked()
+        compact = self._compact_manual and self.layout_button.isChecked()
         self.manual_card.title_label.setVisible(not compact)
         self.feel_label.setVisible(not compact)
 
@@ -812,7 +758,7 @@ class OperationsPanel(QWidget):
             widget.setVisible(not trial)
         for widget in (self.virtual_sticks, self.key_strength, self.feel_switch, self.stick_control):
             widget.setVisible(trial)
-        self._arrange_trial_header()
+        self._arrange_stick_header()
         self.manual_card.setFocusProxy(self.virtual_sticks if trial else None)
         if trial and self.virtual_sticks.isVisible():
             self.virtual_sticks.setFocus()
@@ -948,44 +894,44 @@ class OperationsPanel(QWidget):
         return control
 
     @staticmethod
-    def _set_status_chip(chip: QLabel, text: str, tone: str) -> None:
+    def _set_summary_value(label: QLabel, text: str, tone: str) -> None:
         """仅在文字或语义颜色变化时刷新顶部状态块。"""
-        set_text_if_changed(chip, text)
-        if chip.property("tone") != tone:
-            chip.setProperty("tone", tone)
-            repolish(chip)
+        set_text_if_changed(label, text)
+        if label.property("tone") != tone:
+            label.setProperty("tone", tone)
+            repolish(label)
 
     @staticmethod
-    def _battery_chip_state(
+    def _battery_summary(
         snapshot: VehicleSnapshot,
         connection_mode: str,
     ) -> tuple[str, str]:
-        """按仿真/实机语义返回电池状态块文字与颜色。"""
-        if not snapshot.onboard_available or not snapshot.battery_valid:
-            return "电池 · --", "warning"
+        """按仿真/实机语义返回顶部电池读数与颜色。"""
+        if not snapshot.onboard_available or snapshot.endpoint_conflict or not snapshot.battery_valid:
+            return "--", "warning"
 
         if connection_mode == "simulation":
             percentage = snapshot.battery_percentage
             if not math.isfinite(percentage) or not 0.0 <= percentage <= 1.0:
-                return "电池 · --", "warning"
+                return "--", "warning"
             if percentage >= SIMULATION_BATTERY_GOOD_PERCENTAGE:
                 tone = "good"
             elif percentage >= SIMULATION_BATTERY_WARNING_PERCENTAGE:
                 tone = "warning"
             else:
                 tone = "bad"
-            return f"电池 · {percentage * 100.0:.0f}%", tone
+            return f"{percentage * 100.0:.0f}", tone
 
         voltage = snapshot.battery_voltage
         if not math.isfinite(voltage) or voltage <= 0.0:
-            return "电池 · --", "warning"
+            return "--", "warning"
         if voltage >= HARDWARE_BATTERY_GOOD_VOLTAGE:
             tone = "good"
         elif voltage >= HARDWARE_BATTERY_WARNING_VOLTAGE:
             tone = "warning"
         else:
             tone = "bad"
-        return f"电池 · {voltage:.2f} V", tone
+        return f"{voltage:.2f}", tone
 
     def _motion_button(
         self, name: str, text: str, values: tuple[float, float, float, float]
@@ -1075,20 +1021,6 @@ class OperationsPanel(QWidget):
         elif self._active_indicator_action.get(indicator) == name:
             self._active_indicator_action.pop(indicator, None)
             indicator.set_offset(0.0, 0.0)
-
-    def mark_manual_command(self) -> None:
-        """记录最近一次实际发送的运动或制动悬停指令。"""
-        self._last_manual_command_at = time.monotonic()
-        self._refresh_manual_command_age()
-
-    def _refresh_manual_command_age(self) -> None:
-        """刷新最近手动指令距当前时刻的可扫读年龄。"""
-        if self._last_manual_command_at is None:
-            text = "最近指令 · 尚未发送"
-        else:
-            elapsed = max(0.0, time.monotonic() - self._last_manual_command_at)
-            text = f"最近指令 · {elapsed:.1f} s"
-        set_text_if_changed(self.last_manual_command_chip, text)
 
     def _size_auxiliary_buttons(self) -> None:
         """把齿轮与 Wi-Fi 按钮固定为一致的紧凑正方形。"""
@@ -1180,12 +1112,6 @@ class OperationsPanel(QWidget):
             f"{math.degrees(snapshot.target_yaw_rate):+.1f}" if online else "--",
         )
 
-        authority = snapshot.onboard_available and not snapshot.endpoint_conflict and snapshot.control_authority
-        self._set_status_chip(
-            self.control_authority_chip,
-            "控制权 · 已取得" if authority else "控制权 · 未取得",
-            "good" if authority else "bad",
-        )
         autopilot_mode = (
             snapshot.autopilot_mode
             if online and snapshot.autopilot_mode
@@ -1194,47 +1120,23 @@ class OperationsPanel(QWidget):
         set_text_if_changed(self.mode_summary_value, autopilot_mode)
         set_tooltip_if_changed(self.mode_summary_value, f"飞控模式 · {autopilot_mode}")
         set_text_if_changed(self.compact_mode, f"飞控  {autopilot_mode}")
-        self._set_status_chip(
-            self.autopilot_mode_chip,
-            f"飞控模式 · {autopilot_mode}",
-            "neutral",
-        )
-        battery_text, battery_tone = self._battery_chip_state(
-            snapshot,
-            str(connection_mode or "none").lower(),
-        )
-        if snapshot.endpoint_conflict:
-            battery_text, battery_tone = "电池 · --", "warning"
-        self._set_status_chip(
-            self.battery_status_chip,
-            battery_text,
-            battery_tone,
-        )
-        battery = battery_text.removeprefix("电池 · ").removesuffix("%").removesuffix(" V")
+        connection_mode = str(connection_mode or "none").lower()
+        battery, battery_tone = self._battery_summary(snapshot, connection_mode)
         set_text_if_changed(self.battery_unit, "%" if connection_mode == "simulation" else "V")
-        self._set_status_chip(self.battery_summary_value, battery, battery_tone)
+        self._set_summary_value(self.battery_summary_value, battery, battery_tone)
         status_rate = snapshot.status_rate_hz
         status_rate_valid = (
             snapshot.onboard_available and not snapshot.endpoint_conflict
             and math.isfinite(status_rate)
             and status_rate > 0.0
         )
-        rate_text = f"{status_rate:.2f} Hz" if status_rate_valid else "-- Hz"
+        rate_text = f"{status_rate:.2f}" if status_rate_valid else "--"
         rate_good = status_rate_valid and (
             STATUS_RATE_TARGET_HZ - STATUS_RATE_TOLERANCE_HZ
             <= status_rate
             <= STATUS_RATE_TARGET_HZ + STATUS_RATE_TOLERANCE_HZ
         )
-        self._set_status_chip(
-            self.communication_rate_chip,
-            f"通讯频率 · {rate_text}",
-            "good" if rate_good else "warning",
-        )
-        self._set_status_chip(
-            self.rate_summary_value, rate_text.removesuffix(" Hz"),
-            "good" if rate_good else "warning",
-        )
-        self._refresh_manual_command_age()
+        self._set_summary_value(self.rate_summary_value, rate_text, "good" if rate_good else "warning")
         self.engineering_panel.update_snapshot(snapshot, online, task_pose_ready)
 
     def apply_availability(

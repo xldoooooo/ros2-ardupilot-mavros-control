@@ -2558,7 +2558,6 @@ class GroundStationWindow(QMainWindow):
         if start:
             self._stick_first_ticket = ticket
             self._apply_task_notices(self._task.interrupt("地面站手动接管", "虚拟摇杆"))
-        self.operations.mark_manual_command()
 
     def _send_motion(self, vx: float, vy: float, vz: float, yaw_rate: float) -> None:
         """发送一次速度/偏航增量，持续状态仍由机载端持有。"""
@@ -2599,7 +2598,6 @@ class GroundStationWindow(QMainWindow):
             self.activity_banner.set_message(str(exc), LogLevel.WARN)
             return False
         self._apply_task_notices(self._task.interrupt("地面站手动接管", action))
-        self.operations.mark_manual_command()
         return True
 
     def _selected_settings(self) -> SubmissionSettings:

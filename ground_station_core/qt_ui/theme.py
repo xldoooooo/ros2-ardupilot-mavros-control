@@ -215,30 +215,6 @@ QLabel#metricValue {{
     font-size: {BODY_FONT}px;
     font-weight: 600;
 }}
-QLabel#manualStatusChip {{
-    min-height: {FIELD_HEIGHT}px;
-    padding: 0 5px;
-    background: {COLORS['surface_alt']};
-    border: 1px solid {COLORS['border']};
-    border-radius: {CONTROL_RADIUS}px;
-    font-size: 12px;
-    font-weight: 700;
-}}
-QLabel#manualStatusChip[tone="good"] {{
-    color: {COLORS['success']};
-    background: {COLORS['success_soft']};
-    border-color: #a8cbbb;
-}}
-QLabel#manualStatusChip[tone="warning"] {{
-    color: {COLORS['warning']};
-    background: {COLORS['warning_soft']};
-    border-color: #dec789;
-}}
-QLabel#manualStatusChip[tone="bad"] {{
-    color: {COLORS['danger']};
-    background: {COLORS['danger_soft']};
-    border-color: #dda69f;
-}}
 QFrame[joystickDeck="true"] {{
     background: #f8fafb;
     border: 1px solid {COLORS['border_strong']};

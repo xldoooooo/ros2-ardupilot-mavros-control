@@ -13,9 +13,11 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QWidget
 from .theme import COLORS
 
 # 短屏将杆名、读数放在上下方向提示的两侧。
-_COMPACT_HEIGHT = 210
+_COMPACT_HEIGHT = 248
+# 杆名和读数独占一行时，圆盘上下各留出方向键和标题的高度。
+_CAPTION_MARGIN = 60
 # 超过此半径时，两侧已能放下大号键帽与方向文字。
-_LARGE_RADIUS = 92
+_LARGE_RADIUS = 96
 # 低于半个百分刻度且不足半个逻辑像素时吸附到目标，静止后停止刷新。
 _SETTLED = 0.003
 
@@ -124,13 +126,14 @@ class _Stick(QWidget):
         """命中、偏移与绘制共用圆心、底盘半径和手柄行程。"""
         # 与鼠标事件共用整数像素中心，避免按住中点时在短屏上显示偏移。
         center = QPointF(self.rect().center())
+        # 两侧留出键帽和两个汉字的宽度，优先把余量给圆盘。
+        margin_x = max(57, min(63, center.x() - _LARGE_RADIUS))
         if self.height() < _COMPACT_HEIGHT:
-            margin_x, margin_y = 60, 27
+            # 上下提示换行时保持半径连续，避免拉高窗口反而缩小行程。
+            vertical_limit = min(center.y() - 26, (_COMPACT_HEIGHT - 1) // 2 - _CAPTION_MARGIN)
         else:
-            # 先给盘面增加行程，再把两侧键位的留白从 64 放宽到 74。
-            margin_x = max(64, min(74, center.x() - _LARGE_RADIUS))
-            margin_y = 64
-        radius = min(center.x() - margin_x, center.y() - margin_y, 144.0)
+            vertical_limit = center.y() - _CAPTION_MARGIN
+        radius = min(center.x() - margin_x, vertical_limit, 164.0)
         return center, radius, radius - max(10.0, radius * 0.27)
 
     def _drag(self, position: QPointF) -> None:
@@ -213,7 +216,7 @@ class _Stick(QWidget):
         compact = self.height() < _COMPACT_HEIGHT
         large = radius > _LARGE_RADIUS
         font = p.font()
-        font.setPixelSize(15 if large else 13)
+        font.setPixelSize(14 if large else 13)
 
         def text(x, y, value, color, bold=False):
             font.setBold(bold)
@@ -222,15 +225,10 @@ class _Stick(QWidget):
             p.drawText(QRectF(x - 90, y - 12, 180, 24), Qt.AlignmentFlag.AlignCenter, value)
 
         muted = COLORS["muted"]
-        if compact:
-            cap, padding = 18, 7
-        elif large:
-            cap, padding = 24, 8
-        else:
-            cap, padding = 20, 8
+        cap = 22 if large else 18
         label_width = 2 * font.pixelSize()
-        gap = 4
-        edge = radius + padding
+        gap = 3
+        edge = radius + 6
         y = edge + cap / 2
         for key, label, (dx, dy) in zip(self.keys, self._labels, ((0, -1), (-1, 0), (0, 1), (1, 0))):
             lit = key in self._held or (self._dragging and self.offset.x() * dx + self.offset.y() * dy > 0)
@@ -256,7 +254,9 @@ class _Stick(QWidget):
             text(side, y, f"杆量 {amount}" if self.feel.push else amount, accent, True)
             text(-side, -y, self.accessibleName(), COLORS["text"], True)
             return
-        caption_y = radius + (53 if large else 47)
+        if large:
+            font.setPixelSize(15)
+        caption_y = radius + (48 if large else 45)
         text(0, -caption_y, self.accessibleName(), COLORS["text"], True)
         readout = f"输入 {raw}    杆量 {amount}" if self.feel.push else f"杆量  {amount}"
         text(0, caption_y, readout, accent, True)

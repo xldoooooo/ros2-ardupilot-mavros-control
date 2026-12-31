@@ -427,7 +427,7 @@ def test_short_desktop_keeps_flight_controls_visible_above_scrollable_details() 
         window._refresh()
         assert window.aircraft_badge.value_label.text() == "飞控未知"
         assert window.mode_badge.value_label.text() == window.control_badge.value_label.text() == "--"
-        assert panel.control_authority_chip.property("tone") != "good"
+        assert window.link_badge.property("tone") != "good"
     finally:
         _close_window(window)
 
