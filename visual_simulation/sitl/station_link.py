@@ -34,7 +34,7 @@ from ground_station_core.waypoint_submission import (
 )
 
 from ..experiment import calibration_mode
-from . import STATION_DRIVER, station_packets
+from . import station_packets
 from .isolation import verify_sockets
 
 # These operations are acknowledged locally, without a ROS flight ticket.
@@ -749,22 +749,20 @@ class _Link:
         return "complete", None
 
 
-def serve(mission, fd, session):
+def serve(mission, channel, session):
     """Distinguish an explicit half-close from an unexpected loss of the station owner."""
     if not session:
         raise ValueError("缺少 ground_station 会话标识")
     strategies(mission.options)
-    mission.rec.update(station_id=session, driver=STATION_DRIVER, reproduce=None)
-    with socket.socket(fileno=fd) as channel:
-        link = _Link(mission, channel, session)
-        previous, mission.poll_control = mission.poll_control, link.poll
-        try:
-            link.run()
-        except _Stop:
-            return link.stop()
-        finally:
-            link.guard.revoke()
-            mission.node.station_capture = None
-            mission.poll_control = previous
-            if link.outcomes:
-                mission.rec.update(task_results=link.outcomes)
+    link = _Link(mission, channel, session)
+    previous, mission.poll_control = mission.poll_control, link.poll
+    try:
+        link.run()
+    except _Stop:
+        return link.stop()
+    finally:
+        link.guard.revoke()
+        mission.node.station_capture = None
+        mission.poll_control = previous
+        if link.outcomes:
+            mission.rec.update(task_results=link.outcomes)

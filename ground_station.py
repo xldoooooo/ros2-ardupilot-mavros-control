@@ -5,22 +5,12 @@ from __future__ import annotations
 
 import argparse
 import os
-import signal
 import sys
-from collections.abc import Callable
 from pathlib import Path
 
 from ground_station_core.bootstrap import (
     WorkspaceBootstrapError,
     ensure_workspace_environment,
-)
-
-# 覆盖终端断开、键盘中断、POSIX quit 与常规进程终止；SIGKILL 无法被捕获。
-_TERMINATION_SIGNALS = (
-    signal.SIGHUP,
-    signal.SIGINT,
-    signal.SIGQUIT,
-    signal.SIGTERM,
 )
 
 
@@ -33,28 +23,6 @@ def _configure_wayland_window_decorations() -> None:
         # 尊重操作者显式指定的 Qt Wayland 装饰插件；只修复默认 bradient
         # 在 GNOME Wayland 下没有边框阴影的兼容差异。
         os.environ.setdefault("QT_WAYLAND_DECORATION", "adwaita")
-
-
-def _install_termination_signal_handlers(
-    callback: Callable[[str], None],
-) -> Callable[[], None]:
-    """把终端/进程管理器的可捕获终止信号转交 GUI，并返回恢复函数。"""
-    previous_handlers: dict[signal.Signals, object] = {}
-
-    def handle(signum: int, _frame: object) -> None:
-        signal_name = signal.Signals(signum).name
-        callback(signal_name)
-
-    for signum in _TERMINATION_SIGNALS:
-        previous_handlers[signum] = signal.getsignal(signum)
-        signal.signal(signum, handle)
-
-    def restore() -> None:
-        """恢复进程进入 Qt 事件循环前的信号处理器。"""
-        for signum, previous in previous_handlers.items():
-            signal.signal(signum, previous)
-
-    return restore
 
 
 def _select_ui(arguments: list[str]) -> tuple[str, list[str]]:
@@ -108,7 +76,6 @@ def main() -> None:
     # Qt 在 QApplication 构造时选择 Wayland 客户端装饰，必须提前设置。
     _configure_wayland_window_decorations()
     try:
-        from PySide6.QtCore import QTimer
         from PySide6.QtGui import QIcon
         from PySide6.QtWidgets import QApplication
     except ModuleNotFoundError as error:
@@ -126,6 +93,7 @@ def main() -> None:
     # 内嵌校准页与独立脚本加载同一份源码，避免误用旧 ROS overlay 中的面板。
     sys.path.insert(0, str(Path(__file__).resolve().parent / "correction_service"))
     from ground_station_core.qt_ui import GroundStationWindow, active_theme
+    from ground_station_core.qt_ui.application import run_station
 
     isolated = "--isolated-simulation" in qt_arguments
     if isolated:
@@ -140,37 +108,7 @@ def main() -> None:
     print(f"[GS] {name} 已启动", flush=True)
     # 高缩放笔记本按可用逻辑尺寸启动，避免右侧降落按钮落在桌面外。
     window.resize(window.size().boundedTo(window.screen().availableGeometry().size()))
-    window.show()
-
-    # Python 信号处理器只写入一个待处理槽；Qt 定时器再从主事件循环发起退出，
-    # 避免终端 SIGHUP 直接终止进程并绕过窗口的环境清理线程。
-    pending_signal: list[str | None] = [None]
-
-    def remember_signal(signal_name: str) -> None:
-        pending_signal[0] = signal_name
-
-    restore_signal_handlers = _install_termination_signal_handlers(remember_signal)
-    signal_timer = QTimer()
-    signal_timer.setInterval(50)
-
-    def dispatch_signal() -> None:
-        signal_name = pending_signal[0]
-        if signal_name is None:
-            return
-        pending_signal[0] = None
-        window.request_external_shutdown(signal_name)
-
-    signal_timer.timeout.connect(dispatch_signal)
-    signal_timer.start()
-    try:
-        exit_code = application.exec()
-    finally:
-        # 覆盖 QApplication.quit、事件循环异常返回等未经过 closeEvent 的路径；
-        # 正常安全退出已经缓存清理结果，因此这里不会重复操作后端。
-        signal_timer.stop()
-        window.finalize_process_exit()
-        restore_signal_handlers()
-    raise SystemExit(exit_code)
+    raise SystemExit(run_station(application, window))
 
 
 if __name__ == "__main__":

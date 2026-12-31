@@ -6,6 +6,7 @@ import itertools
 import json
 import math
 import os
+import socket
 import sys
 import threading
 import time
@@ -688,13 +689,15 @@ def run(spec):
             status, error = "failed", error if status == "failed" and error else str(exc)
             rec.event("cleanup", str(exc))
 
+    channel = socket.socket(fileno=station_fd) if station_fd is not None else None
     try:
         print(f"本机隔离 SITL · {rec.path}", flush=True)
+        if station_fd is not None:
+            # Record the owner before any preflight step can abort the station.
+            rec.update(station_id=session, driver=STATION_DRIVER, reproduce=None)
         rec.update(loaded_stack=loaded_stack(workspace()))
         _check_layout(rec)
         write_configs(rec)
-        if station_fd is not None:
-            rec.update(driver=STATION_DRIVER, reproduce=None)
         stack = Stack(rec, ap)
         os.environ.update(ROS_HOME=str(rec.path / "ros"), ROS_LOG_DIR=str(stack.logs))
         rclpy.init(args=[], domain_id=DOMAIN, signal_handler_options=rclpy.SignalHandlerOptions.NO)
@@ -714,7 +717,7 @@ def run(spec):
             from .station_link import serve
 
             try:
-                status, error = serve(mission, station_fd, session)
+                status, error = serve(mission, channel, session)
             except ConnectionError as exc:
                 mission.disconnected = True
                 status, error = "failed", f"地面站控制通道意外断开 · {exc}"
@@ -732,6 +735,13 @@ def run(spec):
         with suppress(BrokenPipeError):
             print(f"实验中止 · {error}  详情见 {rec.path / 'logs' / log.name}", file=sys.stderr)
     finally:
+        if channel is not None:
+            # unshare --fork holds a duplicate until worker exit. Half-close all
+            # copies so the station can drain receipts before a slow archive.
+            with suppress(OSError):
+                channel.shutdown(socket.SHUT_WR)
+            with cleanup_step():
+                channel.close()
         if mission:
             # The workbench may have closed both output pipes before the worker settles.
             with suppress(BrokenPipeError):

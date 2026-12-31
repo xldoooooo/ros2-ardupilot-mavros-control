@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from ground_station_core.event_log import EventLog, LogLevel
+from ground_station_core.qt_ui.application import run_station
 from ground_station_core.qt_ui.main_window import GroundStationWindow
 from ground_station_core.qt_ui.preview_scene import (
     AVOIDANCE_EXECUTING,
@@ -338,11 +339,7 @@ def run(root, scene, experiment, seed, watch):
     app = QApplication.instance() or QApplication([])
     apply_theme(app)
     window = create_window(session, watch)
-    window.show()
-    try:
-        return app.exec()
-    finally:
-        window.finalize_process_exit()
+    return run_station(app, window)
 
 
 def _read_preview(path, session, revision):

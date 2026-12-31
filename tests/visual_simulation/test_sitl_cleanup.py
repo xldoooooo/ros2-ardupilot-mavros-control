@@ -3,6 +3,7 @@
 import gzip
 import os
 import signal
+import socket
 import sys
 from dataclasses import replace
 from types import SimpleNamespace
@@ -474,9 +475,16 @@ def test_station_stop_records_unconfirmed_landing_separately_from_archive(
     operation.flight_requested = requested
     operation.close.return_value = landed
     monkeypatch.setattr("visual_simulation.sitl.station_link.serve", Mock(return_value=("cancelled", "主动停止")))
-    result = mission.run({"ardupilot": "unused", "experiment": rec.manifest["experiment"],
-                          "station_fd": 999, "station_id": "test"})
+    host, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    # unshare --fork retains its own copy until the worker finishes archiving.
+    observed = []
+    with host, worker, worker.dup():
+        graph.archive.side_effect = lambda: observed.append(host.recv(1, socket.MSG_DONTWAIT))
+        result = mission.run({"ardupilot": "unused", "experiment": rec.manifest["experiment"],
+                              "station_fd": worker.detach(), "station_id": "test"})
+    assert observed == [b""]
     assert result == code
+    rec.update.assert_any_call(station_id="test", driver=mission.STATION_DRIVER, reproduce=None)
     rec.update.assert_any_call(flight_status=terminal, landed=landed, disconnected=False)
     graph.archive.assert_called_once()
     error = rec.close.call_args.kwargs["error"]

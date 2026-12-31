@@ -210,7 +210,8 @@ def test_early_onboard_arrival_uses_frozen_metadata_even_before_first_receipt(pa
         return 63
 
     mission.ctrl.request_waypoints.side_effect = enqueue
-    assert link.serve(mission, server.channel.detach(), server.session)[0] == "cancelled"
+    with server.channel:
+        assert link.serve(mission, server.channel, server.session)[0] == "cancelled"
     while (packet := packets.receive(client.channel)) is not None:
         client._accept(packet)
     event, = client.take_captures()

@@ -11,11 +11,12 @@ from tests.support.qt import (
     _close_window,
     _connect_simulation,
     _operational_snapshot,
+    _wait_for,
     _window,
 )
 import threading
 from dataclasses import replace
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel
 from ground_station_core.event_log import EventLog
@@ -375,6 +376,33 @@ def test_external_termination_skips_dialog_and_cleans_backend_once() -> None:
         assert window.finalize_process_exit().success
         assert environment.cleanup_calls == 1
         assert ros.stop_calls == 1
+    finally:
+        _close_window(window)
+
+
+def test_external_shutdown_dismisses_an_open_exit_confirmation() -> None:
+    """退出框的嵌套事件循环收到终止信号后，应自行退回最初的关闭事件。"""
+    environment = _FakeEnvironment()
+    window, ros = _window(_operational_snapshot(armed=False), environment=environment)
+    prompts = []
+
+    def terminate():
+        dialog = _application().activeModalWidget()
+        prompts.append(dialog.windowTitle())
+        window.request_external_shutdown("SIGTERM")
+        if dialog.isVisible():
+            # 回归时也要让测试退出模态循环。
+            prompts.append("仍需手动取消")
+            dialog.reject()
+
+    try:
+        QTimer.singleShot(0, terminate)
+        window.close()
+        _wait_for(lambda: window._allow_close)
+        assert prompts == ["退出地面站"]
+        assert not window.isVisible()
+        assert window.finalize_process_exit().success
+        assert environment.cleanup_calls == ros.stop_calls == 1
     finally:
         _close_window(window)
 

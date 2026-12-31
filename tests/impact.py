@@ -200,6 +200,7 @@ RULES = {
     "ground_station_core/upstream/admission.py": ("ground-gui",),
     "ground_station_core/upstream/status_projector.py": ("upstream", "video"),
     "ground_station_core/upstream/mapping.py": ("upstream", "flight"),
+    "ground_station_core/qt_ui/application.py": ("runtime", "ground-gui", "visual_simulation"),
     "ground_station_core/qt_ui/main_window.py": ("ground-gui",),
     "ground_station_core/qt_ui/simulation_session.py": ("ground-gui",),
     "ground_station_core/qt_ui/module_status.py": ("ground-gui",),

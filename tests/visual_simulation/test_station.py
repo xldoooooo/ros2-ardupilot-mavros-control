@@ -106,9 +106,9 @@ def test_visual_inspection_checks_the_live_cache_before_takeoff(tmp_path, monkey
             worker.recv(1, socket.MSG_DONTWAIT)
 
 
-def test_manual_session_records_default_driver_and_recognizes_previous_runs(tmp_path):
+def test_manual_stop_and_previous_driver_names(tmp_path):
     from ground_station_core.startup import APP_NAME
-    from visual_simulation.sitl import STATION_DRIVERS
+    from visual_simulation.sitl import STATION_DRIVER, STATION_DRIVERS
 
     mission = Mock(options=session.Session(tmp_path).options)
     mission.node.feed.error = mission.telemetry.error = mission.rec.timeline_error = None
@@ -117,8 +117,8 @@ def test_manual_session_records_default_driver_and_recognizes_previous_runs(tmp_
     left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     with left, right:
         right.send(json.dumps({"session": "test", "number": 1, "op": "stop"}).encode())
-        assert link.serve(mission, left.detach(), "test") == ("complete", None)
-    mission.rec.update.assert_called_once_with(station_id="test", driver=APP_NAME, reproduce=None)
+        assert link.serve(mission, left, "test") == ("complete", None)
+    assert STATION_DRIVER == APP_NAME
     assert {APP_NAME, "v5"}.issubset(STATION_DRIVERS)
 
 
@@ -409,7 +409,7 @@ def test_standby_capacity_failure_requests_stop_and_drains_peer(tmp_path, monkey
         peer.settimeout(3)
         ready.set()
         visual.path.mkdir()
-        data = {"station_id": spec["station_id"], "status": "cancelled"}
+        data = {"station_id": spec["station_id"], "status": "cancelled", "archive_status": "complete"}
         (visual.path / "manifest.json").write_text(json.dumps(data))
         worker.wait.return_value = 130
         return worker
@@ -475,6 +475,18 @@ def test_stop_does_not_hide_an_interrupted_record_or_reuse_a_control_endpoint(tm
     assert not visual.ready and not visual.worker and not visual.channel
 
 
+@pytest.mark.parametrize("identity", [{}, {"station_id": "previous"}])
+def test_clean_stop_requires_the_current_session_id(tmp_path, identity):
+    visual = session.Session(tmp_path, experiment="timed")
+    visual.path, visual.id, visual.stopping = tmp_path, "test", True
+    (tmp_path / "manifest.json").write_text(json.dumps({
+        **identity, "status": "complete", "landed": True, "archive_status": "complete",
+    }))
+    with pytest.raises(ValueError, match="本轮会话不符"):
+        visual._read_terminal(0)
+    assert visual.landed is None and not visual.archive_status
+
+
 def test_late_timeline_failure_does_not_erase_landing_evidence(tmp_path):
     visual = session.Session(tmp_path, experiment="timed")
     visual.path, visual.id, visual.stopping = tmp_path, "test", True
@@ -504,6 +516,7 @@ def test_complete_archive_cannot_confirm_an_interrupted_landing(tmp_path, armed)
 
 @pytest.mark.parametrize(("manifest", "code", "problem"), [
     ({"status": "complete", "archive_status": "complete", "landed": True}, 0, ""),
+    ({"status": "complete", "landed": True}, 0, "归档未完成"),
     ({"status": "cancelled", "archive_status": "complete", "landed": False, "error": "初始化取消"}, 130, ""),
     ({"status": "failed", "archive_status": "failed", "landed": True, "error": "空间不足"}, 1, "空间不足"),
     ({"status": "cancelled", "archive_status": "failed", "landed": True}, 130, "归档失败"),
@@ -548,4 +561,4 @@ def test_cleanup_waits_for_archive_and_reports_final_failure(tmp_path, monkeypat
     if problem:
         assert problem in report.errors[0]
     if manifest:
-        assert visual.landed is manifest.get("landed") and visual.archive_status == manifest["archive_status"]
+        assert visual.landed is manifest.get("landed") and visual.archive_status == manifest.get("archive_status", "")

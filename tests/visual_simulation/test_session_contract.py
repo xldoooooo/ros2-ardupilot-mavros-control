@@ -349,7 +349,8 @@ def test_pole_change_acknowledges_only_this_authorized_session_and_waits_for_sca
 
 def _finish(server):
     """Drive the same serve loop with the test thread acting as its private operator."""
-    return link.serve(server.mission, server.channel.detach(), server.session)
+    with server.channel:
+        return link.serve(server.mission, server.channel, server.session)
 
 
 @pytest.fixture

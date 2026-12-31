@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from visual_simulation.camera import load_camera
 from visual_simulation.capacity import capture_line, capture_summary
 from visual_simulation.experiment import load_experiment
 from visual_simulation.recording import AsyncLines, Recorder, iter_streams
@@ -117,6 +118,36 @@ def test_bulk_line_history_after_shutdown_preserves_every_row(tmp_path, monkeypa
     stats = rec.manifest["timeline_writer"]
     assert stats["peak_bytes"] <= 128 and stats["written"] == 51 and not stats["rejected"]
     assert 0 < stats["live_peak_bytes"] < stats["peak_bytes"]
+
+
+@pytest.mark.parametrize("asynchronous", [True, False])
+def test_final_close_error_rejects_archive_without_overwriting_flight(tmp_path, monkeypatch, asynchronous):
+    if asynchronous:
+        rec = _recorder(tmp_path)
+        stream = rec._stream._file
+    else:
+        profile = load_camera("standard")
+        rec = Recorder(tmp_path, load_scene("standard"), profile, profile, load_experiment("single"), 7, "sitl")
+        stream = rec._stream
+    rec.update(landed=True, flight_status="complete")
+    rec.event("landed", "已确认停桨")
+    rec.flush()
+    close = stream.close
+
+    def fail_close():
+        close()
+        raise OSError("最终写入失败")
+
+    monkeypatch.setattr(stream, "close", fail_close)
+    assert rec.timeline_error is None
+    with pytest.raises(RuntimeError if asynchronous else OSError, match="最终写入失败"):
+        rec.close("complete", archive_status="complete")
+    result = json.loads((tmp_path / "manifest.json").read_text())
+    assert result["landed"] and result["flight_status"] == "complete"
+    assert result["status"] == result["archive_status"] == "failed"
+    assert "最终写入失败" in result["error"]
+    if asynchronous:
+        assert result["timeline_writer"]["error"] == rec.timeline_error
 
 
 def test_disk_failure_does_not_interrupt_cleanup_or_publish_success(tmp_path, monkeypatch):

@@ -12,10 +12,10 @@ from unittest.mock import Mock
 import pytest
 
 import ground_station
-from ground_station import _install_termination_signal_handlers, _TERMINATION_SIGNALS
 from ground_station_core import bootstrap
 import ground_station_core.config as project_config
 from ground_station_core.config import PROJECT_ROOT
+from ground_station_core.qt_ui.application import _install_termination_signal_handlers, _TERMINATION_SIGNALS
 
 
 def test_terminal_signals_are_forwarded_and_handlers_are_restored() -> None:

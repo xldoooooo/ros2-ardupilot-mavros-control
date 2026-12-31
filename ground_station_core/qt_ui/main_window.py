@@ -1284,7 +1284,7 @@ class GroundStationWindow(QMainWindow):
 
     def _initialize_hardware(self) -> None:
         """确认实机连接及自动维护风险，起飞另行自检和确认。"""
-        if self._simulation.restricted or self._simulation.selecting:
+        if self._shutting_down or self._simulation.restricted or self._simulation.selecting:
             return
         origin = self.operations.origin()
         message = (
@@ -1301,7 +1301,8 @@ class GroundStationWindow(QMainWindow):
 
     def _connect_hardware_workflow(self) -> None:
         """人工和自动连接共用同一实机会话入口。"""
-        if self._simulation.restricted or self._simulation.selecting:
+        # 确认弹窗的嵌套事件循环中可能已收到终止信号。
+        if self._shutting_down or self._simulation.restricted or self._simulation.selecting:
             return
         self._begin_environment_workflow("hardware", "正在连接实机机载服务…")
         started = self._environment.initialize_hardware(
@@ -1313,7 +1314,7 @@ class GroundStationWindow(QMainWindow):
 
     def _test_hardware_communication(self) -> None:
         """启动纯订阅检测；检测期间同一按钮切换为显式终止入口。"""
-        if self._simulation.restricted or self._simulation.selecting:
+        if self._shutting_down or self._simulation.restricted or self._simulation.selecting:
             return
         if self._communication_busy:
             self._cancel_hardware_communication_test()
@@ -3697,7 +3698,7 @@ class GroundStationWindow(QMainWindow):
             cancel_button.setText("取消")
         if waypoint_confirmation is not None:
             waypoint_confirmation.dialog = dialog
-        return dialog.exec() == QMessageBox.StandardButton.Yes
+        return dialog.exec() == QMessageBox.StandardButton.Yes and not self._shutting_down
 
     def _countdown_action(self, title: str, message: str, critical: bool) -> bool:
         """用 Qt 定时器等待三秒，仅超时允许执行；取消或关闭均终止。"""
@@ -3795,8 +3796,10 @@ class GroundStationWindow(QMainWindow):
             return
         self._shutting_down = True
         self._cancel_waypoint_confirmation("地面站退出")
-        if self._upstream_countdown is not None:
-            self._upstream_countdown.reject()
+        # 先让退出确认、普通确认和倒计时退栈，否则 Qt 会合并同一窗口的重入 close()。
+        for dialog in self.findChildren(QMessageBox, options=Qt.FindChildOption.FindDirectChildrenOnly):
+            if dialog.isVisible():
+                dialog.reject()
         self._simulation.save()
         self.preview.shutdown()
         self._page_area.setEnabled(False)

@@ -467,13 +467,17 @@ class Recorder:
         self.stages.add(stage)
 
     def close(self, status, **fields):
+        """Publish the final archive state only after the timeline has closed."""
         try:
             self._stream.close()
-        except RuntimeError:
-            if not self.timeline_error:
-                raise
-            fields["error"] = fields.get("error") or self.timeline_error
-            self.update(status="failed", finished_ns=time.time_ns(), timeline_writer=self._timeline_stats(), **fields)
+        except (OSError, RuntimeError) as exc:
+            # The final batch can fail after the flight and log archive have settled.
+            if "archive_status" in fields:
+                fields["archive_status"] = "failed"
+            if self._async:
+                fields["timeline_writer"] = self._timeline_stats()
+            fields["error"] = fields.get("error") or self.timeline_error or f"时间线关闭失败 · {exc}"
+            self.update(status="failed", finished_ns=time.time_ns(), **fields)
             raise
         if self._async:
             fields["timeline_writer"] = self._timeline_stats()

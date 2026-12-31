@@ -320,7 +320,9 @@ class Session:
         result, code = worker_result(self.path, code)
         if result is None:
             raise ValueError("缺少本轮 manifest.json")
-        if result.get("station_id", self.id) != self.id:
+        # Early startup errors may precede the station header. A clean stop may not.
+        finished = result.get("status") in ("complete", "cancelled")
+        if (finished or "station_id" in result) and result.get("station_id") != self.id:
             raise ValueError("仿真工作进程终态记录与本轮会话不符")
         self.terminal = result.get("status", "")
         landed = result.get("landed")
@@ -332,7 +334,7 @@ class Session:
         self.capture = capture_line(result.get("rig_capture"), final=True, timeline=timeline)
 
         problems = []
-        if self.archive_status and self.archive_status != "complete":
+        if (finished or self.archive_status) and self.archive_status != "complete":
             archive = "归档失败" if self.archive_status == "failed" else "归档未完成"
             problems.append(("已确认落地停桨，" if self.landed is True else "") + archive)
             if writer_error:

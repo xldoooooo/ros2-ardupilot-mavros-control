@@ -1,6 +1,7 @@
 """原窗口切换用离线客户端替身，覆盖身份、草稿、工具页和自动连接。"""
 
 import json
+import signal
 import sys
 from dataclasses import replace
 from unittest.mock import Mock
@@ -22,6 +23,56 @@ from tests.support.qt import (
 )
 from visual_simulation import station_settings
 from visual_simulation.session import Session
+
+
+@pytest.mark.parametrize("qt_code, errors, expected", [
+    (0, (), 0), (0, ("归档失败",), 1), (7, ("归档失败",), 7),
+])
+def test_station_cli_forwards_termination_to_the_window(tmp_path, monkeypatch, capsys, qt_code, errors, expected):
+    """命令行关闭走原窗口主动 STOP，命令行返回前完成后端收尾并恢复信号。"""
+    from visual_simulation import station as cli
+
+    app = _application()
+    window = Mock()
+    window.finalize_process_exit.return_value = CleanupReport(errors=errors)
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def execute():
+        handler = signal.getsignal(signal.SIGTERM)
+        assert handler is not previous and callable(handler)
+        handler(signal.SIGTERM, None)
+        window.request_external_shutdown.assert_not_called()
+        _wait_for(lambda: window.request_external_shutdown.called)
+        window.request_external_shutdown.assert_called_once_with("SIGTERM")
+        window.finalize_process_exit.assert_not_called()
+        return qt_code
+
+    monkeypatch.setattr(app, "exec", execute)
+    monkeypatch.setattr(cli, "resources", lambda *_args, **_options: [])
+    monkeypatch.setattr(cli, "create_window", lambda *_: window)
+    monkeypatch.setattr(cli, "apply_theme", lambda _: None)
+    assert cli.run(tmp_path, "fuyang", "timed", 42, False) == expected
+    assert ("归档失败" in capsys.readouterr().err) == bool(errors)
+    window.finalize_process_exit.assert_called_once_with()
+    assert signal.getsignal(signal.SIGTERM) is previous
+
+
+def test_shutdown_during_connection_confirmation_cannot_reopen_hardware(tmp_path, monkeypatch):
+    window, _ = _window(_operational_snapshot(armed=False), factory=_window_factory(tmp_path))
+    connect = Mock()
+    monkeypatch.setattr(window._environment, "initialize_hardware", connect)
+
+    def confirm(*_args, **_options):
+        window._shutting_down = True  # The signal timer ran in the modal event loop.
+        return True
+
+    monkeypatch.setattr(window, "_confirm_action", confirm)
+    try:
+        window._initialize_hardware()
+        assert window._shutting_down
+        connect.assert_not_called()
+    finally:
+        _close_window(window)
 
 
 @pytest.fixture
