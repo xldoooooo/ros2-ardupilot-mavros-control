@@ -21,6 +21,7 @@ from tests.support.qt import (
     _FakeUpstreamService,
     _application,
     _close_window,
+    _connect_simulation,
     _operational_snapshot,
 )
 
@@ -405,7 +406,7 @@ def test_station_keeps_editor_and_connection_gates(tmp_path) -> None:
         window.show()
         assert window.workspace is not None
         assert not window.waypoints.add_button.isEnabled()
-        window._initialize_simulation()
+        _connect_simulation(window)
         window._refresh()
         window.waypoints.add_button.click()
         assert window.waypoints.table.rowCount() == 1

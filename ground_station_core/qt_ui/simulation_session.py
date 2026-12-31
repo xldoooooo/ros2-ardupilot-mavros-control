@@ -7,6 +7,7 @@ import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from PySide6.QtCore import QSignalBlocker
 from PySide6.QtGui import QKeySequence
@@ -133,10 +134,11 @@ class IsolatedSimulation:
         return f"隔离 · {site}"
 
     def install(self, context):
-        """复用现有仿真菜单与会话按钮槽，窄屏不增宽顶栏。"""
+        """将回放和实机切换操作放在顶栏菜单，复用已有的会话按钮槽。"""
         w = self.window
         self._title = w.windowTitle()
-        self.launch = context.addAction("隔离仿真 · 在本窗口启动…", self.choose)
+        self.launch = context.addAction("切换至隔离仿真…", self.choose)
+        self.launch.setVisible(False)
         self.replay = context.addAction("回放上次隔离仿真", lambda: self.replay_record())
         self.replay.setEnabled(False)
         self.open_record = context.addAction("打开隔离仿真记录…", self._open_record)
@@ -159,7 +161,6 @@ class IsolatedSimulation:
         w.operations.hardware_slot.addWidget(self.info)
         if self.only:
             w.operations.simulation_button.setText("隔离仿真")
-        w.operations.simulation_button.setToolTip("右击选择隔离仿真，或回放上次记录")
 
     def _warn(self, message):
         self.window._events.warn("simulation", message)
@@ -223,6 +224,21 @@ class IsolatedSimulation:
         return (w._environment_active or w._ros.ready or w._ros.domain_id is not None
                 or w._workflow.source.cleanup_required)
 
+    def _confirm_switch(self, business, station):
+        """区分将释放的飞行连接与巡检沿用的上位机，不展示 URL 凭据或令牌。"""
+        lines = []
+        if self._needs_cleanup():
+            lines.append("将释放当前飞行连接，暂停实机自动连接并关闭设备工具页。")
+        if station.connected:
+            if business:
+                address = urlsplit(station.url)
+                host = address.netloc.rsplit("@", 1)[-1]
+                lines.append(f"将继续使用已连接的上位机 {address.scheme}://{host}（{station.client_no}），"
+                             "接收仿真命令并发送仿真状态。请确认测试站点。")
+            else:
+                lines.append("离线手动模式将断开当前上位机。")
+        return not lines or self.window._confirm_action("切换至隔离仿真", "\n".join(lines))
+
     def choose(self):
         """只读预检与实际切换分离。确认过程中掉线、起飞或换会话均使本次选择失效。"""
         if self.selecting or not self.can_switch():
@@ -245,19 +261,21 @@ class IsolatedSimulation:
                 }
             if not choice or operation is not w._workflow.operation or not self.can_switch():
                 return
-            if self._needs_cleanup() and not w._confirm_action(
-                "切换至隔离仿真", "即将释放当前连接，停止实机自动连接并关闭设备工具页。",
-            ):
+            station = w._upstream.snapshot()
+            if not self._confirm_switch(choice[1]["business"], station):
                 return
             if operation is not w._workflow.operation or not self.can_switch():
                 return
-            self._switch(*choice)
+            if not station.same_connection(w._upstream.snapshot()):
+                self._warn("确认期间上位机连接已变化，请重新选择仿真")
+                return
+            self._switch(*choice, station)
         except Exception as exc:  # noqa: BLE001 - 仿真是可选模块，故障不得影响实机入口。
             self._warn(f"无法启动隔离仿真 · {exc}")
         finally:
             self.selecting = False
 
-    def _switch(self, session, options):
+    def _switch(self, session, options, station):
         """准备所有本地对象后，先关闭旧入口和订阅，再异步清理旧控制端。"""
         from visual_simulation.sitl.parameters import HOME
         from visual_simulation.station import ResearchTools
@@ -288,7 +306,8 @@ class IsolatedSimulation:
         self._detached = {k for k, action in w._detached_actions.items() if action.isChecked()}
         # 旧上位机面板关闭时会保存输入，须在切换偏好文件前完成。
         w._dispose_tools()
-        w._upstream.set_session_mode(options["media_source"] if options["business"] else "offline")
+        mode = options["media_source"] if options["business"] else "offline"
+        w._upstream.set_session_mode(mode, expected_station=station)
         self.pending = session, options, draft, research, HOME[:3]
         self.auto_paused = True
         w._auto_connect_timer.stop()
@@ -328,7 +347,12 @@ class IsolatedSimulation:
             draft.apply(w, session.scene["name"])
             self.update_details()
             self.save()
-            w._start_simulation()
+            w._events.info("operator", "操作者请求启动隔离仿真")
+            w._begin_environment_workflow("simulation", "正在启动隔离仿真环境…")
+            if not session.initialize_simulation(w._post(w._on_environment_status), w._post(w._on_environment_done)):
+                w._workflow.setup_declined()
+                self.leave("仿真初始化未能排队")
+                w._refresh()
         except Exception as exc:  # noqa: BLE001 - 旧环境已断开，失败后仅恢复空闲界面。
             self._warn(f"隔离仿真启动失败 · {exc}")
             if self.active:
@@ -450,6 +474,8 @@ class IsolatedSimulation:
         if not hasattr(self, "launch"):
             return
         w = self.window
+        # 已连接实机时“启动仿真”禁用，保留受同一检查约束的切换入口。
+        self.launch.setVisible(w._environment_active and not self.restricted)
         self.launch.setEnabled(not (self.active or self.pending or self.selecting
                                     or w._workflow.state.locked or w._shutting_down))
         if not self.restricted:

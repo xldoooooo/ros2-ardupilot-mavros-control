@@ -8,7 +8,7 @@ from ground_station_core.models import CommandResult
 from ground_station_core.upstream.mapping import parse_command
 from ground_station_core.upstream.route_adapter import adapt_route
 from ground_station_core.waypoint_io import Waypoint
-from tests.support.qt import _close_window, _operational_snapshot
+from tests.support.qt import _close_window, _connect_simulation, _operational_snapshot
 
 
 def _task():
@@ -81,7 +81,7 @@ def test_new_adaptation_failure_prevents_old_route_execution(monkeypatch, make_w
     """新 02 适配失败后保留旧表供查看，但 03 不得执行旧任务。"""
     window, ros = make_window(_operational_snapshot(armed=False))
     try:
-        window._initialize_simulation()
+        _connect_simulation(window)
         window._handle_upstream_command(_task())
         assert window._upstream_route is not None
 
@@ -104,7 +104,7 @@ def test_upstream_03_uses_frozen_route_and_edit_requires_new_02(make_window):
     """03 显示并执行同一完整副本；编辑后禁止用重新编号回报业务结果。"""
     window, ros = make_window(_operational_snapshot(armed=False))
     try:
-        window._initialize_simulation()
+        _connect_simulation(window)
         window._handle_upstream_command(_task())
         assert len(window.waypoints.waypoints) == 2
         window._handle_upstream_command(_execute())
@@ -134,7 +134,7 @@ def test_inspection_advances_from_the_execution_copy(make_window, change):
     """G4：界面已锁定，程序更新草稿也不能改变正在起飞的 03 许可或点号。"""
     window, ros = make_window(_operational_snapshot(armed=False))
     try:
-        window._initialize_simulation()
+        _connect_simulation(window)
         window._handle_upstream_command(_task())
         window._handle_upstream_command(_execute())
         plan = window._upstream_sequence.plan

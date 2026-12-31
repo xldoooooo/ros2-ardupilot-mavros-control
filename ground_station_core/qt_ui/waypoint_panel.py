@@ -1319,7 +1319,7 @@ class WaypointPanel(QWidget):
         tip = "\n".join(filter(None, (context, self.progress_summary, self._progress_detail, self._result_note)))
         set_tooltip_if_changed(self.execution_card, tip)
 
-    def update_progress(self, snapshot: VehicleSnapshot, *, preserve_strategy: bool = False) -> None:
+    def update_progress(self, snapshot: VehicleSnapshot) -> None:
         """同步机载锁定配置，按关联的目标索引推算已完成数量。"""
         available = snapshot.onboard_available and not snapshot.endpoint_conflict
         path_error = snapshot.path_follow_error() if snapshot.onboard_available else ""
@@ -1337,7 +1337,7 @@ class WaypointPanel(QWidget):
             with QSignalBlocker(self.mode_combo):
                 self.mode_combo.setCurrentIndex(self._path_mode_index if path else 0)
             for combo, value in (
-                (self.strategy_combo, None if preserve_strategy else strategy),
+                (self.strategy_combo, strategy),
                 (self.reference_combo, None if path else generator),
                 (self.tracking_combo, None if path else controller),
             ):

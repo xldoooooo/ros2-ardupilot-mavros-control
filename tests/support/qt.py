@@ -172,14 +172,6 @@ class _FakeEnvironment:
         self.preview_modes: list[str] = []
         self.cleanup_calls = 0
 
-    def initialize_simulation(self, status, done) -> bool:
-        # 仿真不接收/不写入 GPS 原点；与 EnvironmentInitializer 一致。
-        self.mode = "simulation"
-        self.last_origin = None
-        status(LogLevel.INFO, "仿真测试环境已启动")
-        done(True, "仿真测试环境完成")
-        return True
-
     def initialize_hardware(self, status, done) -> bool:
         self.mode = "hardware"
         self.last_origin = None
@@ -262,7 +254,7 @@ class _FakeUpstreamService:
     def start(self) -> None:
         self.calls.append(("start", None))
 
-    def set_session_mode(self, mode: str) -> None:
+    def set_session_mode(self, mode: str, *, expected_station: UpstreamConnectionSnapshot | None = None) -> None:
         self.calls.append(("mode", mode))
 
     def stop(self, timeout: float = 3.0) -> bool:
@@ -416,6 +408,14 @@ def _window(
         window.activateWindow()
         assert QTest.qWaitForWindowActive(window)
     return window, ros
+
+
+def _connect_simulation(window: GroundStationWindow) -> None:
+    """只为窗口替身完成离线连接，保留当前快照和编辑内容，不进入仿真选择器。"""
+    assert isinstance(window._ros, _FakeRosController)
+    assert isinstance(window._environment, _FakeEnvironment)
+    window._begin_environment_workflow("simulation", "正在建立离线测试连接…")
+    window._on_environment_done(True, "离线仿真测试连接就绪")
 
 
 def _close_window(window: GroundStationWindow) -> None:

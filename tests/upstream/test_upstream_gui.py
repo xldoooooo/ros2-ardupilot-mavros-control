@@ -22,6 +22,7 @@ from ground_station_core.upstream.mapping import parse_command
 from tests.support.qt import (
     _application,
     _close_window,
+    _connect_simulation,
     _FakeUpstreamService,
     _operational_snapshot,
     _window,
@@ -66,7 +67,7 @@ def test_inspection_standby_locks_takeoff_until_sequence_really_completes(
     ))
     execute = parse_command({"clientNo": "UAV01001", "type": 1, "commandNo": "03"}, "UAV01001")
     try:
-        window._initialize_simulation()
+        _connect_simulation(window)
         window.waypoints.replace_waypoints(((1.0, 0.0, 0.5, 0.0),), "组合锁测试")
         window._handle_upstream_command(execute)
 
@@ -159,7 +160,7 @@ def test_upstream_commands_route_only_to_active_environment_and_sync_gui(strateg
         assert not ros.calls
         assert not window._task.inspection.point_indexes
 
-        window._initialize_simulation()
+        _connect_simulation(window)
         window.waypoints.strategy_combo.setCurrentIndex(strategy)
         window._handle_upstream_command(task)
         assert window.waypoints.table.rowCount() == 1
@@ -271,7 +272,7 @@ def test_upstream_command_06_reuses_normal_land_path(make_window) -> None:
     window, ros = make_window(_operational_snapshot(armed=True))
     upstream = window._upstream
     try:
-        window._initialize_simulation()
+        _connect_simulation(window)
         normal_land = parse_command(
             {"clientNo": "UAV01001", "type": 1, "commandNo": "06"}, "UAV01001"
         )
@@ -289,7 +290,7 @@ def test_simulation_emergency_land_releases_standby_outside_hangar(number, make_
     window, ros = make_window(replace(_operational_snapshot(armed=True), x=2.0))
     upstream = window._upstream
     try:
-        window._initialize_simulation()
+        _connect_simulation(window)
         emergency_land = parse_command(
             {"clientNo": "UAV01001", "type": 1, "commandNo": number}, "UAV01001"
         )
@@ -312,7 +313,7 @@ def test_low_power_and_abnormal_states_drive_return_and_recovery_sequences(make_
     low_upstream = low_window._upstream
     try:
         low_upstream.connected = True
-        low_window._initialize_simulation()
+        _connect_simulation(low_window)
         low_upstream.low_power_return_required = True
         low_window._refresh()
 
@@ -331,7 +332,7 @@ def test_low_power_and_abnormal_states_drive_return_and_recovery_sequences(make_
     upstream = window._upstream
     try:
         upstream.connected = True
-        window._initialize_simulation()
+        _connect_simulation(window)
         assert ros.calls[-1][0] == "waypoints"
         assert window.mode_badge.value_label.text() == "无人机状态异常"
         assert window._upstream_sequence is not None
@@ -368,7 +369,7 @@ def test_disconnected_upstream_disables_low_power_and_abnormal_auto_return(make_
     low_window, low_ros = make_window(_operational_snapshot(armed=True))
     low_upstream = low_window._upstream
     try:
-        low_window._initialize_simulation()
+        _connect_simulation(low_window)
         low_upstream.low_power_return_required = True
         low_window._refresh()
 

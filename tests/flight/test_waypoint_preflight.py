@@ -15,7 +15,13 @@ from ground_station_core.models import (
 from ground_station_core.ros_controller import _VehicleStateStore
 from ground_station_core.waypoint_io import Waypoint
 from ground_station_core.waypoint_preflight import waypoint_errors
-from tests.support.qt import _close_window, _operational_snapshot, _window, _window_factory
+from tests.support.qt import (
+    _close_window,
+    _connect_simulation,
+    _operational_snapshot,
+    _window,
+    _window_factory,
+)
 
 _POINT = Waypoint(0., 0., 1., 0.)
 _CAL = _POINT._replace(is_calibration=True, calibration_tag_id=5)
@@ -260,7 +266,7 @@ def test_inspection_blocks_invalid_altitude_but_standalone_takeoff_ignores_route
 
     window, ros = _window(_operational_snapshot(armed=False))
     try:
-        window._initialize_simulation()
+        _connect_simulation(window)
         window.waypoints.replace_waypoints((_POINT._replace(z=0.), _POINT._replace(z=51.)), "高度")
         window._show_notice = Mock()
         for number in ("03", "01"):

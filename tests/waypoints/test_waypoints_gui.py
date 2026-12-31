@@ -6,6 +6,7 @@ from tests.support.qt import (
     _FakeEnvironment,
     _application,
     _close_window,
+    _connect_simulation,
     _operational_snapshot,
     _window,
     _window_factory,
@@ -100,7 +101,7 @@ def test_environment_session_gates_start_buttons_and_waypoint_widgets() -> None:
         assert not window.waypoints.send_button.isEnabled()
         assert not window.waypoints.table.isEnabled()
 
-        window._initialize_simulation()
+        _connect_simulation(window)
         window._refresh()
         assert window._environment_active
         assert window._connection_mode == "simulation"
@@ -185,7 +186,7 @@ def test_path_follow_switch_and_reconnect_keep_takeoff_settings(strategy) -> Non
     )
     window, ros = _window(ready)
     try:
-        window._initialize_simulation()
+        _connect_simulation(window)
         panel = window.waypoints
         panel.add_button.click()
         panel.strategy_combo.setCurrentIndex(strategy)
@@ -235,7 +236,7 @@ def test_path_follow_rejects_incompatible_reconnection_without_switching_modes()
     ready = replace(_operational_snapshot(armed=False), path_follow_available=True)
     window, ros = _window(ready)
     try:
-        window._initialize_simulation()
+        _connect_simulation(window)
         panel = window.waypoints
         panel.mode_combo.setCurrentIndex(1)
         ros.current_snapshot = replace(ready, path_follow_available=False)
@@ -318,27 +319,65 @@ def test_line_follow_requires_protocol_but_not_planner_or_visible_line() -> None
 
 
 @pytest.mark.parametrize("strategy", (0, 1, 2))
-def test_simulation_upstream_03_preserves_existing_straight_default(strategy) -> None:
-    """不选巡线时，仿真上位机 03 保持直线并忽略遗留避障选择。"""
+def test_simulation_upstream_03_keeps_selected_strategy(strategy) -> None:
+    """直线无需规划器。两种避障未就绪时拒绝 03，就绪后按原选择起飞和上传。"""
     from ground_station_core.upstream.mapping import parse_command
+    from ground_station_core.upstream.models import CommandOrigin
 
     window, ros = _window(_operational_snapshot(armed=False))
     try:
-        window._initialize_simulation()
-        window.waypoints.replace_waypoints(((1., 0., .9, 0.),), "原策略仿真")
+        window._upstream.connected = True
+        _connect_simulation(window)
+        window.waypoints.replace_waypoints(((1., 0., .9, 0.),), "仿真巡检")
         window.waypoints.strategy_combo.setCurrentIndex(strategy)
-        command = parse_command({"clientNo": "UAV01001", "type": 1, "commandNo": "03"}, "UAV01001")
+        station = window._upstream.snapshot()
+        command = parse_command({"clientNo": station.client_no, "type": 1, "commandNo": "03"}, station.client_no)
+        command = replace(command, received_origin=CommandOrigin(station.url, station.client_no, 1))
+        if strategy in (1, 2):
+            window._handle_upstream_command(command)
+            assert not ros.calls and window._upstream_sequence is None
+            assert "机载避障尚未就绪" in window.activity_banner.message_label.text()
+            assert window.waypoints.selected_strategy() == strategy
+            ros.current_snapshot = replace(ros.current_snapshot, avoidance_ready=True)
         window._handle_upstream_command(command)
         assert window.waypoints.selected_strategy() == strategy
-        assert ros.calls[-1] == ("takeoff", (0.3, 0, 2, 1))
+        assert ros.calls == [("takeoff", (0.3, strategy, 2, 1))]
+        assert window._upstream_sequence.plan.strategy == strategy
         ros.current_snapshot = replace(
             _operational_snapshot(armed=True), waypoint_configuration_locked=True,
-            flight_strategy=0, locked_reference_generator=2, locked_tracking_controller=1,
+            avoidance_ready=ros.current_snapshot.avoidance_ready,
+            flight_strategy=strategy, locked_reference_generator=2, locked_tracking_controller=1,
         )
         ros.results.append(CommandResult(1, 1, "takeoff", True, "起飞完成"))
         window._refresh()
-        assert ros.calls[-1][0] == "waypoints" and ros.calls[-1][1][1:4] == (0, 2, 1)
+        assert ros.calls[-1][0] == "waypoints" and ros.calls[-1][1][1:4] == (strategy, 2, 1)
         assert window.waypoints.selected_strategy() == strategy
+    finally:
+        _close_window(window)
+
+
+@pytest.mark.parametrize("strategy", (1, 2))
+def test_simulation_return_preserves_locked_avoidance_strategy(strategy) -> None:
+    """返航也须遵守当前机载锁定策略，规划器缺失时保留人工接管入口。"""
+    snapshot = replace(
+        _operational_snapshot(armed=True), waypoint_configuration_locked=True,
+        flight_strategy=strategy, locked_reference_generator=2, locked_tracking_controller=1,
+    )
+    window, ros = _window(snapshot)
+    try:
+        window._upstream.connected = True
+        _connect_simulation(window)
+        assert not window._start_return_sequence("return", snapshot)
+        assert not ros.calls and window._upstream_sequence is None
+        assert window.waypoints.selected_strategy() == strategy
+        assert window.operations.hover_button.isEnabled() and window.operations.land_button.isEnabled()
+
+        ros.current_snapshot = replace(snapshot, avoidance_ready=True)
+        window._refresh()
+        assert window._start_return_sequence("return", ros.current_snapshot)
+        assert window._upstream_sequence.plan.strategy == strategy
+        assert ros.calls[-1][0] == "waypoints" and ros.calls[-1][1][1:4] == (strategy, 2, 1)
+        assert ("mission", (1, "return", (1,))) in window._upstream.calls
     finally:
         _close_window(window)
 
@@ -350,7 +389,7 @@ def test_upstream_line_follow_preserves_selection_and_recovers_armed_lock(genera
 
     window, ros = _window(replace(_operational_snapshot(armed=False), path_follow_available=True))
     try:
-        window._initialize_simulation()
+        _connect_simulation(window)
         panel = window.waypoints
         point = Waypoint(1.0, 0.0, 0.9, 0.0, True, True, 7, False)
         panel.replace_waypoints((point,), "巡线校准")
@@ -1059,7 +1098,7 @@ def test_table_distinguishes_selection_target_calibration_and_completion() -> No
     window, ros = _window(_operational_snapshot(armed=True))
     try:
         window.resize(1600, 1020)
-        window._initialize_simulation()
+        _connect_simulation(window)
         panel, banner = window.waypoints, window.activity_banner
         table = panel.table
         points = tuple(Waypoint(i, 0, 1, 0, True, i < 4, i) for i in range(6))
@@ -1253,7 +1292,7 @@ def test_gui_rejects_calibration_map_task_before_upstream_takeoff_or_manual_queu
 
     window, ros = _window(replace(_operational_snapshot(armed=False), navigation_frame="map"))
     try:
-        window._initialize_simulation()
+        _connect_simulation(window)
         window.waypoints.replace_waypoints((Waypoint(0.0, 0.0, 1.0, 0.0, is_calibration=True),), "测试")
         window._refresh()
         command = parse_command({"clientNo": "UAV01001", "type": 1, "commandNo": "03"}, "UAV01001")
@@ -1316,7 +1355,7 @@ def test_offline_comparison_pages_do_not_restage_or_upload() -> None:
 
     window, ros = _window(_operational_snapshot(armed=False))
     try:
-        window._initialize_simulation()
+        _connect_simulation(window)
         task = parse_command({
             "clientNo": "UAV01001", "type": 1, "commandNo": "02",
             "taskPoints": [{"index": 9, "photoNo": "p9", "cameraAngle": 0, "x": 1, "y": 2, "z": 1, "forwardAngle": 35}],
@@ -1381,7 +1420,7 @@ def test_resizing_and_observing_locked_route_never_changes_flight() -> None:
     """切换列布局不提交负号；执行时选点、复制和快捷键均不改变实际目标。"""
     window, ros = _window(_operational_snapshot(armed=True))
     try:
-        window._initialize_simulation()
+        _connect_simulation(window)
         panel = window.waypoints
         table = panel.table
         points = (Waypoint(-9999.12, 0, 1, 0, True, True, 2147483647, True),
@@ -1531,7 +1570,7 @@ def test_upstream_search_uses_adapted_route_and_checks_before_takeoff() -> None:
     """02 原始列表无校准。03 按适配副本核对能力，在起飞等待中冻结一次选择。"""
     window, ros = _window(_operational_snapshot(armed=False))
     try:
-        window._initialize_simulation()
+        _connect_simulation(window)
         panel = window.waypoints
         window._handle_upstream_command(_inspection_command("02"))
         assert not any(point.is_calibration for point in panel.waypoints)
@@ -1569,7 +1608,7 @@ def test_compact_comparison_pages_keep_three_rows_and_business_info() -> None:
     window, ros = _window(_operational_snapshot(armed=False))
     try:
         window.resize(911, 512)
-        window._initialize_simulation()
+        _connect_simulation(window)
         window._handle_upstream_command(_inspection_command("02"))
         workspace = window.workspace
         for index, page in enumerate((workspace.original, workspace.execution), 1):
@@ -1594,7 +1633,7 @@ def test_inspection_wait_preserves_route_and_business_identity() -> None:
     window, ros = _window(_operational_snapshot(armed=False))
     try:
         window.resize(1366, 768)
-        window._initialize_simulation()
+        _connect_simulation(window)
         panel = window.waypoints
         window._handle_upstream_command(_inspection_command("02"))
         window._handle_upstream_command(_inspection_command("03"))
@@ -1639,7 +1678,7 @@ def test_inspection_fit_respects_the_operator_view(view) -> None:
     window, _ = _window(_operational_snapshot(armed=False))
     try:
         window.resize(1366, 768)
-        window._initialize_simulation()
+        _connect_simulation(window)
         window._handle_upstream_command(_inspection_command("02"))
         workspace = window.workspace
         canvas = window.preview.canvas
@@ -1677,7 +1716,7 @@ def test_progress_distinguishes_pending_rejected_and_external_mission() -> None:
     previous = replace(_operational_snapshot(armed=True), waypoint_count=5, waypoint_index=5)
     window, ros = _window(previous)
     try:
-        window._initialize_simulation()
+        _connect_simulation(window)
         panel = window.waypoints
         panel.complete_progress(5, 5)
         panel.replace_waypoints(((1., 0., 1., 0.), (2., 0., 1., 0.)), "新任务")
@@ -1708,7 +1747,7 @@ def test_conflict_stops_pose_capture_and_calibration_history_does_not_move() -> 
                     calibration_job_id="last", calibration_detail="上一步完成")
     window, ros = _window(replace(state, endpoint_conflict=True))
     try:
-        window._initialize_simulation()
+        _connect_simulation(window)
         panel = window.waypoints
         assert panel.add_button.isEnabled() and not panel.add_current_button.isEnabled()
         assert "冲突" in panel.add_current_button.toolTip()

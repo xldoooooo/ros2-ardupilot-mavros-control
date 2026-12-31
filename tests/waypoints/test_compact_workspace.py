@@ -7,7 +7,12 @@ from PySide6.QtTest import QTest
 
 from ground_station_core.models import CommandResult, FlightMode
 from ground_station_core.waypoint_io import Waypoint
-from tests.support.qt import _close_window, _operational_snapshot, _window
+from tests.support.qt import (
+    _close_window,
+    _connect_simulation,
+    _operational_snapshot,
+    _window,
+)
 
 
 def _visible(widget) -> bool:
@@ -20,7 +25,7 @@ def test_waypoint_execution_and_hover_keep_the_same_workspace_height() -> None:
     window, ros = _window(_operational_snapshot(armed=True))
     try:
         window.resize(1600, 1020)
-        window._initialize_simulation()
+        _connect_simulation(window)
         panel = window.waypoints
         panel.replace_waypoints(tuple(Waypoint(i, 0, 1, 0) for i in range(6)), "测试")
         window._refresh()
@@ -70,7 +75,7 @@ def test_compact_running_task_keeps_rows_and_actions_in_view() -> None:
     window, ros = _window(_operational_snapshot(armed=True))
     try:
         window.resize(911, 512)
-        window._initialize_simulation()
+        _connect_simulation(window)
         panel = window.waypoints
         points = tuple(Waypoint(i, 2 * i, 1, 0, True, True, i + 7, bool(i)) for i in range(5))
         panel.replace_waypoints(points, "测试")
@@ -123,7 +128,7 @@ def test_compact_editor_and_parameters_keep_inputs_across_resize() -> None:
     window, ros = _window(replace(_operational_snapshot(armed=False), path_follow_available=True))
     try:
         window.resize(911, 512)
-        window._initialize_simulation()
+        _connect_simulation(window)
         panel = window.waypoints
         QTest.qWait(40)
         assert _visible(panel.tools_button)
@@ -179,7 +184,7 @@ def test_waypoint_row_height_stays_fixed_when_route_length_changes() -> None:
     window, _ = _window(_operational_snapshot(armed=False))
     try:
         window.resize(1600, 1020)
-        window._initialize_simulation()
+        _connect_simulation(window)
         panel = window.waypoints
         points = tuple(Waypoint(i, 0, 1, 0) for i in range(26))
         panel.replace_waypoints(points[:4], "短航线")
@@ -199,7 +204,7 @@ def test_compact_long_values_only_scroll_inside_the_table() -> None:
     window, ros = _window(_operational_snapshot(armed=True))
     try:
         window.resize(911, 480)
-        window._initialize_simulation()
+        _connect_simulation(window)
         panel = window.waypoints
         point = Waypoint(-9999.12, 9999.99, 1, 0, True, True, 2147483647, True)
         panel.replace_waypoints((point,) * 6, "测试")

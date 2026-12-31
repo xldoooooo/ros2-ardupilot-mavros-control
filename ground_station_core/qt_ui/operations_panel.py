@@ -1284,7 +1284,7 @@ class OperationsPanel(QWidget):
 
         if state.start_environment:
             self.simulation_button.setToolTip(
-                "启动本机 SITL、MAVROS、仿真机载节点和避障演示，使用 SITL 自身 Home"
+                "在本窗口设置并启动隔离仿真，使用 SITL 自身 Home。右键可打开回放"
             )
             self.hardware_button.setToolTip(
                 "连接机载服务并申请控制权，连接后自动检查飞行条件"
@@ -1341,7 +1341,7 @@ class OperationsPanel(QWidget):
 
         if state.stop_simulation:
             self.stop_simulation_button.setToolTip(
-                "释放控制权并结束本项目启动的本地 SITL、MAVROS、仿真机载及避障进程"
+                "释放控制权，等待本轮隔离仿真落地、停止和归档"
             )
         else:
             self.stop_simulation_button.setToolTip(

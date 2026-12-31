@@ -5,6 +5,7 @@ from __future__ import annotations
 from tests.support.qt import (
     _application,
     _close_window,
+    _connect_simulation,
     _operational_snapshot,
     _window,
 )
@@ -370,7 +371,7 @@ def test_footer_shares_journal_and_keeps_event_filters_while_collapsed() -> None
     """底栏、工具页共用连接，打开、切页、恢复布局均不重置会话。"""
     window, ros = _window(_operational_snapshot(armed=True))
     try:
-        window._initialize_simulation()
+        _connect_simulation(window)
         assert window.log_panel.isVisible()
         window.log_panel.search_input.setText("离线检查")
         window.log_panel.pause_action.trigger()
@@ -400,7 +401,7 @@ def test_short_desktop_keeps_flight_controls_visible_above_scrollable_details() 
 
     window, ros = _window(_operational_snapshot(armed=True))
     try:
-        window._initialize_simulation()
+        _connect_simulation(window)
         window.resize(850, 470)
         panel = window.operations
         panel.engineering_toggle.click()
@@ -453,7 +454,10 @@ def test_header_uses_authoritative_pose_and_takeoff_gate_in_both_sessions() -> N
                 start, stop = controls.hardware_button, controls.disconnect_hardware_button
             start_pos = start.mapTo(window, QPoint())
             with patch.object(window, "_confirm_action", return_value=True) as confirm:
-                start.click()
+                if mode == "simulation":
+                    _connect_simulation(window)
+                else:
+                    start.click()
             assert confirm.called == (mode == "hardware")
             _application().processEvents()
             assert not start.isVisible() and stop.isVisible()
@@ -601,7 +605,7 @@ def test_header_shows_live_control_faults_without_changing_landing_gate() -> Non
     window, ros = _window(hover)
     try:
         window.resize(911, 512)
-        window._initialize_simulation()
+        _connect_simulation(window)
         window.show_log_action.setChecked(False)
         panel, chip = window.operations, window.readiness
         for fault, expected in (
@@ -639,7 +643,7 @@ def test_log_and_active_calibration_remain_visible_on_short_desktop() -> None:
     window, ros = _window(_operational_snapshot(armed=True))
     try:
         window.resize(1280, 720)
-        window._initialize_simulation()
+        _connect_simulation(window)
         panel = window.waypoints
         panel.replace_waypoints(((1., 0., 1., 0.), (2., 0., 1., 0.)), "离线布局")
         window._refresh()

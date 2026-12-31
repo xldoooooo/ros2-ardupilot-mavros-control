@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 from PySide6.QtCore import QSignalBlocker
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QMenu, QWidget
 
 from ground_station_core.models import CommandResult, WaypointReferenceGenerator
 from ground_station_core.process_manager import CleanupReport
@@ -65,6 +65,91 @@ def test_unknown_or_flying_aircraft_keeps_its_control_and_disconnect(station, mo
     assert w._ros is old and w._environment.cleanup_calls == 0
     assert w.operations.disconnect_hardware_button.isEnabled()
     w._upstream.set_session_mode.assert_not_called()
+
+
+def test_pole_edits_wait_for_fresh_manual_scan_or_rejection(station, tmp_path, monkeypatch):
+    """待机时本来就无柱，旧扫描不能证明撤除指令已生效。"""
+    from visual_simulation.station import ResearchTools
+
+    w, _ = station
+    session = Session(tmp_path, "cylinder", {"native_planner": True, "strategy": "avoid"})
+    tools = ResearchTools(w, session)
+    request = Mock(side_effect=[7, 8])
+    monkeypatch.setattr(session, "request_obstacle", request)
+    monkeypatch.setattr(session, "observe", Mock())
+    monkeypatch.setattr(tools, "_active", lambda: True)
+    scan = {"t": 1., "count": 3, "automatic": True, "cylinder": None, "revision": 0}
+    frames = Mock(return_value=(scan, 1.))
+    monkeypatch.setattr(session, "scan_frame", frames)
+    receipt = Mock(return_value=None)
+    monkeypatch.setattr(session, "wait_for_result", receipt)
+    tools.attach(QMenu(w))
+    try:
+        insert, remove = [a for a in tools.menu.actions() if a.text().startswith(("插入圆柱", "撤除圆柱"))]
+        remove.trigger()
+        assert not insert.isEnabled() and not remove.isEnabled()
+        tools._obstacle(True)
+        request.assert_called_once_with(False)
+        receipt.return_value = CommandResult(1, 7, "obstacle", True, "已排队")
+        tools.refresh()
+        assert not insert.isEnabled()
+        scan.update(revision=1, cylinder=True)
+        tools.refresh()
+        assert not insert.isEnabled()
+        scan.update(automatic=False, revision=2, cylinder=None)
+        tools.refresh()
+        assert insert.isEnabled() and "手动 · 无柱" in tools.pole_status.text()
+        insert.trigger()
+        receipt.return_value = CommandResult(2, 8, "obstacle", False, "已失权")
+        tools.refresh()
+        assert remove.isEnabled()
+        frames.return_value = scan, 2.
+        tools.refresh()
+        assert not insert.isEnabled() and not remove.isEnabled()
+    finally:
+        tools.detach()
+
+
+def test_connected_station_must_match_confirmation_and_hides_credentials(station, tmp_path, monkeypatch):
+    """上位机可以在弹窗中重连，站点变化和主动取消都保留原飞行连接。"""
+    w, old = station
+    backend, launch = w._environment, Mock()
+    _, select = _session(tmp_path, monkeypatch, launch)
+    select.return_value[1]["business"] = True
+    current = replace(w._upstream.snapshot(), url="wss://user:secret@host.invalid:8531/path?token=private",
+                      client_no="FIRST", connected=True)
+    snapshot = Mock(return_value=current)
+    monkeypatch.setattr(w._upstream, "snapshot", snapshot)
+
+    def change(_title, body):
+        assert "wss://host.invalid:8531" in body and "FIRST" in body
+        assert "secret" not in body and "private" not in body
+        snapshot.return_value = replace(current, client_no="SECOND")
+        return True
+
+    monkeypatch.setattr(w, "_confirm_action", change)
+    w._simulation.choose()
+    assert "上位机连接已变化" in w.activity_banner.message_label.text()
+    monkeypatch.setattr(w, "_confirm_action", lambda *_args: False)
+    w._simulation.choose()
+    assert w._ros is old and not backend.cleanup_calls and not launch.called
+    w._upstream.set_session_mode.assert_not_called()
+
+
+def test_default_button_handles_missing_optional_simulation(tmp_path, monkeypatch):
+    """普通桌面缺少仿真模块时仍可使用实机入口，禁止启动其他仿真后端。"""
+    w, old = _window(_operational_snapshot(armed=False), factory=_window_factory(tmp_path))
+    try:
+        backend = w._environment
+        assert not w._simulation.only and not w._simulation.launch.isVisible()
+        assert w.operations.simulation_button.isEnabled()
+        monkeypatch.setitem(sys.modules, "visual_simulation.station_settings", None)
+        w.operations.simulation_button.click()
+        assert "无法启动隔离仿真" in w.activity_banner.message_label.text()
+        assert w._ros is old and w._environment is backend and not backend.cleanup_calls
+        assert w.operations.hardware_button.isEnabled() and not w._simulation.active
+    finally:
+        _close_window(w)
 
 
 def test_failed_setup_import_and_state_change_during_selection_preserve_old_binding(station, tmp_path, monkeypatch):
@@ -133,7 +218,15 @@ def test_original_station_switch_and_reopen_are_scoped_to_client(station, tmp_pa
     for n in range(2):
         launch = Mock(return_value=True)
         session, select = _session(tmp_path, monkeypatch, launch)
-        w._simulation.choose()
+        w._refresh()
+        button = w.operations.simulation_button
+        assert button.actions() == [w._simulation.replay, w._simulation.open_record]
+        if n == 0:
+            assert not button.isEnabled() and w._simulation.launch.isVisible()
+            w._simulation.launch.trigger()
+        else:
+            assert button.isEnabled() and not w._simulation.launch.isVisible()
+            button.click()
         _wait_for(lambda current=session: w._ros is current)
         assert w.isVisible() and not w.workspace.isWindow()
         assert not w._tool_pages and "camera" not in w._page_views

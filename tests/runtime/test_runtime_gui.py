@@ -9,6 +9,7 @@ from tests.support.qt import (
     _PendingCommunicationEnvironment,
     _application,
     _close_window,
+    _connect_simulation,
     _operational_snapshot,
     _window,
 )
@@ -235,9 +236,10 @@ def test_origin_settings_feed_full_hardware_connection_but_not_simulation() -> N
         assert window.findChildren(QLabel, "cardSubtitle") == []
 
         # 仿真：不得把 GUI 缓存原点塞进工作流（避免与 SITL Home 冲突）。
-        window._initialize_simulation()
+        _connect_simulation(window)
         env = window._environment
-        assert env.mode == "simulation"
+        assert window._connection_mode == "simulation"
+        assert env.mode == "none"
         assert env.last_origin is None
 
         # 实机：恢复完整连接，确认文案必须明示租约/维护以及独立起飞确认。

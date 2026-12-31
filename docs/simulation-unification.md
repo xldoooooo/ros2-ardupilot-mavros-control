@@ -1,6 +1,6 @@
 # 地面站与仿真系统合并方案及开发计划
 
-**第一阶段保留原默认入口。** 本文统一维护合并范围、开发顺序和验收条件。分阶段结果见[验收记录](simulation-acceptance.md)，保留项与调用方见[旧链清单](simulation-legacy.md)。当前用法见[轻量仿真](simulation-workflow.md)、[原窗口隔离仿真与巡检](../visual_simulation/station.md)和[综合工作台](../visual_simulation/workbench/README.md)。[早期整合计划](simulation-integration-plan.md)仅供查阅历史验收。
+**P6 默认入口已切到原窗口隔离仿真。** 本文统一维护合并范围、开发顺序和验收条件。分阶段结果见[验收记录](simulation-acceptance.md)，保留项与调用方见[旧链清单](simulation-legacy.md)。当前用法见[巡检协议与媒体](simulation-workflow.md)、[原窗口隔离仿真与巡检](../visual_simulation/station.md)和[综合工作台](../visual_simulation/workbench/README.md)。[早期整合计划](simulation-integration-plan.md)仅供查阅历史验收。
 
 **第一阶段交付 P0～P4。** 操作者在原 `ground_station` 窗口启动一次隔离 SITL，即可手动操纵、编辑并执行航点、接收上位机巡检、连续完成两轮样例交付，最后在原窗口终止会话。默认直线飞行、校准点停留 5 秒、使用样例媒体，无需虚拟相机、GPU、UE、规划器或板卡。
 
@@ -8,7 +8,7 @@
 
 ## 范围与操作方式
 
-原窗的[切换适配](../ground_station_core/qt_ui/simulation_session.py)、[设置预检](../visual_simulation/station_settings.py)和[上位机巡检](../visual_simulation/station.md#原窗口上位机巡检)已接入。默认点击保留轻量环境，桌面右键操作及 `--isolated-simulation` 从启动即隔离现场自动连接。可选[核心安装](ground-station-deployment.md#媒体与本地仿真)不要求 MAVProxy。[科研装配、寻码与扰动](../visual_simulation/station.md#视觉和科研操作)已接入原窗口，CLI `station` 复用同一入口。
+原窗的[切换适配](../ground_station_core/qt_ui/simulation_session.py)、[设置预检](../visual_simulation/station_settings.py)和[上位机巡检](../visual_simulation/station.md#原窗口上位机巡检)已接入。普通窗口点「启动仿真」进入设置。桌面右键操作及 `--isolated-simulation` 从启动即隔离现场自动连接。可选[核心安装](ground-station-deployment.md#媒体与本地仿真)不要求 MAVProxy。[科研装配、寻码与扰动](../visual_simulation/station.md#视觉和科研操作)已接入原窗口，CLI `station` 复用同一入口。
 
 | 场景 | 目标行为 |
 | --- | --- |
@@ -74,7 +74,7 @@ ground_station 原窗口 ── 航线编辑、任务编排、上位机与媒体
 1. 新增 `video.backend=none`，只关闭虚拟成像。镜头解析、[配置生成](../visual_simulation/sitl/parameters.py)、Feed、Observer、录像、容量和回放均须支持无图。跳过渲染器、曝光、图像发布、压缩、图像归档及巡线预加载。保留 FDM 时间、模拟 Odin、extnav、EKF、控制与事件。禁止补黑帧或打开物理相机。
 2. `Stack.start_ros` 按模式设置 `simulation_calibration`，`Mission._gate` 在启动和起飞请求前核对实际读回值，只有显式定时为真。`station_link` 的策略准入、就绪与 `_configure` 使用同一判定。自动任务构造也须识别定时模式，避免因 `off` 丢掉校准点。用真实地面站提交路径验证同一组点。
 3. [航点提交](../ground_station_core/waypoint_submission.py)一次冻结坐标系、点、照片号、策略、生成器、跟踪器、寻码选择和有效标记表。视觉模式下仿真指定 CSV 优先于航线附表，再用本会话缓存。改线撤销绑定，写入和回读前后复核实际起点、布局约束、授权与取消。物理标记、算法表、实机缓存独立。
-4. 轻量业务已有的无图巡线降级、上位机避障选择转直线只在原兼容规则内保留。只改本次执行副本，显示实际执行方式。明确请求真实视觉或规划且能力不足时，提交前说明缺项，不宣称执行成功。
+4. 03、手动航点及返航沿用本轮选择的策略。无图模式不提供视觉巡线，未装配原生规划器时不提供悬停避障或绕行。能力不符时在提交前明确拒绝，不自动改为直线。
 5. [容量估算](../visual_simulation/capacity.py)按运行模式计入待机和飞行期间的 BIN、日志、时间线及可选采集。日常无图只保留回放和诊断所需记录，多路采集默认 `checkpoints`。长驻会话在待机和下一轮前复核剩余预留，新增写入先申请增量，预留不足时提示并阻止超额写入，保留停止和收尾能力。遵守[同盘预算与释放规则](../visual_simulation/storage.md)。
 
 ## 上位机与媒体
@@ -87,7 +87,7 @@ ground_station 原窗口 ── 航线编辑、任务编排、上位机与媒体
 - 02 暂存原始业务点号、照片号、来源和[适配规则](../config/ground/route_profiles/README.md)版本，03 冻结实际执行副本与媒体来源。保留默认、富阳和自定义航线，编辑后须重发 02。起飞前拒绝已确定无法执行的任务。起飞后若航点被拒，分别显示业务失败与飞机当前状态，保留人工接管和降落。
 - 普通点、纯校准点不拍照、不发 09。组合点首次到点先触发抓拍再校准，寻码重访不重拍。通过机载抓拍事件核对触发顺序，样例照片只证明业务映射。09 按业务点序，08 可以先于迟到的 09。
 - 03 接手任务前的失败沿用 02 身份，接手后按该轮 03 身份回报。收件确认和任务接手分开。收件后、界面执行前结束会话时，已按旧 02 结算的航线不重复报错，旧会话的本地草稿按原 03 回一次 0D。
-- 每轮只生成一个 08 或 0D。07 可表示 LAND 已确认，08 还要求航点完成、可靠降落终态及媒体可交付。0D 不能作为落地证据。07/09 保留内存补发，08/0D 待发落盘。仅向相同地址和客户端编号补发，允许协议重发，不重复执行或串轮。
+- 每轮只生成一个 08 或 0D。07 可表示 LAND 已确认，08 还要求航点完成、可靠降落终态及媒体可交付。0D 不能作为落地证据。固定站 07/09 保留内存补发，08/0D 待发落盘。临时回环站与固定站按收件身份分开，即使同址同号也不互认，临时站只在本进程补发。仅向相同地址和客户端编号补发，允许协议重发，不重复执行或串轮。
 
 ### 媒体来源与失败处理
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from tests.support.qt import (
     _application,
     _close_window,
+    _connect_simulation,
     _operational_snapshot,
     _window,
 )
@@ -113,7 +114,7 @@ def test_simulation_skips_takeoff_confirmation_but_hardware_keeps_it() -> None:
     window, ros = _window(_operational_snapshot(armed=False))
     try:
         assert not window.operations.takeoff_button.isEnabled()
-        window._initialize_simulation()
+        _connect_simulation(window)
         window._refresh()
         assert window.operations.takeoff_button.isEnabled()
 
@@ -206,7 +207,7 @@ def test_speed_presets_and_manual_selectors_match_ui_scope() -> None:
             )
         )
 
-        window._initialize_simulation()
+        _connect_simulation(window)
         window._refresh()
         assert operations.takeoff_button.isEnabled()
         assert operations.takeoff_altitude_input.isEnabled()
@@ -247,7 +248,7 @@ def test_flight_details_distinguish_task_and_local_targets_and_clear_on_disconne
     )
     window, ros = _window(sample)
     try:
-        window._initialize_simulation()
+        _connect_simulation(window)
         window.operations.engineering_toggle.click()
         window._refresh()
         details = window.operations.engineering_panel
@@ -301,7 +302,7 @@ def test_raw_odin_row_does_not_substitute_estimate_or_follow_map_transform() -> 
     )
     window, ros = _window(snapshot)
     try:
-        window._initialize_simulation()
+        _connect_simulation(window)
         details = window.operations.engineering_panel
         window.operations.engineering_toggle.click()
         with patch.object(window.preview, "update_snapshot", return_value=OdinReading()) as update:

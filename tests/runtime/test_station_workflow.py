@@ -37,19 +37,18 @@ def _state(window):
 
 def test_setup_exposes_old_session_until_editor_reset_then_commits(station):
     """切换环境先解除忙锁，再清空寻码选择。选框回调看到的仍是旧会话。"""
-    window, ros, env, clock = station
+    window, ros, _, clock = station
     window._connect_hardware_workflow()
     assert _state(window) == ("hardware", True, "none", False, False, False, 6.)
-    callbacks = []
-    env.initialize_simulation = lambda status, done: callbacks.append(done) or True
-    window._confirm_action = lambda *args, **kwargs: True
-    window._initialize_simulation()
+    # 单独验证延迟完成回调的提交顺序，不启动环境选择器或替换客户端。
+    window._begin_environment_workflow("simulation", "离线切换测试")
+    done = window._post(window._on_environment_done)
     assert _state(window) == ("hardware", True, "simulation", True, False, False, 6.)
     seen = []
     window.waypoints.tag_search.setChecked(True)
     window.waypoints.tag_search.toggled.connect(lambda *_: seen.append(_state(window)))
     clock.now = 4.
-    callbacks.pop()(True, "就绪")
+    done(True, "就绪")
     assert seen == [("hardware", True, "simulation", False, False, False, 6.)]
     assert _state(window) == ("simulation", True, "none", False, False, False, 9.)
     assert not ros.calls

@@ -2,6 +2,7 @@
 
 import json
 import time
+from unittest.mock import Mock
 
 import pytest
 from PySide6.QtWidgets import QFileDialog
@@ -54,7 +55,7 @@ def _check_flight(session, runs):
 
 @pytest.mark.parametrize("mode", ["timed", "multi"])
 def test_two_inspections_on_one_station(monkeypatch, mode):
-    """仅替代选项弹窗，使用真实预检、控制客户端、命令投递与结算。"""
+    """定时从普通桌面按钮进入，视觉从隔离快捷方式进入。两者都关闭实机入口并替代选项弹窗。"""
     app = _application()
     with simulation_peer() as peer:
         for key, value in peer.env.items():
@@ -65,9 +66,13 @@ def test_two_inspections_on_one_station(monkeypatch, mode):
         session = station_settings.prepare_session(root, options)
         monkeypatch.setattr(station_settings, "select_session", lambda *a, **kw: (session, options))
         window = GroundStationWindow(
-            event_log=EventLog(), isolated_start=True, simulation_root=root,
+            event_log=EventLog(), auto_start=False, isolated_start=mode == "multi", simulation_root=root,
             startup_preferences_path=peer.root / "startup.json",
         )
+
+        hardware = Mock(return_value=False)
+        monkeypatch.setattr(window._environment, "initialize_hardware", hardware)
+        window._auto_connect_timer.stop()
 
         def wait(predicate):
             """超时只停止测试，退出仍等待会话自行归档。"""
@@ -84,6 +89,10 @@ def test_two_inspections_on_one_station(monkeypatch, mode):
         runs = []
         try:
             window.show()
+            if mode == "timed":
+                assert not window.auto_connect_checkbox.isChecked()
+                assert window.operations.simulation_button.isEnabled()
+                window.operations.simulation_button.click()
             wait(lambda: window._ros is session and window._availability.takeoff)
             worker = session.worker
             manifest = json.loads((session.path / "manifest.json").read_text())
@@ -173,6 +182,7 @@ def test_two_inspections_on_one_station(monkeypatch, mode):
             report = window.finalize_process_exit()
             window.hide()
             window.deleteLater()
+        hardware.assert_not_called()
         assert report.success and not session.worker and not session._pending
         saved = json.loads(window._simulation.preferences.read_text())["drafts"]["fuyang"]
         assert saved["points"] == manual and saved["altitude"] == 1.2

@@ -1101,11 +1101,11 @@ class GroundStationWindow(QMainWindow):
 
     def _connect_signals(self) -> None:
         """连接面板意图、线程桥和主窗口业务槽。"""
-        self.operations.simulation_requested.connect(self._initialize_simulation)
+        self.operations.simulation_requested.connect(self._simulation.choose)
         button = self.operations.simulation_button
-        button.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        button.customContextMenuRequested.connect(self._simulation_menu)
-        button.setAccessibleDescription("单击启动轻量仿真，右键在原窗口选择隔离仿真")
+        button.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
+        button.addActions([self._simulation.replay, self._simulation.open_record])
+        button.setAccessibleDescription("在本窗口设置并启动隔离仿真，右键打开仿真回放")
         self.operations.hardware_requested.connect(self._initialize_hardware)
         self.operations.communication_test_requested.connect(
             self._test_hardware_communication
@@ -1282,47 +1282,6 @@ class GroundStationWindow(QMainWindow):
             self._events.info("startup", f"自动尝试连接实机服务；原点={self.operations.origin()}")
             self._connect_hardware_workflow()
 
-    def _simulation_menu(self, position) -> None:
-        """按需加载开发机仿真工作台，普通启动不依赖视觉平台。"""
-        button = self.operations.simulation_button
-        menu = QMenu(self)
-        if not self._simulation.only:
-            menu.addAction("轻量仿真 · 定时校准和样例媒体", self._initialize_simulation)
-        menu.addAction(self._simulation.launch)
-        menu.addAction(self._simulation.replay)
-        menu.addAction(self._simulation.open_record)
-        menu.exec(button.mapToGlobal(position))
-
-    def _initialize_simulation(self) -> None:
-        """选择本地仿真工作流；SITL 使用自身 Home，不写 GUI 缓存原点。"""
-        if self._simulation.only:
-            self._simulation.choose()
-            return
-        if self._simulation.restricted or self._simulation.selecting or self._shutting_down:
-            return
-        if self._environment_active and not self._confirm_action(
-            "切换为本地仿真",
-            "当前环境将断开并释放控制权，本项目启动的本地进程会被清理。"
-            "确认切换到本地 SITL 仿真吗？",
-        ):
-            return
-        if self._environment_active and not self._simulation.can_switch():
-            return
-        self._start_simulation()
-
-    def _start_simulation(self) -> None:
-        """启动当前绑定的唯一仿真后端，失败时不调用其他启动器。"""
-        self._events.info("operator", "操作者请求启动本地仿真")
-        self._begin_environment_workflow("simulation", "正在启动本地仿真环境…")
-        started = self._environment.initialize_simulation(
-            self._post(self._on_environment_status), self._post(self._on_environment_done)
-        )
-        if not started:
-            self._workflow.setup_declined()
-            if self._simulation.active:
-                self._simulation.leave("仿真初始化未能排队")
-            self._refresh()
-
     def _initialize_hardware(self) -> None:
         """确认实机连接及自动维护风险，起飞另行自检和确认。"""
         if self._simulation.restricted or self._simulation.selecting:
@@ -1464,10 +1423,7 @@ class GroundStationWindow(QMainWindow):
             kind="simulation",
             title="终止仿真",
             progress="正在释放控制权并终止本地仿真进程…",
-            confirm_body="确认释放控制权、终止本轮隔离仿真并归档吗？" if self._simulation.active else (
-                "确认终止本项目启动的本地 SITL、MAVROS、仿真机载节点与避障演示吗？"
-                "控制租约将被释放。"
-            ),
+            confirm_body="确认释放控制权、终止本轮隔离仿真并归档吗？",
         )
 
     def _disconnect_hardware(self) -> None:
@@ -1771,7 +1727,7 @@ class GroundStationWindow(QMainWindow):
             return
         route = self._upstream_route
         values = route.waypoints if route is not None else self.waypoints.waypoints
-        settings = self._selected_settings(inspection=True)
+        settings = self._selected_settings()
         gates = self._flight_availability(snapshot, inspection_strategy=settings.strategy)
         reason = admission.inspection_gate_error(
             snapshot, gates, has_points=bool(values), sequence_active=self._upstream_sequence is not None,
@@ -1816,8 +1772,6 @@ class GroundStationWindow(QMainWindow):
             self.workspace.use_source(2)
             self._task.editor_synced(route)
             self._events.info("upstream", f"命令 03 使用 {route.name}，共 {len(values)} 点")
-        if plan.strategy != self.waypoints.selected_strategy():
-            self._events.warn("upstream", "兼容原轻量仿真，本次 03 执行直线飞行，保留编辑器中的避障选择")
         self.waypoints.tag_search.setChecked(False)
         sequence = self._task.begin_inspection(command, plan)
         self._lock_waypoint_editor()
@@ -2432,8 +2386,7 @@ class GroundStationWindow(QMainWindow):
         if not self._takeoff_preflight_allowed(snapshot, sequence):
             return None
         altitude = self.operations.takeoff_altitude()
-        inspection = sequence is not None and sequence.kind == "inspection"
-        settings = self._selected_settings(inspection=inspection)
+        settings = self._selected_settings()
         strategy = settings.strategy
         mode = self.waypoints.mode_combo.currentText()
         simulation = self._connection_mode == "simulation"
@@ -2461,7 +2414,7 @@ class GroundStationWindow(QMainWindow):
             current_session, snapshot, current, same_client=client is self._ros,
         )
         if not reason and (
-            settings != self._selected_settings(inspection=inspection) or altitude != self.operations.takeoff_altitude()
+            settings != self._selected_settings() or altitude != self.operations.takeoff_altitude()
         ):
             reason = "起飞高度或航点配置已改变"
         if reason:
@@ -2651,14 +2604,10 @@ class GroundStationWindow(QMainWindow):
         self.operations.mark_manual_command()
         return True
 
-    def _selected_settings(self, *, inspection: bool = False) -> SubmissionSettings:
-        """只在旧轻量仿真的 03 执行副本中把避障转为直线。"""
-        strategy = self.waypoints.selected_strategy()
-        if (inspection and self._connection_mode == "simulation" and not self._simulation.active
-                and strategy.requires_avoidance):
-            strategy = WaypointFlightStrategy.STRAIGHT
+    def _selected_settings(self) -> SubmissionSettings:
+        """冻结操作者选择的策略，能力不足由预检明确拒绝。"""
         return SubmissionSettings(
-            strategy, self.waypoints.selected_reference_generator(),
+            self.waypoints.selected_strategy(), self.waypoints.selected_reference_generator(),
             self.waypoints.selected_tracking_controller(),
         )
 
@@ -2875,9 +2824,7 @@ class GroundStationWindow(QMainWindow):
             gates = self._flight_availability(current)
             reason = intent.rejection(
                 current, session=current_session, same_client=client is self._ros,
-                points=values, selected=settings if allow_running_override else self._selected_settings(
-                    inspection=bool(submitting_sequence and submitting_sequence.kind == "inspection"),
-                ),
+                points=values, selected=settings if allow_running_override else self._selected_settings(),
                 waypoint_send=gates.hover if allow_running_override else gates.waypoint_send,
             )
             if reason:
@@ -3182,12 +3129,7 @@ class GroundStationWindow(QMainWindow):
         if not closing_session and not (admitting_inspection and not self._task.inspecting):
             self._apply_task_notices(self._task.observe(snapshot, session=session), snapshot=snapshot)
         selected = self.waypoints.selected_strategy()
-        preserve = (
-            self._task.inspecting and selected.requires_avoidance
-            and self._connection_mode == "simulation" and not self._simulation.active
-            and self._upstream_sequence.plan.strategy == snapshot.flight_strategy == WaypointFlightStrategy.STRAIGHT
-        )
-        self.waypoints.update_progress(snapshot, preserve_strategy=preserve)
+        self.waypoints.update_progress(snapshot)
         if selected != self.waypoints.selected_strategy():
             self.activity_banner.set_message(
                 f"本地选择{selected.label}，已同步机载锁定策略「{self.waypoints.selected_strategy().label}」",

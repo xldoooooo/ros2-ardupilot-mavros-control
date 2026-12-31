@@ -138,8 +138,11 @@ class ResearchTools:
         if self.session.options["native_planner"] and self.session.scene.get("world", {}).get("cylinder_demo"):
             self.pole_status = self.menu.addAction("等待圆柱场景扫描")
             self.pole_status.setEnabled(False)
-            self.menu.addAction("插入圆柱", lambda: self._obstacle(True))
-            self.menu.addAction("撤除圆柱并停用自动插入", lambda: self._obstacle(False))
+            self._pole_request = None
+            self._pole_actions = (
+                self.menu.addAction("插入圆柱", lambda: self._obstacle(True)),
+                self.menu.addAction("撤除圆柱并停用自动插入", lambda: self._obstacle(False)),
+            )
         self.menu.addAction(self.cloud)
         self.capture = self.menu.addAction("")
         self.capture.setEnabled(False)
@@ -200,11 +203,35 @@ class ResearchTools:
 
     def _obstacle(self, enabled):
         """Leave the displayed geometry unchanged until a new scan confirms the edit."""
-        if self._active():
-            try:
-                self.session.request_obstacle(enabled)
-            except ValueError as exc:
-                self.window._simulation._warn(str(exc))
+        if not self._active() or not (scan := self._refresh_pole()):
+            return
+        try:
+            ticket = self.session.request_obstacle(enabled)
+            self._pole_request = ticket, scan["revision"]
+            self._refresh_pole()
+        except ValueError as exc:
+            self.window._simulation._warn(str(exc))
+
+    def _refresh_pole(self):
+        """A receipt means queued. Only a newer manual scan proves the edit was applied."""
+        scan, clock = self.session.scan_frame()
+        fresh = bool(scan and scan["count"] and clock - scan["t"] <= MAX_SCAN_GAP_NS * 1e-9)
+        if self._pole_request:
+            ticket, revision = self._pole_request
+            result = self.session.wait_for_result(ticket, 0)
+            applied = fresh and not scan["automatic"] and scan["revision"] > revision
+            if applied or (result is not None and not result.success):
+                self._pole_request = None
+        editable = fresh and self._pole_request is None
+        for action in self._pole_actions:
+            action.setEnabled(editable)
+        if not editable:
+            self.pole_status.setText("等待圆柱设置生效" if self._pole_request else "等待有效扫描")
+            return None
+        mode = "自动" if scan["automatic"] else "手动"
+        pole = "有柱" if scan["cylinder"] else "无柱"
+        self.pole_status.setText(f"{mode} · {pole} · 扫描修订 {scan['revision']}")
+        return scan
 
     def import_tags(self):
         """Bind a CSV to this edit and the staged 02, including across the file dialog."""
@@ -273,13 +300,7 @@ class ResearchTools:
             self.import_csv.setEnabled(editable)
             self.clear_csv.setEnabled(editable and self.bound_tags is not None)
         if hasattr(self, "pole_status"):
-            scan, clock = session.scan_frame()
-            if not scan or clock - scan["t"] > MAX_SCAN_GAP_NS * 1e-9:
-                self.pole_status.setText("等待有效扫描")
-            else:
-                mode = "自动" if scan["automatic"] else "手动"
-                pole = "有柱" if scan["cylinder"] else "无柱"
-                self.pole_status.setText(f"{mode} · {pole} · 扫描修订 {scan['revision']}")
+            self._refresh_pole()
         if session.options.get("camera_rig"):
             self.capture.setText(session.capture or "等待采集状态")
         if not active:
