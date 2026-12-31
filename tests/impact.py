@@ -122,6 +122,9 @@ SELF_TESTS = ("tests/test_selection.py", "tests/test_build_native.py", "tests/te
 # 同一个文件可命中多条规则，取并集；跨模块调用点必须包含消费方闭环。
 RULES = {
     "visual_simulation/*": ("visual_simulation",),
+    "visual_simulation/install_sitl_profile.sh": ("runtime", "ground-gui"),
+    "visual_simulation/sitl/enter_namespace.sh": ("runtime", "ground-gui"),
+    "visual_simulation/sitl/isolation.py": ("runtime", "ground-gui"),
     "visual_simulation/sitl/calibration.py": ("calibration-reader",),
     "visual_simulation/station.py": ("ground-gui",),
     "visual_simulation/station_settings.py": ("ground-gui",),

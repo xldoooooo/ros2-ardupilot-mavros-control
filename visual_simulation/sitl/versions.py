@@ -31,6 +31,8 @@ def host_issues():
         missing.append("隔离 SITL 需要 ROS 2 Jazzy")
     if not os.access("/opt/ros/jazzy/lib/mavros/mavros_node", os.X_OK):
         missing.append("缺少 Jazzy 的 MAVROS 节点")
+    if not os.access(ROOT / ".venv/bin/python", os.X_OK):
+        missing.append("隔离工作进程需要项目 .venv/bin/python")
     if find_spec("pymavlink") is None:
         missing.append("缺少 pymavlink，请在 .venv 安装 requirements-gui.txt")
     for tool in ("unshare", "mount", "ip", "ss"):

@@ -51,7 +51,11 @@ def test_batch_renderer_settings_use_the_private_mount(tmp_path, monkeypatch):
         isolation.spawn({"experiment": {"video": {"backend": "egl"}}}, _lease=lease)
         assert popen.call_args.kwargs["pass_fds"] == (lease.fileno(),)
     assert popen.call_args.kwargs["env"]["HOME"] == isolation.PRIVATE_TMP
-    assert isolation.PRIVATE_TMP.startswith("/dev/shm/") and isolation.PRIVATE_TMP in isolation._BOOT
+    assert popen.call_args.args[0][-1] == "--worker"
+    boot = isolation._LAUNCHER.read_text()
+    assert isolation.PRIVATE_TMP.startswith("/dev/shm/") and isolation.PRIVATE_TMP in boot
+    assert all(flag in boot for flag in ("--map-root-user", "--net", "--ipc", "--mount", "--pid",
+                                         "--kill-child", "--mount-proc", "tmpfs /dev/shm"))
 
 
 def test_private_memory_mount_cannot_hide_a_record(tmp_path):

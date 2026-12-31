@@ -83,7 +83,18 @@ def test_missing_flight_profiles_and_stale_transport_reject_setup(tmp_path, monk
         versions.check_stack(root)
 
 
+def test_manual_preflight_reports_permission_failure_without_launch(tmp_path, monkeypatch):
+    def denied():
+        raise RuntimeError("AppArmor denied")
+
+    monkeypatch.setattr(isolation, "runtime_paths", lambda _: (None, {"VISUAL_SIM_STACK": str(tmp_path)}, []))
+    monkeypatch.setattr(isolation, "probe_namespace", denied)
+    spec = {"mode": "sitl", "scene": {}, "experiment": load_experiment("timed")}
+    assert resources(spec, manual=True) == ["AppArmor denied"]
+
+
 def test_only_selected_visual_consumers_require_camera_and_line_modules(tmp_path, monkeypatch):
+    monkeypatch.setattr(isolation, "probe_namespace", lambda: None)
     monkeypatch.setattr(isolation, "runtime_paths", lambda _: (None, {"VISUAL_SIM_STACK": str(tmp_path)}, []))
     spec = {"mode": "sitl", "scene": {}, "experiment": load_experiment("timed")}
     assert not resources(spec, manual=True)

@@ -1,6 +1,8 @@
 """Offline checks for namespace gates and the evidence in closed-loop recordings."""
 
 import csv
+import stat
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -19,13 +21,32 @@ from visual_simulation.sitl.parameters import write_configs
 
 def test_cli_namespace_probe_reports_host_policy_denial(monkeypatch):
     def denied(args, **kwargs):
-        assert "--map-root-user" in args and "--net" in args and "--ipc" in args
-        assert "tmpfs /dev/shm" in args[-1] and "mission" not in args[-1]
+        assert args[-1] == "--probe" and kwargs["cwd"] == ROOT
         return SimpleNamespace(returncode=1, stderr="unshare: /proc/self/uid_map: Operation not permitted")
 
     monkeypatch.setattr(isolation.subprocess, "run", denied)
     with pytest.raises(RuntimeError, match="AppArmor.*uid_map"):
         isolation.probe_namespace()
+
+
+def test_namespace_launcher_rejects_arbitrary_commands_and_wrong_installations(tmp_path, monkeypatch):
+    path = tmp_path / "launcher"
+    monkeypatch.setattr(isolation, "_INSTALLED", path)
+    cmd = isolation._namespace_command()
+    assert cmd[-1] == str(isolation._LAUNCHER)
+    assert subprocess.run([*cmd, "--probe", "unexpected"], capture_output=True, check=False).returncode == 2
+    path.write_bytes(b"old")
+    path.chmod(0o750)
+    metadata = SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o750)
+    lstat = type(path).lstat
+    monkeypatch.setattr(type(path), "lstat", lambda item: metadata if item == path else lstat(item))
+    with pytest.raises(RuntimeError, match="版本不符"):
+        isolation._namespace_command()
+    path.write_bytes(isolation._LAUNCHER.read_bytes())
+    assert isolation._namespace_command() == [str(path)]
+    metadata.st_mode |= stat.S_IWGRP
+    with pytest.raises(RuntimeError, match="权限"):
+        isolation._namespace_command()
 
 
 def test_no_inherited_network_options_or_direct_worker(monkeypatch):

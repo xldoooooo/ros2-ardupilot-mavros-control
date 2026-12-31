@@ -108,6 +108,6 @@ bash tests/run.sh --tests tests/runtime/replay_station_inspection.py
 
 ### 跨机环境核对
 
-- NVIDIA 上述实跑使用开发进程继承的 AppArmor 配置。另从普通桌面用户的 systemd 会话运行同一诊断，实际创建隔离环境时写入 `uid_map` 被拒。仅查看内核开关、二进制和目录不足以判断可运行性。应在启动地面站的账号和会话下执行诊断。
-- HP 和 mini2 在 `44e75716` 上核对。均为 Ubuntu 24.04、ROS Jazzy、宿主飞行接口 3.10，有本机 ArduCopter、默认参数及核心 Python 包。两机尚未构建隔离栈，普通用户命名空间探测均被 AppArmor 拒绝。保留现场地面站、媒体进程和配置，未切换目标机默认入口。
+- NVIDIA 初测继承开发进程的 AppArmor 配置。普通桌面会话写入 `uid_map` 被拒。安装[项目启动器规则](ground-station-deployment.md#隔离仿真授权)后探测通过，卸载后恢复拒绝，重装后再次通过。普通用户的 systemd 会话中重复上述最小桌面验收，确认地面站未加载该规则，隔离启动器和子进程加载专用规则。13.97 s 进入就绪，手动运动、悬停、两点、落地和两次巡检使用同一授权。四段保持为 5.0000、5.0000、5.0001、5.0000 s。逐轮核对命令身份、抓拍、FTP 和归档通过。
+- HP 和 mini2 在 `44e75716` 上核对。均为 Ubuntu 24.04、ROS Jazzy、宿主飞行接口 3.10，有本机 ArduCopter、默认参数及核心 Python 包。初始均无隔离栈，普通用户探测被 AppArmor 拒绝。安装同一专用规则后均能以普通用户完成回环与挂载探测。三机全局限制保持为 1，直接调用通用 `unshare` 仍被拒绝。现场地面站、媒体进程、项目配置和默认入口保持不变。
 - HZ WSL 的私有网络和挂载探测通过。由现有 `HZ-SITL.cmd --peak-gb 1 station --help` 经 F 盘预留进入 CLI，核对[外部启动链](simulation-legacy.md)。其旧隔离栈仍需在 WSL 用相应源码重建。此检查不包含 UE 联动或现场服务。

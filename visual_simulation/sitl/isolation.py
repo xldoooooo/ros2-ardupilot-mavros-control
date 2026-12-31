@@ -7,6 +7,7 @@ import os
 import select
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -23,22 +24,24 @@ STACK = ROOT / "visual_simulation/local/stack"
 CONTROL_LOCK = STACK.parent / ".sitl-control.lock"
 # Keep even the ROS shared-memory transport private. No non-loopback devices exist.
 PRIVATE_TMP = "/dev/shm/sitl-tmp"  # Recreated inside each worker's mount namespace.
-_NAMESPACE = (
-    "unshare", "--map-root-user", "--net", "--ipc", "--mount", "--pid", "--fork",
-    "--kill-child", "--mount-proc", "--", "bash", "-ec",
-)
-_PRIVATE_MOUNTS = """
-ip link set lo up
-mount -t tmpfs -o mode=1777 tmpfs /dev/shm
-"""
-_BOOT = _PRIVATE_MOUNTS + f"""
-export TMPDIR={PRIVATE_TMP}
-mkdir -m 700 "$TMPDIR"
-source /opt/ros/jazzy/setup.bash
-source "$VISUAL_SIM_STACK/install/local_setup.bash"
-export PYTHONPATH="$VISUAL_SIM_STACK:$VISUAL_SIM_STACK/correction_service:$PWD:$PYTHONPATH"
-exec "$1" -P -m visual_simulation.sitl.mission
-"""
+# Ubuntu may attach a userns permission only to the installed, root-owned copy.
+_LAUNCHER = Path(__file__).with_name("enter_namespace.sh")
+_INSTALLED = Path("/usr/local/libexec/ros2-ardupilot-sitl")
+
+
+def _namespace_command():
+    """Use the exact same script on unrestricted hosts and AppArmor desktops."""
+    try:
+        entry = _INSTALLED.lstat()
+    except FileNotFoundError:
+        # Source deployments may not retain executable bits.
+        return ["/bin/bash", "-p", str(_LAUNCHER)]
+    if (not stat.S_ISREG(entry.st_mode) or entry.st_uid != 0 or stat.S_IMODE(entry.st_mode) != 0o750
+            or not os.access(_INSTALLED, os.R_OK | os.X_OK)):
+        raise RuntimeError(f"请核对隔离启动器的所有者和权限 · {_INSTALLED}")
+    if _INSTALLED.read_bytes() != _LAUNCHER.read_bytes():
+        raise RuntimeError("隔离启动器版本不符，请用 visual_simulation/install_sitl_profile.sh 卸载后重装")
+    return [str(_INSTALLED)]
 
 
 def workspace():
@@ -47,13 +50,17 @@ def workspace():
 
 
 def probe_namespace():
-    """Exercise the worker's actual sandbox only on explicit CLI diagnosis, without ROS or SITL."""
+    """Exercise the same mounts and namespaces without loading ROS or SITL."""
     result = subprocess.run(
-        [*_NAMESPACE, _PRIVATE_MOUNTS], env=local_env(), capture_output=True, text=True, check=False,
+        [*_namespace_command(), "--probe"], cwd=ROOT, env=local_env(),
+        capture_output=True, text=True, check=False,
     )
     if result.returncode:
         detail = result.stderr.strip() or f"unshare 退出码 {result.returncode}"
-        raise RuntimeError(f"无法建立私有用户、网络或共享内存命名空间，请核对本机权限和 AppArmor 策略 · {detail}")
+        raise RuntimeError(
+            f"无法建立私有用户、网络或共享内存命名空间，请核对本机权限和 AppArmor 策略 · {detail}\n"
+            "Ubuntu 部署请参阅 docs/ground-station-deployment.md 的隔离仿真授权步骤"
+        )
 
 
 def planner_available():
@@ -214,7 +221,7 @@ def spawn(spec, *, control=None, _lease=None, register=None):
         # Isolate renderer and tool preferences, including UE's Saved/Config.
         env["HOME"] = PRIVATE_TMP
     spec["ardupilot"] = str(base)
-    cmd = [*_NAMESPACE, _BOOT, "sitl", sys.executable]
+    cmd = [*_namespace_command(), "--worker"]
     inherited = ()
     if control is not None:
         inherited = (control.fileno(),)

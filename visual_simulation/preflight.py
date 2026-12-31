@@ -75,12 +75,18 @@ def resources(spec, *, manual=False):
     """Collect missing resources for this choice only, including UE's actual native binding."""
     if spec["mode"] != "sitl":
         return []
-    from .sitl.isolation import planner_available, runtime_paths
+    from .sitl.isolation import planner_available, probe_namespace, runtime_paths
     from .sitl.versions import visual_issues
 
     options = spec["experiment"]
     backend = options["video"]["backend"]
     _, paths, missing = runtime_paths(backend)
+    if manual:
+        # Desktop and development sessions can have different AppArmor permissions.
+        try:
+            probe_namespace()
+        except (OSError, RuntimeError) as exc:
+            missing.append(str(exc))
     missing.extend(visual_issues(Path(paths["VISUAL_SIM_STACK"]), options, manual=manual))
     if options["native_planner"] and not planner_available():
         missing.append("未找到原生规划器和桥，请以 VISUAL_SIM_AVOIDANCE=1 构建隔离副本")

@@ -50,7 +50,23 @@ bash visual_simulation/build_sitl.sh --source
 
 第一步将本机源码构建到新的 `visual_simulation/local/stack-*`，成功后才切换 `local/stack`。有 Git 时省略 `--source` 使用 HEAD，也可指定版本。无 Git 的部署目录默认使用本地源码。第二步只读核对宿主及所选隔离栈的接口、Python 模块、机载程序、原生 extnav 桥、ArduCopter 与默认参数，无需启动 ROS 图。可用 `VISUAL_SIM_STACK` 选择已构建目录，`ARDUPILOT_ROOT` 直接指定 ArduPilot 根目录。Linux 需允许非特权用户创建私有命名空间，详见[仿真依赖](../visual_simulation/README.md#按需安装)。
 
-诊断命令还以当前用户实际创建一次临时命名空间、启用回环并检查私有 `/dev/shm`，随诊断进程退出释放。若出现 `unshare`、`uid_map` 权限错误，请在与桌面启动相同的用户和安全策略下核对主机授权。授权不可用时保留原站功能，隔离入口不能运行。不要关闭系统级防护或改用宿主 ROS 图。
+### 隔离仿真授权
+
+请在实际启动地面站的普通用户会话中运行诊断。诊断和窗口预检均调用[同一启动器](../visual_simulation/sitl/enter_namespace.sh)创建临时命名空间，启用回环、挂载私有 `/dev/shm` 后立即退出。若已通过，不必安装额外规则。
+
+若 Ubuntu 报 `unshare` 或 `uid_map` 权限错误且确认为 [AppArmor 用户命名空间限制](https://documentation.ubuntu.com/release-notes/24.04/#unprivileged-user-namespace-restrictions)，由桌面用户在可信项目目录执行以下命令。只在安装和卸载时使用 sudo。
+
+```bash
+bash visual_simulation/install_sitl_profile.sh --check
+sudo bash visual_simulation/install_sitl_profile.sh --install
+.venv/bin/python -B -m visual_simulation.sitl.versions
+```
+
+[安装脚本](../visual_simulation/install_sitl_profile.sh)只为管理员持有的 `/usr/local/libexec/ros2-ardupilot-sitl` 加载 `/etc/apparmor.d/ros2-ardupilot-sitl`。启动器限 root 和安装用户的主组执行，接受探测或启动隔离工作进程两个动作。不向系统 bash、Python、unshare 全局授权，不改 sysctl。运行时检查文件所有权、权限和内容。只使用受信任的工作区、隔离栈和依赖。
+
+停用并结束隔离会话后可用 `sudo bash visual_simulation/install_sitl_profile.sh --remove` 卸载。升级时若启动器版本不符，先卸载再安装。文件被手工修改时脚本停止，先核实改动。权限不可用只影响隔离仿真，禁止回退至宿主 ROS 图。
+
+### 媒体服务与旧仿真
 
 - 更新本工作区原样生成的应用菜单可执行 `.venv/bin/python -m ground_station_core.startup`。右击图标选择「隔离仿真」，或直接运行 `bash scripts/ground/start_ground_station.sh --isolated-simulation`。用法见[原窗口启动](../visual_simulation/station.md#在原窗口启动)。默认菜单与登录自启仍按原配置启动。
 - 集中媒体接收、HTTP/FTP 与 RTSP 由独立的 `ground-media.service` 提供。运行 `bash video_service/deploy/install_ground_media.sh` 安装并启动。核对新生成的 `config/ground/media.json` 的媒体根与 `public_host`。GPU 准备和实际解码验收见[地面视频部署](../video_service/deploy/GROUND_VIDEO_DEPLOYMENT.md)。
