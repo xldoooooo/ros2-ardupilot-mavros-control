@@ -47,12 +47,13 @@ class VideoTelemetry:
         with self._lock:
             return [item for item in self._events if item.event_sequence > sequence]
 
-    def reset(self) -> None:
-        """切换 ROS 域时丢弃旧域视频状态，保留本地事件序号单调性。"""
+    def reset(self, *, keep_captures: bool = False) -> None:
+        """停机时保留最后一批回执供结算。新连接丢弃旧域缓存，事件序号保持单调。"""
         with self._lock:
             self._snapshot = VideoServiceSnapshot()
             self._received_at = 0.0
-            self._events.clear()
+            if not keep_captures:
+                self._events.clear()
 
     def update(self, message: object) -> None:
         """把独立 VideoStatus 原子转换为不污染飞控快照的本地状态。"""

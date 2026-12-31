@@ -213,8 +213,10 @@ class UpstreamCommunicationService:
                             except (ValueError, UpstreamProtocolError) as exc:
                                 self._events.warn("upstream", f"仿真上位机偏好不可用 · {exc}")
             elif self._normal_station is not None:
-                url, client, desired = self._normal_station
-                disconnect = disconnect or not desired or (url, client) != (self._url, self._client_no)
+                url, client, was_connected = self._normal_station
+                # 回切只沿用仍在线的同一站点，撤销仿真中的重试和未完成的握手。
+                disconnect = (disconnect or not was_connected or not self._connected
+                              or (url, client) != (self._url, self._client_no))
                 self._url, self._client_no = url, client
                 self._normal_station = None
             self._session_mode = mode
@@ -547,8 +549,8 @@ class UpstreamCommunicationService:
             self._projector.observe_video_status(snapshot)
 
     def observe_video_capture(self, event: VideoCaptureEvent) -> None:
-        """关联逐条抓拍结果，下载路径随后由地面处理结果提供。"""
-        if self._session_mode != "offline":
+        """切换离线时仍接收现场迟到回执，仅由已暂停的原任务保存。"""
+        if isinstance(event, VideoCaptureEvent):
             self._projector.observe_video_capture(event)
 
     def observe_simulation_capture(self, event: SimulationCapture) -> None:

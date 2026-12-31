@@ -204,6 +204,7 @@ def test_upstream_commands_route_only_to_active_environment_and_sync_gui(strateg
         assert window._waypoint_running
         assert ("mission", (2, "inspection", (8, 0, 0))) in upstream.calls
         assert upstream.mission_waypoints == window._upstream_sequence.plan.waypoints
+        assert upstream.mission_photo_nos == ("1", "", "")
         assert upstream.mission_waypoints[0].is_inspection
         assert [p.calibration_tag_id for p in upstream.mission_waypoints] == [7, 8, 1]
         assert all(p.is_calibration and not p.is_inspection for p in upstream.mission_waypoints[1:])

@@ -30,7 +30,8 @@ from .simulation_media import SampleFiles
 MEDIA_FAILURE_STATES = frozenset({"error", "processing_error", "deleted", "missing"})
 # 兼容现有 CommandResult 线格式。旧端没有本票回读进度时，仅凭可靠成功终态确认。
 _LAND_CONFIRMED = "飞控已回读 LAND，等待落地和解除武装"
-# guided_interfaces/VideoCapture.KIND_UPSTREAM_WAYPOINT，不能由本地拍照触发业务回报。
+# guided_interfaces/VideoCapture。现场本地航线可能没有照片号，隔离巡检只认上位机抓拍。
+_GCS_CAPTURE = 1
 _UPSTREAM_CAPTURE = 2
 
 
@@ -69,6 +70,14 @@ class _MissionState:
     failed_photos: set[int] = field(default_factory=set)
     # 抓拍回执可晚于落地。每个待核点按照片号、可选抓拍序列各保留一份候选。
     pending_photo_failures: dict[int, dict[tuple[str, str | None], Mapping[str, Any]]] = field(default_factory=dict)
+
+    @property
+    def awaiting_media(self) -> bool:
+        """已选定视频的 08 若尚未入队，暂停期间收到的失败仍需在恢复后结算。"""
+        return self.completion_payload is None or (
+            self.media_paused_at is not None and not self.delivery_failed
+            and (self.capture_failed or bool(self.pending_photo_failures))
+        )
 
 
 class UpstreamStatusProjector:
@@ -397,6 +406,8 @@ class UpstreamStatusProjector:
                         started = max(mission.media_paused_at, mission.delivery_started_at)
                         mission.delivery_started_at += now - started
                     mission.media_paused_at = None
+                    for index in mission.pending_photo_failures.keys() & mission.captures.keys():
+                        self._confirm_photo_failure(mission, index)
             self._flush_landing()
             self._media_records = records
             # 可读目录中的全局告警也可能来自其他航次，由通信服务单独报告。
@@ -466,33 +477,48 @@ class UpstreamStatusProjector:
     def observe_video_capture(self, event: VideoCaptureEvent) -> None:
         """按任务与 1-based 航点索引关联真实截图结果，乱序结果可先缓存。"""
         with self._lock:
+            index = event.waypoint_index
             missions = [self._mission, *reversed(self._completed_missions),
                         *reversed(self._photo_missions)]
             mission = next((item for item in missions if (
                 item is not None and item.kind == "inspection" and not item.simulation_session
-                and item.media_paused_at is None
+                and (self._ground_media_enabled or item.media_paused_at is not None)
                 and event.mission_sequence == item.ticket
                 and event.lease_generation == item.lease_generation
                 and (not item.source_id or event.source_id == item.source_id)
-                and 1 <= event.waypoint_index <= len(item.point_indexes)
-                and (item.waypoints is None or item.waypoints[event.waypoint_index - 1].is_inspection)
+                and 1 <= index <= len(item.point_indexes)
+                and (item.waypoints is None or item.waypoints[index - 1].is_inspection)
             )), None)
             if mission is None:
                 return
-            mission.captures[event.waypoint_index] = event
-            if not mission.source_id:
-                mission.source_id = event.source_id
-                if self._has_failed_images and event.waypoint_index <= mission.completed_points:
-                    self._check_photo_failures(mission)
-            self._confirm_photo_failure(mission, event.waypoint_index)
-            # 同源同任务的抓拍回执就是到点证据；组合点不能等校准完毕或索引推进。
+            # 切换期间不能认领无来源的旧票。无照片号的本地航线仍有真实到点抓拍。
+            if mission.media_paused_at is not None and (
+                not mission.source_id or not mission.lease_generation or event.command_sequence <= 0
+                or event.kind not in (_GCS_CAPTURE, _UPSTREAM_CAPTURE)
+                or (event.kind == _GCS_CAPTURE and event.photo_no)
+            ):
+                return
+            # 失败回执缺号不能作为拍摄成功处理，明确给出的其他照片号则不属于本轮。
+            if mission.photo_nos and (
+                event.kind != _UPSTREAM_CAPTURE or index > len(mission.photo_nos)
+                or (event.photo_no != mission.photo_nos[index - 1] and (event.success or event.photo_no))
+            ):
+                return
+            mission.captures[index] = event
             if not event.success:
                 mission.capture_failed = True
-                self._events.warn(
-                    "upstream",
-                    f"巡检点 {event.waypoint_index} 抓拍失败：{event.message}",
-                )
-            self._advance_points(mission, event.waypoint_index)
+                self._events.warn("upstream", f"巡检点 {index} 抓拍失败：{event.message}")
+            if mission.media_paused_at is not None:
+                # GUI 已推进游标，必须留下回执；目录失败候选、09 和结算留给恢复后的新目录。
+                mission.completed_points = max(mission.completed_points, index)
+                return
+            if not mission.source_id:
+                mission.source_id = event.source_id
+                if self._has_failed_images and index <= mission.completed_points:
+                    self._check_photo_failures(mission)
+            self._confirm_photo_failure(mission, index)
+            # 同源同任务的抓拍回执就是到点证据；组合点不能等校准完毕或索引推进。
+            self._advance_points(mission, index)
             self._finish_completed_mission()
 
     def cancel_inspection(self) -> None:
@@ -507,9 +533,7 @@ class UpstreamStatusProjector:
         """退出时不再有媒体轮询，为未完成交付的巡检生成终态。"""
         with self._lock:
             for mission in self._completed_missions:
-                if mission.completion_payload is None or (
-                    mission.media_paused_at is not None and mission.pending_photo_failures and not mission.delivery_failed
-                ):
+                if mission.awaiting_media:
                     mission.delivery_failed = True
                     mission.completion_payload = {"reason": "地面站退出"}
             self._flush_completed_missions()
@@ -779,7 +803,7 @@ class UpstreamStatusProjector:
             # 冻结终态仍按原站补发，未决现场任务不能因仿真刷新或重连而超时。
             if mission.media_paused_at is None:
                 self._prepare_completed_media(mission)
-            elif mission.completion_payload is None or (mission.pending_photo_failures and not mission.delivery_failed):
+            elif mission.awaiting_media:
                 continue
             if field_blocked and not mission.simulation_session:
                 continue

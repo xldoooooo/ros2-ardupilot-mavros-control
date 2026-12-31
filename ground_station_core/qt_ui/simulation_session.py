@@ -198,6 +198,11 @@ class IsolatedSimulation:
             self._warn(reason)
         return not reason
 
+    def _needs_cleanup(self):
+        w = self.window
+        return (w._environment_active or w._ros.ready or w._ros.domain_id is not None
+                or w._workflow.source.cleanup_required)
+
     def choose(self):
         """只读预检与实际切换分离。确认过程中掉线、起飞或换会话均使本次选择失效。"""
         if self.selecting or not self.can_switch():
@@ -212,7 +217,7 @@ class IsolatedSimulation:
             choice = select_session(w, self.root, self.options)
             if not choice or operation is not w._workflow.operation or not self.can_switch():
                 return
-            if (w._environment_active or w._ros.ready) and not w._confirm_action(
+            if self._needs_cleanup() and not w._confirm_action(
                 "切换至隔离仿真", "即将释放当前连接，停止实机自动连接并关闭设备工具页。",
             ):
                 return
@@ -253,7 +258,7 @@ class IsolatedSimulation:
         self.pending = session, options, draft, preview, HOME[:3]
         self.auto_paused = True
         w._auto_connect_timer.stop()
-        if w._environment_active or w._ros.ready:
+        if self._needs_cleanup():
             w._clean_source("正在清理原连接，随后启动隔离仿真…")
         else:
             w._finish_task_session("即将切换到隔离仿真", "旧会话已结束")
@@ -322,7 +327,12 @@ class IsolatedSimulation:
         self.info.setToolTip(title)
 
     def _resume(self):
+        """无论清理是否成功，离开切换状态都要恢复原窗口入口。"""
         w = self.window
+        for key, button in w._page_buttons.items():
+            button.setEnabled(self.page_available(key))
+        w.auto_connect_checkbox.setEnabled(not self.only)
+        w.login_autostart_checkbox.setEnabled(not self.only)
         w._upstream.set_session_mode("offline" if self.only else "normal")
         if not self.only:
             w._auto_connect_timer.start()
@@ -350,6 +360,8 @@ class IsolatedSimulation:
         self.record_outcome()
         w._dispose_tools()
         w._workflow.bind_source(w._primary, w.preview.bind_source)
+        # 恢复策略会同步触发刷新。第一帧就要按已绑定的原客户端消费回执。
+        self.session = None
         w.setWindowTitle(self._title)
         self._strategies()
         w.operations.takeoff_altitude_input.setDecimals(self._precision)
@@ -360,13 +372,9 @@ class IsolatedSimulation:
             item.setToolTip(hint)
         for key, button in w._page_buttons.items():
             button.actions()[int(key in self._detached)].setChecked(True)
-            button.setEnabled(True)
-        self.session = None
         self.badge.hide()
         w.auto_connect_checkbox.show()
         w.login_autostart_checkbox.show()
-        w.auto_connect_checkbox.setEnabled(not self.only)
-        w.login_autostart_checkbox.setEnabled(not self.only)
         self._resume()
         if "flight" in self._detached:
             w._show_flight()

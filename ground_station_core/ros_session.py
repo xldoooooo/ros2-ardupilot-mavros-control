@@ -141,8 +141,6 @@ class RosSession:
                     f"domain {desired_domain}",
                 )
                 self.stop()
-                if self._thread is not None and self._thread.is_alive():
-                    raise RuntimeError("旧 ROS context 未能在时限内停止，拒绝跨 domain 启动")
 
             if not same_transport:
                 self.apply_transport_environment(
@@ -186,7 +184,7 @@ class RosSession:
     def stop(self) -> None:
         """先主动释放远端控制租约，再关闭本地 ROS 客户端。"""
         with self._lifecycle_lock:
-            if not self._running and (
+            if self._active_domain_id is None and not self._running and (
                 self._thread is None or not self._thread.is_alive()
             ):
                 return
@@ -199,7 +197,7 @@ class RosSession:
             self._remote_logs_enabled.clear()
             self._lease.disable()
             self._preview.reset()
-            self._reset_observations()
+            self._reset_observations(keep_captures=True)
             if self._thread is None or not self._thread.is_alive():
                 self._active_domain_id = None
                 self._active_discovery_range = ""
@@ -207,6 +205,7 @@ class RosSession:
             else:
                 self._error = "ROS 2 客户端线程停止超时"
                 self._events.error("ros", self._error)
+                raise RuntimeError("旧 ROS context 未能在时限内停止，拒绝切换会话")
 
     def apply_transport_environment(
         self, domain_id: int, discovery_range: str
@@ -233,9 +232,9 @@ class RosSession:
                 else:
                     os.environ[name] = value
 
-    def _reset_observations(self) -> None:
+    def _reset_observations(self, *, keep_captures: bool = False) -> None:
         self._state.mark_disconnected()
-        self._video.reset()
+        self._video.reset(keep_captures=keep_captures)
         self._backend.reset()
 
     @staticmethod

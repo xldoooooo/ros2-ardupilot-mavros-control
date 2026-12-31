@@ -190,16 +190,73 @@ def test_reconnect_retries_unsent_events_without_field_polling(projection, tmp_p
     assert all(item["url"] == _ORIGIN.url for item in sent)
 
 
-def _land_field_mission(projector, indexes=()):
+def _land_field_mission(projector, indexes=(), *, photo_nos=()):
     """现场轮故意和后续仿真复用票号与持权代次。"""
     original = replace(_ORIGIN, flight_type=0)
     projector.begin_mission(
         11, "inspection", indexes, origin=original, command_id="field", source_id="station", lease_generation=9,
+        photo_nos=photo_nos,
     )
     projector.observe_result(_WAYPOINTS)
     projector.begin_landing(12, "field", origin=original)
     projector.observe_result(_LAND)
     projector.reset_runtime()
+
+
+@pytest.mark.parametrize("delivery", ["waiting", "rejected", "shutdown"])
+def test_failed_capture_before_first_fresh_directory_prevents_success(projection, delivery):
+    """可靠失败不能随 GUI 游标消失，也不能在查到恢复目录前结算。"""
+    projector, sent = projection
+    _land_field_mission(projector, (18,))
+    video = {
+        "kind": "video", "state": "ready", "variant": "experiment", "mission_sequence": 11,
+        "lease_generation": 9, "metadata": {"source_id": "station"}, "ftp_path": "/field/ready.mp4",
+    }
+    if delivery != "waiting":
+        emit = projector._emit_to
+        projector._emit_to = lambda *_: False
+        projector.observe_ground_media((video,))
+        projector._emit_to = emit
+    projector.set_ground_media_enabled(False)
+    projector.set_ground_media_enabled(True)
+    projector.observe_video_capture(VideoCaptureEvent(1, "station", 7, False, 2, 11, 1, "P1", "", "失败", 9))
+    projector.observe_ground_media((), "仍在恢复")
+    projector.connection_restored()
+    assert [msg["uavStatus"] for msg in sent] == ["07"]
+    if delivery == "shutdown":
+        projector.finish_on_shutdown()
+    else:
+        projector.observe_ground_media((video,))
+    assert [msg["uavStatus"] for msg in sent] == ["07", "0D"]
+    assert sent[-1]["data"] == {"reason": "地面站退出" if delivery == "shutdown" else "巡检照片未交付"}
+
+
+def test_paused_field_keeps_only_its_own_capture_identity(projection):
+    """暂停时保留现场到点证据，首份有效目录按原照片号和序号排除错误候选。"""
+    projector, sent = projection
+    _land_field_mission(projector, (18,), photo_nos=("P1",))
+    image = {
+        "kind": "image", "state": "ready", "variant": "experiment", "mission_sequence": 11,
+        "lease_generation": 9, "metadata": {"source_id": "station", "sequence": 7},
+        "waypoint_index": 1, "photo_no": "P1", "ftp_path": "/field/ok.jpg",
+    }
+    other = dict(image, metadata={"source_id": "station", "sequence": 8}, state="missing")
+    projector.observe_ground_media((other,))
+    projector.set_ground_media_enabled(False)
+    event = VideoCaptureEvent(1, "station", 7, False, 2, 11, 1, "P1", "", "失败", 9)
+    for change in (
+        {"source_id": "other"}, {"lease_generation": 10}, {"mission_sequence": 12},
+        {"waypoint_index": 2}, {"kind": 0}, {"photo_no": "P2"},
+    ):
+        projector.observe_video_capture(replace(event, **change))
+    projector.observe_simulation_capture(replace(_CAPTURE, waypoint_index=1, photo_no="P1"))
+    projector.observe_video_capture(replace(event, success=True))
+    projector.set_ground_media_enabled(True)
+    projector.connection_restored()
+    assert [msg["uavStatus"] for msg in sent] == ["07"]
+    projector.observe_ground_media((other, image, dict(image, kind="video", ftp_path="/field/ok.mp4")))
+    assert [msg["uavStatus"] for msg in sent] == ["07", "09", "08"]
+    assert sent[1]["data"]["pointPic"] == "/field/ok.jpg"
 
 
 def test_pending_field_media_cannot_delay_or_supply_simulation(projection, tmp_path, monkeypatch):

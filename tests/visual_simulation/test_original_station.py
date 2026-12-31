@@ -162,6 +162,10 @@ def test_original_station_switch_and_reopen_are_scoped_to_client(station, tmp_pa
 def test_timed_session_keeps_the_visual_draft_and_original_strategy(station, tmp_path, monkeypatch):
     """同一场地从视觉巡线改成无图时，只改变本次可选策略。"""
     w, old = station
+    errors = []
+    monkeypatch.setattr(sys, "excepthook", lambda _, error, tb: errors.append(error))
+    w.waypoints.strategy_combo.setCurrentIndex(3)
+    assert w.waypoints.selected_strategy() == 3
     launch = Mock(return_value=True)
     session, _ = _session(tmp_path, monkeypatch, launch)
     draft = {
@@ -177,6 +181,8 @@ def test_timed_session_keeps_the_visual_draft_and_original_strategy(station, tmp
     assert w.waypoints.waypoints[0].x == .42 and set(w.waypoints.route.tags) == {2}
     w._stop_simulation()
     _wait_for(lambda: w._ros is old)
+    assert not errors
+    assert w.waypoints.selected_strategy() == 3
     assert json.loads(w._simulation.preferences.read_text())["drafts"]["fuyang"] == draft
 
 
@@ -190,3 +196,23 @@ def test_setup_failure_after_cleanup_stays_idle(station, tmp_path, monkeypatch):
     assert w._ros is old and not w._environment_active and not w._workflow_busy
     assert backend.cleanup_calls == 1 and backend.mode == "none"
     assert w.isVisible() and not old.calls and not w._simulation.active
+
+
+def test_failed_cleanup_restores_controls_and_retries_before_switch(station, tmp_path, monkeypatch):
+    """旧环境报告残留，即使已不就绪，也要重试清理，不能绕过旧会话。"""
+    w, old = station
+    launch = Mock(return_value=True)
+    session, _ = _session(tmp_path, monkeypatch, launch)
+    cleanup = Mock(side_effect=[CleanupReport(errors=("未确认释放",)), CleanupReport()])
+    monkeypatch.setattr(w._environment, "cleanup", cleanup)
+    old.ready = False
+    w._simulation.choose()
+    _wait_for(lambda: w._cleanup_thread is None)
+    assert w._ros is old and not w._simulation.restricted
+    launch.assert_not_called()
+    assert w.auto_connect_checkbox.isEnabled() and w.login_autostart_checkbox.isEnabled()
+    assert all(w._page_buttons[key].isEnabled() for key in ("upstream", "camera", "files"))
+    w._simulation.choose()
+    _wait_for(lambda: w._ros is session)
+    assert cleanup.call_count == 2
+    launch.assert_called_once()

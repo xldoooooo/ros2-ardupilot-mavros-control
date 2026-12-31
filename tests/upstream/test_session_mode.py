@@ -10,7 +10,7 @@ import pytest
 
 from ground_station_core.event_log import EventLog
 from ground_station_core.ground_media_reader import GroundMediaReader
-from ground_station_core.models import VehicleSnapshot
+from ground_station_core.models import CommandResult, VehicleSnapshot, VideoCaptureEvent
 from ground_station_core.upstream.protocol import command_topic, make_status
 from ground_station_core.upstream.service import UpstreamCommunicationService
 
@@ -71,6 +71,21 @@ def test_switch_stops_unconnected_field_retry_and_restores_simulation_preference
     assert service.snapshot().client_no == "UAV01" and not service.snapshot().desired_connected
 
 
+@pytest.mark.parametrize("state", ["等待重连", "连接中", "已连接"])
+def test_return_to_same_station_only_preserves_live_connection(tmp_path, state):
+    """即使进入仿真时已连接，回切也不能让断线重试或迟到握手接管现场。"""
+    service = _service(tmp_path)
+    service._set_state("已连接", "现场", connected=True)
+    service.set_session_mode("sample")
+    online = state == "已连接"
+    service._set_state(state, "仿真", connected=online)
+    revision = service._revision
+    service.set_session_mode("normal")
+    snapshot = service.snapshot()
+    assert snapshot.desired_connected == snapshot.connected == online
+    assert (service._revision == revision) == online
+
+
 def test_offline_before_start_and_reenable_without_reconnecting(tmp_path):
     """首帧前禁止自动连接，所有手动飞行回调不得采集或投影。"""
     service = _service(tmp_path)
@@ -105,6 +120,29 @@ def test_offline_before_start_and_reenable_without_reconnecting(tmp_path):
     finally:
         assert service.stop()
     service._run_session.assert_not_called()
+
+
+@pytest.mark.parametrize("kind,photos", [(1, ()), (2, ("P1",))])
+def test_offline_cleanup_retains_failed_field_capture_until_directory_recovers(tmp_path, kind, photos):
+    """停现场轮询后仍要收下原票失败，包括本地航线及缺号的抓拍回执。"""
+    service = _service(tmp_path)
+    service.begin_mission(
+        11, "inspection", (18,), source_id="station", lease_generation=9, command_id="field", photo_nos=photos,
+    )
+    service.observe_result(CommandResult(1, 11, "waypoints", True, "完成"))
+    service.begin_landing(12, "field")
+    service.observe_result(CommandResult(2, 12, "land", True, "完成"))
+    service.reset_runtime()
+    service.set_session_mode("offline")
+    service.observe_video_capture(VideoCaptureEvent(1, "station", 7, False, kind, 11, 1, "", "", "失败", 9))
+    service._media_reader.start.assert_not_called()
+    assert not service._terminal_path.exists()
+    service.set_session_mode("normal")
+    service._observe_ground_media(({
+        "kind": "video", "state": "ready", "variant": "experiment", "mission_sequence": 11,
+        "lease_generation": 9, "metadata": {"source_id": "station"}, "ftp_path": "/field/ready.mp4",
+    },), "")
+    assert [msg["data"]["uavStatus"] for _, msg in service._pending_events] == ["07", "0D"]
 
 
 def test_business_modes_preserve_connection_offline_preserves_terminals(tmp_path):

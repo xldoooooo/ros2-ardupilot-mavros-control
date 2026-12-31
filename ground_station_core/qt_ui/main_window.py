@@ -1552,7 +1552,7 @@ class GroundStationWindow(QMainWindow):
 
     def _on_cleanup_done(self, report: CleanupReport) -> None:
         """显示可审计清理结果并恢复环境入口。"""
-        self._workflow.cleanup_finished()
+        self._workflow.cleanup_finished(success=report.success)
         self._connection_note = ""
         self._cleanup_thread = None
         if self._shutting_down:
@@ -1948,14 +1948,11 @@ class GroundStationWindow(QMainWindow):
         try:
             media = {}
             if self._simulation.active and mission_kind == "inspection":
-                media = {
-                    "simulation_session": session.session_id, "photo_nos": plan.photo_nos,
-                    "sample_files": plan.sample_files,
-                }
+                media = {"simulation_session": session.session_id, "sample_files": plan.sample_files}
             self._upstream.begin_mission(
                 ticket, mission_kind, plan.point_indexes,
                 source_id=session.source_id, lease_generation=session.lease_generation or 0,
-                command_id=plan.command_id,
+                command_id=plan.command_id, photo_nos=plan.photo_nos,
                 waypoints=plan.waypoints, origin=plan.origin, **media,
             )
         except Exception as exc:

@@ -21,6 +21,7 @@ class StationSource:
     environment: object
     task: StationTask = field(default_factory=StationTask)
     capture_cursor: int = 0
+    cleanup_required: bool = False  # 清理失败后即使连接已失效，下一次切换仍要重试。
 
 
 def can_prepare_hardware(snapshot: VehicleSnapshot) -> bool:
@@ -210,6 +211,8 @@ class ConnectionWorkflow:
         self.operation = object()
         self._state = replace(self._state, busy=True)
 
-    def cleanup_finished(self) -> None:
+    def cleanup_finished(self, *, success: bool = True) -> None:
         """沿用重试时刻和掉线记录；后续新连接成功才清除恢复要求。"""
+        if self.source is not None:
+            self.source.cleanup_required = not success
         self._state = replace(self._state, busy=False, active=False, mode="none", pending_mode="none")

@@ -80,8 +80,8 @@ def test_missing_flight_profiles_and_stale_transport_reject_setup(tmp_path, monk
         checksums.append(f"{versions.file_digest(program)}  {name}")
     _file(root / "flight.sha256", "\n".join(checksums))
     monkeypatch.setattr(versions, "ROOT", tmp_path / "host")
-    for name in ("config.py", "models.py", "ros_connection.py", "ros_controller.py", "command_results.py",
-                 "command_transport.py", "waypoint_submission.py"):
+    for name in ("config.py", "models.py", "ros_connection.py", "ros_controller.py", "ros_session.py",
+                 "command_results.py", "command_transport.py", "service_telemetry.py", "waypoint_submission.py"):
         _file(versions.ROOT / "ground_station_core" / name)
         _file(root / "ground_station_core" / name)
     versions.check_stack(root)

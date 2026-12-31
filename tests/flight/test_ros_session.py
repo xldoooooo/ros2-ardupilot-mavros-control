@@ -62,6 +62,12 @@ def test_reconnect_retains_tickets_and_video_cursor_but_drops_old_data(monkeypat
     assert client.request_hover() == second + 1
     client.stop()
     assert client.domain_id is None and not workers[1].is_alive()
+    # Qt 在清理线程停止 DDS 后，仍须结算最后一次刷新之后到达的抓拍。
+    assert client.video_capture_results_after(1) == [event]
+    assert not client.video_snapshot().service_available
+    client.start(timeout=0, domain_id=229, discovery_range="LOCALHOST")
+    assert not client.video_capture_results_after(0)
+    client.stop()
 
 
 def test_stuck_worker_keeps_domain_and_rejects_replacement(monkeypatch):
@@ -74,7 +80,10 @@ def test_stuck_worker_keeps_domain_and_rejects_replacement(monkeypatch):
         client.start(timeout=0, domain_id=228, discovery_range="LOCALHOST")
     assert client.domain_id == 229 and not client.ready and not client.control_enabled
     assert client.error == "ROS 2 客户端线程停止超时"
-    worker.stuck = False
+    with pytest.raises(RuntimeError, match="旧 ROS context"):
+        client.stop()
+    # 线程可能在上次超时后自行退出，重试清理时必须注销域。
+    worker.stuck = worker.alive = False
     client.stop()
     assert client.domain_id is None
 
