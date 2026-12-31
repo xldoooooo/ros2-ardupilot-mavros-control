@@ -70,6 +70,38 @@ TEST(MotionGuard, MonitorRecordsFaultWithoutChangingAnyCommandOrCompletion)
   }
 }
 
+TEST(MotionGuard, EnforcedPositionStepCannotPulseAtTheFullControllerLimit)
+{
+  const auto limits = ReferenceGeneratorParameters{}.s_curve;
+  for (auto mode : {Mode::kOff, Mode::kMonitor, Mode::kEnforce}) {
+    auto leg = begin(Method::kStepPosition, mode);
+    DobController controller({});
+    GuidanceInput input{kDt};
+    double last = limits.max_acceleration_xy;
+    for (const double fraction : {0., .75, 1., 1.2, 1., .75, 1.}) {
+      input.measured.velocity = fraction * limits.max_velocity_xy * kAxis;
+      input.measured.position += kDt * input.measured.velocity;
+      const auto sample = leg.advance(input);
+      ASSERT_EQ(sample.control.position, 10. * kAxis);
+      ASSERT_FALSE(sample.control.along_track.braking);
+      const auto out = controller.compute(input.measured, sample.control, kDt, false);
+      ASSERT_TRUE(out.valid);
+      const double forward = kAxis.dot(out.mapped_acceleration);
+      if (mode == Mode::kEnforce) {
+        ASSERT_LE(forward, limits.max_acceleration_xy + 1.e-9);
+        if (fraction >= 1.) {EXPECT_LE(forward, 1.e-9);}
+        else {
+          EXPECT_GT(forward, 0.);
+          EXPECT_LE(forward, last + 1.e-9);
+          last = forward;
+        }
+      } else {
+        EXPECT_GT(forward, limits.max_acceleration_xy);
+      }
+    }
+  }
+}
+
 TEST(MotionGuard, BrakeOutranksObserverAndSlewUntilBothSourcesHaveRecovered)
 {
   for (auto method : {Method::kTrapezoidalProfile, Method::kJerkLimitedSCurve, Method::kPathFollow}) {
@@ -146,6 +178,7 @@ TEST(MotionGuard, TimedResumeCancelsReverseDriftBeforeStartingTheRemainingLeg)
   input.measured.velocity = -.6 * kAxis;
   input.external_velocity = input.measured.velocity.head<2>();
   for (int i = 0; i < 49; ++i) {
+    input.measured.position += kDt * input.measured.velocity;
     ASSERT_TRUE(leg.advance(input).control.along_track.braking);
   }
   const auto limit = ReferenceGeneratorParameters{}.trapezoidal.max_acceleration_xy;
@@ -180,7 +213,10 @@ TEST(MotionGuard, PassingTheGoalWhileCancellingDriftDoesNotDemandForwardProgress
   input.measured.position = 10.1 * kAxis;
   input.measured.velocity = .32 * kAxis;
   input.external_velocity = .15 * kAxis.head<2>();
-  for (int i = 0; i < 50; ++i) {leg.advance(input);}
+  for (int i = 0; i < 50; ++i) {
+    input.measured.position += kDt * input.measured.velocity;
+    leg.advance(input);
+  }
   ASSERT_EQ(leg.guard().state(), State::kNormal);
   input.external_velocity = -.05 * kAxis.head<2>();
   for (int i = 0; i < 80; ++i) {
@@ -321,6 +357,49 @@ TEST(MotionGuard, OneSchedulingGapDoesNotCertifyAConflictOrARecovery)
   input.position_error = .01;
   EXPECT_TRUE(guard.update(input, reference).brake);
   EXPECT_EQ(guard.state(), State::kRecovering);
+}
+
+TEST(MotionGuard, BriefAgreementDuringAnEstimatorCorrectionCannotReleaseTheBrake)
+{
+  for (auto method : {Method::kTrapezoidalProfile, Method::kPathFollow}) {
+    auto leg = begin(method, Mode::kEnforce);
+    auto input = cruise(leg);
+    input.stationary_seconds = .6;
+    ASSERT_TRUE(leg.advance(input).control.along_track.braking);
+    input.stationary_seconds = 0.;
+    input.position_error = .1;
+    input.measured.velocity = .14 * kAxis;
+    input.external_velocity = input.measured.velocity.head<2>();
+    // Both instantaneous speed estimates agree, but the position correction
+    // moves 28 cm in a window in which the vehicle could only travel 7 cm.
+    for (int i = 0; i < 60; ++i) {
+      input.measured.position += .56 * kDt * kAxis;
+      ASSERT_TRUE(leg.advance(input).control.along_track.braking);
+    }
+    for (int i = 0; i < 55; ++i) {
+      input.measured.position += kDt * input.measured.velocity;
+      leg.advance(input);
+    }
+    EXPECT_EQ(leg.guard().state(), State::kNormal);
+  }
+}
+
+TEST(MotionGuard, ANewSpeedSourceNeedsItsOwnRecoveryWindow)
+{
+  auto leg = begin(Method::kPathFollow, Mode::kEnforce);
+  auto input = cruise(leg);
+  input.stationary_seconds = .6;
+  ASSERT_TRUE(leg.advance(input).control.along_track.braking);
+  input.stationary_seconds = 0.;
+  input.measured.velocity.setZero();
+  for (int i = 0; i < 40; ++i) {
+    ASSERT_TRUE(leg.advance(input).control.along_track.braking);
+  }
+  input.external_velocity = Eigen::Vector2d::Zero();
+  for (int i = 0; i < 49; ++i) {
+    ASSERT_TRUE(leg.advance(input).control.along_track.braking);
+  }
+  EXPECT_FALSE(leg.advance(input).control.along_track.braking);
 }
 
 TEST(MotionGuard, AuxiliaryAgreementAtRestCannotClearStalledFeedback)

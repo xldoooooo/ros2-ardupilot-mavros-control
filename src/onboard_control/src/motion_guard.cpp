@@ -165,16 +165,33 @@ MotionGuard::Decision MotionGuard::update(const GuidanceInput & input, const Con
     holding_clock_ = false;
   }
   if (stopped_) {
+    // A new source must contribute its own full window before release.
+    if ((!need_raw_ && input.stationary_seconds) || (!need_aux_ && input.position_error) ||
+      (!need_velocity_ && input.external_velocity))
+    {
+      clear_time_ = 0.;
+    }
     need_raw_ |= input.stationary_seconds.has_value();
     need_aux_ |= input.position_error.has_value();
     need_velocity_ |= input.external_velocity.has_value();
     // A missing source cannot clear a previous disagreement. Wait for a continuous clean window.
-    const bool consistent = !fault && input.local_progressing && (!need_raw_ || raw_live) &&
+    const bool aligned_now = !fault && input.local_progressing && (!need_raw_ || raw_live) &&
       (!need_aux_ || aligned) && (!need_velocity_ || (input.external_velocity && velocity_ok));
+    // While the estimator corrects a position, two instantaneous velocities can agree
+    // long before their implied travel matches the FCU displacement. Check both.
+    bool travel_ok = true;
+    if (aligned_now && input.external_velocity) {
+      const double station = axis_.dot(input.measured.position.head<2>());
+      if (clear_time_ == 0.) {expected_station_ = station;}
+      else {expected_station_ += axis_.dot(*input.external_velocity) * dt;}
+      travel_ok = std::abs(station - expected_station_) <= kVelocityTolerance * kConfirmation;
+    }
+    const bool consistent = aligned_now && travel_ok;
     clear_time_ = consistent ? clear_time_ + dt : 0.;
     const char * reason = frozen ? "运动期间原始定位冻结" :
       conflict ? "外部定位与飞控位置不一致" :
       no_progress ? "沿程位置持续没有进展" :
+      !travel_ok ? "飞控位移与外部速度积分不一致" :
       !velocity_ok ? "外部定位与飞控速度不一致" : "等待定位数据恢复并稳定";
     report(consistent ? MotionGuardState::kRecovering : MotionGuardState::kBraking, reason);
     // Path speed control already brakes on a stall in all modes. A fresh external source
@@ -300,6 +317,12 @@ GeneratedReference MotionGuard::constrain(const GuidanceInput & input,
       // The path follower's instantaneous tangent can be rotating during a map join.
       along.forward_limit = 0.;
     }
+  } else if (step_ && mode_ == MotionGuardMode::kEnforce && !axis_.isZero(0.)) {
+    // A position step has no speed ramp. Waiting for overspeed would alternate
+    // full PD thrust and coasting every time the speed drops below the threshold.
+    const double velocity = axis_.dot(input.measured.velocity.head<2>());
+    const double scale = std::clamp((cruise_ - velocity) / kSpeedMargin, 0., 1.);
+    control.along_track = {axis_, acceleration_ * scale, {}, false};
   }
   return result;
 }
