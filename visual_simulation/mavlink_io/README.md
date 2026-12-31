@@ -17,7 +17,7 @@ bash tests/run.sh --tests tests/visual_simulation/test_mavlink_io.py tests/fligh
 ## 链路和修改入口
 
 - [任务入口](../sitl/mission.py)在私有命名空间内启动本机 ArduCopter。[遥测线程](../sitl/telemetry.py)只接回环 TCP 5760，订阅状态、读回参数、设置仿真原点、注入实验受力。控制仍由 MAVROS 通过 5762 完成。飞前继续核对进程、端口、飞控身份和回读结果。
-- [连接层](connection.cpp)继承 `mavconn::MAVConnInterface`，使用 `parse_buffer` 处理分包、校验与方言分派，用 `mavconn::MsgBuffer` 生成 MAVLink 2 帧。遥测线程独占同步收发与关闭，避免异步回调跨越连接生命周期。每批最多读取 16 KiB，等待和解析时释放 Python GIL。这个本地通道未配置签名密钥，拒收带签名的帧。
+- [连接层](connection.cpp)继承 `mavconn::MAVConnInterface`，使用 `parse_buffer` 处理分包、校验与方言分派，用 `mavconn::MsgBuffer` 生成 MAVLink 2 帧。遥测线程独占同步收发与关闭，避免异步回调跨越连接生命周期。每批最多读取 16 KiB，等待和解析时释放 Python GIL。开启 `TCP_NODELAY`，避免连续写入受力参数时第二帧等候前一帧的 TCP 确认。这个本地通道未配置签名密钥，拒收带签名的帧。
 - [消息层](messages.hpp)使用生成的 C++ 类型。新增观测消息时，更新筛选、解码、Python 消费者和[独立打包测试](../../tests/visual_simulation/test_mavlink_io.py)。只接受飞控组件的有效消息。转发的 MAVROS 伴随组件心跳不会触发订阅或满足飞前检查。
 - `SIM_STATE` 的 `arrival_ns` 取原生解析回调时间，`sample_ns` 保持为空。它仅供[离线复核](../sitl/study.py)。模拟 Odin 仍从独立 FDM 产生。电机采样按 FDM 的接收时刻回看最近 250 ms，忽略从未报告过有效转速的全零 ESC 占位值。
 - 收尾后在 `manifest.json` 的 `telemetry` 中查看完整样本数、非有限状态数、坏帧数、过滤的其他来源数和单批峰值。缺少遥测桥只影响隔离 SITL。连接断开、飞控身份或关键参数不匹配时终止本轮。

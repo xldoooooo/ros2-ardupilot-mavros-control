@@ -6,6 +6,7 @@
 #include <mavconn/msgbuffer.hpp>
 
 #include <arpa/inet.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -41,7 +42,13 @@ class Connection final : private mavconn::MAVConnInterface {
         server.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         server.sin_port = htons(port);
         fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (fd < 0 || ::connect(fd, reinterpret_cast<sockaddr *>(&server), sizeof(server)) < 0) {
+        if (fd < 0) {
+            fail(errno);
+        }
+        // Keep paired parameter writes from waiting for the next telemetry packet's TCP ACK.
+        const int no_delay = 1;
+        if (::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(no_delay)) < 0 ||
+            ::connect(fd, reinterpret_cast<sockaddr *>(&server), sizeof(server)) < 0) {
             fail(errno);
         }
     }
