@@ -91,3 +91,12 @@ runtime_source_environment_file "$PWD/config/host.local.env"
 新机在独立验收时可在 `config/host.local.env` 设置 `UPSTREAM_WS_AUTO_CONNECT=0`，待明确上位机地址与设备编号后再启用；实机自动连接在地面站顶栏设置。现场配置和凭据使用本机文件，入口见[配置索引](../config/README.md)。
 
 确认主窗口实际打开、媒体服务可下载或解码测试样本。隔离安装按[回环验收](simulation-acceptance.md)检查 SITL、MAVROS、机载控制模拟节点和两轮交付。装有 CPU 规划器时另验[圆柱和执行路径](../visual_simulation/station.md#圆柱演示与执行路径)。检查内嵌的[航线预览](ground-station-gui-validation.md#操作入口)。自动化回归按[测试说明](../tests/README.md)构建及运行。实机与生产上位机联调单独验收。
+
+无现场服务时可在临时回环对端核验定时和视觉两种模式。下列命令会安装测试所用的只读 FTP 依赖。回归使用临时站点、样例和配置，如有其他仿真在运行，请等待控制锁释放。
+
+```bash
+.venv/bin/python -m pip install -r video_service/requirements-media.txt
+bash tests/run.sh --tests tests/runtime/replay_station_inspection.py
+```
+
+HZ WSL 若出现定位或校准中断，先核对本轮 `timeline.jsonl` 的 `clock_step`、WSL 的 `timedatectl timesync-status` 和 Windows 的 `w32tm /query /status`。交付定时器使用单调时钟，图像与里程计仍需时间戳对齐。参见[回拨复现和保护范围](simulation-acceptance.md#交付时钟回拨)。
