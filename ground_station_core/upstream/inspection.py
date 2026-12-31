@@ -61,6 +61,16 @@ class Failure:
     interrupt: bool
 
 
+def rejected_without_mission(command: UpstreamCommand, detail: str, *, local_draft: bool) -> Failure | None:
+    """未认领任务的 02 单独回报。隔离端直接飞本地草稿时，首次业务身份是 03。"""
+    if command.command_no == "02":
+        return Failure(command, "航线未被接受", detail, False)
+    if (command.command_no == "03" and local_draft
+            and command.received_session and command.received_session.session_id):
+        return Failure(command, "起飞检查未通过", detail, False)
+    return None
+
+
 @dataclass(frozen=True)
 class InspectionState:
     """02 的原始映射与适配副本分存，03 起飞前才切换实际执行映射。"""
@@ -121,17 +131,11 @@ class Inspection:
     def reject(self, command: UpstreamCommand, detail: str) -> Failure | None:
         """额外拒绝的 02 不影响在途巡检；首次拒绝 03 由执行命令认领。"""
         current = self._state.command
-        if command.command_no == "02":
-            return Failure(command, "航线未被接受", detail, False)
         if (command.command_no == "03" and current and current.command_no == "02"
                 and self._state.accepts_execution(command)):
             self.execute(command)
             return self.fail("航点检查未通过" if "预检失败" in detail else "起飞检查未通过", detail)
-        if (command.command_no == "03" and current is None and not self._state.route_error
-                and command.received_session and command.received_session.session_id):
-            # 隔离巡检可以直接使用本地草稿，此时首个业务身份就是 03。
-            return Failure(command, "起飞检查未通过", detail, False)
-        return None
+        return rejected_without_mission(command, detail, local_draft=current is None and not self._state.route_error)
 
     def fail(self, summary: str, detail: str) -> Failure | None:
         """先消费归属，后续迟到回执、重复断线和清理不能再次终结。"""

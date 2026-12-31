@@ -82,7 +82,7 @@ from ..upstream import (
     UpstreamCommunicationService,
 )
 from ..upstream import admission
-from ..upstream.inspection import Failure, operator_feedback
+from ..upstream.inspection import Failure, operator_feedback, rejected_without_mission
 from ..upstream.models import RejectedRoute
 from ..upstream.route_adapter import AdaptedRoute, adapt_route
 from ..upstream.sequence import (
@@ -185,6 +185,8 @@ class GroundStationWindow(QMainWindow):
         )
         client = ros_controller or GroundStationRosController(event_log=self._events)
         self._primary = StationSource(client, environment or EnvironmentInitializer(client, event_log=self._events))
+        # 旧 03 可能在切换完成后才投递。仅记已结算航线的会话号，不保留客户端和执行副本。
+        self._settled_route_sessions: set[str] = set()
         self._workflow = ConnectionWorkflow(
             clock=lambda: time.monotonic(), retry_interval=self._AUTO_CONNECT_INTERVAL_MS / 1000,
             source=self._primary,
@@ -1545,6 +1547,8 @@ class GroundStationWindow(QMainWindow):
         self._navigation_restart.clear()
         self._backend_switch_target = None
         self._apply_task_notices(self._task.session_ended(summary, detail))
+        if self._task.inspection.route_error and (session_id := getattr(self._ros, "id", "")):
+            self._settled_route_sessions.add(session_id)
         try:
             self._upstream.reset_runtime()
         except Exception as exc:
@@ -1587,6 +1591,17 @@ class GroundStationWindow(QMainWindow):
         """在 Qt 主线程按当前活动会话把已映射动作交给原有操作入口。"""
         if not isinstance(command, (UpstreamCommand, RejectedRoute)):
             self._events.warn("upstream", "拒绝无法识别的上位机命令对象")
+            return
+        received = command.received_session
+        if received and received.session_id and received.session_id != getattr(self._ros, "id", ""):
+            reason = "命令投递期间隔离会话已结束"
+            self._events.warn("upstream", reason)
+            if isinstance(command, UpstreamCommand):
+                failure = rejected_without_mission(
+                    command, reason, local_draft=received.session_id not in self._settled_route_sessions,
+                )
+                if failure:
+                    self._report_inspection_failure(failure)
             return
         if self._simulation.blocks_commands or self._shutting_down or self._cleanup_thread is not None:
             # 工作线程可能已确认并去重。按原收件身份结算，不能让下一轮认领。

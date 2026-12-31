@@ -10,6 +10,7 @@ from uuid import uuid4
 import pytest
 
 from ground_station_core.command_results import CommandResults, poll_services
+from ground_station_core.connection_workflow import StationSource
 from ground_station_core.models import CommandRequest, CommandResult, FlightMode
 from ground_station_core.process_manager import CleanupReport
 from ground_station_core.upstream.service import UpstreamCommunicationService
@@ -19,6 +20,8 @@ from tests.support.qt import _close_window, _operational_snapshot, _window, _win
 # 将站点地址与编号分别改变，避免单独遗漏其中一项。
 STATION_A = ("ws://a.invalid/ws", "UAV01001")
 STATION_B = ("ws://b.invalid/ws", "UAV02002")
+# 与适配副本中的两个纯校准点区分，原巡检点应保留点号和照片号。
+STAGED_POINT = {"index": 23, "x": 1, "y": 0, "z": 1, "forwardAngle": 0, "cameraAngle": 0, "photoNo": "23"}
 
 
 def _switch(service, station):
@@ -29,20 +32,20 @@ def _switch(service, station):
     assert (snapshot.url, snapshot.client_no) == station
 
 
-def _events(service):
+def _events(service, flight_type=0):
     """读取尚未发出的事件，保留顺序、目标和命令身份。"""
     events = []
     for url, envelope in service._pending_events:
         data = envelope["data"]
-        assert data["type"] == 0
+        assert data["type"] == flight_type
         assert envelope["topic"] == f"drone/{data['clientNo']}/status"
         events.append((data["uavStatus"], url, data["clientNo"], data.get("id")))
     return events
 
 
 @pytest.fixture
-def staged(tmp_path, monkeypatch):
-    """在 A 站接收完整 02，确认可执行副本已包含原业务点号。"""
+def connected(tmp_path, monkeypatch):
+    """用内存收件箱控制 A 站命令在 Qt 的交付时机。"""
     window, ros = _window(_operational_snapshot(armed=False), factory=_window_factory(tmp_path))
     inbox = []
     service = UpstreamCommunicationService(
@@ -88,14 +91,51 @@ def staged(tmp_path, monkeypatch):
     try:
         _switch(service, STATION_A)
         window._refresh()
-        receive("02", taskPoints=[
-            dict(index=23, x=1, y=0, z=1, forwardAngle=0, cameraAngle=0, photoNo="23"),
-        ])
-        assert window._upstream_route.point_indexes == (23, 0, 0)
-        assert not ros.calls
         yield window, ros, service, receive
     finally:
         _close_window(window)
+
+
+@pytest.fixture
+def staged(connected):
+    """在 A 站接收完整 02，确认可执行副本已包含原业务点号。"""
+    window, ros, _, receive = connected
+    receive("02", taskPoints=[STAGED_POINT])
+    assert window._upstream_route.point_indexes == (23, 0, 0)
+    assert not ros.calls
+    return connected
+
+
+@pytest.mark.parametrize("with_route", [True, False])
+@pytest.mark.parametrize("previous_error", [True, False])
+def test_queued_execution_uses_departed_source_for_failure(connected, with_route, previous_error):
+    """迟到的 03 只按旧会话的 02 或本地草稿结算，不能读取新源留下的航线错误。"""
+    window, ros, service, receive = connected
+    primary = window._primary
+    if previous_error:
+        list(primary.task.adaptation_failed("原站航线无效"))
+    window._workflow.cleanup_finished()
+    isolated = type(ros)(window.event_log, ros.current_snapshot)
+    isolated.id = "isolated-a"
+    window._workflow.bind_source(StationSource(isolated, window._environment), window.preview.bind_source)
+    window._environment_active = True
+    window._connection_mode = "simulation"
+    service.set_session_mode("sample")
+    window._refresh()
+    if with_route:
+        route_id = receive("02", type=1, taskPoints=[STAGED_POINT])
+        assert window._task.inspection.command.command_id == route_id
+
+    def leave():
+        window._workflow.cleanup_finished()
+        window._finish_task_session("会话终止", "旧会话已结束")
+        window._workflow.bind_source(primary, window.preview.bind_source)
+        service.set_session_mode("normal")
+        _switch(service, STATION_B)
+
+    execution_id = receive("03", type=1, before_delivery=leave)
+    assert not ros.calls and not isolated.calls
+    assert _events(service, 1) == [("0D", *STATION_A, route_id if with_route else execution_id)]
 
 
 @pytest.mark.parametrize("case", ["empty", "out-of-float-range"])
