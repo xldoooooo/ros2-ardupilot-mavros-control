@@ -20,6 +20,12 @@ public:
   void observe_fcu(Time entered, bool vision_fault, bool ahrs_fault);
   void disarm();
 
+  /** Only fresh, repeating coordinates count. A missing auxiliary topic is not a freeze. */
+  bool raw_stationary(Time now, const Samples & samples, double timeout) const;
+  /** Compare the corrected external pose and FCU in the same local frame. */
+  bool position_conflict(Time now, const Samples & samples, const LocalMeasurements<> & local,
+    double timeout, double tolerance) const;
+
   /** A single observer missing data is insufficient to initiate an airborne LAND. */
   const char * failure(Time now, const Samples & samples, double timeout, bool admission) const;
   /** Motion checks only issue warnings, even when a commanded translation is not observed. */

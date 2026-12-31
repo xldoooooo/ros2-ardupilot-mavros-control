@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from ground_station_core.command_transport import CommandEndpoints, ServiceEndpoint
 from ground_station_core.config import INTERFACE_VERSION, LINE_FOLLOW_PROTOCOL
+from ground_station_core.ros_connection import _path_interfaces_compatible
 from ground_station_core.ros_session import RosSession
 from ground_station_core.waypoint_io import Waypoint
 from ground_station_core.models import CommandRequest, VehicleSnapshot
@@ -386,10 +387,12 @@ def test_calibration_rejects_unsupported_task_modes_before_queue(frame, strategy
     assert not controller._command_queue.empty()
 
 
-@pytest.mark.parametrize("generator", range(4))
-@pytest.mark.parametrize("tracking", range(2))
-def test_line_follow_uses_negotiated_protocol_for_takeoff_and_waypoints(generator, tracking) -> None:
-    """真实 ROS 类型序列化全部四乘二组合，视觉降级不阻止 odom 巡检兼校准点。"""
+@pytest.mark.parametrize("strategy,generator,tracking", [
+    *((3, generator, tracking) for generator in range(4) for tracking in range(2)),
+    (0, 5, 1), (3, 5, 1),
+])
+def test_takeoff_and_waypoints_preserve_negotiated_methods(strategy, generator, tracking) -> None:
+    """真实 ROS 序列化原有巡线组合和两种策略下的路径跟随，兼容巡检与校准点。"""
     from builtin_interfaces.msg import Time
     from guided_interfaces.msg import ControlStatus, Waypoint as RosWaypoint
     from guided_interfaces.srv import ExecuteWaypoints, FlightCommand
@@ -404,8 +407,10 @@ def test_line_follow_uses_negotiated_protocol_for_takeoff_and_waypoints(generato
         navigation_frame="odom", line_follow_protocol=LINE_FOLLOW_PROTOCOL,
         line_follow_detail="相机不可用，直线跟踪", avoidance_ready=False,
     )
-    valid = _line_interfaces_compatible(ControlStatus, FlightCommand, ExecuteWaypoints)
-    controller._state.update(status, line_interfaces_valid=valid)
+    controller._state.update(
+        status, line_interfaces_valid=_line_interfaces_compatible(ControlStatus, FlightCommand, ExecuteWaypoints),
+        path_interfaces_valid=_path_interfaces_compatible(ControlStatus, FlightCommand, ExecuteWaypoints),
+    )
     assert controller.snapshot().line_follow_detail == status.line_follow_detail
     requests = []
     client = SimpleNamespace(
@@ -417,22 +422,88 @@ def test_line_follow_uses_negotiated_protocol_for_takeoff_and_waypoints(generato
         flight=ServiceEndpoint(client, FlightCommand.Request),
         waypoints=ServiceEndpoint(client, ExecuteWaypoints.Request), waypoint_type=RosWaypoint,
     ))
-    controller.request_takeoff(0.9, 3, generator, tracking)
+    controller.request_takeoff(0.9, strategy, generator, tracking)
     point = Waypoint(2.0, 0.0, 0.9, 1.5, True, True, 42, True)
-    controller.request_waypoints((point,), 3, generator, tracking)
+    controller.request_waypoints((point,), strategy, generator, tracking)
     for _ in range(2):
         transport.send_one()
     assert not controller.results_after(0)
     takeoff, mission = requests
     assert takeoff.command == FlightCommand.Request.COMMAND_TAKEOFF
     for request in requests:
-        assert (request.flight_strategy, request.line_follow_protocol) == (3, 1)
+        assert (request.flight_strategy, request.line_follow_protocol) == (strategy, int(strategy == 3))
         assert (request.reference_generator, request.tracking_controller) == (generator, tracking)
     assert mission.coordinate_frame == "odom" and not mission.local_coordinates
     goal, = mission.waypoints
     assert (goal.is_inspection, goal.is_calibration, goal.calibration_tag_id, goal.continue_window) == (
         True, True, 42, True,
     )
+
+
+@pytest.mark.parametrize("strategy,generator,tracking,reason", [
+    (1, 5, 1, "路径跟随仅支持"), (2, 5, 1, "路径跟随仅支持"),
+    (0, 5, 0, "路径跟随必须使用"), (3, 5, 0, "路径跟随必须使用"),
+    (0, 4, 1, "仅用于状态回读"),
+])
+def test_unsupported_path_settings_never_queue(strategy, generator, tracking, reason):
+    """错误组合和规划器只读编号均不得静默改成轨迹跟踪。"""
+    controller = GroundStationRosController()
+    with pytest.raises(ValueError, match=reason):
+        controller.request_takeoff(0.9, strategy, generator, tracking)
+    with pytest.raises(ValueError, match=reason):
+        controller.request_waypoints((Waypoint(1.0, 0.0, 0.9, 0.0),), strategy, generator, tracking)
+    assert controller._command_queue.empty()
+
+
+def test_path_follow_rejects_old_or_mixed_interfaces_and_revoked_capability():
+    """旧接口字段相同但缺少枚举，入队后丢失能力也要拒发。"""
+    from guided_interfaces.msg import ControlStatus
+    from guided_interfaces.srv import ExecuteWaypoints, FlightCommand
+
+    def legacy(kind):
+        return SimpleNamespace(
+            STRATEGY_STRAIGHT=0, TRACKING_TRAJECTORY_PD_DOB=1,
+            get_fields_and_field_types=kind.get_fields_and_field_types,
+        )
+
+    old_flight = SimpleNamespace(Request=legacy(FlightCommand.Request))
+    old_waypoints = SimpleNamespace(Request=legacy(ExecuteWaypoints.Request))
+    assert not _path_interfaces_compatible(legacy(ControlStatus), FlightCommand, ExecuteWaypoints)
+    assert not _path_interfaces_compatible(ControlStatus, old_flight, ExecuteWaypoints)
+    assert not _path_interfaces_compatible(ControlStatus, FlightCommand, old_waypoints)
+    controller = GroundStationRosController(source_id="path-test")
+    controller.enable_control()
+    status = ControlStatus(
+        interface_version=INTERFACE_VERSION, lease_active=True, lease_owner="path-test",
+        lease_generation=41, lease_client_instance=controller._lease.client_instance,
+        lease_grant_sequence=controller._lease.next_sequence(),
+        navigation_frame="odom", locked_reference_generator=5, active_reference_generator=5,
+    )
+    point = Waypoint(1.0, 0.0, 0.9, 0.0)
+    for version, valid in (("3.10", True), (INTERFACE_VERSION, False)):
+        status.interface_version = version
+        controller._state.update(status, path_interfaces_valid=valid)
+        assert not controller.snapshot().path_follow_available
+        with pytest.raises(ValueError, match="路径跟随协议不兼容"):
+            controller.request_takeoff(0.9, 0, 5, 1)
+        with pytest.raises(ValueError, match="路径跟随协议不兼容"):
+            controller.request_waypoints((point,), 0, 5, 1)
+        assert controller._command_queue.empty()
+    # 仅路径枚举不兼容时，当前版本的原有轨迹配置仍可按明确选择提交。
+    controller.request_waypoints((point,), 0, 2, 1)
+    assert controller._command_queue.get_nowait().argument["reference_generator"] == 2
+    controller._state.update(status, path_interfaces_valid=True)
+    snapshot = controller.snapshot()
+    assert snapshot.path_follow_available
+    assert snapshot.locked_reference_generator == snapshot.active_reference_generator == 5
+    controller.request_takeoff(0.9, 0, 5, 1)
+    controller.request_waypoints((point,), 0, 5, 1)
+    controller._state.update(status, path_interfaces_valid=False)
+    transport = controller._command_transport(CommandEndpoints(node=None))
+    for _ in range(2):
+        transport.send_one()
+    results = controller.results_after(0)
+    assert len(results) == 2 and all(not result.success and "路径跟随协议不兼容" in result.message for result in results)
 
 
 def test_line_follow_rejects_old_or_mixed_interfaces_and_revoked_capability() -> None:
@@ -457,7 +528,9 @@ def test_line_follow_rejects_old_or_mixed_interfaces_and_revoked_capability() ->
         navigation_frame="odom", flight_strategy=3, line_follow_protocol=1,
     )
     point = Waypoint(1.0, 0.0, 0.9, 0.0)
-    for version, capability, valid in (("3.7", 1, True), ("3.10", 0, True), ("3.10", 2, True), ("3.10", 1, False)):
+    for version, capability, valid in (
+        ("3.7", 1, True), (INTERFACE_VERSION, 0, True), (INTERFACE_VERSION, 2, True), (INTERFACE_VERSION, 1, False),
+    ):
         status.interface_version, status.line_follow_protocol = version, capability
         controller._state.update(status, line_interfaces_valid=valid)
         with pytest.raises(ValueError, match="巡线协议不兼容"):
@@ -511,7 +584,9 @@ def test_tag_search_requires_matching_types_and_current_capability() -> None:
                            lease_active=True, lease_owner="search", lease_generation=41,
                            lease_client_instance=controller._lease.client_instance,
                            lease_grant_sequence=controller._lease.next_sequence())
-    for version, capability, valid in (("3.7", 1, True), ("3.10", 0, True), ("3.10", 2, True), ("3.10", 1, False)):
+    for version, capability, valid in (
+        ("3.7", 1, True), (INTERFACE_VERSION, 0, True), (INTERFACE_VERSION, 2, True), (INTERFACE_VERSION, 1, False),
+    ):
         status.interface_version, status.tag_search_protocol = version, capability
         controller._state.update(status, tag_search_valid=valid)
         with pytest.raises(ValueError, match="自动寻码协议不兼容"):

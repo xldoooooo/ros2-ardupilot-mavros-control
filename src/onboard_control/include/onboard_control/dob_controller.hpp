@@ -44,6 +44,15 @@ struct VehicleKinematics
   Eigen::Vector3d velocity{Eigen::Vector3d::Zero()};
 };
 
+/** 仅在速度控制的航段内生效，停车保持时交还三轴位置控制。 */
+struct AlongTrackControl
+{
+  Eigen::Vector2d tangent{Eigen::Vector2d::Zero()};  // 水平单位切向，零向量表示位置控制。
+  double forward_limit{};  // DOB 补偿之后允许的最大正向加速度，m/s²。
+  std::optional<double> braking{};  // 位置不可信时仅退出已有的沿程速度，避免错误反馈持续施力。
+  bool active() const {return !tangent.isZero(0.);}
+};
+
 /** 由运动意图、悬停或航点执行器生成的统一参考。 */
 struct ControlReference
 {
@@ -51,6 +60,7 @@ struct ControlReference
   Eigen::Vector3d velocity{Eigen::Vector3d::Zero()};
   Eigen::Vector3d acceleration{Eigen::Vector3d::Zero()};
   double yaw{0.0};
+  AlongTrackControl along_track{};
 };
 
 /** 一次控制计算产生的姿态、油门与诊断量。 */

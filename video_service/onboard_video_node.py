@@ -78,7 +78,7 @@ class OnboardVideoNode(Node):
                 fields.get("active_command_source_id") != "string"
                 or fields.get("lease_grant_sequence") != "uint64"
             ):
-                raise RuntimeError("请重建 guided_interfaces，视频服务需要完整的 3.10 飞行状态接口")
+                raise RuntimeError("请重建 guided_interfaces，视频服务需要完整的任务来源和持权序号字段")
         super().__init__("video_service_node", context=context)
         self._settings: OnboardVideoSettings | None = None
         self._configuration_error = ""

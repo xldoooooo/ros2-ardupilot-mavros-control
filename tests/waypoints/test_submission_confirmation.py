@@ -60,16 +60,22 @@ def test_g3_manual_takeoff_rechecks_after_confirmation(editor, changed):
     assert [name for name, _ in ros.calls] == ([] if changed else ["takeoff"])
 
 
-@pytest.mark.parametrize("change", ["authority", "mode", "domain", "reconnect", "frame", "map", "profile", "height", "01"])
+@pytest.mark.parametrize("change", [
+    "authority", "mode", "domain", "reconnect", "frame", "map", "profile", "tracking", "capability", "height", "01",
+])
 def test_g3_takeoff_binds_the_confirmed_intent(editor, change):
     """起飞确认期间插入 01 或改变配置、坐标和会话，最多只能执行原确认一次。"""
     window, ros, _, _ = editor
-    ros.current_snapshot = _operational_snapshot(armed=False)
+    ros.current_snapshot = replace(_operational_snapshot(armed=False), path_follow_available=True)
     window._refresh()
+    path = change in ("tracking", "capability")
+    if path:
+        window.waypoints.mode_combo.setCurrentIndex(1)
     prompts = []
 
-    def confirm(title, *_args, **_kwargs):
+    def confirm(title, message, **_kwargs):
         """不刷新控件，确保提交前重新读取输入。"""
+        assert ("路径跟随" if path else "轨迹跟踪") in message
         prompts.append(title)
         if change == "01" and len(prompts) == 1:
             command = parse_command({"clientNo": "UAV01001", "commandNo": "01"}, "UAV01001")
@@ -82,6 +88,10 @@ def test_g3_takeoff_binds_the_confirmed_intent(editor, change):
             ros.connection_generation = 2
         elif change == "profile":
             window.waypoints.reference_combo.setCurrentIndex(0)
+        elif change == "tracking":
+            window.waypoints.mode_combo.setCurrentIndex(0)
+        elif change == "capability":
+            ros.current_snapshot = replace(ros.current_snapshot, path_follow_available=False)
         elif change == "height":
             window.operations.takeoff_altitude_input.setValue(1.9)
         elif change != "01":

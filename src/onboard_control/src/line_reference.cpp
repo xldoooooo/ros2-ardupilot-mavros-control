@@ -178,7 +178,12 @@ void Reference::prepare(Input & in)
 Vec2 Reference::generator_start(Input input, const Vec2 & physical)
 {
   prepare(input);
-  return physical - axis_ * along_.position - left(axis_) * lateral_.position;
+  return physical - offset();
+}
+
+Vec2 Reference::offset() const
+{
+  return axis_ * along_.position + left(axis_) * lateral_.position;
 }
 
 /** Limit p/v/a and slew acceleration, including reacquisition, reversals and fallback. */

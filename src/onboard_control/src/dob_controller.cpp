@@ -228,6 +228,9 @@ ControlOutput DobController::compute(
   const bool use_output_jerk)
 {
   ControlOutput output;
+  const auto & along = reference.along_track;
+  if (along.active() && (!along.tangent.isUnitary() || !std::isfinite(along.forward_limit) ||
+    along.forward_limit < 0. || (along.braking && !std::isfinite(*along.braking)))) {return output;}
   if (!state.position.allFinite() || !state.velocity.allFinite() ||
     !reference.position.allFinite() || !reference.velocity.allFinite() ||
     !reference.acceleration.allFinite() ||
@@ -243,7 +246,11 @@ ControlOutput DobController::compute(
   const double kp_z = parameters_.wn_z * parameters_.wn_z;
   const double kd_z = 2.0 * parameters_.zeta_z * parameters_.wn_z;
 
-  const Eigen::Vector3d position_error = reference.position - state.position;
+  Eigen::Vector3d position_error = reference.position - state.position;
+  if (along.active()) {
+    // 循线修正也不能把沿程位置差带回速度环。
+    position_error.head<2>() -= along.tangent * along.tangent.dot(position_error.head<2>());
+  }
   const Eigen::Vector3d velocity_error = reference.velocity - state.velocity;
   Eigen::Vector3d nominal;
   nominal.x() = kp_xy * position_error.x() + kd_xy * velocity_error.x();
@@ -311,6 +318,13 @@ ControlOutput DobController::compute(
     const double step = parameters_.max_jerk_z * dt;
     motion_acceleration.z() = previous_input_.z() + std::clamp(
       motion_acceleration.z() - previous_input_.z(), -step, step);
+  }
+
+  if (along.active()) {
+    // 只限制水平前推量，保留制动和竖直配平。混入 Z 会截断悬停所需的 DOB 补偿。
+    const double applied = along.tangent.dot(motion_acceleration.head<2>());
+    const double limited = along.braking.value_or(std::min(applied, along.forward_limit));
+    motion_acceleration.head<2>() += along.tangent * (limited - applied);
   }
 
   // 推力方向需包含重力补偿；最小竖直分量和倾角约束防止翻转命令。

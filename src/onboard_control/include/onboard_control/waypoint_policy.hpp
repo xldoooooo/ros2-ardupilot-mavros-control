@@ -14,6 +14,14 @@ namespace onboard_control
 {
 inline constexpr auto kLineFollow = guided_interfaces::srv::ExecuteWaypoints::Request::STRATEGY_LINE_FOLLOW;
 
+/** Planner-native readback (4) is never a valid request. */
+constexpr bool known_waypoint_method(std::uint8_t method)
+{
+  using Request = guided_interfaces::srv::ExecuteWaypoints::Request;
+  static_assert(static_cast<std::uint8_t>(ReferenceGeneratorType::kPathFollow) == Request::REFERENCE_PATH_FOLLOW);
+  return method <= Request::REFERENCE_JERK_LIMITED_S_CURVE || method == Request::REFERENCE_PATH_FOLLOW;
+}
+
 /** Line following uses the straight profile and does not require a planner. */
 constexpr bool uses_avoidance(std::uint8_t strategy)
 {
@@ -27,7 +35,7 @@ inline bool validate_waypoint_configuration(
   std::string & reason)
 {
   using Request = guided_interfaces::srv::ExecuteWaypoints::Request;
-  if (strategy > kLineFollow || generator > Request::REFERENCE_JERK_LIMITED_S_CURVE ||
+  if (strategy > kLineFollow || !known_waypoint_method(generator) ||
     tracking > Request::TRACKING_TRAJECTORY_PD_DOB)
   {
     reason = "未知航点策略、参考生成器或跟踪器";
@@ -35,6 +43,12 @@ inline bool validate_waypoint_configuration(
   }
   if (strategy == kLineFollow && line_protocol != Request::LINE_FOLLOW_PROTOCOL) {
     reason = "巡线协议未确认或版本不匹配，请同步更新地面站与机载接口";
+    return false;
+  }
+  if (generator == Request::REFERENCE_PATH_FOLLOW &&
+    (uses_avoidance(strategy) || tracking != Request::TRACKING_TRAJECTORY_PD_DOB))
+  {
+    reason = "路径跟随仅支持直线或巡线，须使用带加速度前馈的轨迹PD+DOB";
     return false;
   }
   if (uses_avoidance(strategy) && generator == Request::REFERENCE_STEP_POSITION) {

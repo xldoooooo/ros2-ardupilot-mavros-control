@@ -33,7 +33,7 @@ Jetson 另设匹配 OpenCV ABI 的 `ODIN_CV_BRIDGE_SETUP`，见
 [共享采集](../../../docs/downcam-sharing.md)由同用户的第一个读者启动，无需新增常驻服务。
 请配套升级 `correction_interfaces`、`correction_service`、`correction_native`、`line_follow/` 和本机录像脚本，
 保留逐机镜头、外参及 Tag 表。启用前按[航点工作流](../../../docs/tag-waypoint-workflow.md)核对前后净空。
-接口 3.10 增加[持权代次](../../../docs/architecture.md)，旧版客户端无法控制。控制器、避障桥、地面站及仿真消费者均须配套重建，巡线还需核对双向能力字段。
+接口 3.11 保留[持权代次](../../../docs/architecture.md)，增加路径跟随参考编号 5。旧版客户端无法控制。控制器、避障桥、地面站及仿真消费者均须配套重建，巡线还需核对双向能力字段。
 见[巡线设计与边界](../../../docs/line-follow.md)。
 
 ```bash
@@ -49,7 +49,7 @@ Jetson 另设匹配 OpenCV ABI 的 `ODIN_CV_BRIDGE_SETUP`，见
 不加 `--verify` 时只构建；底层 `onboard_workspace.sh` 可单独执行 `build/test/smoke/verify`。
 
 隔离 smoke 使用 localhost、非零独立 ROS domain 和专用 MAVROS 前缀，不连接硬件。
-当前成功摘要必须为 `interface=3.10, fcu_connected=false, armed=false, setpoint_messages=0`。
+当前成功摘要必须为 `interface=3.11, fcu_connected=false, armed=false, setpoint_messages=0`。
 构建不重启任何已运行服务；需在维护窗口重启对应进程使新产物生效。
 
 ## 四组件飞控服务
@@ -159,7 +159,7 @@ Humble 使用 `ROS_LOCALHOST_ONLY=0`，跨发行版 DDS 不保证兼容，不能
 ```
 
 更新使用 `git pull --ff-only`，不覆盖本地修改；完整 checkout 直接使用 Git 同步。
-接口变更必须同时更新地面站、地面媒体服务、接口与消费端并原生重建，当前飞行接口为 3.10、独立视频为 3.3、
+接口变更必须同时更新地面站、地面媒体服务、接口与消费端并原生重建，当前飞行接口为 3.11、独立视频为 3.3、
 correction 接口包为 2.1.0，事务协议仍为 2.0。旧进程须重启。仅拉取源码不会更新已安装 unit；入口路径改变时重跑相应安装器。
 
 Jazzy MAVROS 2.15.1/2.16.0 的参数重试及插件参数加载修复由以下入口安装独立 overlay：

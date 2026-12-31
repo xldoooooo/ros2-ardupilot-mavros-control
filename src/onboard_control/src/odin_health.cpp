@@ -165,14 +165,26 @@ const char * OdinHealth::failure(Time now, const Samples & s, double timeout, bo
   return nullptr;
 }
 
+bool OdinHealth::raw_stationary(Time now, const Samples & samples, double timeout) const
+{
+  return stationary_since_ != Time{} && !stale(now, samples.raw_time, timeout) &&
+    !stale(now, vision_, timeout) && stale(now, stationary_since_, timeout);
+}
+
+bool OdinHealth::position_conflict(Time now, const Samples & s, const LocalMeasurements<> & local,
+  double timeout, double tolerance) const
+{
+  const auto & p = s.pose.pose.position;
+  const auto & position = local.motion().position;
+  return !stale(now, s.pose_entered, timeout) && local.fresh(now, timeout) &&
+    std::hypot(p.x - position.x(), p.y - position.y()) > tolerance;
+}
+
 /** Keep comparisons involving shared estimator inputs advisory. */
 const char * OdinHealth::warning(Time now, const Samples & s, const LocalMeasurements<> & local,
   bool moving, double timeout, double tolerance)
 {
-  const auto & p = s.pose.pose.position;
-  const auto & position = local.motion().position;
-  const bool disagree = !stale(now, s.pose_entered, timeout) && local.fresh(now, timeout) &&
-    std::hypot(p.x - position.x(), p.y - position.y()) > tolerance;
+  const bool disagree = position_conflict(now, s, local, timeout, tolerance);
   const bool diverged = sustained(now, disagreement_since_, disagree, timeout);
   const bool stalled = sustained(now, fcu_stalled_since_, local.fresh(now, timeout) &&
     (!local.pose().progressing || !local.velocity().progressing), timeout);

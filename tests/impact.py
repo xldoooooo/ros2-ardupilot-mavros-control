@@ -112,6 +112,7 @@ CHECKS = {
     ),
     "flight-protocol": ("tests/flight/test_protocol.py", "tests/flight/test_onboard_truthfulness.py"),
     "waypoint-methods": (
+        "tests/flight/test_path_following.py",
         "tests/flight/test_avoidance_executor.py::test_short_segment_yaw_rate_and_arrival_wait",
         "tests/flight/test_line_executor.py::test_without_optional_module",
         "tests/flight/test_tag_search_executor.py::test_observe_before_motion_and_recheck_new_frames",
@@ -342,6 +343,8 @@ RULES = {
     "src/onboard_control/src/dob_controller.cpp": ("flight", "waypoints"),
     "src/onboard_control/include/onboard_control/dob_controller.hpp": ("flight", "waypoints"),
     "src/onboard_control/src/reference_generator.cpp": ("waypoints", "waypoint-methods"),
+    "src/onboard_control/src/path_following.cpp": ("waypoints", "waypoint-methods"),
+    "src/onboard_control/test/test_path_following.cpp": ("waypoints", "waypoint-methods"),
     "src/onboard_control/include/onboard_control/reference_generator.hpp": ("waypoints", "waypoint-methods"),
     "src/onboard_control/include/onboard_control/waypoint_arrival_tracker.hpp": (
         "waypoints",

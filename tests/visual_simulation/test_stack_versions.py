@@ -81,13 +81,17 @@ def test_missing_flight_profiles_and_stale_transport_reject_setup(tmp_path, monk
     _file(root / "flight.sha256", "\n".join(checksums))
     monkeypatch.setattr(versions, "ROOT", tmp_path / "host")
     for name in ("config.py", "models.py", "ros_connection.py", "ros_controller.py", "ros_session.py",
-                 "command_results.py", "command_transport.py", "service_telemetry.py", "waypoint_submission.py"):
+                 "command_results.py", "command_transport.py", "service_telemetry.py", "vehicle_telemetry.py",
+                 "waypoint_submission.py"):
         _file(versions.ROOT / "ground_station_core" / name)
         _file(root / "ground_station_core" / name)
     versions.check_stack(root)
-    (root / "ground_station_core/command_transport.py").write_text("# stale")
-    with pytest.raises(ValueError, match="command_transport"):
-        versions.check_stack(root)
+    for name in ("command_transport", "vehicle_telemetry"):
+        stale = root / "ground_station_core" / f"{name}.py"
+        stale.write_text("# stale")
+        with pytest.raises(ValueError, match=name):
+            versions.check_stack(root)
+        stale.write_text("")
 
 
 def test_manual_preflight_reports_permission_failure_without_launch(tmp_path, monkeypatch):

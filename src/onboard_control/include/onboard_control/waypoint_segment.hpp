@@ -52,7 +52,7 @@ public:
   /** A capability change during a wait replaces the profile but retains the segment identity. */
   void replace_profile(const ReferenceGeneratorParameters & parameters)
   {
-    generator_ = make_reference_generator(method_, parameters);
+    generator_ = make_waypoint_guidance(method_, parameters);
   }
 
   /** Capture the map baseline before optional search and line preparation. */
@@ -77,10 +77,12 @@ public:
     index_ = index;
   }
 
-  GeneratedReference advance(double dt)
+  GeneratedReference advance(const GuidanceInput & input)
   {
-    return join_.update(generator_->update(dt), dt);
+    return generator_->advance(input, join_);
   }
+
+  GeneratedReference advance(double dt) {return advance(GuidanceInput{dt});}
 
   /** Record movement relative to the last accepted target, before restarting arrival checks. */
   bool accept_retarget(Time now, const Goal & goal, RetargetLimits limits)
@@ -177,7 +179,7 @@ public:
 private:
   ReferenceGeneratorType method_{ReferenceGeneratorType::kStepPosition};
   ReferencePhase phase_{ReferencePhase::kIdle};
-  std::unique_ptr<ReferenceGenerator> generator_;
+  std::unique_ptr<WaypointGuidance> generator_;
   std::optional<std::size_t> index_;
   NavigationReferenceJoin join_;
   Goal base_, latest_;

@@ -11,6 +11,7 @@ from ground_station_core.models import (
 )
 from ground_station_core.upstream.sequence import ExecutionPlan
 from ground_station_core.waypoint_io import Route, RouteTag, Waypoint
+from ground_station_core.waypoint_preflight import inspection_error
 from ground_station_core.waypoint_submission import SubmissionSettings, prepare_inspection, prepare_waypoints
 
 
@@ -97,3 +98,19 @@ def test_strategy_refusal_precedes_pair_warning():
     assert settings.refusal(replace(_LIVE, avoidance_ready=True)) == "避障必须使用连续参考和轨迹 PD+DOB。"
     experimental = SubmissionSettings(Strategy.STRAIGHT, Generator.STEP_POSITION, Controller.TRAJECTORY_PD_DOB)
     assert not experimental.recommended_pair and not experimental.refusal(_LIVE)
+
+
+def test_path_capability_is_required_for_manual_and_inspection_submission():
+    """手动提交和 03 巡检按同一参考配置复核连接能力。"""
+    settings = SubmissionSettings(Strategy.STRAIGHT, Generator.PATH_FOLLOW, Controller.TRAJECTORY_PD_DOB)
+    plan = ExecutionPlan(
+        waypoints=(_POINT._replace(is_calibration=False),), strategy=settings.strategy,
+        reference_generator=settings.generator, tracking_controller=settings.controller,
+    )
+    live = replace(_LIVE, connected=True)
+    assert settings.recommended_pair
+    assert "路径跟随协议不兼容" in settings.refusal(live)
+    assert "路径跟随协议不兼容" in inspection_error(plan, live, simulation=True, tags={})
+    valid = replace(live, path_follow_available=True)
+    assert not settings.refusal(valid)
+    assert not inspection_error(plan, valid, simulation=True, tags={})

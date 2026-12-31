@@ -23,8 +23,8 @@ namespace onboard_control
 namespace
 {
 
-// 3.10 binds commands, renewals and results to the original control grant.
-constexpr char kInterfaceVersion[] = "3.10";
+// 3.11 reserves reference ID 5 for path following in the existing flight lock.
+constexpr char kInterfaceVersion[] = "3.11";
 // Fixed reliable progress text shared with ground_station. Only after both dispatch and FCU readback.
 constexpr char kLandConfirmed[] = "飞控已回读 LAND，等待落地和解除武装";
 // State has no RC provenance. ground_station also uses “模式被外部切换” to classify interruptions.
@@ -1079,7 +1079,7 @@ void OnboardControlNode::on_execute_waypoints(
     local_waypoints.push_back(local);
   }
 
-  if (request->reference_generator > ExecuteWaypoints::Request::REFERENCE_JERK_LIMITED_S_CURVE) {
+  if (!known_waypoint_method(request->reference_generator)) {
     response->message = "未知命令生成方式";
     return;
   }
@@ -1851,8 +1851,14 @@ void OnboardControlNode::update_waypoint_executor(
   const double previous_yaw = reference_state_.current().yaw;
   bool reference_finished = false;
   if (!uses_avoidance(waypoint_task_.strategy())) {
-    // 原直线数值路径保持原样，不依赖规划器、点云、结果年龄或等待状态。
-    const auto generated = segment_.advance(dt_seconds);
+    GuidanceInput input{dt_seconds, measurements_.motion()};
+    if (line_run_.active()) {input.measured.position.head<2>() -= line_reference_.offset();}
+    input.progress_timeout = pose_timeout_seconds_;
+    input.raw_stationary = odin_health_.raw_stationary(
+      now, calibration_evidence_.samples(), pose_timeout_seconds_);
+    input.position_conflict = odin_health_.position_conflict(
+      now, calibration_evidence_.samples(), measurements_, pose_timeout_seconds_, waypoint_tolerance_);
+    const auto generated = segment_.advance(input);
     reference_state_.sample(generated);
     reference_finished = segment_.sampled(generated);
     if (line_run_.active()) {
@@ -2265,6 +2271,10 @@ void OnboardControlNode::fill_control_status(
   message.setpoint_conflict = setpoint_conflict_;
   message.failsafe_reason = failsafe_reason_;
   message.status_message = status_message_;
+  const auto & along = reference_state_.current().along_track;
+  if (flight_.task() == ActiveTask::kWaypoint && along.braking) {
+    message.status_message = "路径跟随检测到定位停滞或偏差，已暂停沿程推进，请检查定位";
+  }
   if (const auto failures = outputs_->failures()) {
     message.status_message += "；机载通知发布失败累计 " + std::to_string(failures) +
       " 次，请核对命令结果与媒体";

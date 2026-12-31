@@ -3,6 +3,7 @@
  * @brief 四种平移参考与独立于位置距离的统一偏航限速。
  */
 #include "onboard_control/reference_generator.hpp"
+#include "onboard_control/navigation_frame.hpp"
 
 #include <algorithm>
 #include <array>
@@ -32,6 +33,14 @@ bool finite_positive(const double value)
   return std::isfinite(value) && value > 0.0;
 }
 
+}  // namespace
+
+/** 旧轨迹仍先按时间采样，再叠加原来的地图修正及其导数。 */
+GeneratedReference ReferenceGenerator::advance(const GuidanceInput & input, NavigationReferenceJoin & join)
+{
+  return join.update(update(input.dt), input.dt);
+}
+
 /** 把 XY 模长与 Z 分量限制换算为沿三维航段的标量限制。 */
 double path_limit(
   const Eigen::Vector3d & direction,
@@ -49,6 +58,8 @@ double path_limit(
   return std::isfinite(limit) ? limit : std::min(maximum_xy, maximum_z);
 }
 
+namespace
+{
 /** 保存直线几何，只让派生类规划标量路径进度。 */
 class StraightSegmentGenerator : public ReferenceGenerator
 {

@@ -18,6 +18,7 @@ public:
   /** A search stop freezes translation while keeping the heading command. */
   void stop_translation()
   {
+    target_.along_track = {};
     target_.velocity.setZero();
     target_.acceleration.setZero();
   }

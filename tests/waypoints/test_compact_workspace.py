@@ -120,7 +120,7 @@ def test_compact_running_task_keeps_rows_and_actions_in_view() -> None:
 
 def test_compact_editor_and_parameters_keep_inputs_across_resize() -> None:
     """短屏工具仍可新增、排序和导入导出，切换参数及宽屏不替换控件或草稿。"""
-    window, ros = _window(_operational_snapshot(armed=False))
+    window, ros = _window(replace(_operational_snapshot(armed=False), path_follow_available=True))
     try:
         window.resize(911, 512)
         window._initialize_simulation()
@@ -143,8 +143,16 @@ def test_compact_editor_and_parameters_keep_inputs_across_resize() -> None:
         QTest.qWait(40)
         assert _visible(panel.reference_combo) and _visible(panel.backend_combo)
         assert _visible(panel.strategy_combo) and _visible(panel.send_button)
+        assert _visible(panel.mode_combo) and _visible(panel.tracking_combo)
+        panel.mode_combo.setCurrentIndex(1)
+        QTest.qWait(40)
+        assert _visible(panel.mode_combo) and _visible(panel.path_description)
+        assert not any(widget.isVisible() for widget in (
+            panel.reference_combo, panel.tracking_combo, panel.backend_combo,
+        ))
         panel.parameters_button.click()
         QTest.qWait(40)
+        assert _visible(panel.parameters_button) and "路径跟随" in panel.parameters_button.text()
         assert _visible(panel.table.viewport())
         row_height = panel.table.rowHeight(0)
         window.resize(1280, 720)

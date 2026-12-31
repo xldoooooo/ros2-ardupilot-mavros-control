@@ -1127,6 +1127,7 @@ class GroundStationWindow(QMainWindow):
         )
         self.waypoints.send_requested.connect(self._send_waypoints)
         self.waypoints.strategy_combo.currentIndexChanged.connect(self._refresh)
+        self.waypoints.mode_combo.currentIndexChanged.connect(self._refresh)
         self.waypoints.backend_combo.activated.connect(self._switch_avoidance_backend)
         self.waypoints.clear_requested.connect(self._confirm_clear_waypoints)
         self.waypoints.import_file_requested.connect(self._choose_waypoint_file)
@@ -2207,7 +2208,14 @@ class GroundStationWindow(QMainWindow):
                 message = f"规划后端切换确认超时；当前显示 {backend.backend.upper()}，请核对机载状态"
                 self._events.warn("avoidance", message)
                 self.activity_banner.set_message(message, LogLevel.WARN)
-        status = avoidance_status(snapshot, backend) if self._environment_active else ("unknown", "尚未连接避障服务")
+        if self.waypoints.selected_reference_generator() is WaypointReferenceGenerator.PATH_FOLLOW:
+            # 路径跟随不使用规划后端，避免把可选避障模块离线显示为跟随故障。
+            error = snapshot.path_follow_error()
+            status = ("warn", error) if error else ("good", "路径跟随接口已确认")
+            if not self._environment_active or not snapshot.onboard_available:
+                status = ("unknown", "尚未确认机载路径跟随能力")
+        else:
+            status = avoidance_status(snapshot, backend) if self._environment_active else ("unknown", "尚未连接避障服务")
         self.waypoints.parameters_button.set_status(*status)
         self.waypoints.update_backend(
             backend,
@@ -2426,6 +2434,7 @@ class GroundStationWindow(QMainWindow):
         inspection = sequence is not None and sequence.kind == "inspection"
         settings = self._selected_settings(inspection=inspection)
         strategy = settings.strategy
+        mode = self.waypoints.mode_combo.currentText()
         simulation = self._connection_mode == "simulation"
         self._takeoff_confirming = True
         try:
@@ -2435,7 +2444,7 @@ class GroundStationWindow(QMainWindow):
             if not simulation and not self._confirm_action(
                 "确认起飞",
                 f"飞行器将尝试切换 GUIDED、武装并起飞至 {snapshot.navigation_frame} 系 Z={altitude:.1f} m。\n"
-                f"本次锁定策略：{strategy.label}；起飞后禁止修改。\n\n"
+                f"本次锁定策略：{strategy.label} · {mode}，起飞后禁止修改。\n\n"
                 f"{SEARCH_WARNING if search else ''}"
                 "请确认螺旋桨区域无人、飞行空间安全且可随时人工接管。",
                 critical=True,
@@ -3127,6 +3136,17 @@ class GroundStationWindow(QMainWindow):
             selected_strategy=plan.strategy if plan else inspection_strategy,
             takeoff_altitude=self.operations.takeoff_altitude(),
         )
+        # 起飞入队后配置已经随请求发出，不能在解锁状态回传前再改动。
+        if gates.waypoint_configuration and "takeoff" in self._pending_commands:
+            gates = replace(gates, waypoint_configuration=False)
+        # 03 使用已确认的执行副本。路径能力缺失只阻止起飞和航点上传。
+        generator = plan.reference_generator if plan else self.waypoints.selected_reference_generator()
+        if (
+            generator == WaypointReferenceGenerator.PATH_FOLLOW
+            and (gates.takeoff or gates.waypoint_send)
+            and (reason := snapshot.path_follow_error())
+        ):
+            return replace(gates, takeoff=False, waypoint_send=False, flight_reason=reason)
         # 01 和 03 都要复用人工按钮的未决起飞互锁，包括没有 UUID 的旧工具。
         if gates.takeoff and (self._takeoff_confirming or "takeoff" in self._pending_commands):
             return replace(gates, takeoff=False, flight_reason="起飞请求尚未终结")

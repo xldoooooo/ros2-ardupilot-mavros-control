@@ -9,7 +9,12 @@ from .command_transport import CommandEndpoints, ServiceEndpoint
 from .config import INTERFACE_PREFIX, LINE_FOLLOW_PROTOCOL, TAG_SEARCH_PROTOCOL
 from .control_lease import LeaseEndpoints
 from .event_log import EventLog
-from .models import VehicleSnapshot, WaypointFlightStrategy
+from .models import (
+    VehicleSnapshot,
+    WaypointFlightStrategy,
+    WaypointReferenceGenerator,
+    WaypointTrackingController,
+)
 from .service_telemetry import BackendTelemetry, VideoTelemetry
 from .vehicle_telemetry import VehicleTelemetry
 
@@ -59,6 +64,23 @@ def _line_interfaces_compatible(status_type, flight_type, waypoints_type) -> boo
         ):
             return False
     return status_type.get_fields_and_field_types().get("line_follow_detail") == "string"
+
+
+def _path_interfaces_compatible(status_type, flight_type, waypoints_type) -> bool:
+    """路径跟随复用原有字段，须额外核对实际生成的枚举及起飞锁定回读。"""
+    for message_type in (status_type, flight_type.Request, waypoints_type.Request):
+        fields = getattr(message_type, "get_fields_and_field_types", dict)()
+        prefixes = ("active_", "locked_") if message_type is status_type else ("",)
+        if (
+            getattr(message_type, "REFERENCE_PATH_FOLLOW", None) != WaypointReferenceGenerator.PATH_FOLLOW
+            or getattr(message_type, "TRACKING_TRAJECTORY_PD_DOB", None) != WaypointTrackingController.TRAJECTORY_PD_DOB
+            or getattr(message_type, "STRATEGY_STRAIGHT", None) != WaypointFlightStrategy.STRAIGHT
+            or fields.get("flight_strategy") != "uint8"
+            or any(fields.get(prefix + name) != "uint8" for prefix in prefixes
+                   for name in ("reference_generator", "tracking_controller"))
+        ):
+            return False
+    return True
 
 
 def _tag_search_interfaces_compatible(status_type, waypoints_type) -> bool:
@@ -150,12 +172,14 @@ class RosConnection:
         backend_endpoint = self._backend_endpoint(node, rclpy, backend)
 
         line_interfaces_valid = _line_interfaces_compatible(ControlStatus, FlightCommand, ExecuteWaypoints)
+        path_interfaces_valid = _path_interfaces_compatible(ControlStatus, FlightCommand, ExecuteWaypoints)
         tag_search_valid = _tag_search_interfaces_compatible(ControlStatus, ExecuteWaypoints)
 
         def status_callback(message: ControlStatus) -> None:
             telemetry.update(
                 message, stick_available=stick_publisher is not None and stick_publisher.get_subscription_count() == 1,
                 line_interfaces_valid=line_interfaces_valid, tag_search_valid=tag_search_valid,
+                path_interfaces_valid=path_interfaces_valid,
             )
             after_status(telemetry.snapshot(), message)
 

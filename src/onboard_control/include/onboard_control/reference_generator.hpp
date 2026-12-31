@@ -21,6 +21,7 @@ enum class ReferenceGeneratorType : std::uint8_t
   kSecondOrderFilter = 1,
   kTrapezoidalProfile = 2,
   kJerkLimitedSCurve = 3,
+  kPathFollow = 5,  // 4 仅用于回读原生避障规划器。
 };
 
 /** 与 ExecuteWaypoints.srv 数值保持一致的跟踪控制方式。 */
@@ -116,11 +117,23 @@ double normalize_angle(double angle);
 YawReference limit_yaw_reference(
   double previous_yaw, double target_yaw, double dt_seconds, double max_yaw_rate);
 
-/** 所有航点命令生成方法共用的最小接口。 */
-class ReferenceGenerator
+class NavigationReferenceJoin;
+
+/** 航段内每拍输入；测量与航段起点都已扣除循线伺服的偏移。 */
+struct GuidanceInput
+{
+  double dt;
+  VehicleKinematics measured{};
+  bool raw_stationary{false};
+  double progress_timeout{0.5};  // 沿用机载位姿超时，单位秒。
+  bool position_conflict{false};  // 外部定位已更新但飞控还未重新收敛。
+};
+
+/** 航点制导接口。算法决定将地图修正作用于生成的参考还是空间目标。 */
+class WaypointGuidance
 {
 public:
-  virtual ~ReferenceGenerator() = default;
+  virtual ~WaypointGuidance() = default;
 
   /** 从静止参考状态建立一个航段；所有方法沿同一条空间直线同步三轴。 */
   virtual void reset(
@@ -129,15 +142,29 @@ public:
     const Eigen::Vector3d & target_position,
     double target_yaw) = 0;
 
+  virtual GeneratedReference sample() const = 0;
+  virtual GeneratedReference advance(const GuidanceInput & input, NavigationReferenceJoin & join) = 0;
+};
+
+/** 按时间推进的轨迹仍可独立用于寻码与受检直线。 */
+class ReferenceGenerator : public WaypointGuidance
+{
+public:
+  GeneratedReference advance(const GuidanceInput & input, NavigationReferenceJoin & join) final;
+
   /** 按实测控制周期推进并返回位置、速度、加速度和偏航参考。 */
   virtual GeneratedReference update(double dt_seconds) = 0;
 
   /** 缩短当前直线至可停位置，不重新起步；已进入制动段时保持原规划。 */
   virtual void request_stop() = 0;
-
-  /** 返回 reset 后尚未推进时间的初始参考。 */
-  virtual GeneratedReference sample() const = 0;
 };
+
+/** 将水平、垂直分量限制投影到三维单位切向。 */
+double path_limit(const Eigen::Vector3d & direction, double maximum_xy, double maximum_z);
+
+/** 所有航点算法的构造入口；扩展算法不需要更改任务或到点状态机。 */
+std::unique_ptr<WaypointGuidance> make_waypoint_guidance(
+  ReferenceGeneratorType type, const ReferenceGeneratorParameters & parameters);
 
 /** 校验独立参数组；失败时由调用者拒绝启动节点。 */
 bool valid_reference_generator_parameters(

@@ -27,6 +27,7 @@ from ground_station_core.models import (
 from ground_station_core.vehicle_telemetry import VehicleTelemetry
 from ground_station_core.waypoint_io import Waypoint
 from ground_station_core.waypoint_submission import (
+    path_follow_error,
     validate_calibration,
     validate_tag_search,
     validate_waypoint_task,
@@ -107,6 +108,8 @@ def check_profile(profile, allowed, snapshot, *, armed=False):
     strategy, generator, tracker = (kind(value) for kind, value in zip((Strategy, Generator, Tracker), profile))
     if strategy not in allowed.values() or generator == Generator.PLANNER_TRAJECTORY:
         raise ValueError("当前仿真会话不支持该策略或生成器")
+    if error := path_follow_error(snapshot, strategy, generator, tracker):
+        raise ValueError(error)
     if strategy.requires_avoidance and (
         tracker != Tracker.TRAJECTORY_PD_DOB or generator == Generator.STEP_POSITION
         or (strategy == Strategy.AVOID and generator != Generator.TRAPEZOIDAL_PROFILE)

@@ -279,6 +279,7 @@ class WaypointPanel(QWidget):
         self._inspection_locked = False
         self._configuration_enabled = False
         self._locked_configuration = False
+        self._path_error = ""
         self._current_pose: tuple[float, float, float, float] | None = None
         self._progress_tracking = False
         root = QVBoxLayout(self)
@@ -334,7 +335,7 @@ class WaypointPanel(QWidget):
         self.tools_button.setVisible(short)
         self.strategy_label.setVisible(not short)
         self.set_source(self._source)
-        self.parameters_button.setText("参数 ▾" if parameters else "参数 ▸")
+        self._summarize_parameters()
         self.parameters.setVisible(parameters)
         # 重复 show 会让 Qt 的数值编辑器按旧值重绘，丢失尚未输完的负号。
         hide_table = short and (parameters or self._tools_visible)
@@ -628,18 +629,18 @@ class WaypointPanel(QWidget):
         card.content_layout.addWidget(self.status_label)
         self.status_label.hide()
 
-        self.parameters_button = ModuleButton("参数 ▸")
+        self.parameters_button = ModuleButton("轨迹跟踪 ▸")
+        self.parameters_button.setAccessibleName("航点参数")
         self.parameters_button.setProperty("compact", True)
         self.parameters_button.setCheckable(True)
         self.parameters_button.setObjectName("parametersButton")
         self.parameters = QWidget()
+        self.parameters.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         fields = QVBoxLayout(self.parameters)
         fields.setContentsMargins(0, 0, 0, 0)
         self.editor_card.content_layout.addWidget(self.parameters)
         self.parameters.hide()
         # 策略保持直接可选。收起时只需一行，完整组合由提示和展开区提供。
-        selection_row = QHBoxLayout()
-        selection_row.setSpacing(8)
         self.strategy_combo = DownwardComboBox()
         self.strategy_combo.setObjectName("waypointStrategyCombo")
         self.strategy_combo.setToolTip(
@@ -662,15 +663,32 @@ class WaypointPanel(QWidget):
         action_row.addWidget(self.tag_search)
         action_row.addWidget(self.send_button)
 
+        self.mode_combo = DownwardComboBox()
+        self.mode_combo.setObjectName("waypointTrackingModeCombo")
+        self.mode_combo.setAccessibleName("跟踪模式")
+        self.mode_combo.setToolTip(
+            "轨迹跟踪按时间生成参考。直线和巡线也可选择路径跟随，按当前位置沿路径前进。"
+        )
+        self.mode_combo.setProperty("baseToolTip", self.mode_combo.toolTip())
+        self.mode_combo.addItem("轨迹跟踪")
+        self.mode_combo.addItem(
+            WaypointReferenceGenerator.PATH_FOLLOW.label, WaypointReferenceGenerator.PATH_FOLLOW
+        )
+        self._path_mode_index = self.mode_combo.findData(WaypointReferenceGenerator.PATH_FOLLOW)
+
         self.reference_combo = DownwardComboBox()
         self.reference_combo.setObjectName("waypointReferenceGeneratorCombo")
         self.reference_combo.setToolTip(
             "选择航点到连续位置/速度/加速度参考的生成方式；参数位于 control.yaml。"
         )
         self.reference_combo.setProperty("baseToolTip", self.reference_combo.toolTip())
-        for generator in WaypointReferenceGenerator:
-            if generator is WaypointReferenceGenerator.PLANNER_TRAJECTORY:
-                continue  # 规划轨迹只用于实际回读，输入仍保留四种原有生成器。
+        # 规划器轨迹只读，路径跟随由跟踪模式选择，均不属于轨迹生成参数。
+        for generator in (
+            WaypointReferenceGenerator.STEP_POSITION,
+            WaypointReferenceGenerator.SECOND_ORDER_FILTER,
+            WaypointReferenceGenerator.TRAPEZOIDAL_PROFILE,
+            WaypointReferenceGenerator.JERK_LIMITED_S_CURVE,
+        ):
             self.reference_combo.addItem(generator.label, generator)
         # GUI 默认使用当前推荐的连续梯形速度参考；协议的未知值回退仍保留基线。
         self.reference_combo.setCurrentIndex(
@@ -689,12 +707,18 @@ class WaypointPanel(QWidget):
             WaypointTrackingController.TRAJECTORY_PD_DOB.value
         )
 
-        for label_text, combo in (
-            ("命令生成", self.reference_combo),
-            ("跟踪控制", self.tracking_combo),
+        selection_row = QHBoxLayout()
+        selection_row.setSpacing(8)
+        self._trajectory_fields = []
+        for label_text, combo, stretch in (
+            ("跟踪模式", self.mode_combo, 3),
+            ("命令生成", self.reference_combo, 4),
+            ("跟踪控制", self.tracking_combo, 5),
         ):
-            field = QVBoxLayout()
-            field.setSpacing(4)
+            field = QWidget()
+            column = QVBoxLayout(field)
+            column.setContentsMargins(0, 0, 0, 0)
+            column.setSpacing(4)
             label = QLabel(label_text)
             label.setObjectName("waypointMethodLabel")
             label.setBuddy(combo)
@@ -702,11 +726,21 @@ class WaypointPanel(QWidget):
                 QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
             )
             combo.setMinimumWidth(0)
-            field.addWidget(label)
-            field.addWidget(combo)
-            selection_row.addLayout(field, 1)
+            column.addWidget(label)
+            column.addWidget(combo)
+            selection_row.addWidget(field, stretch)
+            if combo is not self.mode_combo:
+                self._trajectory_fields.append(field)
+        self.path_description = QLabel("沿程按设定速度前进，横向按位置纠偏。\n不追赶时间进度。")
+        self.path_description.setObjectName("mutedLabel")
+        self.path_description.setWordWrap(True)
+        selection_row.addWidget(self.path_description, 9)
+        self.path_description.hide()
         fields.addLayout(selection_row)
-        backend_row = QHBoxLayout()
+        backend_fields = QWidget()
+        self._trajectory_fields.append(backend_fields)
+        backend_row = QHBoxLayout(backend_fields)
+        backend_row.setContentsMargins(0, 0, 0, 0)
         backend_row.setSpacing(8)
         backend_row.addWidget(QLabel("规划后端"))
         self.backend_combo = DownwardComboBox()
@@ -720,21 +754,27 @@ class WaypointPanel(QWidget):
         self.backend_status_label.setObjectName("mutedLabel")
         self.backend_status_label.setWordWrap(True)
         backend_row.addWidget(self.backend_status_label, 1)
-        fields.addLayout(backend_row)
+        fields.addWidget(backend_fields)
         self.strategy_combo.currentIndexChanged.connect(self._apply_strategy_constraints)
-        for combo in (self.strategy_combo, self.tracking_combo, self.reference_combo):
+        self.mode_combo.currentIndexChanged.connect(self._apply_strategy_constraints)
+        for combo in (self.strategy_combo, self.mode_combo, self.tracking_combo, self.reference_combo):
             combo.currentTextChanged.connect(self._summarize_parameters)
         self._summarize_parameters()
         return card
 
     def _summarize_parameters(self) -> None:
         """收起参数时仍显示实际选择及飞行锁。"""
-        labels = [combo.currentText() for combo in (
-            self.strategy_combo, self.reference_combo, self.tracking_combo
-        )]
+        mode = self.mode_combo.currentText()
+        arrow = "▾" if self.parameters_button.isChecked() else "▸"
+        set_text_if_changed(self.parameters_button, f"{mode} {arrow}")
+        labels = [self.strategy_combo.currentText(), mode]
+        if self._path_selected():
+            labels.append("沿程速度 + 横向位置控制")
+        else:
+            labels.extend((self.reference_combo.currentText(), self.tracking_combo.currentText()))
         if self._locked_configuration:
             labels.append("已锁定")
-        self.parameters_button.set_hint("  ·  ".join(labels) + "\n展开命令生成、跟踪控制及规划后端")
+        self.parameters_button.set_hint("  ·  ".join(labels) + "\n点击查看航点参数")
 
     def update_backend(
         self, backend: AvoidanceBackendSnapshot, *, can_switch: bool, switching: str | None,
@@ -773,10 +813,23 @@ class WaypointPanel(QWidget):
         set_tooltip_if_changed(self.backend_status_label, tip)
 
     def _apply_strategy_constraints(self) -> None:
-        """明确显示规划轨迹语义，并约束避障使用连续参考及轨迹跟踪。"""
+        """避障保留原轨迹约束，路径模式保留但隐藏上次的轨迹参数。"""
         strategy = self.selected_strategy()
         automatic = strategy is WaypointFlightStrategy.AVOID
         obstacle = strategy.requires_avoidance
+        if obstacle and not self._locked_configuration:
+            with QSignalBlocker(self.mode_combo):
+                self.mode_combo.setCurrentIndex(0)
+        path = self._path_selected()
+        self.mode_combo.model().item(self._path_mode_index).setEnabled(not obstacle and not self._path_error)
+        self.mode_combo.setEnabled(self._configuration_enabled and not obstacle)
+        if obstacle:
+            set_tooltip_if_changed(self.mode_combo, "避障策略固定使用轨迹跟踪。")
+        elif self._configuration_enabled:
+            set_tooltip_if_changed(self.mode_combo, self._path_error or self.mode_combo.property("baseToolTip"))
+        self.path_description.setVisible(path)
+        for field in self._trajectory_fields:
+            field.setHidden(path)
         if not self._locked_configuration and (
                 automatic or (obstacle and self.selected_reference_generator()
                               is WaypointReferenceGenerator.STEP_POSITION)):
@@ -788,17 +841,17 @@ class WaypointPanel(QWidget):
             self.tracking_combo.setCurrentIndex(
                 WaypointTrackingController.TRAJECTORY_PD_DOB.value
             )
-        for generator in WaypointReferenceGenerator:
-            if generator is not WaypointReferenceGenerator.PLANNER_TRAJECTORY:
-                self.reference_combo.setItemText(generator.value, (
-                    "规划器带时间轨迹"
-                    if automatic and generator == self.selected_reference_generator()
-                    else generator.label
-                ))
+        for index in range(self.reference_combo.count()):
+            generator = self.reference_combo.itemData(index)
+            self.reference_combo.setItemText(index, (
+                WaypointReferenceGenerator.PLANNER_TRAJECTORY.label
+                if automatic and generator == self.selected_reference_generator()
+                else generator.label
+            ))
         step_item = self.reference_combo.model().item(0)
         step_item.setEnabled(not obstacle)
-        self.reference_combo.setEnabled(self._configuration_enabled and not automatic)
-        self.tracking_combo.setEnabled(self._configuration_enabled and not obstacle)
+        self.reference_combo.setEnabled(self._configuration_enabled and not automatic and not path)
+        self.tracking_combo.setEnabled(self._configuration_enabled and not obstacle and not path)
         if obstacle:
             set_tooltip_if_changed(self.tracking_combo, "避障固定使用轨迹 PD+DOB，起飞后锁定配置。")
         if automatic:
@@ -811,8 +864,14 @@ class WaypointPanel(QWidget):
             return data
         return WaypointFlightStrategy.from_value(data)
 
+    def _path_selected(self) -> bool:
+        """路径模式在原三项协议中占用独立的参考类型。"""
+        return self.mode_combo.currentData() == WaypointReferenceGenerator.PATH_FOLLOW
+
     def selected_reference_generator(self) -> WaypointReferenceGenerator:
         """返回解除武装阶段选定的航点命令生成方式。"""
+        if self._path_selected():
+            return WaypointReferenceGenerator.PATH_FOLLOW
         data = self.reference_combo.currentData()
         if isinstance(data, WaypointReferenceGenerator):
             return data
@@ -820,6 +879,8 @@ class WaypointPanel(QWidget):
 
     def selected_tracking_controller(self) -> WaypointTrackingController:
         """返回解除武装阶段选定的航点跟踪控制方式。"""
+        if self._path_selected():
+            return WaypointTrackingController.TRAJECTORY_PD_DOB
         data = self.tracking_combo.currentData()
         if isinstance(data, WaypointTrackingController):
             return data
@@ -1177,6 +1238,7 @@ class WaypointPanel(QWidget):
             control.setEnabled(state.waypoint_edit)
         method_combos = (
             self.strategy_combo,
+            self.mode_combo,
             self.reference_combo,
             self.tracking_combo,
         )
@@ -1226,7 +1288,7 @@ class WaypointPanel(QWidget):
                 combo.setToolTip(str(combo.property("baseToolTip") or ""))
         else:
             configuration_tip = (
-                "飞行过程中禁止修改航点策略、命令生成和跟踪控制；"
+                "飞行过程中禁止修改航点策略、跟踪模式和控制参数。"
                 "请在降落并解除武装后选择下一组实验配置。"
                 if state.waypoint_edit
                 else state.flight_reason
@@ -1260,20 +1322,29 @@ class WaypointPanel(QWidget):
     def update_progress(self, snapshot: VehicleSnapshot, *, preserve_strategy: bool = False) -> None:
         """同步机载锁定配置，按关联的目标索引推算已完成数量。"""
         available = snapshot.onboard_available and not snapshot.endpoint_conflict
+        path_error = snapshot.path_follow_error() if snapshot.onboard_available else ""
+        capability_changed = self._path_error != path_error
+        self._path_error = path_error
         self._locked_configuration = available and snapshot.armed and snapshot.waypoint_configuration_locked
         if self._locked_configuration:
             # 重连时恢复服务端锁值；当前悬停参考可能为阶跃，不能据此推断飞行配置。
             # Qt 区分原始整数与枚举，未知策略不得映射为直线飞行。
             strategy = (WaypointFlightStrategy(snapshot.flight_strategy)
                         if snapshot.flight_strategy in tuple(WaypointFlightStrategy) else None)
+            generator = WaypointReferenceGenerator.from_value(snapshot.locked_reference_generator)
+            controller = WaypointTrackingController.from_value(snapshot.locked_tracking_controller)
+            path = generator is WaypointReferenceGenerator.PATH_FOLLOW
+            with QSignalBlocker(self.mode_combo):
+                self.mode_combo.setCurrentIndex(self._path_mode_index if path else 0)
             for combo, value in (
                 (self.strategy_combo, None if preserve_strategy else strategy),
-                (self.reference_combo, WaypointReferenceGenerator.from_value(snapshot.locked_reference_generator)),
-                (self.tracking_combo, WaypointTrackingController.from_value(snapshot.locked_tracking_controller)),
+                (self.reference_combo, None if path else generator),
+                (self.tracking_combo, None if path else controller),
             ):
                 if value is not None:
                     with QSignalBlocker(combo):
                         combo.setCurrentIndex(combo.findData(value))
+        if self._locked_configuration or capability_changed:
             self._apply_strategy_constraints()
         self._summarize_parameters()
         details = []
@@ -1288,6 +1359,8 @@ class WaypointPanel(QWidget):
             details.append(f"机载目标 {snapshot.waypoint_index}/{snapshot.waypoint_count} · 本地未关联")
         if snapshot.armed and snapshot.flight_strategy not in tuple(WaypointFlightStrategy):
             details.append(f"未知机载策略 {snapshot.flight_strategy}，请核对接口版本")
+        if self._path_selected() and self._path_error:
+            details.append(self._path_error)
         history = ""
         if snapshot.calibration_active or snapshot.calibration_detail:
             job = f"（job: {snapshot.calibration_job_id}）" if snapshot.calibration_job_id else ""

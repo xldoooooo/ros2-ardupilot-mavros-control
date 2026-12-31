@@ -26,7 +26,8 @@ def profile(tmp_path_factory):
     probe = tmp_path_factory.mktemp("tracking") / "profile"
     subprocess.run(["g++", "-std=c++17", "-O2", "-I/usr/include/eigen3", "-I", native / "include",
                     root / "tests/support/tracking_profile.cpp", native / "src/reference_generator.cpp",
-                    native / "src/dob_controller.cpp", native / "src/calibration_hold.cpp",
+                    native / "src/path_following.cpp", native / "src/dob_controller.cpp",
+                    native / "src/calibration_hold.cpp",
                     "-o", probe], check=True)
     return probe
 

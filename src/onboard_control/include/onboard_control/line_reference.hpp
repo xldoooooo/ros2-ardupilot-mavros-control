@@ -83,6 +83,8 @@ public:
   void prepare(Input & input);
   /** Undo the mapped join exactly once when starting the nominal generator. */
   Vec2 generator_start(Input input, const Vec2 & physical);
+  /** Remove the physical servo offset before projecting a measured position onto the nominal leg. */
+  Vec2 offset() const;
   /** Keep checking raw continuity during calibration, without updating the line or any reference. */
   void observe_raw(const RawObservation & input);
   /** Re-evaluate the extension at the current station even when no new frame has arrived. */

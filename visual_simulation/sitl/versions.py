@@ -161,7 +161,8 @@ def check_stack(root):
         raise ValueError("机载程序或 extnav 与本次隔离构建不匹配")
     # Ignore changes to the UI, docs and long-running research scripts.
     for name in ("config.py", "models.py", "ros_connection.py", "ros_controller.py", "ros_session.py",
-                 "command_results.py", "command_transport.py", "service_telemetry.py", "waypoint_submission.py"):
+                 "command_results.py", "command_transport.py", "service_telemetry.py", "vehicle_telemetry.py",
+                 "waypoint_submission.py"):
         relative = Path("ground_station_core") / name
         if file_digest(root / relative) != file_digest(ROOT / relative):
             raise ValueError(f"{relative} 与宿主控制客户端不匹配")

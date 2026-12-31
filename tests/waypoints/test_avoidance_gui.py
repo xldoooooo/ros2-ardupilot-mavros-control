@@ -7,7 +7,7 @@ import time
 import pytest
 
 from ground_station_core.config import INTERFACE_VERSION
-from ground_station_core.models import FlightMode, VehicleSnapshot
+from ground_station_core.models import CommandResult, FlightMode, VehicleSnapshot
 from ground_station_core.command_transport import CommandEndpoints, ServiceEndpoint
 from ground_station_core.ros_controller import GroundStationRosController
 from ground_station_core.upstream.mapping import parse_command
@@ -56,13 +56,16 @@ def test_avoidance_readiness_gates_gui_and_upstream_without_straight_fallback() 
 
 def test_ready_avoidance_takeoff_locks_configuration_and_displays_wait_state() -> None:
     """自主避障实际传输 1/2/1，机载 WAITING 倒计时在航点卡可见。"""
-    snapshot = replace(_operational_snapshot(armed=False), avoidance_ready=True)
+    snapshot = replace(_operational_snapshot(armed=False), avoidance_ready=True, path_follow_available=True)
     window, ros = _window(snapshot)
     try:
         window._environment_active = True
         window._connection_mode = "simulation"
         window._refresh()
+        window.waypoints.mode_combo.setCurrentIndex(1)
         window.waypoints.strategy_combo.setCurrentIndex(1)
+        assert window.waypoints.mode_combo.currentText() == "轨迹跟踪"
+        assert not window.waypoints.mode_combo.isEnabled()
         assert window.operations.takeoff_button.isEnabled()
         window._takeoff()
         assert ros.calls[-1] == ("takeoff", (0.3, 1, 2, 1))
@@ -90,13 +93,19 @@ def test_hover_on_obstacle_keeps_smooth_generator_and_forces_trajectory_tracking
         window.waypoints.reference_combo.setCurrentIndex(0)
         window.waypoints.tracking_combo.setCurrentIndex(0)
         window.waypoints.strategy_combo.setCurrentIndex(2)
+        assert not window.waypoints.mode_combo.isEnabled()
         assert window.waypoints.selected_reference_generator() == 2
         assert not window.waypoints.reference_combo.model().item(0).isEnabled()
         assert window.waypoints.reference_combo.isEnabled()
         window.waypoints.reference_combo.setCurrentIndex(3)
         window._takeoff()
         assert ros.calls[-1] == ("takeoff", (0.3, 2, 3, 1))
+        assert not window.waypoints.strategy_combo.isEnabled()
+        ros.results.append(CommandResult(1, 1, "takeoff", False, "未受理"))
+        window._refresh()
+        assert window.waypoints.strategy_combo.isEnabled()
         window.waypoints.strategy_combo.setCurrentIndex(0)
+        assert window.waypoints.mode_combo.isEnabled()
         assert window.waypoints.reference_combo.model().item(0).isEnabled()
         assert window.waypoints.tracking_combo.isEnabled()
     finally:

@@ -11,7 +11,7 @@ import uuid
 
 from . import command_results
 from .command_transport import (
-    CommandEndpoints, CommandTransport, DispatchGuard, check_confirmed_navigation, check_line_protocol,
+    CommandEndpoints, CommandTransport, DispatchGuard, check_confirmed_navigation, check_waypoint_protocol,
 )
 from .config import (
     HARDWARE_DOMAIN_ID,
@@ -265,7 +265,7 @@ class GroundStationRosController:
             raise ValueError("规划器带时间轨迹仅用于状态回读，不能作为起飞输入")
         snapshot = self.snapshot()
         check_confirmed_navigation(snapshot, confirmed_navigation)
-        check_line_protocol(snapshot, strategy_value)
+        check_waypoint_protocol(snapshot, strategy_value, generator_value, controller_value)
         return self._enqueue(
             "takeoff",
             {
@@ -352,7 +352,7 @@ class GroundStationRosController:
             records, coordinate_frame=snapshot.navigation_frame,
             strategy=strategy_value, local_coordinates=local_coordinates,
         )
-        check_line_protocol(snapshot, strategy_value)
+        check_waypoint_protocol(snapshot, strategy_value, generator_value, controller_value)
         # 保留旧四项调用的队列载荷形状；传输层仍显式填写普通点默认值。
         waypoint_values = tuple(
             point[:4] if isinstance(record, (tuple, list)) and len(record) == 4 else point

@@ -42,6 +42,20 @@
 
 地图保护只处理本进程已接手的控制或任务。若启动时已武装且尚无 Odin 身份，`NavigationState` 在未接手控制时以首份有效状态建立基准，不能用默认 odom 代替已知会话。已开始的本地悬停也受原坐标系保护。
 
+### 航点制导
+
+[WaypointSegment](../src/onboard_control/include/onboard_control/waypoint_segment.hpp) 持有当前航段唯一的 [WaypointGuidance](../src/onboard_control/include/onboard_control/reference_generator.hpp)。时间轨迹先采样，再叠加地图修正。路径跟随先平滑修正终点，再从实测位置计算剩余距离，时间步长仅用于限制参考变化和检测停滞。两者共用偏航限速、巡线修正、到点判定和末点保持。Tag 短程寻码仍使用独立的低速平滑轨迹。
+
+[路径跟随](../src/onboard_control/src/path_following.cpp) 复用所选机型的 `straight_max_*` 限额及 `s_curve_max_deceleration_*`、`s_curve_max_jerk_*`。平缓段沿水平投影测距，陡坡按高度测距。水平航程超过 3 cm 时，[控制器](../src/onboard_control/src/dob_controller.cpp) 去除水平切向位置反馈，并在扰动补偿和输出变化率限制后约束正向指令。高度环保留配平能力。近竖直段保持水平位置，低速收尾交还完整位置控制。
+
+水平运动期间，原始坐标连续重复或沿程没有足够进展达 `pose_timeout_seconds` 时暂停推进。一次有效进展需要达到当前参考速度在超时窗口内对应距离的 10%。新鲜外部位姿与飞控本地位置的水平差超过 `waypoint_tolerance` 时也暂停，防止外部定位恢复后飞控仍在反向外推。暂停时沿程只下发参考速度减至零所需的有限制动，横向和高度保持闭环。异常消除后重新按当前位置控速，越过终点也按剩余距离限速返回。
+
+巡线若因原始定位不连续失去已确认的基准，仍然触发保护中止。路径跟随已进入制动时，[巡线执行器](../src/onboard_control/src/line_execution.cpp) 锁住保护原因，停止采用图像，待沿程制动保护解除后才把当前位置交给悬停并回报任务失败。期间不再推进航点。
+
+这项保护无法识别所有带偏差的移动定位，也不保证真实速度或停车距离。横向、竖直方向仍依赖定位反馈。原有定位失效、遥测中断和控制权保护继续独立运行。
+
+扩展算法时实现 `reset`、`sample` 和 `advance`，在 `make_waypoint_guidance` 注册并同步更新航点准入、协议常量、地面模式和仿真校验。新增算法直接输出统一参考，任务执行器继续负责状态切换、控制权和保护。
+
 ### 通知与控制时序
 
 姿态 setpoint 和飞控请求保持直接发送。机载端在状态转换处组装完整消息，[通知队列](../src/onboard_control/include/onboard_control/flight_output_queue.hpp)的三个工作线程只负责发布。回执、媒体事件、展示各自按序。回执最多 512 条，给终态留 32 个位置，其中 8 个仅供降落终态。抓拍最多 256 条。达到上限时不挤掉已受理的单次事件，拒收和发送错误在状态中累计告警。录像开关和展示更新可合并或替换。
@@ -81,7 +95,7 @@ FPGA 模块是可移除的另一后端，内部仍包含 CPU 处理，真实求�
 | 边界 | 协议 / 核心接口 | 内容 |
 | --- | --- | --- |
 | 上位机 ↔ 地面站 | WebSocket；[协议说明](websocket/上位机-WebSocket%20对接.md) | 高层业务命令、状态和巡检回执 |
-| 地面站 ↔ 机载控制器 | ROS 2；[guided_interfaces](../src/guided_interfaces/) 飞行接口 3.10 | `AcquireControl`、`FlightCommand`、`ExecuteWaypoints`、`ControlHeartbeat`、`ControlStatus` |
+| 地面站 ↔ 机载控制器 | ROS 2；[guided_interfaces](../src/guided_interfaces/) 飞行接口 3.11 | `AcquireControl`、`FlightCommand`、`ExecuteWaypoints`、`ControlHeartbeat`、`ControlStatus` |
 | 控制器 ↔ 避障桥 | ROS 2；`AvoidanceRequest` / `AvoidanceResult` | 带任务身份的请求、轨迹段、规划状态与运动限额 |
 | 避障桥 ↔ 规划后端 | 外部 `path_planning` 接口 | `SetGoal`、`PlanMotion`、`PlanResult`；CPU / FPGA 使用不同命名空间 |
 | 修正调用方 ↔ 修正服务 ↔ extnav | ROS 2；[correction_interfaces](../src/correction_interfaces/) 2.0 | 资源所有权、采样/清窗/停止、候选应用、修正及最终样本身份 |
@@ -90,7 +104,9 @@ FPGA 模块是可移除的另一后端，内部仍包含 CPU 处理，真实求�
 | FPGA 进程 ↔ 板卡 | UDP | 板卡身份、求解请求和结果；不传飞行控制命令 |
 | 飞机 ↔ 地面媒体 ↔ 外部客户端 | RTSP、HTTP、rsync/SSH、FTP | 视频流、媒体文件、事件通知、入库确认和交付路径 |
 
-飞行接口 3.10 按一次连续持权识别命令。地面客户端启动时生成非零 `client_instance`，同名重启可从自己的第一张票开始。首次申请用 `lease_generation=0`，机载端在授权响应和状态中给出非零代次。`ControlStatus` 的来源名、实例号、版本和有效持权状态均匹配后，地面端才可发送命令。
+飞行接口 3.11 新增路径跟随参考，使用 `reference_generator=5` 和 `tracking_controller=1`。仅直线和巡线支持，起飞时锁定，航点上传时复核。已有轨迹配置和默认值保持不变。
+
+飞行接口按一次连续持权识别命令。地面客户端启动时生成非零 `client_instance`，同名重启可从自己的第一张票开始。首次申请用 `lease_generation=0`，机载端在授权响应和状态中给出非零代次。`ControlStatus` 的来源名、实例号、版本和有效持权状态均匹配后，地面端才可发送命令。
 
 - 连续续租保留代次。释放后再申请、过期后重新授权或用有效心跳恢复均换代。机载进程启动时随机化代次起点。心跳和主动释放须指向原代次。
 - `ControlStatus.lease_grant_sequence` 是真正产生当前代次的申请序号或断期恢复心跳序号。普通续租、被拒请求不改变它。未持权时先看 `lease_active`。地面端只在本实例内按已发序号判定新旧，代次仅用于相等比较。撤销发出后，迟到的旧状态既不能授权新命令，也不能让心跳切回已撤销的代次。
@@ -112,7 +128,7 @@ SITL 在地面机使用 ArduPilot 仿真替代真实 FCU，复用 MAVROS、`onbo
 
 构建分为主 ROS 工作区、`drivers/odin`、外部 CPU 规划器、生产 extnav 工作区和可选 FPGA 工作区。它们通过生成接口与 overlay 连接。跨架构设备各自原生构建。构建入口见 [机载部署](../src/onboard_control/deploy/ONBOARD_DEPLOYMENT.md)，验证选择见 [tests/README.md](../tests/README.md)。
 
-本次飞行 3.10 和视频 3.3 需成套升级，所有使用 `guided_interfaces` 的进程均须重建并重启。开发分支上缺少 `lease_grant_sequence` 的中间构建也须重建。进行中的任务和录像应先结束，新持权期另开录像。
+本次飞行 3.11 和视频 3.3 需成套升级，所有使用 `guided_interfaces` 的进程均须重建并重启。开发分支上缺少 `lease_grant_sequence` 的中间构建也须重建。进行中的任务和录像应先结束，新持权期另开录像。
 
 ## 修改功能时从哪里入手
 

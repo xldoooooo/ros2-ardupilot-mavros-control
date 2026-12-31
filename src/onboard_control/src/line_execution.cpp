@@ -35,6 +35,11 @@ line::Input OnboardControlNode::line_input(const SteadyTime & now) const
 /** This runs after the ordinary generator, before yaw and mapped-goal arrival checks. */
 OnboardControlNode::LineStep OnboardControlNode::adjust_line_reference(const SteadyTime & now, double dt)
 {
+  // A guard ends this route irrevocably. Never re-accept a camera frame during braking.
+  if (line_adjustment_.guard) {
+    if (reference_state_.current().along_track.braking) {return {false, {}};}
+    return {false, "巡线保护，停止任务并悬停：" + line_adjustment_.reason};
+  }
   auto input = line_input(now);
   const auto waiting = line_run_.awaiting_release();
   const bool resumed = waiting && calibration_evidence_.released(calibration_.state(), *waiting);
@@ -73,6 +78,14 @@ OnboardControlNode::LineStep OnboardControlNode::adjust_line_reference(const Ste
   }
   if (line_adjustment_.guard) {
     record_line_event("guard");
+    if (adjusted.along_track.braking) {
+      // An immediate position hold would restore full PD on an extrapolating FCU estimate.
+      const auto message = "巡线保护，停止推进，等待定位恢复后悬停：" + line_adjustment_.reason;
+      set_status_message(message, StatusLogLevel::kWarn);
+      publish_result(flight_.command(), guided_interfaces::msg::CommandResult::STATUS_RUNNING,
+        false, message, waypoint_task_.number(), waypoint_task_.count());
+      return {false, {}};
+    }
     return {false, "巡线保护，停止任务并悬停：" + line_adjustment_.reason};
   }
   return {line_adjustment_.settled, {}};
@@ -93,6 +106,7 @@ void OnboardControlNode::stop_line()
 std::string OnboardControlNode::line_detail(const SteadyTime & now) const
 {
   if (!line_run_.active()) {return "";}
+  if (line_adjustment_.guard) {return "巡线保护，制动中：" + line_adjustment_.reason;}
   if (calibration_.active() && !search_.has_motion()) {
     return "校准悬停期间暂停巡线修正";
   }

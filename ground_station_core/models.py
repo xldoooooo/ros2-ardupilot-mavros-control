@@ -60,6 +60,7 @@ class WaypointReferenceGenerator(int, Enum):
     TRAPEZOIDAL_PROFILE = 2
     JERK_LIMITED_S_CURVE = 3
     PLANNER_TRAJECTORY = 4  # 仅用于机载实际参考回读，不作为上传输入。
+    PATH_FOLLOW = 5  # 跟踪模式选项，复用起飞和航点上传的参考字段。
 
     @property
     def label(self) -> str:
@@ -70,6 +71,7 @@ class WaypointReferenceGenerator(int, Enum):
             WaypointReferenceGenerator.TRAPEZOIDAL_PROFILE: "普通梯形速度",
             WaypointReferenceGenerator.JERK_LIMITED_S_CURVE: "限 jerk S 曲线",
             WaypointReferenceGenerator.PLANNER_TRAJECTORY: "规划器带时间轨迹",
+            WaypointReferenceGenerator.PATH_FOLLOW: "路径跟随",
         }[self]
 
     @classmethod
@@ -195,6 +197,7 @@ class VehicleSnapshot:
     flight_strategy: WaypointFlightStrategy = WaypointFlightStrategy.STRAIGHT
     line_follow_protocol: int = 0  # 本地接口与机载状态共同确认的协议号，0 表示未确认。
     line_follow_detail: str = ""
+    path_follow_available: bool = False  # 两端协议和本地消息、服务均支持路径跟随。
     waypoint_configuration_locked: bool = False
     locked_reference_generator: WaypointReferenceGenerator = WaypointReferenceGenerator.STEP_POSITION
     locked_tracking_controller: WaypointTrackingController = WaypointTrackingController.POSITION_PD_DOB
@@ -257,6 +260,14 @@ class VehicleSnapshot:
         if self.interface_version != INTERFACE_VERSION or self.tag_search_protocol != TAG_SEARCH_PROTOCOL:
             return (f"自动寻码协议不兼容，请核对两端飞行接口 {INTERFACE_VERSION} 和机载能力。"
                     "普通仿真等待不支持寻码，关闭自动寻码可沿用原校准流程")
+        return ""
+
+    def path_follow_error(self) -> str:
+        """路径跟随需确认在线机载能力和本地消息、服务版本。"""
+        if not self.onboard_available or self.endpoint_conflict:
+            return "无法确认机载路径跟随能力，请检查连接和状态发布者"
+        if self.interface_version != INTERFACE_VERSION or not self.path_follow_available:
+            return "路径跟随协议不兼容，请同步更新两端飞行接口"
         return ""
 
     def strategy_error(self, strategy: WaypointFlightStrategy) -> str:

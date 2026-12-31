@@ -88,6 +88,17 @@ def validate_calibration(points: WaypointCollection, mode: str | None, search: b
         raise ValueError("定时校准不支持自动寻码")
 
 
+def path_follow_error(snapshot: VehicleSnapshot, strategy: int, generator: int, controller: int) -> str:
+    """起飞、航点确认和发送共用路径跟随约束，不改写不兼容的选择。"""
+    if generator != WaypointReferenceGenerator.PATH_FOLLOW:
+        return ""
+    if strategy not in (WaypointFlightStrategy.STRAIGHT, WaypointFlightStrategy.LINE_FOLLOW):
+        return "路径跟随仅支持直线飞行和巡线。"
+    if controller != WaypointTrackingController.TRAJECTORY_PD_DOB:
+        return "路径跟随必须使用轨迹 PD+DOB。"
+    return snapshot.path_follow_error()
+
+
 class SubmissionSettings(NamedTuple):
     """航点提交的三项选择；已锁定值与本地选择仍由确认策略复核。"""
 
@@ -96,7 +107,9 @@ class SubmissionSettings(NamedTuple):
     controller: WaypointTrackingController
 
     def refusal(self, snapshot: VehicleSnapshot) -> str:
-        """先检查链路与策略，再拒绝不支持的避障组合。"""
+        """检查链路、策略和参考与控制器的组合。"""
+        if reason := path_follow_error(snapshot, self.strategy, self.generator, self.controller):
+            return reason
         if reason := snapshot.strategy_error(self.strategy):
             return reason
         if self.strategy.requires_avoidance and (

@@ -73,7 +73,9 @@ class VehicleTelemetry:
         # 预览只读最近几帧，避免两个独立的 10 Hz 定时器重复或跳过位姿。
         self._preview: deque[tuple[float, int, VehicleSnapshot]] = deque(maxlen=4)
 
-    def _decode(self, message, mode, endpoint_conflict, line_interfaces_valid, tag_search_valid) -> VehicleSnapshot:
+    def _decode(
+        self, message, mode, endpoint_conflict, line_interfaces_valid, tag_search_valid, path_interfaces_valid,
+    ) -> VehicleSnapshot:
         """在锁外复制 ROS 值，不保留订阅对象或修改接收统计。"""
         generation = int(getattr(message, "lease_generation", 0))
         grant_sequence = int(getattr(message, "lease_grant_sequence", 0))
@@ -145,6 +147,7 @@ class VehicleTelemetry:
             ),
             line_follow_protocol=int(getattr(message, "line_follow_protocol", 0)) if line_interfaces_valid else 0,
             line_follow_detail=str(getattr(message, "line_follow_detail", "")),
+            path_follow_available=path_interfaces_valid and message.interface_version == INTERFACE_VERSION,
             waypoint_configuration_locked=bool(
                 getattr(message, "waypoint_configuration_locked", False)
             ),
@@ -211,12 +214,15 @@ class VehicleTelemetry:
     def update(
         self, message, *, line_interfaces_valid: bool = False, tag_search_valid: bool = False,
         stick_available: bool = False,
+        path_interfaces_valid: bool = False,
     ) -> None:
         """用一条 ControlStatus 原子替换完整快照。"""
         mode = _REMOTE_MODE_MAP.get(int(message.control_mode), FlightMode.IDLE)
         with self._lock:
             endpoint_conflict = self._endpoint_conflict
-        snapshot = self._decode(message, mode, endpoint_conflict, line_interfaces_valid, tag_search_valid)
+        snapshot = self._decode(
+            message, mode, endpoint_conflict, line_interfaces_valid, tag_search_valid, path_interfaces_valid,
+        )
         if stick_available:
             snapshot = replace(snapshot, stick_available=True)
         if snapshot.control_authority and not self._authorized(snapshot):
@@ -364,6 +370,7 @@ class VehicleTelemetry:
                 avoidance_ready=False,
                 line_follow_protocol=0,
                 line_follow_detail="",
+                path_follow_available=False,
                 navigation_ready=False,
             )
         return VehicleSnapshot(**values)

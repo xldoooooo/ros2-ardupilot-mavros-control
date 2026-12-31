@@ -133,7 +133,7 @@ public:
   /** Sweeps need continuous motion. Keep the locked route setting unchanged. */
   static constexpr ReferenceGeneratorType motion_method(ReferenceGeneratorType route)
   {
-    return route == ReferenceGeneratorType::kStepPosition ?
+    return route == ReferenceGeneratorType::kStepPosition || route == ReferenceGeneratorType::kPathFollow ?
       ReferenceGeneratorType::kTrapezoidalProfile : route;
   }
   void create_motion(ReferenceGeneratorType type, ReferenceGeneratorParameters params, const Parameters & config);

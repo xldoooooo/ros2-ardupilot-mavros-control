@@ -457,7 +457,7 @@ def test_preflight_is_rechecked_after_queueing_on_hardware(monkeypatch, legacy):
     assert not result.success and "高度基准不一致" in result.message
 
 
-@pytest.mark.parametrize("old", ["3.7", "3.8", "3.9"])
+@pytest.mark.parametrize("old", ["3.7", "3.8", "3.9", "3.10"])
 def test_previous_interface_version_is_rejected_before_command_transport(old) -> None:
     """旧机载端不得在飞行接口升级后被误判为兼容。"""
     controller = GroundStationRosController(source_id="gcs-version-gate")
@@ -474,7 +474,7 @@ def test_previous_interface_version_is_rejected_before_command_transport(old) ->
     controller._command_transport(CommandEndpoints(node=None)).send_one()
     result = controller.wait_for_result(ticket, timeout=0.1)
 
-    assert INTERFACE_VERSION == "3.10"
+    assert INTERFACE_VERSION == "3.11"
     assert result is not None
     assert not result.success
     assert "接口版本不兼容" in result.message

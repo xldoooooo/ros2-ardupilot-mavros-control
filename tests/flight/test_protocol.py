@@ -28,18 +28,18 @@ def test_protocol_version_is_synchronized_across_deployments() -> None:
         for package in ("guided_interfaces", "onboard_control", "guided_sim")
     }
 
-    assert INTERFACE_VERSION == "3.10"
-    assert package_versions == {"3.10.0"}
+    assert INTERFACE_VERSION == "3.11"
+    assert package_versions == {"3.11.0"}
 
 
 def test_ground_waypoint_codes_match_protocol() -> None:
-    """按 3.10 协议约定核对地面枚举和能力号，防止两端同步误改。"""
+    """按 3.11 协议约定核对地面枚举和能力号，防止两端同步误改。"""
     assert WaypointFlightStrategy.__members__ == {
         "STRAIGHT": 0, "AVOID": 1, "HOVER_ON_OBSTACLE": 2, "LINE_FOLLOW": 3,
     }
     assert WaypointReferenceGenerator.__members__ == {
         "STEP_POSITION": 0, "SECOND_ORDER_FILTER": 1, "TRAPEZOIDAL_PROFILE": 2,
-        "JERK_LIMITED_S_CURVE": 3, "PLANNER_TRAJECTORY": 4,
+        "JERK_LIMITED_S_CURVE": 3, "PLANNER_TRAJECTORY": 4, "PATH_FOLLOW": 5,
     }
     assert WaypointTrackingController.__members__ == {
         "POSITION_PD_DOB": 0, "TRAJECTORY_PD_DOB": 1,
@@ -80,6 +80,8 @@ def test_waypoint_configuration_matches_generated_types(interface: str) -> None:
         del codes["REFERENCE_PLANNER_TRAJECTORY"]
         assert not hasattr(generated, "REFERENCE_PLANNER_TRAJECTORY")
         assert all(item.name != "REFERENCE_PLANNER_TRAJECTORY" for item in source.constants)
+        defaults = generated()
+        assert (defaults.flight_strategy, defaults.reference_generator, defaults.tracking_controller) == (0, 0, 0)
 
     # 寻码按每次上传选择，起飞只锁定三项航点配置。
     if interface != "FlightCommand":

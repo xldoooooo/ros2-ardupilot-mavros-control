@@ -14,7 +14,7 @@ def validate(plan):
     for item in plan:
         if not isinstance(item, dict) or item.get("action") not in ACTIONS:
             raise ValueError(f"扰动类型须为 {ACTIONS}")
-        trigger = item.keys() - {"action", "duration_s"}
+        trigger = item.keys() - {"action", "duration_s", "delay_s"}
         if len(trigger) != 1 or not trigger <= {"at_s", "waypoint", "event"}:
             raise ValueError("每项扰动须指定 at_s、waypoint、event 之一")
         if not 0 < item.get("duration_s", 0) < math.inf:
@@ -23,6 +23,10 @@ def validate(plan):
             raise ValueError("扰动源时刻无效")
         if "waypoint" in item and (type(item["waypoint"]) is not int or item["waypoint"] < 1):
             raise ValueError("扰动航点从 1 开始")
+        if "delay_s" in item:
+            delay = item["delay_s"]
+            if "waypoint" not in item or type(delay) not in (int, float) or not 0 <= delay < math.inf:
+                raise ValueError("delay_s 只适用于航点触发，须为非负有限值")
         if "event" in item and (not isinstance(item["event"], str) or not item["event"]):
             raise ValueError("扰动事件需为非空事件名")
 
@@ -36,6 +40,8 @@ class Schedule:
         self.manual = SimpleQueue()
         self.until = {}
         self.frozen = None
+        self.waypoint = None
+        self.leg_start = None
 
     def inject(self, action, duration):
         item = {"action": action, "duration_s": duration, "at_s": 0}
@@ -44,6 +50,9 @@ class Schedule:
 
     def tick(self, source, t, waypoint):
         """Consume operator inputs on the next source sample and persist their effective times."""
+        # Offset injections from actual leg entry, independent of SITL startup and takeoff time.
+        if waypoint != self.waypoint:
+            self.waypoint, self.leg_start = waypoint, source
         while not self.manual.empty():
             item = self.manual.get_nowait()
             item["at_s"] = source
@@ -58,7 +67,7 @@ class Schedule:
                 "at_s" in item
                 and source < item["at_s"]
                 or "waypoint" in item
-                and waypoint + 1 != item["waypoint"]
+                and (waypoint + 1 != item["waypoint"] or source < self.leg_start + item.get("delay_s", 0))
                 or "event" in item
                 and item["event"] not in self.rec.stages
             ):

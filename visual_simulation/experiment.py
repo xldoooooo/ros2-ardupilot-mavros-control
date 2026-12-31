@@ -390,10 +390,14 @@ def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None, r
     if cfg["strategy"] not in ("straight", "line", "line_no_camera", "hover_on_obstacle", "avoid"):
         raise ValueError("未知航点实验策略")
     if cfg["generator"] not in ("step_position", "second_order_filter", "trapezoidal_profile",
-                                "jerk_limited_s_curve"):
+                                "jerk_limited_s_curve", "path_follow"):
         raise ValueError("未知轨迹生成器")
     if cfg["tracker"] not in ("position_pd_dob", "trajectory_pd_dob"):
         raise ValueError("未知航点跟踪控制器")
+    if cfg["generator"] == "path_follow" and (
+        cfg["strategy"] not in ("straight", "line", "line_no_camera") or cfg["tracker"] != "trajectory_pd_dob"
+    ):
+        raise ValueError("路径跟随只支持直线或巡线，须配合轨迹 PD+DOB")
     if not isinstance(cfg["tag_search"], bool) or (cfg["tag_search"] and cfg["correction"] == "off"):
         raise ValueError("自动寻码须选择单码或多码校准")
     for key in ("search_step_m", "search_dwell_s", "search_forward_clearance_m"):

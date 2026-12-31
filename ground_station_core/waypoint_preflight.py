@@ -13,7 +13,7 @@ from .models import (
 )
 from .waypoint_coordinates import task_waypoint_to_local
 from .waypoint_io import RouteTag, WaypointCollection, normalize_waypoint
-from .waypoint_submission import hardware_tag_error, validate_calibration
+from .waypoint_submission import hardware_tag_error, path_follow_error, validate_calibration
 
 if TYPE_CHECKING:
     from .upstream.sequence import ExecutionPlan
@@ -43,6 +43,8 @@ def waypoint_errors(
         snapshot.onboard_available and snapshot.connected and not snapshot.endpoint_conflict
         and snapshot.interface_version == INTERFACE_VERSION
     )
+    if trusted and (reason := path_follow_error(snapshot, strategy, generator, controller)):
+        errors.append(reason)
     if not simulation:
         calibration_mode = None
     if calibration_mode in ("off", "timed"):
