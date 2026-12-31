@@ -25,7 +25,7 @@
 | SIM_STATE | 无源采样时间，`sample_ns=null`。只用接收时间统计传输。离线在 ±250 ms 内按四元数、速度、角速度唯一配对运动样本，舍去静止和歧义匹配。位置保留给独立误差核算 |
 | 虚拟图像 | `sample_ns` 为物理曝光时刻，`t` 以此为准。`stamp_ns` 可另注入时钟偏差。`delay_s` 是目标交付延迟，闭环实际延迟 `latency_s=(arrival_mono_ns−sample_mono_ns)×10⁻⁹`，旧记录保留原有系统时间差。闭环取完成编码、调度后的实际发布时刻，另记 `subscribed` 表示当时有无订阅者 |
 | raw / corrected / extnav | raw 保存源采样和实际交付时刻，闭环在发布端同时取系统和单调时刻 `arrival_ns`、`arrival_mono_ns`。桥的 corrected 及 vision 保留原始源戳。`aux_pose` 和 `aux_velocity` 使用桥的辅助发布时间，不能替代源戳 |
-| EKF、控制及事件 | MAVROS 用其 ROS Header，参考与控制取同一 `TrackingSample` 的源戳和序列号。服务日志取日志内时区时间，融合诊断取 `event_ns`。阶段时刻描述观测到的状态，不倒推状态机内部切换时刻 |
+| EKF、控制及事件 | MAVROS 用其 ROS Header，参考与控制取同一 `TrackingSample` 的源戳和序列号。服务日志取日志内时区时间，融合诊断取 `event_ns`。阶段时刻描述观测到的状态，不倒推状态机内部切换时刻。`status` 和由它产生的校准事件共用 `arrival_mono_ns`，可跨主机校时核对两次状态边沿的间隔 |
 
 [Recording](recording.py) 增量读取完整 JSON 行，未写完的末行留给下次刷新。每个流按 `t` 稳定排序，同戳查最后到达的完整行。`at` 仅回看，默认最老 250 ms，`valid=false` 切断连续性。位置与航向评分只在真值覆盖内插值，左右真值各不超过 20 ms，航向先展开，误差再绕回。修正、ACK、状态和控制跳变不做平滑。缺测或证据不全写 `null`、空列或缺项，曲线留白。标识符 0 可以是有效的 Tag ID。
 

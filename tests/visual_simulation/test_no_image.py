@@ -56,6 +56,22 @@ def test_wrong_onboard_timer_readback_blocks_gate(timed):
     owner.node.destroy_client.assert_called_once_with(client)
 
 
+@pytest.mark.parametrize("declared", [False, True])
+def test_old_or_disabled_bridge_timer_blocks_gate(declared):
+    from rcl_interfaces.msg import ParameterType
+
+    owner = Mission.__new__(Mission)
+    owner.options = _spec(True)["experiment"]
+    owner.stack, owner.poll_control = Mock(), Mock()
+    onboard = SimpleNamespace(type=ParameterType.PARAMETER_BOOL, bool_value=True)
+    bridge_type = ParameterType.PARAMETER_BOOL if declared else ParameterType.PARAMETER_NOT_SET
+    timer = SimpleNamespace(type=bridge_type, bool_value=False)
+    owner._read_parameters = Mock(side_effect=[[onboard] * 5, [timer]])
+    with pytest.raises(RuntimeError, match="build_sitl"):
+        owner._gate()
+    owner._read_parameters.assert_called_with("extnav_to_vision_pose", ["steady_output_timers"])
+
+
 def test_no_image_resolves_without_a_lens_and_preserves_legacy_options():
     spec = _spec(True)
     assert spec["camera"] is spec["calibration"] is None
@@ -117,6 +133,7 @@ def test_no_image_flight_stack_uses_odin_and_the_requested_timer(monkeypatch, tm
     stack.spawn = lambda name, args, **kwargs: calls.update({name: args})
     stack.start_ros()
     assert set(calls) == {"onboard", "mavros", "extnav"}
+    assert "steady_output_timers:=true" in calls["extnav"]
     assert "line_follow_worker:=''" in calls["onboard"]
     assert "line_follow_preload:=false" in calls["onboard"]
     assert "require_odin:=true" in calls["onboard"]
@@ -154,6 +171,7 @@ def test_timer_and_late_onboard_identity_are_not_relabelled():
                                 final=True, status=CommandResult.STATUS_SUCCEEDED))
     assert status["lease_generation"] == 8 and status["active_command_lease_generation"] == 7
     assert not node.fused and [stage for stage, _ in events] == ["calibration", "command"]
+    assert events[0][1]["arrival_mono_ns"] == status["arrival_mono_ns"] > 0
     assert [events[-1][1][key] for key in ("source_id", "lease_generation", "sequence")] == ["old", 7, 9]
 
 

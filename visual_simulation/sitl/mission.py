@@ -152,10 +152,22 @@ class Mission:
             self.rec.event("outage", "中断 Odin 2.4 秒以触发 session 更新", **node.job_context())
             node.feed.block_until = now + 2.4
 
+    def _read_parameters(self, node_name, names):
+        """Read the running private node, including options older binaries may silently ignore."""
+        from rcl_interfaces.srv import GetParameters
+
+        client = self.node.create_client(GetParameters, f"/{node_name}/get_parameters")
+        try:
+            self.wait(client.service_is_ready, 10, f"{node_name} 参数服务")
+            future = client.call_async(GetParameters.Request(names=names))
+            self.wait(future.done, 10, f"{node_name} 参数读回")
+            return future.result().values
+        finally:
+            self.node.destroy_client(client)
+
     def _gate(self):
         """Require the simulated FCU, external-only EKF and isolated graph before motion."""
         from rcl_interfaces.msg import ParameterType
-        from rcl_interfaces.srv import GetParameters
 
         from ground_station_core.config import INTERFACE_VERSION
 
@@ -176,14 +188,7 @@ class Mission:
                           "tag_search_forward_clearance_m", "tag_search_stop_speed_mps", "tag_search_stop_error_m"))
             if self.options["search_step_m"]:
                 names.extend(("tag_search_step_m", "tag_search_dwell_seconds"))
-        client = self.node.create_client(GetParameters, "/onboard_control_node/get_parameters")
-        try:
-            self.wait(client.service_is_ready, 10, "机载参数服务")
-            future = client.call_async(GetParameters.Request(names=names))
-            self.wait(future.done, 10, "机载参数读回")
-            values = future.result().values
-        finally:
-            self.node.destroy_client(client)
+        values = self._read_parameters("onboard_control_node", names)
         timed = self.options.get("timed_calibration", False)
         if (
             len(values) != len(names)
@@ -191,6 +196,9 @@ class Mission:
             or values[0].bool_value != timed
         ):
             raise RuntimeError(f"机载参数 simulation_calibration 回读不符，期望 {timed}")
+        timers = self._read_parameters("extnav_to_vision_pose", ["steady_output_timers"])
+        if len(timers) != 1 or timers[0].type != ParameterType.PARAMETER_BOOL or not timers[0].bool_value:
+            raise RuntimeError("隔离定位桥未启用单调时钟，请运行 bash visual_simulation/build_sitl.sh 重建")
         onboard = {k: v.double_value for k, v in zip(names[1:], values[1:])}
         if (self.options["cruise_m_s"] is not None
                 and onboard["straight_max_velocity_xy"] != self.options["cruise_m_s"]):
@@ -263,6 +271,7 @@ class Mission:
             parameters=dict(self.telemetry.parameters),
             origin=self.telemetry.origin,
             simulation_calibration=values[0].bool_value,
+            steady_output_timers=timers[0].bool_value,
             prearm=True,
             onboard=onboard,
             sources=self.stack.commands,

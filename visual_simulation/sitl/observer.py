@@ -255,6 +255,7 @@ class Observer(Node):
 
     def _status(self, m):
         """Keep the current lease distinct from the original onboard command identity."""
+        arrival_mono_ns = time.monotonic_ns()
         self.status = m
         t = self.rec.seconds(_stamp(m))
         if m.control_mode == m.MODE_WAYPOINT and m.waypoint_index > 0:
@@ -268,6 +269,7 @@ class Observer(Node):
             t,
             stamp_ns=_stamp(m),
             arrival_ns=time.time_ns(),
+            arrival_mono_ns=arrival_mono_ns,
             armed=m.armed,
             on_ground=m.on_ground,
             mode=m.control_mode_label,
@@ -321,6 +323,7 @@ class Observer(Node):
                 stage,
                 m.calibration_detail,
                 t=t,
+                arrival_mono_ns=arrival_mono_ns,
                 job=m.calibration_job_id,
                 waypoint=self.waypoint,
                 **self.job_context(),

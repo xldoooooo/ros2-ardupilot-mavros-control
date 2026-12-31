@@ -102,6 +102,34 @@ def _check_auxiliary_reader_churn(pair, raw):
     pair.publish(raw)
 
 
+def test_isolated_bridge_delivers_on_a_paused_ros_clock(monkeypatch):
+    """Exercise the SITL option without moving the host clock or publishing /clock."""
+    from nav_msgs.msg import Odometry
+
+    pair = ProcessPair(native_executable(), (0., 0., 0.), monkeypatch,
+                       extra_parameters={"use_sim_time": True, "steady_output_timers": True})
+    try:
+        cpp = next(item for item in pair.endpoints if item["label"] == "cpp")
+        pair.wait(lambda: cpp["publisher"].get_subscription_count() == 1 and cpp["status"],
+                  "private bridge discovery", timeout=15.)
+        raw = Odometry()
+        raw.header.frame_id = "odom"
+        raw.child_frame_id = "fcu"
+        raw.pose.pose.orientation.w = 1.
+
+        def delivered():
+            # Readers are discovered independently. Give newly matched readers a fresh sample.
+            raw.header.stamp.sec += 1
+            cpp["publisher"].publish(raw)
+            return cpp["pose"] and cpp["velocity"] and cpp["vision"]
+
+        pair.wait(delivered, "steady vision and auxiliary timers")
+        assert _stamp_ns(cpp["pose"][-1]) == _stamp_ns(cpp["velocity"][-1]) == 0
+        assert _stamp_ns(cpp["vision"][-1]) > 0
+    finally:
+        pair.close()
+
+
 @pytest.mark.parametrize("installation_rpy", [(0.0, 0.0, 0.0), (0.21, -0.17, 0.37)])
 def test_extnav_cpp_matches_python_process_contract(installation_rpy, monkeypatch):
     """Compare public numerical, session, CAS, snapshot and reader-churn behavior."""

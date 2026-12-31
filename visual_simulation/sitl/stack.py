@@ -172,7 +172,8 @@ class Stack:
         suffix = ["--ros-args", "--params-file"]
         extnav = self.ws / "build/test-extnav/install/extnav_bridge/lib/extnav_bridge"
         self.spawn(
-            "extnav", [extnav / "extnav_to_vision_pose_native", *suffix, self.config / "odin_extrinsics.yaml"]
+            "extnav", [extnav / "extnav_to_vision_pose_native", *suffix, self.config / "odin_extrinsics.yaml",
+                       "-p", "steady_output_timers:=true"]
         )
         self.spawn(
             "mavros",

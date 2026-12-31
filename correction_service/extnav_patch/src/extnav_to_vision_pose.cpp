@@ -159,12 +159,19 @@ public:
     last_error_ = "correction_interfaces 不可用；保持 identity passthrough";
     RCLCPP_ERROR(get_logger(), "%s", last_error_.c_str());
 #endif
-    discovery_timer_ = ros_timer(kDiscoverySeconds, [this]() {
+    // A WSL clock correction must not pause the isolated sensor stream.
+    // Hardware and /clock replay retain the node's ROS timers and all original stamps.
+    const auto clock = declare_parameter("steady_output_timers", false) ?
+      std::make_shared<rclcpp::Clock>(RCL_STEADY_TIME) : get_clock();
+    const auto timer = [this, &clock](double seconds, auto callback) {
+        return rclcpp::create_timer(this, clock, rclcpp::Duration::from_seconds(seconds), callback);
+      };
+    discovery_timer_ = timer(kDiscoverySeconds, [this]() {
         corrected_has_readers_ = corrected_pub_->get_subscription_count() > 0;
       });
-    vision_timer_ = ros_timer(1.0 / vision_rate, [this]() {publish_vision();});
-    control_timer_ = ros_timer(1.0 / control_rate, [this]() {publish_control();});
-    status_timer_ = ros_timer(kStatusSeconds, [this]() {status_timer();});
+    vision_timer_ = timer(1.0 / vision_rate, [this]() {publish_vision();});
+    control_timer_ = timer(1.0 / control_rate, [this]() {publish_control();});
+    status_timer_ = timer(kStatusSeconds, [this]() {status_timer();});
     RCLCPP_INFO(get_logger(), "Bridge started: raw=%s, corrected=%s, vision=%s@%gHz, control@%gHz",
       odometry_topic.c_str(), corrected_topic.c_str(), vision_topic.c_str(), vision_rate, control_rate);
     RCLCPP_INFO(get_logger(), "cam_rpy=(%g,%g,%g), T=(%.2f,%.2f,%.2f)", roll_, pitch_, yaw_, x, y, z);
@@ -174,13 +181,6 @@ public:
   }
 
 private:
-  /** Use the node ROS clock, including use_sim_time, rather than wall-clock output timers. */
-  template<typename Callback>
-  rclcpp::TimerBase::SharedPtr ros_timer(double seconds, Callback callback)
-  {
-    return rclcpp::create_timer(this, get_clock(), rclcpp::Duration::from_seconds(seconds), callback);
-  }
-
   /** Increment only when the active transform changes; the wire reset field wraps at 8 bits. */
   void advance_revision()
   {

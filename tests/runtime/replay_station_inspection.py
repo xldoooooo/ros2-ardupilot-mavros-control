@@ -18,7 +18,7 @@ pytestmark = pytest.mark.integration
 
 
 def _check_flight(session, runs):
-    """用机载时间戳验证先拍后等，区分抓拍证据和宿主交付的样例。"""
+    """用机载时间戳验证先拍后等，以同一接收端的单调时钟复核实际停留时长。"""
     path = session.path
     manifest = json.loads((path / "manifest.json").read_text())
     assert manifest["station_id"] == session.id
@@ -40,8 +40,10 @@ def _check_flight(session, runs):
         assert len(waits) == 8
         begin, end, hold, resume = waits[4 * i:4 * i + 4]
         assert end["t"] < first["t"] <= hold["t"] < resume["t"] < second["t"]
-        # 两个边沿均从 10 Hz 权威状态采样。
-        assert [end["t"] - begin["t"], resume["t"] - hold["t"]] == pytest.approx([5, 5], abs=.2)
+        # 两个边沿均从 10 Hz 权威状态采样。宿主校时可能改变 ROS 时间差。
+        durations = [(b["arrival_mono_ns"] - a["arrival_mono_ns"]) * 1e-9
+                     for a, b in ((begin, end), (hold, resume))]
+        assert durations == pytest.approx([5, 5], abs=.2)
     if session.calibration_mode == "multi":
         cache = [event for event in events if event["stage"] == "tag_cache"]
         assert [e["detail"] for e in cache] == ["已核对航线标记表", "采用本会话校准缓存"]

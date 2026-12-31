@@ -33,6 +33,8 @@ Odin 到 MAVROS 的单线程 C++ 外部导航桥，保留 correction 2.0 的 ses
 
 vision 默认 30 Hz，辅助输出默认 100 Hz，机载启动器可配置为 40/100 Hz。corrected 在有读者时按 raw 频率发布，读者状态每 0.1 秒查询；辅助 pose/velocity 各自在无读者时跳过构造及发布，控制 timer 计数仍推进。
 
+默认按节点 ROS 时钟驱动各发布定时器，保留实机和 `use_sim_time` 回放行为。仅[隔离仿真](../../visual_simulation/sitl/stack.py)启动时显式传入 `steady_output_timers:=true`，防止主机对时回拨时定时器停发。该参数仅在建节点时选择定时器时钟，消息头仍沿用原时间源。更改后须重建隔离栈，预检会核对实际读回值。
+
 ## 构建与部署
 
 先构建项目 `correction_interfaces` 并 source 对应 overlay。隔离构建示例：
