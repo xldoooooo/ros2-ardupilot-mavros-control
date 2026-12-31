@@ -89,7 +89,7 @@ class _Check(QObject):
 class _SettingsDialog(QDialog):
     """Require a separate, explicit acceptance after every change to effective settings."""
 
-    def __init__(self, parent, root, previous, business_available):
+    def __init__(self, parent, root, previous):
         super().__init__(parent)
         self.setWindowTitle("隔离仿真设置")
         self.setObjectName("simulationSettings")
@@ -125,10 +125,6 @@ class _SettingsDialog(QDialog):
             grid.addWidget(QLabel(title), row, col * 2)
             grid.addWidget(field, row, col * 2 + 1)
             self.fields[name] = field
-        self.business_available = business_available
-        if not business_available:
-            self.fields["business"].setCurrentIndex(0)
-            self.fields["business"].setEnabled(False)
         self.seed = QSpinBox()
         self.seed.setRange(0, 2**31 - 1)
         self.seed.setValue(initial["seed"])
@@ -169,11 +165,10 @@ class _SettingsDialog(QDialog):
 
     def _current(self):
         selected = {key: field.currentData() for key, field in self.fields.items()}
-        selected["business"] = self.business_available and selected["business"]
         return dict(selected, seed=self.seed.value())
 
     def _differences(self, selected):
-        """Use the same labels as the controls, including when a capability is unavailable."""
+        """Use the same labels as the controls."""
         if not self.previous:
             return self.notice
         differences = []
@@ -199,8 +194,6 @@ class _SettingsDialog(QDialog):
         self.fields["media_source"].setEnabled(selected["business"])
         if not selected["business"]:
             business = "离线手动 · 不连接上位机，不推流或交付文件"
-            if not self.business_available:
-                business += "。上位机巡检暂不可用"
         elif selected["media_source"] == "off":
             business = "业务媒体已关闭，03 巡检将在起飞前被拒绝"
         else:
@@ -246,9 +239,9 @@ class _SettingsDialog(QDialog):
         super().reject()
 
 
-def select_session(parent, root, previous, *, business_available=False) -> tuple[Session, dict] | None:
+def select_session(parent, root, previous) -> tuple[Session, dict] | None:
     """Return the exact checked session and host options. The caller owns the switch."""
-    dialog = _SettingsDialog(parent, root, previous, business_available)
+    dialog = _SettingsDialog(parent, root, previous)
     try:
         if dialog.exec() == QDialog.DialogCode.Accepted:
             return dialog.selection

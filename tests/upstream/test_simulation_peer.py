@@ -3,7 +3,6 @@
 import shutil
 import time
 from ftplib import FTP, error_perm
-from functools import partial
 from io import BytesIO
 
 import pytest
@@ -12,7 +11,6 @@ from ground_station_core.event_log import EventLog
 from ground_station_core.models import VehicleSnapshot
 from ground_station_core.upstream import service
 from ground_station_core.upstream.route_adapter import adapt_route
-from ground_station_core.upstream.simulation_media import SimulationMedia
 from tests.support.simulation_peer import simulation_peer
 
 
@@ -31,7 +29,6 @@ def test_private_station_peer(monkeypatch):
     with simulation_peer() as peer:
         for key, value in peer.env.items():
             monkeypatch.setenv(key, value)
-        monkeypatch.setattr(service, "SimulationMedia", partial(SimulationMedia, config_path=peer.media_config))
         inbox = []
         station = service.UpstreamCommunicationService(event_log=EventLog(), on_command=inbox.append)
         station.observe_vehicle(VehicleSnapshot(connected=True, onboard_available=True), "simulation")

@@ -209,7 +209,7 @@ class IsolatedSimulation:
             from visual_simulation.station_settings import select_session
 
             self._load()
-            choice = select_session(w, self.root, self.options, business_available=True)
+            choice = select_session(w, self.root, self.options)
             if not choice or operation is not w._workflow.operation or not self.can_switch():
                 return
             if (w._environment_active or w._ros.ready) and not w._confirm_action(

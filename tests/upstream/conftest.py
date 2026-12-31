@@ -25,8 +25,7 @@ def isolate_upstream_media_reader(tmp_path, monkeypatch):
                       encoding="utf-8")
     monkeypatch.setenv("GROUND_MEDIA_CONFIG", str(config))
     # 即使未启动线程，通讯服务构造时也会另读仿真媒体配置。
-    monkeypatch.setattr(service, "SimulationMedia",
-                        partial(service.SimulationMedia, config_path=tmp_path / "simulation.json"))
+    monkeypatch.setenv("SIMULATION_MEDIA_CONFIG", str(tmp_path / "simulation.json"))
 
     def session_reader(*args, **kwargs):
         """仅替换会话持有实例的启动入口，保留失败通知内存排队。"""

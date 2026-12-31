@@ -4,6 +4,7 @@
 
 ## 首版可移除的旁路
 
+- P4 已删除[设置页](../visual_simulation/station_settings.py)临时屏蔽巡检的开关及测试中替换媒体构造器的两处代码。离线与巡检均按本次选择启用，测试通过与部署一致的 `SIMULATION_MEDIA_CONFIG` 指向私有样例。
 - P3 已删除科研子窗的 `_Offline` 替身及重复的回放进程启动逻辑。直接启动和主窗切换共用[通讯模式](../ground_station_core/upstream/service.py)与[回放入口](../ground_station_core/qt_ui/simulation_session.py)。[切换测试](../tests/visual_simulation/test_integration.py)检查离线时未创建通讯线程。
 - P2 已删除隔离子窗的航点发送重载和 Session.tags 临时读写。各入口由[航点提交](../ground_station_core/waypoint_submission.py)一次冻结当前请求的有效表。参见[跨入口用例](../tests/visual_simulation/test_station_submission.py)和[验收记录](simulation-acceptance.md)。
 - P1 已删除[确认快照](../ground_station_core/waypoint_confirmation.py)中跳过仿真持权代次的分支。两种客户端都在入队前复核输入身份，缺项直接拒绝。见[确认测试](../tests/waypoints/test_confirmation_policy.py)和[通道测试](../tests/visual_simulation/test_session_contract.py)。

@@ -77,7 +77,7 @@ def test_accept_requires_fresh_preflight_and_retains_only_the_selected_copy(dest
         return dialog.result()
 
     monkeypatch.setattr(settings._SettingsDialog, "exec", choose)
-    session, selection = settings.select_session(None, destination, previous, business_available=True)
+    session, selection = settings.select_session(None, destination, previous)
     assert selection == dict(previous, seed=71, business=True, calibration="timed", media_source="off")
     assert previous == {"scene": "standard", "calibration": "off", "seed": 23}
     assert session.scene["name"] == "standard" and session.spec["seed"] == 71 and not session.busy
@@ -86,10 +86,12 @@ def test_accept_requires_fresh_preflight_and_retains_only_the_selected_copy(dest
 def test_failed_version_or_capacity_keeps_start_disabled(destination, monkeypatch):
     app = _application()
     previous = {"business": True}
-    dialog = settings._SettingsDialog(None, destination, previous, False)
+    dialog = settings._SettingsDialog(None, destination, previous)
     dialog.show()
     try:
-        assert not dialog.fields["business"].isEnabled() and not dialog._current()["business"]
+        assert dialog.fields["business"].isEnabled() and dialog._current()["business"]
+        dialog.fields["business"].setCurrentIndex(0)
+        assert not dialog._current()["business"] and not dialog.fields["media_source"].isEnabled()
         assert "上位机巡检 → 离线手动" in dialog.review.toPlainText()
         monkeypatch.setattr(settings, "resources", lambda spec, *, manual: ["请重建隔离栈"])
         dialog.check.click()
@@ -120,7 +122,7 @@ def test_pending_preflight_is_revoked_on_cancel_or_edit_even_after_revert(destin
         return []
 
     monkeypatch.setattr(settings, "resources", slow_resources)
-    dialog = settings._SettingsDialog(None, destination, {}, False)
+    dialog = settings._SettingsDialog(None, destination, {})
     dialog.show()
     try:
         dialog.check.click()
