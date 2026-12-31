@@ -19,15 +19,14 @@ from ground_station_core.models import VehicleSnapshot
 from ground_station_core.qt_ui import preview_tags, route_canvas
 from ground_station_core.qt_ui.preview_scene import SceneFrame
 from ground_station_core.qt_ui.route_preview import RoutePreview
-from ground_station_core.qt_ui.theme import apply_theme
 from ground_station_core.waypoint_io import Waypoint, load_waypoint_file
+from tests.support.qt import _application
 
 
 @pytest.fixture
 def preview(tmp_path, monkeypatch):
     """使用 Qt 画布，查看标记表的用例另注入替身。"""
-    app = QApplication.instance() or QApplication([])
-    apply_theme(app)
+    app = _application()
     monkeypatch.setattr(
         "ground_station_core.qt_ui.route_preview.QSettings",
         lambda _, name: QSettings(str(tmp_path / f"{name}.ini"), QSettings.Format.IniFormat),

@@ -14,7 +14,6 @@ from PySide6.QtWidgets import QApplication, QLineEdit
 from ground_station_core.config import MAX_WAYPOINT_COUNT
 from ground_station_core.models import CommandResult, FlightMode, VehicleSnapshot
 from ground_station_core.qt_ui.state import derive_availability
-from ground_station_core.qt_ui.theme import apply_theme
 from ground_station_core.qt_ui.waypoint_panel import WaypointPanel
 from ground_station_core.waypoint_io import (
     RouteTag,
@@ -22,7 +21,7 @@ from ground_station_core.waypoint_io import (
     load_waypoint_file,
     save_waypoint_file,
 )
-from tests.support.qt import _close_window, _operational_snapshot, _window, _window_factory
+from tests.support.qt import _application, _close_window, _operational_snapshot, _window, _window_factory
 
 
 @pytest.fixture
@@ -297,8 +296,7 @@ def test_edits_before_enter_keep_selection_and_preview(
 @pytest.fixture
 def panel():
     """复用 Qt 应用但独立创建面板，确保每个用例结束后释放控件。"""
-    application = QApplication.instance() or QApplication([])
-    apply_theme(application)
+    application = _application()
     widget = WaypointPanel()
     widget.resize(610, 680)
     widget.show()

@@ -30,7 +30,7 @@ from ground_station_core.models import (  # noqa: E402
 )
 from ground_station_core.process_manager import CleanupReport  # noqa: E402
 from ground_station_core.qt_ui.main_window import GroundStationWindow  # noqa: E402
-from ground_station_core.qt_ui.theme import apply_theme  # noqa: E402
+from ground_station_core.qt_ui.theme import STYLE_SHEET, apply_theme  # noqa: E402
 from ground_station_core.upstream.journal import RawFrameJournal  # noqa: E402
 from ground_station_core.upstream.mapping import (  # noqa: E402
     COMMAND_MAPPINGS,
@@ -341,7 +341,9 @@ def _application() -> QApplication:
     application = QApplication.instance() or QApplication([])
     # 用例复用应用实例；关闭前一用例最后一个窗口不能终止下一窗口的事件处理。
     application.setQuitOnLastWindowClosed(False)
-    apply_theme(application)
+    # 与生产入口一样只初始化一次，避免 Qt 在控件等待销毁时重建全局样式。
+    if application.styleSheet() != STYLE_SHEET:
+        apply_theme(application)
     return application
 
 
@@ -417,7 +419,7 @@ def _close_window(window: GroundStationWindow) -> None:
     window._allow_close = True
     window.close()
     window.deleteLater()
-    application = _application()
+    application = QApplication.instance()
     application.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     application.processEvents()
 
