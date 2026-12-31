@@ -25,6 +25,13 @@ def _manifest(root, package, version):
           f"<package><name>{package}</name><version>{version}.0</version></package>")
 
 
+def test_custom_gui_python_does_not_mask_a_missing_worker_dependency(monkeypatch, tmp_path):
+    monkeypatch.setattr(versions, "ROOT", tmp_path)
+    monkeypatch.setattr(versions, "find_spec", lambda name: object())
+    worker = _file(tmp_path / ".venv/bin/python", "#!/bin/sh\nexit 1\n", executable=True)
+    assert any(str(worker) in issue and "pymavlink" in issue for issue in versions.host_issues())
+
+
 def test_stale_generated_lease_fields_fail_before_switch_without_imports(monkeypatch, tmp_path):
     """A relabelled 3.8 installation must still fail even if both package versions match."""
     monkeypatch.setenv("VISUAL_SIM_STACK", str(tmp_path))

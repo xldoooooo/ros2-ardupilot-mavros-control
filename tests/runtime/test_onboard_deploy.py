@@ -966,12 +966,26 @@ def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None
         build_ensure_control_dependencies() { :; }
         build_ensure_correction_dependencies() { :; }
     """)
-    write_script("src/onboard_control/deploy/onboard_workspace.sh", '[[ "$1" == deps-check ]]')
-    write_script(".venv/bin/python3", 'echo "$*"')
+    write_script("src/onboard_control/deploy/onboard_workspace.sh", """
+        [[ "$1" == deps-check && "$ONBOARD_WORKSPACE" == "$PWD" && "$ONBOARD_ROS_DISTRO" == jazzy ]]
+    """)
+    python = write_script(".venv/bin/python3", """
+        set -e
+        if [[ "$*" == "ground_station.py --check-environment" ]]; then
+            [[ "$ROS_DOMAIN_ID" == 231 && "$ROS_AUTOMATIC_DISCOVERY_RANGE" == LOCALHOST ]]
+        else
+            [[ "$ROS_DOMAIN_ID" == 37 && "$ROS_AUTOMATIC_DISCOVERY_RANGE" == SUBNET ]]
+        fi
+        [[ "$GROUND_STATION_HARDWARE_DOMAIN_ID" == 37 ]]
+        echo "$*"
+    """)
+    (python.parent / "python").symlink_to(python)
+    write_script("visual_simulation/build_sitl.sh", 'echo "build_sitl.sh $*"')
     # 限定 PATH，确保测试不会调用真实安装器、系统 Python 或 ROS。
     commands = tmp_path / "bin"
     commands.mkdir()
     (commands / "dirname").symlink_to("/usr/bin/dirname")
+    (commands / "bash").symlink_to("/bin/bash")
     write_script("bin/nproc", "echo 6")
     for name in ("colcon", "cmake", "g++", "python3", "ffmpeg", "ffprobe", "v4l2-ctl", "mediamtx"):
         (commands / name).symlink_to("/bin/true")
@@ -982,7 +996,9 @@ def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None
         probes.write_text("")
         return subprocess.run(
             ["/bin/bash", str(setup), *args], capture_output=True, text=True, check=False,
-            env={"PATH": str(commands), "PROBES": str(probes), "MISSING": missing},
+            env={"PATH": str(commands), "PROBES": str(probes), "MISSING": missing,
+                 "ROS_DOMAIN_ID": "37", "ROS_AUTOMATIC_DISCOVERY_RANGE": "SUBNET",
+                 "GROUND_STATION_HARDWARE_DOMAIN_ID": "37"},
         )
 
     result = run_setup("--ui", "ground_station", missing="rviz2")
@@ -990,10 +1006,15 @@ def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None
     assert probes.read_text().splitlines() == ["tf2_ros"]
     assert "ground_station.py --check-environment" in result.stdout
     assert "-m pip install -r requirements-gui.txt" in result.stdout
+    assert "build_sitl.sh" not in result.stdout
     minimal = run_setup("--without-mavproxy")
-    assert minimal.returncode == 0, minimal.stderr
-    assert "-m pip install -r requirements-gui-core.txt" in minimal.stdout
-    assert "-m pip install -r requirements-gui.txt" not in minimal.stdout
+    isolated = run_setup("--with-sitl", "--without-mavproxy")
+    for completed in (minimal, isolated):
+        assert completed.returncode == 0, completed.stderr
+        assert "-m pip install -r requirements-gui-core.txt" in completed.stdout
+        assert "-m pip install -r requirements-gui.txt" not in completed.stdout
+    assert "build_sitl.sh" not in minimal.stdout
+    assert "build_sitl.sh --source\n-m visual_simulation.sitl.versions\n" in isolated.stdout
     assert "start_ground_station.sh" in result.stdout and "v5" not in result.stdout.lower()
     assert run_setup("--ui", "v5", missing="tf2_ros").returncode == 1
     default = run_setup(missing="rviz2")
@@ -1007,9 +1028,10 @@ def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None
     ]
     assert run_setup("--ui", "legacy").returncode == 2
     assert not probes.read_text()
-    selection = ("--packages-select guided_interfaces onboard_control guided_sim "
+    selection = ("--base-paths src correction_service "
+                 "--packages-select guided_interfaces onboard_control guided_sim "
                  "correction_interfaces correction_native correction_service")
-    for completed in (result, default, run_setup()):
+    for completed in (result, default, minimal, isolated):
         assert completed.returncode == 0, completed.stderr
         assert [line for line in completed.stdout.splitlines() if line.startswith("-m colcon")] == [
             f"-m colcon build {selection} --parallel-workers 6 --cmake-args "

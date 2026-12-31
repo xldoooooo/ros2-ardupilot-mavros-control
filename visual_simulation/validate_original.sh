@@ -5,26 +5,66 @@ set -eo pipefail
 cd "$(dirname "$0")/.."
 project="$PWD"
 ap="${ARDUPILOT_ROOT:-$project/../ardupilot}"
-mkdir -p visual_simulation/local
-work="$(mktemp -d "$project/visual_simulation/local/original-XXXXXXXX")"
+revision="$(git rev-parse --verify --end-of-options "${1:-HEAD}^{commit}")"
+python="$project/.venv/bin/python"
+system_path=/usr/local/bin:/usr/bin:/bin
+
+# The installed launcher authorizes only the unified worker, never this old checkout.
+# Probe the exact legacy sandbox before creating a copy or starting a build.
+sandbox=(/usr/bin/unshare --map-root-user --net --ipc --mount --pid --fork --kill-child --mount-proc -- /bin/bash -ec '
+    ip link set lo up
+    mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+    mount -t tmpfs -o mode=1777 tmpfs /tmp
+    routes="$(ip route)"
+    test -z "$routes" && test "$(ip -o link show | wc -l)" = 1 || exit 2
+    exec "$@"
+' original)
+if ! env -i PATH="$system_path" "${sandbox[@]}" /usr/bin/true; then
+    echo "旧回归需要独立的 unshare 和私有挂载权限。隔离仿真专用授权不适用，已停止。" >&2
+    exit 1
+fi
+autotest="$ap/Tools/autotest"
+copter="$ap/build/sitl/bin/arducopter"
+if [[ ! -x "$autotest/sim_vehicle.py" || ! -x "$copter" ]]; then
+    echo "请检查 ARDUPILOT_ROOT 下的 sim_vehicle.py 与 ArduCopter SITL · $ap" >&2
+    exit 1
+fi
+"$python" -IB - <<'PY'
+from importlib.util import find_spec
+
+if any(find_spec(name) is None for name in ("MAVProxy", "future")):
+    raise SystemExit("旧回归需要 MAVProxy 和 future，请在项目 .venv 安装 requirements-gui.txt")
+PY
+
+# Use build_sitl.sh's 2 GB snapshot/build allowance plus 256 MiB for straight-flight
+# logs and results. Measure the separate ArduPilot copy before the guard adds 25%.
+tools_bytes="$(du -sb -- "$autotest/" | cut -f1)"
+copter_bytes="$(stat -Lc %s -- "$copter")"
+peak=$((2000000000 + 256 * 1024 * 1024 + tools_bytes + copter_bytes))
+output="$project/visual_simulation/local"
+guard="$project/visual_simulation/ue/StrawberrySim/Source/storage_guard.py"
+token="$(< /proc/sys/kernel/random/uuid)"
+"$python" -B "$guard" --claim "$token" --pid "$$" --write "$output" "$peak"
+trap '"$python" -B "$guard" --release "$token"' EXIT
+mkdir -p "$output"
+work="$(mktemp -d "$output/original-XXXXXXXX")"
 echo "$work"
-mkdir -p "$work"/{home,standalone,ardupilot/ArduCopter,ardupilot/Tools,ardupilot/build/sitl/bin}
-revision="$(git rev-parse --verify "${1:-HEAD}^{commit}")"
+mkdir -p "$work"/{home,tmp,standalone,ardupilot/ArduCopter,ardupilot/Tools,ardupilot/build/sitl/bin}
 printf '%s\n' "$revision" > "$work/commit"
 git archive "$revision" src ground_station_core config/aircraft/simulation project_configuration.py \
     video_service scripts tests/build_native.sh tests/flight/sitl_avoidance_scenarios.py \
     'requirements-gui*.txt' |
     tar -xf - -C "$work/standalone"
-cp -a "$ap/Tools/autotest" "$work/ardupilot/Tools/"
-cp "$ap/build/sitl/bin/arducopter" "$work/ardupilot/build/sitl/bin/"
+cp -a "$autotest/" "$work/ardupilot/Tools/autotest"
+cp "$copter" "$work/ardupilot/build/sitl/bin/"
 cp visual_simulation/sitl/legacy_gate.py "$work/home/"
 cd "$work/standalone"
 # No inherited AMENT, CMake, Python or site-specific airframe overlays.
-clean=(env -i HOME="$work/home" USER="$USER" LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin)
+clean=(env -i HOME="$work/home" USER="$USER" LANG=C.UTF-8 PATH="$system_path" TMPDIR="$work/tmp")
 # Reuse installed dependencies offline, excluding the platform and plotter.
 # A plain --system-site-packages venv would inherit the host's Matplotlib.
-"${clean[@]}" "$project/.venv/bin/python" -I -m venv --without-pip .venv
-"${clean[@]}" "$project/.venv/bin/python" -I - <<'PY'
+"${clean[@]}" "$python" -I -m venv --without-pip .venv
+"${clean[@]}" "$python" -I - <<'PY'
 from pathlib import Path
 import sys
 
@@ -42,15 +82,11 @@ PY
 install -m 755 .venv/lib/python*/site-packages/MAVProxy/mavproxy.py .venv/bin/
 "${clean[@]}" .venv/bin/python -c 'import importlib.util as u; assert not u.find_spec("matplotlib")'
 "${clean[@]}" bash tests/build_native.sh --packages onboard_control guided_sim | tee "$work/build.log"
-"${clean[@]}" PATH="$PWD/.venv/bin:/usr/local/bin:/usr/bin:/bin" \
+"${clean[@]}" PATH="$PWD/.venv/bin:$system_path" TMPDIR=/tmp \
     ROS_DOMAIN_ID=231 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST SITL_RITW_TERMINAL=/bin/bash \
     LIBGL_ALWAYS_SOFTWARE=1 GROUND_STATION_SIM_VEHICLE="$work/ardupilot/Tools/autotest/sim_vehicle.py" \
-    unshare --map-root-user --net --ipc --mount --pid --fork --kill-child --mount-proc -- bash -ec '
-    ip link set lo up
-    mount -t tmpfs -o mode=1777 tmpfs /dev/shm
-    mount -t tmpfs -o mode=1777 tmpfs /tmp
+    "${sandbox[@]}" /bin/bash -ec '
     ip -br address
-    test -z "$(ip route)" && test "$(ip -o link show | wc -l)" = 1 || exit 2
     source /opt/ros/jazzy/setup.bash
     source install/local_setup.bash
     .venv/bin/python -c "import importlib.util as u; assert not u.find_spec(\"visual_simulation\") and not u.find_spec(\"matplotlib\"); import guided_interfaces; print(guided_interfaces.__path__)"

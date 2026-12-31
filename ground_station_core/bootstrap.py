@@ -77,7 +77,7 @@ def ensure_workspace_environment(entrypoint: Path | None = None) -> None:
     missing = [str(path) for path in setup_files if not path.is_file()]
     build_command = (
         f"source {ros_setup_file()} && "
-        "colcon build --packages-select guided_interfaces onboard_control guided_sim"
+        "colcon build --base-paths src --packages-select guided_interfaces onboard_control guided_sim"
     )
     if missing:
         raise WorkspaceBootstrapError(

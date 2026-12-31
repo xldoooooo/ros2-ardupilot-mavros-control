@@ -2,7 +2,7 @@
 
 运行 `.venv/bin/python -m visual_simulation workbench` 打开[综合仿真工作台](workbench/README.md#四种模式)。默认选中快速仿真，可按任务切换到高保真仿真、场景探索或后台实验。选择模式后先预检，再显式启动。
 
-**无图直线飞行**可用 `.venv/bin/python -m visual_simulation station --experiment timed --no-watch`。按[手动说明](station.md)准备隔离构建。此配置保留 FDM、Odin、飞控与命令时间线，校准点由机载端等待 5 秒。回放按实测位姿步进。
+**无图直线飞行**按[手动说明](station.md#在原窗口启动)准备隔离构建，用 `bash scripts/ground/start_ground_station.sh --isolated-simulation` 在原窗口启动。首次默认无图定时校准，保留 FDM、Odin、飞控与命令时间线，校准点由机载端等待 5 秒。科研子窗可用 `.venv/bin/python -m visual_simulation station --experiment timed --no-watch`。
 
 **[十点巡检与无界面批处理](integration.md)** 支持隔离 ground_station 手动飞行、只读三维工作台、本机 02/03 自动巡检、共享下视、原生避障、故障注入及中断续跑。直接运行 `.venv/bin/python -m visual_simulation station` 进入 ground_station 待命。首次飞行先按下文构建。
 
@@ -29,11 +29,11 @@
 ## 按需安装
 
 - **仅核心**。本机为 Ubuntu 24.04、Python 3.12。使用系统 NumPy、PyYAML 和带 ArUco 的 OpenCV 4.6，可安装 `python3-venv python3-numpy python3-yaml python3-opencv`。仓库没有环境时用 `python3 -m venv --system-site-packages .venv`。核心不会导入 ROS、Qt、PyAV 或 MAVLink。
-- **界面、实拍视频与闭环**。沿用项目 [requirements-gui.txt](../requirements-gui.txt)，执行 `.venv/bin/python -m pip install -r requirements-gui.txt`。避免替换系统 OpenCV，以便与生产扩展共用 ABI。对照图另用 `python3-matplotlib fonts-noto-cjk`，缺少时仍导出 JSON 和 CSV。
+- **界面、实拍视频与隔离闭环**。执行 `.venv/bin/python -m pip install -r requirements-gui-core.txt` 安装[核心依赖](../requirements-gui-core.txt)。仅旧 GPS、轻量演示和原链路回归另需 MAVProxy 和 future，使用包含核心依赖的 [requirements-gui.txt](../requirements-gui.txt)。保留系统 OpenCV，以便与生产扩展共用 ABI。对照图另用 `python3-matplotlib fonts-noto-cjk`，缺少时仍导出 JSON 和 CSV。
 - [EGL 显卡直通](egl/README.md#三路纹理直通录像)与 [UE Vulkan 直通](ue/nvenc/README.md)共用 NVENC，保留共享下视、同刻抓拍和逐帧索引。UE 需重编 Linux 运行包，旧包只支持 JPEG。
 - **可选依赖**。主机采样需 `python3-psutil`。无显示工厂双相机需 `g++ python3-dev libegl-dev libgl-dev pybind11-dev` 及支持 EGL 设备的驱动，执行 `bash visual_simulation/egl/build.sh`，同时构建 CPU 植株求解器。三维录像导出使用 `ffmpeg` 和 libx264，可选择 NVENC。只有离线建模和 Cycles 参考图需要 Blender。详见[成像路径](rendering.md)。
-- **闭环构建**。按[开发机依赖](../docs/ground-station-deployment.md)准备 ROS 2 Jazzy、MAVROS、GeographicLib、colcon 及[校准服务的原生依赖](../correction_service/README.md)。安装 `util-linux iproute2`，确认当前主机允许创建用户、网络、挂载、IPC、PID 命名空间。ArduPilot 源码默认为同级 `../ardupilot`，可设 `ARDUPILOT_ROOT`。在该源码目录运行 `./waf configure --board sitl` 和 `./waf copter`。无需地面站、媒体服务或设备连接。
-- **三维观察**。可选 ROS Jazzy RViz2、`tf2_ros` 和 `visualization_msgs`，只读取记录，在独立图中发布 `visual_world` 下的两套机体 TF 和 Marker。缺少显示会话或 RViz2 时可继续用二维视图。原轻量入口的隔离复验另需 `xvfb xauth`。
+- **闭环构建**。按[开发机依赖](../docs/ground-station-deployment.md)准备 ROS 2 Jazzy、MAVROS、GeographicLib、colcon 及[校准服务的原生依赖](../correction_service/README.md)。安装 `util-linux iproute2`，按[隔离仿真授权](../docs/ground-station-deployment.md#隔离仿真授权)确认启动器能创建用户、网络、挂载、IPC、PID 命名空间。ArduPilot 源码默认为同级 `../ardupilot`，可设 `ARDUPILOT_ROOT`。在该源码目录运行 `./waf configure --board sitl` 和 `./waf copter`。后台闭环无需地面站、媒体服务或设备连接。
+- **三维观察**。可选 ROS Jazzy RViz2、`tf2_ros` 和 `visualization_msgs`，只读取记录，在独立图中发布 `visual_world` 下的两套机体 TF 和 Marker。缺少显示会话或 RViz2 时可继续用二维视图。
 
 ## 无窗口样例
 
@@ -80,7 +80,7 @@ d=$v/local/research
 .venv/bin/python -m visual_simulation rviz --record "$d/first"
 ```
 
-每次启动一个新 SITL、空滑窗和新 Odin 会话。开飞前核实仅有回环、无默认路由、ROS domain 231 与 LOCALHOST、飞控进程和 TCP 5760 / 5762 两端、已连接 UDP、媒体及上位机通道、EKF 定位源、初始修正和安装角。核实 `simulation_calibration=false` 后才允许发出仿真指令。任一关键检查失败会结束本次仿真，不能回退到设备。Ctrl+C 或工作台「停止」会请求隔离进程收尾。原地面站的定时校准演示保持原样。
+每次启动一个新 SITL、空滑窗和新 Odin 会话。开飞前核实仅有回环、无默认路由、ROS domain 231 与 LOCALHOST、飞控进程和 TCP 5760 / 5762 两端、已连接 UDP、媒体及上位机通道、EKF 定位源、初始修正和安装角。机载参数 `simulation_calibration` 必须与本轮配置一致，定时校准读回 `true`，视觉校准或关闭校准读回 `false`。任一关键检查失败会结束本次仿真，不能回退到设备。Ctrl+C 或工作台「停止」会请求隔离进程收尾。原地面站的定时校准演示保持原样。
 
 ```bash
 v=visual_simulation
@@ -111,7 +111,8 @@ source visual_simulation/local/stack/install/local_setup.bash
 export EXTNAV_CPP_EXECUTABLE="$PWD/visual_simulation/local/stack/build/test-extnav/install/extnav_bridge/lib/extnav_bridge/extnav_to_vision_pose_native"
 bash tests/run.sh --group visual_simulation
 bash tests/run.sh --files visual_simulation/sitl/mission.py correction_service/correction_service/node.py tests/impact.py
-bash visual_simulation/validate_original.sh
 ```
 
-最后一条从当前提交只取原链路所需文件，在独立 venv 中排除平台和 Matplotlib，在新目录构建并用原直线脚本运行，保留构建和运行证据。两个构建脚本都可用首个参数指定提交。运行期间若需要继续开发，请保持 CLI 和子进程使用同一版源码。以上结果只适用于本机仿真。
+**旧轻量链专项回归**需完整依赖、`xvfb xauth` 和普通用户已有的通用 `unshare` 权限。隔离仿真专用授权不覆盖这项检查。在满足条件的环境运行 `bash visual_simulation/validate_original.sh`。脚本先试建仅回环的临时命名空间和私有挂载，再按 ArduPilot 副本、源码构建和日志申请[容量预留](storage.md)。权限或容量不足时在复制前停止。
+
+脚本从当前提交只取原链路所需文件，在独立 venv 中排除平台和 Matplotlib，构建并运行原直线用例。结果和构建位于 `visual_simulation/local/original-*`，脚本退出时释放预留。两个构建脚本都可用首个参数指定提交。运行期间请保持 CLI 和子进程使用同一版源码。以上结果只适用于本机仿真。

@@ -4,7 +4,7 @@
 
 ## 后台跑一轮
 
-按[依赖](README.md#按需安装)准备 .venv、Jazzy 和同级 ArduPilot。Linux 需要允许用户命名空间。有 Git 时默认构建 HEAD 或指定提交，验证本地改动时传 `--source`，无 Git 的部署目录默认按本机源码构建。运行器从当前工作目录加载 `visual_simulation`，控制器和 ROS 消息从已核对的隔离栈加载。在仓库根目录执行，首次使用空的批次路径。
+按[依赖](README.md#按需安装)准备项目 .venv、Jazzy 和同级 ArduPilot。隔离闭环使用 [requirements-gui-core.txt](../requirements-gui-core.txt)，旧轻量链和原链路回归另需 [requirements-gui.txt](../requirements-gui.txt) 中的 MAVProxy 与 future。Linux 需核对[隔离仿真授权](../docs/ground-station-deployment.md#隔离仿真授权)。有 Git 时默认构建 HEAD 或指定提交，验证本地改动时传 `--source`，无 Git 的部署目录默认按本机源码构建。运行器从当前工作目录加载 `visual_simulation`，控制器和 ROS 消息从已核对的隔离栈加载。在仓库根目录执行，首次使用空的批次路径。
 
 ```bash
 v=visual_simulation
@@ -33,7 +33,7 @@ env -u DISPLAY -u WAYLAND_DISPLAY .venv/bin/python -m visual_simulation batch "$
 
 ### 批次与证据
 
-[工作台](workbench/README.md#四种模式)的后台实验与下面的命令复用同一入口。预检只读，省略 `--preflight` 才执行。样例不需要显示、ROS 和 UE。闭环案例额外按选定后端检查本机运行环境。例中的输出目录须为新目录。
+[工作台](workbench/README.md#四种模式)的后台实验与下面的命令复用同一入口。批次预检不启动飞控或创建实验记录，省略 `--preflight` 才执行实验。样例不需要显示、ROS 和 UE。闭环案例额外按选定后端检查本机运行环境。需要实测命名空间和挂载权限时，运行上面的 `visual_simulation.sitl.versions` 诊断。例中的输出目录须为新目录。
 
 ```bash
 p=.venv/bin/python
@@ -84,16 +84,18 @@ r="$d/paired/round-two"
 
 ## 用 ground_station 手动飞行
 
+在[原窗口启动隔离仿真](station.md#在原窗口启动)可选离线手动或[上位机巡检](station.md#原窗口上位机巡检)。下列步骤适用于独立科研子窗。
+
 1. 运行 `.venv/bin/python -m visual_simulation station --scene fuyang`。也可在未连接、无任务且关闭自动实机连接的 ground_station 右击「初始化仿真」或顶栏，选「综合仿真 · ground_station 手动闭环」。将停止当前上位机模块。退出仿真后原界面恢复，需手动重连。直接入口不启动外部通讯。支持 refresh 下视、直线、巡线与自动寻码。可另启动原生规划会话做遇障悬停与自主避障。组合限制和锁定规则见 [ground_station 手动策略](station.md)。
 2. 自检完成后静置待命。场景有两排货架、三个物理码、独立的 `configured_tags` 和十个目标。可编辑、排序和导入[显式巡检 CSV](scenes/fuyang.csv)。五列手工 CSV 保持普通航点。本机富阳航线只作布局参考，未用现场标记表声明真值。ground_station 自动预览不拍摄、不寻码、不开校准任务。
 3. 「仿真选项」可为当前航线指定六列 `tag_pose.csv`，表头 `tag_id,x,y,z,yaw_deg,size_m`。手动指定优先于航线附表。修改航点撤销该绑定。发送时按本次所需 ID、服务实例、窗口版本保存到本轮目录并读回。没有表时用仿真缓存。移动场景实物码不会同步改独立表。
-4. 选择生成器和跟踪器，手动起飞，获得悬停和控制权后发点。前三点为 FIRST 0、NEXT 2、NEXT 4。末点保持，手动降落，等待停桨与接地。可在同一会话再飞。主动停止或关闭保存记录。重启建立新物理世界。ground_station 手动链没有自动上位机媒体，巡检成品走后台专用计划。
+4. 选择生成器和跟踪器，手动起飞，获得悬停和控制权后发点。前三点为 FIRST 0、NEXT 2、NEXT 4。末点保持，手动降落，等待停桨与接地。可在同一会话再飞。主动停止或关闭保存记录。重启建立新物理世界。科研子窗不执行上位机媒体业务，自动巡检成品走后台专用计划。
 5. 「打开工作台」重开只读观察窗，`--no-watch` 可只开 ground_station。`.venv/bin/python -m visual_simulation watch <会话目录>` 可重新附着。真值点默认关闭。工作台冻结、切换窗口和回放均不发送飞行命令。会话结束后从「回放本轮」查看本轮实际保留的相机帧、航线版本与事件。
 
 ## 模块边界
 
 - [会话](session.py)只向本轮继承的 UNIX 顺序包套接字发送带会话号及递增序号的固定命令。[隔离端](sitl/station_link.py)用现有地面控制器。工作台只读原子快照，按会话和递增修订号取完整草稿。ground_station 消失时停止续租，不接替操作。实验入口与人工入口互斥。
-- [启动检查](sitl/isolation.py)限制 PID、IPC、网络、挂载和发现域。只有回环、231、LOCALHOST。核实本轮 5760/5762 双向地址与进程、GPS 关闭、外部定位源、推力和 `simulation_calibration=false`，飞前核对服务、原点与窗口。唯一上位机例外为受控媒体子进程中的本轮回环连接。无物理相机、实机地址、现场媒体或公网发布。
+- [启动检查](sitl/isolation.py)限制 PID、IPC、网络、挂载和发现域。只有回环、231、LOCALHOST。核实本轮 5760/5762 双向地址与进程、GPS 关闭、外部定位源和推力，飞前核对服务、原点与窗口。[机载参数回读](sitl/mission.py)要求 `simulation_calibration` 在定时校准时为 `true`，视觉校准或关闭校准时为 `false`。后台自动巡检在隔离区内只连本轮回环对端。原窗口上位机巡检的外部连接留在宿主，隔离进程不接收现场地址或凭据。
 - [Odin 发布](sitl/odometry.py)使用隔离区内的独立 ROS 进程。继承的本地顺序包套接字只传源时间戳、测量位姿、速度与角速度。按源戳确认发布调用返回后才计入记录，回执不能证明订阅端已收到。报告分别统计排队、ROS 调用和交付间隔。
 - [扰动](disturbances.py)的 `disturbances` 每项用 `at_s`（FDM 秒）、`waypoint`（从 1 开始）或 `event`（记录器首次发出的阶段名）触发一次。填写正数 `duration_s` 和 `action`，选择 `odin_freeze`、`odin_outage`、`camera_stop`、`hide_tags`。冻结保持读数、更新时间戳，中断不送包。ground_station 人工扰动持续 2 秒，取 `manual_injection.replay` 加入下次计划。原有 `odin` 漂移/跳变、`video` 丢帧/时钟/延迟、`shove` 侧向动力学受力仍单独生效。仅在仿真中使用。
 - 原生避障先准备[外部 CPU 规划器](../src/avoidance_bridge/README.md)，设 `AVOIDANCE_WORKSPACE` 或使用同级 `dyn_small_obs_avoidance-ros2`。运行 `VISUAL_SIM_AVOIDANCE=1 bash visual_simulation/build_sitl.sh`，再跑避障计划。未构建时显式失败。`native_planner: true` 仅支持关闭校准的 `avoid` 和 `hover_on_obstacle`。普通 CHECK_LINE 演示与原生规划分开。

@@ -26,15 +26,29 @@ PYTHON_SITE = Path(f"lib/python{sys.version_info.major}.{sys.version_info.minor}
 
 def host_issues():
     """Check obvious host incompatibilities. The worker still verifies its private namespaces."""
+    from .isolation import local_env
+
     missing = []
     if not Path("/opt/ros/jazzy/setup.bash").is_file():
         missing.append("隔离 SITL 需要 ROS 2 Jazzy")
     if not os.access("/opt/ros/jazzy/lib/mavros/mavros_node", os.X_OK):
         missing.append("缺少 Jazzy 的 MAVROS 节点")
-    if not os.access(ROOT / ".venv/bin/python", os.X_OK):
+    worker = ROOT / ".venv/bin/python"
+    if not worker.is_file() or not os.access(worker, os.X_OK):
         missing.append("隔离工作进程需要项目 .venv/bin/python")
+    elif Path(sys.prefix).resolve() != (ROOT / ".venv").resolve():
+        # GROUND_STATION_PYTHON can select a different UI environment from the worker's.
+        try:
+            probe = subprocess.run(
+                [worker, "-BP", "-c", "from pymavlink import mavutil"], env=local_env(),
+                capture_output=True, text=True, check=False,
+            )
+            if probe.returncode:
+                missing.append(f"隔离工作进程 {worker} 无法加载 pymavlink，请核对 requirements-gui-core.txt")
+        except OSError as exc:
+            missing.append(f"隔离工作进程解释器不可用 · {exc}")
     if find_spec("pymavlink") is None:
-        missing.append("缺少 pymavlink，请在 .venv 安装 requirements-gui.txt")
+        missing.append("宿主缺少 pymavlink，请在地面站 Python 环境安装 requirements-gui-core.txt")
     for tool in ("unshare", "mount", "ip", "ss"):
         if not shutil.which(tool, path="/usr/local/bin:/usr/bin:/bin"):
             missing.append(f"缺少 {tool}，请检查 util-linux、mount 和 iproute2")
@@ -194,7 +208,8 @@ from visual_simulation.sitl.isolation import workspace
 print(json.dumps(loaded_stack(workspace())))'
 """
     env = dict(local_env(), VISUAL_SIM_STACK=str(root), PYTHONDONTWRITEBYTECODE="1")
-    result = subprocess.run(["bash", "-ec", command, "probe", sys.executable], cwd=ROOT,
+    python = sys.executable if root == ROOT else ROOT / ".venv/bin/python"
+    result = subprocess.run(["bash", "-ec", command, "probe", python], cwd=ROOT,
                             env=env, text=True, capture_output=True, check=False)
     if result.returncode:
         lines = result.stderr.strip().splitlines()

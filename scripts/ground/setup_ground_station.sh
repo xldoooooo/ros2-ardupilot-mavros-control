@@ -80,7 +80,8 @@ fi
 echo "[ground-setup] MediaMTX ${mediamtx_version}"
 
 cd "${project_root}"
-./src/onboard_control/deploy/onboard_workspace.sh deps-check
+ONBOARD_WORKSPACE="${project_root}" ONBOARD_ROS_DISTRO="${ROS_DISTRO}" \
+  ./src/onboard_control/deploy/onboard_workspace.sh deps-check
 
 missing_packages=()
 for package in "${GROUND_ROS_PACKAGES[@]}"; do
@@ -101,18 +102,23 @@ fi
 # GPU drivers are host-specific; the relay can run with its software fallback.
 echo "[ground-setup] GPU video driver setup: video_service/deploy/GROUND_VIDEO_DEPLOYMENT.md"
 
+# 隔离仿真快照也含有 src；构建和测试都只发现地面站自己的源码。
 "${project_root}/.venv/bin/python3" -m colcon build \
+  --base-paths src correction_service \
   --packages-select "${GROUND_BUILD_PACKAGES[@]}" \
   --parallel-workers "$(nproc)" \
   --cmake-args -DCMAKE_BUILD_TYPE=Release -DPython3_EXECUTABLE="${project_root}/.venv/bin/python3"
 
 runtime_source_setup "${project_root}/install/setup.bash"
 "${project_root}/.venv/bin/python3" -m colcon test \
+  --base-paths src correction_service \
   --packages-select "${GROUND_BUILD_PACKAGES[@]}" \
   --event-handlers console_direct+
 "${project_root}/.venv/bin/python3" -m colcon test-result --verbose
 
-"${project_root}/.venv/bin/python3" ground_station.py --check-environment
+# 环境检查会创建 ROS 客户端。仅此进程走仿真域，由 RosSession 清除远端发现地址。
+ROS_DOMAIN_ID=231 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
+  "${project_root}/.venv/bin/python3" ground_station.py --check-environment
 "${project_root}/.venv/bin/python3" -m ground_station_core.startup
 if "$with_sitl"; then
   build_ensure_apt_packages util-linux mount iproute2

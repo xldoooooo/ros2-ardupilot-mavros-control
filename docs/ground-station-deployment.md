@@ -41,14 +41,18 @@ GitHub 直连不可用时，可在与远端核对过 `main` 的开发机用 `git
 
 隔离飞行栈是可选组件。先准备本机的 `build/sitl/bin/arducopter` 和 `Tools/autotest/default_params/copter.parm`。在 ROS 2 Jazzy 上首次安装可执行 `bash scripts/ground/setup_ground_station.sh --with-sitl`。不需要旧 GPS 和旧演示启动链时，追加 `--without-mavproxy`，此时使用 [核心依赖](../requirements-gui-core.txt)，不安装 MAVProxy 和它依赖的 future。该选项不会卸载原有软件包。使用桌面右键的「隔离仿真」入口。
 
-已有地面站时只需运行以下两步。仅在运行隔离仿真的机器上构建，勿复制其他主机的二进制。
+安装器可在无 Git 的源码目录重复运行。宿主只从 `src` 和 `correction_service` 发现构建包，忽略以往的隔离快照。安装中的 ROS 环境检查仅用域 231 和本机发现，不改现场配置。若最后的诊断只报命名空间权限不足，按[隔离仿真授权](#隔离仿真授权)处理后重跑诊断即可。
+
+已有地面站时，在仓库根目录载入与桌面启动壳相同的路径配置，再执行构建和诊断。仅在运行隔离仿真的机器上构建，勿复制其他主机的二进制。
 
 ```bash
+source scripts/lib/runtime_common.bash
+runtime_source_environment_file "$PWD/config/host.local.env"
 bash visual_simulation/build_sitl.sh --source
 .venv/bin/python -B -m visual_simulation.sitl.versions
 ```
 
-第一步将本机源码构建到新的 `visual_simulation/local/stack-*`，成功后才切换 `local/stack`。有 Git 时省略 `--source` 使用 HEAD，也可指定版本。无 Git 的部署目录默认使用本地源码。第二步只读核对宿主及所选隔离栈的接口、Python 模块、机载程序、原生 extnav 桥、ArduCopter 与默认参数，无需启动 ROS 图。可用 `VISUAL_SIM_STACK` 选择已构建目录，`ARDUPILOT_ROOT` 直接指定 ArduPilot 根目录。Linux 需允许非特权用户创建私有命名空间，详见[仿真依赖](../visual_simulation/README.md#按需安装)。
+构建命令将本机源码构建到新的 `visual_simulation/local/stack-*`，成功后才切换 `local/stack`。有 Git 时省略 `--source` 使用 HEAD，也可指定版本。无 Git 的部署目录默认使用本地源码。诊断命令只读核对宿主及所选隔离栈的接口、Python 模块、机载程序、原生 extnav 桥、ArduCopter 与默认参数，无需启动 ROS 图。可用 `VISUAL_SIM_STACK` 选择已构建目录，`ARDUPILOT_ROOT` 直接指定 ArduPilot 根目录。Linux 需允许非特权用户创建私有命名空间，详见[仿真依赖](../visual_simulation/README.md#按需安装)。
 
 ### 隔离仿真授权
 
@@ -59,6 +63,8 @@ bash visual_simulation/build_sitl.sh --source
 ```bash
 bash visual_simulation/install_sitl_profile.sh --check
 sudo bash visual_simulation/install_sitl_profile.sh --install
+source scripts/lib/runtime_common.bash
+runtime_source_environment_file "$PWD/config/host.local.env"
 .venv/bin/python -B -m visual_simulation.sitl.versions
 ```
 
@@ -79,4 +85,4 @@ sudo bash visual_simulation/install_sitl_profile.sh --install
 
 新机在独立验收时可在 `config/host.local.env` 设置 `UPSTREAM_WS_AUTO_CONNECT=0`，待明确上位机地址与设备编号后再启用；实机自动连接在地面站顶栏设置。现场配置和凭据使用本机文件，入口见[配置索引](../config/README.md)。
 
-确认主窗口实际打开、媒体服务可下载或解码测试样本，然后在地面站手动初始化本地仿真，检查 SITL、MAVROS、机载控制模拟节点和避障演示。检查内嵌的[航线预览](ground-station-gui-validation.md#操作入口)。自动化回归按[测试说明](../tests/README.md)构建及运行。实机与生产上位机联调单独验收。
+确认主窗口实际打开、媒体服务可下载或解码测试样本。隔离安装按[回环验收](simulation-acceptance.md)检查 SITL、MAVROS、机载控制模拟节点和两轮交付。仅安装旧链及独立规划器时另验避障演示。检查内嵌的[航线预览](ground-station-gui-validation.md#操作入口)。自动化回归按[测试说明](../tests/README.md)构建及运行。实机与生产上位机联调单独验收。

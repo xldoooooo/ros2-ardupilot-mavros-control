@@ -64,7 +64,7 @@ def _preflight(root, options):
 
 
 def prepare_session(root, options: dict) -> Session:
-    """Validate one explicit choice before switching clients or starting any processes."""
+    """Probe the sandbox before switching clients or starting any flight processes."""
     return _preflight(root, _options(options))[0]
 
 

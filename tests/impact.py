@@ -122,9 +122,11 @@ SELF_TESTS = ("tests/test_selection.py", "tests/test_build_native.py", "tests/te
 # 同一个文件可命中多条规则，取并集；跨模块调用点必须包含消费方闭环。
 RULES = {
     "visual_simulation/*": ("visual_simulation",),
+    "visual_simulation/build_sitl.sh": ("runtime",),
     "visual_simulation/install_sitl_profile.sh": ("runtime", "ground-gui"),
     "visual_simulation/sitl/enter_namespace.sh": ("runtime", "ground-gui"),
     "visual_simulation/sitl/isolation.py": ("runtime", "ground-gui"),
+    "visual_simulation/sitl/versions.py": ("runtime", "ground-gui"),
     "visual_simulation/sitl/calibration.py": ("calibration-reader",),
     "visual_simulation/station.py": ("ground-gui",),
     "visual_simulation/station_settings.py": ("ground-gui",),
@@ -165,7 +167,7 @@ RULES = {
     "config/mavros/*": ("runtime", "flight"),
     "config/video/*": ("video", "correction"),
     "system/*": ("runtime", "video", "correction"),
-    "ground_station_core/models.py": (*GROUND, "route-upload", "inspection-media"),
+    "ground_station_core/models.py": (*GROUND, "route-upload", "inspection-media", "visual_simulation"),
     "ground_station_core/__init__.py": GROUND,
     "ground_station_core/ros_controller.py": (*COMMAND_TRANSPORT, "visual_simulation"),
     "ground_station_core/command_codec.py": COMMAND_TRANSPORT,
