@@ -9,7 +9,7 @@ import pytest
 from PySide6.QtCore import QSignalBlocker
 from PySide6.QtWidgets import QWidget
 
-from ground_station_core.models import CommandResult
+from ground_station_core.models import CommandResult, WaypointReferenceGenerator
 from ground_station_core.process_manager import CleanupReport
 from ground_station_core.waypoint_io import RouteTag, Waypoint
 from tests.support.qt import (
@@ -187,7 +187,9 @@ def test_timed_session_keeps_the_visual_draft_and_original_strategy(station, tmp
     errors = []
     monkeypatch.setattr(sys, "excepthook", lambda _, error, tb: errors.append(error))
     w.waypoints.strategy_combo.setCurrentIndex(3)
+    w.waypoints.mode_combo.setCurrentIndex(1)
     assert w.waypoints.selected_strategy() == 3
+    assert w.waypoints.selected_reference_generator() == WaypointReferenceGenerator.PATH_FOLLOW
     launch = Mock(return_value=True)
     session, _ = _session(tmp_path, monkeypatch, launch)
     draft = {
@@ -200,12 +202,31 @@ def test_timed_session_keeps_the_visual_draft_and_original_strategy(station, tmp
     _wait_for(lambda: w._ros is session)
     launch.call_args.args[1](True, "模拟就绪")
     assert w.waypoints.selected_strategy() == 0 and w.operations.takeoff_altitude() == 1.1
+    assert w.waypoints.selected_reference_generator() == WaypointReferenceGenerator.TRAPEZOIDAL_PROFILE
     assert w.waypoints.waypoints[0].x == .42 and set(w.waypoints.route.tags) == {2}
     w._stop_simulation()
     _wait_for(lambda: w._ros is old)
     assert not errors
     assert w.waypoints.selected_strategy() == 3
-    assert json.loads(w._simulation.preferences.read_text())["drafts"]["fuyang"] == draft
+    assert w.waypoints.selected_reference_generator() == WaypointReferenceGenerator.PATH_FOLLOW
+    assert json.loads(w._simulation.preferences.read_text())["drafts"]["fuyang"] == dict(draft, path_follow=False)
+
+
+def test_session_mode_is_saved_separately_from_trajectory_settings(station, tmp_path, monkeypatch):
+    """协议值 5 来自跟踪模式，重新选择场地不能沿用原连接的模式。"""
+    w, old = station
+    for attempt in range(2):
+        launch = Mock(return_value=True)
+        session, _ = _session(tmp_path, monkeypatch, launch)
+        if not attempt:
+            session.options["generator"] = "path_follow"
+        w._simulation.choose()
+        _wait_for(lambda current=session: w._ros is current)
+        launch.call_args.args[1](True, "模拟就绪")
+        assert w.waypoints.selected_reference_generator() == WaypointReferenceGenerator.PATH_FOLLOW
+        w._stop_simulation()
+        _wait_for(lambda: w._ros is old)
+        assert w.waypoints.selected_reference_generator() != WaypointReferenceGenerator.PATH_FOLLOW
 
 
 def test_setup_failure_after_cleanup_stays_idle(station, tmp_path, monkeypatch):
