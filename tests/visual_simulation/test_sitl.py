@@ -15,7 +15,7 @@ from visual_simulation.phases import motion, phases
 from visual_simulation.recording import ROOT, Recorder, Recording, write_json
 from visual_simulation.rviz import view_config
 from visual_simulation.scene import load_scene
-from visual_simulation.sitl import isolation
+from visual_simulation.sitl import isolation, stack
 from visual_simulation.sitl.parameters import write_configs
 
 
@@ -82,6 +82,49 @@ def test_wsl_egl_only_inherits_explicit_d3d12_selection(monkeypatch):
     assert "GALLIUM_DRIVER" not in env and "MESA_D3D12_DEFAULT_ADAPTER_NAME" not in env
 
 
+def test_fcu_listeners_checked_before_first_private_process_only(tmp_path, monkeypatch):
+    """The first component must not attach to a pre-existing simulator on either port."""
+    calls = []
+    listeners = iter((b"LISTEN 0 1 127.0.0.1:5762", b""))
+
+    def inspect(args):
+        assert args == ["ss", "-Hntl", "sport = :5760 or sport = :5762"]
+        calls.append("listeners")
+        return next(listeners)
+
+    def launch(command, **kwargs):
+        calls.append(command[0])
+        return SimpleNamespace(pid=12)
+
+    monkeypatch.setattr(stack, "check_namespace", lambda: calls.append("namespace"))
+    monkeypatch.setattr(stack.subprocess, "check_output", inspect)
+    monkeypatch.setattr(stack.subprocess, "Popen", launch)
+    monkeypatch.setattr(stack, "sha256", lambda _: "digest")
+    graph = stack.Stack(SimpleNamespace(path=tmp_path, manifest={"experiment": {}}), tmp_path)
+    graph.spawn("diagnostic", ["diagnostic"])
+    assert calls == ["diagnostic"]
+    calls.clear()
+    with pytest.raises(RuntimeError, match="已有飞控端口"):
+        graph.spawn("odin", ["odom"])
+    assert calls == ["namespace", "listeners"]
+    calls.clear()
+    graph.spawn("odin", ["odom"])
+    graph.spawn("sitl", ["arducopter"])
+    assert calls == ["namespace", "listeners", "odom", "arducopter"]
+
+
+@pytest.mark.parametrize("domain, discovery, context", [
+    (230, "LOCALHOST", 231), (231, "SUBNET", 231), (231, "LOCALHOST", 230),
+])
+def test_fcu_rejects_unmatched_ros_context(monkeypatch, domain, discovery, context):
+    monkeypatch.setattr(isolation, "check_namespace", lambda: None)
+    monkeypatch.setattr(isolation.subprocess, "check_output", lambda *_a, **_kw: pytest.fail("unexpected ss"))
+    ctrl = SimpleNamespace(domain_id=domain, discovery_range=discovery)
+    node = SimpleNamespace(context=SimpleNamespace(get_domain_id=lambda: context))
+    with pytest.raises(RuntimeError, match="ROS context"):
+        isolation.verify_sockets({}, ctrl, node)
+
+
 def test_both_fcu_endpoint_owners_and_no_remote_links_or_media(monkeypatch):
     ctrl = SimpleNamespace(domain_id=231, discovery_range="LOCALHOST")
     node = SimpleNamespace(context=SimpleNamespace(get_domain_id=lambda: 231), get_node_names=list)
@@ -101,6 +144,16 @@ def test_both_fcu_endpoint_owners_and_no_remote_links_or_media(monkeypatch):
         lambda args, **kw: "\n".join(udp if args[1] == "-Hnup" else rows),
     )
     assert isolation.verify_sockets(processes, ctrl, node)["devices"] == ["lo"]
+    valid = rows.copy()
+    for i, row in enumerate(valid):
+        for invalid in (
+            [], [row, row], [row.partition(" users:")[0]], [row.replace("pid=", "pid=9")],
+            [row.replace("users:(", 'users:(("other",pid=87,fd=9),')], [row.replace(":321", ":322")],
+        ):
+            rows[:] = valid[:i] + invalid + valid[i + 1:]
+            with pytest.raises(RuntimeError, match="归属"):
+                isolation.verify_sockets(processes, ctrl, node)
+    rows[:] = valid
     processes["sitl"].pid = 2
     with pytest.raises(RuntimeError, match="归属"):
         isolation.verify_sockets(processes, ctrl, node)

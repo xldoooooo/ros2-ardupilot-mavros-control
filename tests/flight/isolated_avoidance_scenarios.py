@@ -82,6 +82,8 @@ class Flight:
         require(manifest["station_id"] == session.id and manifest["mode"] == "sitl"
                 and gate["domain"] == 231 and gate["discovery"] == "LOCALHOST" and gate["devices"] == ["lo"]
                 and not gate["upstream"] and not gate["media"] and gate["prearm"], "未确认本次隔离预检")
+        if session.options["native_planner"]:
+            require(gate.get("scan_publishers") == 1, "未核实唯一仿真扫描源")
         s, self.instance, self.generation, self.grant = session.command_context()
         require(self.instance and self.generation and self.grant and not s.flight_active, "初始授权或待机状态不符")
         self.confirmed = {"confirmed_generation": self.generation, "confirmed_lease_generation": self.grant}

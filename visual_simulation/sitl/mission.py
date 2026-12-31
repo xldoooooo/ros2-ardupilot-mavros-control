@@ -249,6 +249,12 @@ class Mission:
             raise RuntimeError("飞前 Odin 会话、滑窗或修正状态与空初始条件不符")
         self.poll_control()
         gates = verify_sockets(self.stack.processes, self.ctrl, self.node)
+        if self.options["native_planner"]:
+            # Reject competing sources even if the planner reports a fresh cloud.
+            count = self.node.count_publishers("/simulation/scan")
+            if count != 1:
+                raise RuntimeError(f"原生规划要求唯一的仿真扫描源，当前有 {count} 个")
+            gates["scan_publishers"] = count
         self.poll_control()
         gates.update(
             interface_version=snap.interface_version,

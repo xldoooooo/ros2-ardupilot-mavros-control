@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import select
 import signal
 import socket
@@ -334,15 +335,20 @@ def verify_sockets(processes, controller, node):
     ):
         raise RuntimeError("仿真 ROS context 不匹配")
     links = subprocess.check_output(["ss", "-Hntp", "state", "established"], text=True)
+    rows = [line.split(maxsplit=4) for line in links.splitlines()]
+    if any(len(row) < 4 for row in rows):
+        raise RuntimeError(f"无法核实 TCP 端点归属\n{links}")
     # Match the *same* connection in both directions, including the ephemeral port.
     for port, peer in ((5762, processes["mavros"].pid), (5760, os.getpid())):
         address = f"127.0.0.1:{port}"
-        servers = [row for row in links.splitlines() if row.split()[2] == address]
-        clients = [row for row in links.splitlines() if row.split()[3] == address]
+        servers = [row for row in rows if row[2] == address]
+        clients = [row for row in rows if row[3] == address]
+        # ss can list several processes for a shared socket. Require exactly the intended owner.
         if (len(servers) != 1 or len(clients) != 1
-                or f'pid={processes["sitl"].pid},' not in servers[0]
-                or f"pid={peer}," not in clients[0]
-                or servers[0].split()[3] != clients[0].split()[2]):
+                or len(servers[0]) != 5 or len(clients[0]) != 5
+                or re.findall(r"\bpid=(\d+),", servers[0][4]) != [str(processes["sitl"].pid)]
+                or re.findall(r"\bpid=(\d+),", clients[0][4]) != [str(peer)]
+                or servers[0][3] != clients[0][2]):
             raise RuntimeError(f"未核实 {address} 唯一端点或归属进程\n{links}")
     datagrams = subprocess.check_output(["ss", "-Hnup", "state", "established"], text=True)
     for kind, connections in (("TCP", links), ("UDP", datagrams)):

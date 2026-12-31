@@ -21,6 +21,49 @@ def _spec():
     return prepare("sitl", "cylinder", None, cfg, 42, manual=True)
 
 
+def test_field_aircraft_selection_cannot_change_the_isolated_planner_launch(tmp_path, monkeypatch):
+    """Inspect the command at the spawn boundary. Nothing from the overlay is executed."""
+    from visual_simulation.sitl import stack
+
+    monkeypatch.setenv("AIRCRAFT_ID", "uav001")
+    monkeypatch.setenv("VISUAL_SIM_STACK", str(tmp_path))
+    planner = tmp_path / "native planner"
+    (tmp_path / "planner-root").write_text(str(planner))
+    config = tmp_path / "config/aircraft/simulation/avoidance/planner.yaml"
+    monkeypatch.setattr(stack, "sha256", Mock(return_value="test-digest"))
+    spec = _spec()
+    graph = stack.Stack(SimpleNamespace(path=tmp_path, manifest=spec, update=spec.update), tmp_path)
+    graph.spawn = Mock()
+    graph.start_planner()
+
+    graph.spawn.assert_called_once()
+    name, args = graph.spawn.call_args.args
+    assert name == "planner" and args[-2:] == [planner, config]
+    script = args[2]
+    assert "ros2 launch avoidance_bridge avoidance.launch.py" in script
+    assert 'config:="$2"' in script and "coordinate_mode:=identity" in script
+    assert "cloud:=/simulation/scan" in script and "odom:=/mavros/local_position/odom" in script
+    assert spec["planner"]["mode"] == "identity" and spec["planner"]["cloud"] == "/simulation/scan"
+
+
+def test_missing_planner_blocks_only_the_explicit_native_session(tmp_path, monkeypatch):
+    """Use an empty overlay to exercise the actual planner probe without contacting a host."""
+    from visual_simulation.sitl import isolation, versions
+    from visual_simulation.station_settings import prepare_session
+
+    monkeypatch.setenv("VISUAL_SIM_STACK", str(tmp_path))
+    monkeypatch.setattr(isolation, "runtime_paths", lambda backend: (None, {"VISUAL_SIM_STACK": str(tmp_path)}, []))
+    monkeypatch.setattr(isolation, "probe_namespace", Mock())
+    monkeypatch.setattr(versions, "visual_issues", Mock(return_value=[]))
+    monkeypatch.setattr("visual_simulation.session.check_storage", Mock())
+    straight = prepare_session(tmp_path, {})
+    assert straight.strategies.keys() == {"straight"} and straight.options["video"]["backend"] == "none"
+    with pytest.raises(ValueError, match="未找到原生规划器.*VISUAL_SIM_AVOIDANCE=1"):
+        prepare_session(tmp_path, {"scene": "cylinder"})
+    checked = versions.visual_issues.call_args.args[1]
+    assert checked["native_planner"] and checked["strategy"] == "hover_on_obstacle"
+
+
 def test_isolated_room_validation_and_scan_allowance():
     spec = _spec()
     assert spec["camera"] is None and spec["scene"]["name"] == "cylinder"
@@ -80,7 +123,9 @@ def test_first_return_occlusion_caps_and_fixed_world_sector_with_separate_regist
     np.testing.assert_allclose(ret, [[6., .5, 1.]])
     ret = scan(pose, estimate, rays[:1], walls, mount, rng, room=demo.bounds)
     np.testing.assert_allclose(ret, [[1.5, -4., 1.]])
-    assert not len(scan([7., *pose[1:]], pose, rays, walls, mount, rng, room=demo.bounds))
+    # An outside sensor sees unknown space even when its rays point back into the room.
+    outside = scan([7., *pose[1:]], pose, np.vstack([rays, -rays]), walls, mount, rng, room=demo.bounds)
+    assert outside.shape == (0, 3)
 
 
 def test_swept_contact_uses_the_round_surface_and_only_applied_intervals(tmp_path):
@@ -135,6 +180,7 @@ def test_published_cloud_execution_and_rewind_share_the_same_samples(source, tmp
     now = 1_000_000_000
     monkeypatch.setattr(lidar, "time", SimpleNamespace(time_ns=lambda: now))
     node, rec = source.node, source.rec
+    assert node.create_publisher.call_args.args[1] == "/simulation/scan"
     parked = [0., 0., 0., 0., 0., 0.]
     node.feed.scan = now, parked, parked
     source.publish()
@@ -173,6 +219,7 @@ def test_published_cloud_execution_and_rewind_share_the_same_samples(source, tmp
     source.publish()
     view.seek(rec, 1.21)
     assert view.lines is view.cylinder is None
+    np.testing.assert_allclose(view.xyz[len(view.xyz) // 2], [6., 0., 0.])
     view.seek(rec, 1.105)
     assert view.cylinder and view.lines[-1, 0] == 3.
     view.seek(rec, 1.13)

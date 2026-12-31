@@ -25,6 +25,9 @@ from . import STATION_DRIVERS
 from .isolation import FCU_URL, check_namespace, workspace
 from .parameters import HOME, REQUIRED, fcu_parameters
 
+# Odin normally starts before the FDM tap and the simulator. Other helpers do not own FCU ports.
+_FCU_START = {"odin", "tap", "sitl"}
+
 
 class Stack:
     """Only terminate processes created by this experiment; never stop existing services."""
@@ -97,6 +100,11 @@ class Stack:
 
     def spawn(self, name, args, **kwargs):
         """Capture exact command line, process identity and a separate log per component."""
+        # Only the first flight process needs empty ports. The running FCU will listen on both.
+        if name in _FCU_START and _FCU_START.isdisjoint(self.commands):
+            check_namespace()
+            if subprocess.check_output(["ss", "-Hntl", "sport = :5760 or sport = :5762"]).strip():
+                raise RuntimeError("隔离区中已有飞控端口监听（5760 或 5762），拒绝启动仿真")
         command = list(map(str, args))
         # Never hold up the FDM consumer hashing an already running SITL binary.
         digest = sha256(command[0])
