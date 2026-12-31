@@ -323,7 +323,7 @@ class Session:
             problems.append(("已确认落地停桨，" if self.landed is True else "") + archive)
             if writer_error:
                 problems.append(str(writer_error))
-        if self._snapshot.armed and self.landed is not True:
+        if (self._snapshot.flight_active or self.terminal == "complete") and self.landed is not True:
             problems.append("仿真停止时未确认落地和解除武装")
         cancelled = self.terminal == "cancelled" and code in (0, 130)
         orderly = self.stopping and (cancelled or (self.terminal == "complete" and code == 0))

@@ -244,6 +244,11 @@ class VehicleSnapshot:
     calibration_service_error: str = ""
     calibration_service_warning: str = ""
 
+    @property
+    def flight_active(self) -> bool:
+        """包括已开始起飞但尚未解锁的阶段。返回假仍需核对连接与落地证据。"""
+        return self.armed or self.controller_active or self.active_mode is not FlightMode.IDLE
+
     def tag_search_error(self) -> str:
         """只有主动请求额外移动的校准任务需要检查此能力。"""
         if not self.onboard_available or self.endpoint_conflict:

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 
 from .config import INTERFACE_VERSION
-from .models import FlightMode, VehicleSnapshot
+from .models import VehicleSnapshot
 from .upstream.sequence import StationTask
 
 
@@ -28,8 +28,7 @@ def can_prepare_hardware(snapshot: VehicleSnapshot) -> bool:
     return (
         snapshot.onboard_available and not snapshot.endpoint_conflict
         and snapshot.interface_version == INTERFACE_VERSION and snapshot.control_authority
-        and snapshot.connected and snapshot.on_ground and not snapshot.armed
-        and snapshot.active_mode is FlightMode.IDLE and not snapshot.controller_active
+        and snapshot.connected and snapshot.on_ground and not snapshot.flight_active
         and not snapshot.reboot_in_progress and not snapshot.origin_pending and snapshot.height_ready
     )
 
@@ -103,7 +102,7 @@ class ConnectionWorkflow:
             return "连接、维护或任务尚未完成，请先等待或明确断开"
         if confirming:
             return "请先完成当前确认或倒计时"
-        if snapshot.armed or snapshot.controller_active or snapshot.active_mode is not FlightMode.IDLE:
+        if snapshot.flight_active:
             return "当前飞行尚未结束，不能切换到仿真"
         has_session = self._state.active or self._state.mode != "none" or snapshot.connected or snapshot.onboard_available
         if has_session and (not snapshot.onboard_available or not snapshot.connected or not snapshot.on_ground

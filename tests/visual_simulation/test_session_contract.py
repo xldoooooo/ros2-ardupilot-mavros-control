@@ -15,7 +15,7 @@ from ground_station_core.command_results import (
 from ground_station_core.command_transport import CommandEndpoints, ServiceEndpoint
 from ground_station_core.config import INTERFACE_VERSION
 from ground_station_core.event_log import EventLog
-from ground_station_core.models import CommandResult, VehicleSnapshot
+from ground_station_core.models import CommandResult, FlightMode, VehicleSnapshot
 from ground_station_core.ros_controller import GroundStationRosController
 from ground_station_core.waypoint_io import Waypoint
 from visual_simulation.session import Session
@@ -118,6 +118,25 @@ def test_reconnect_or_new_grant_cannot_reuse_authorization(pair, change):
     server.mission._gate.assert_not_called()
 
 
+@pytest.mark.parametrize("during_gate", [False, True])
+def test_pending_takeoff_before_arming_cannot_be_repeated(pair, during_gate):
+    client, server = pair
+    client.request_takeoff(1.2, *_PROFILE, **_CONFIRM)
+    request = packets.receive(server.channel)
+
+    def starting():
+        server.ctrl.snapshot.return_value = replace(server.ctrl.snapshot(), active_mode=FlightMode.TAKEOFF)
+
+    if during_gate:
+        server.mission._gate.side_effect = starting
+    else:
+        starting()
+    with pytest.raises(ValueError, match="重复起飞"):
+        link._dispatch(server.mission, request, server.channel)
+    assert server.mission._gate.call_count == int(during_gate)
+    server.ctrl.request_takeoff.assert_not_called()
+
+
 def test_actual_enqueue_receives_original_grant_for_every_command(pair, monkeypatch):
     client, server = pair
     monkeypatch.setattr(link, "verify_sockets", lambda *_: None)
@@ -134,6 +153,8 @@ def test_actual_enqueue_receives_original_grant_for_every_command(pair, monkeypa
         request = packets.receive(server.channel)
         assert request["number"] == ticket and request["client_instance"] == ctrl.client_instance
         link._dispatch(server.mission, request, server.channel)
+        if action == "request_takeoff":
+            assert server.mission.flight_requested is True
         kwargs = getattr(ctrl, action).call_args.kwargs
         assert _CONFIRM.items() <= kwargs.items()
         if action in ("request_takeoff", "request_waypoints"):
@@ -327,6 +348,26 @@ def test_full_writer_still_cancels_with_half_close(pair):
         client._accept(row)
     assert not client._pending
     assert all(not result.success for result in client.results_after(0))
+
+
+def test_stop_drains_the_takeoff_terminal_generated_by_protective_land(pair):
+    client, server = pair
+    ticket = client.request_takeoff(1.2, *_PROFILE, **_CONFIRM)
+    server.tickets[67] = packets.receive(server.channel)
+    client.channel.shutdown(socket.SHUT_WR)
+    server.mission._landed.return_value = False
+    progress = CommandResult(1, 67, "takeoff", True, "起飞中", final=False,
+                             source_id=client.source_id, lease_generation=45)
+    final = replace(progress, sequence=2, final=True, success=False, message="已被降落覆盖")
+    server.ctrl.results_after.side_effect = lambda seq: (
+        [progress] if not seq else [final] if server.mission.settle_flight.called else []
+    )
+    assert server.stop()[0] == "cancelled"
+    assert not server.tickets
+    for _ in range(2):
+        client._accept(packets.receive(client.channel))
+    assert client.wait_for_result(ticket, 0) == replace(final, ticket=ticket)
+    assert not client._pending
 
 
 def test_close_clears_pending_without_claiming_a_flight_outcome(pair):

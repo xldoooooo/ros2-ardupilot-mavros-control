@@ -13,7 +13,7 @@ from unittest.mock import Mock
 import pytest
 
 from ground_station_core.config import INTERFACE_VERSION
-from ground_station_core.models import VehicleSnapshot
+from ground_station_core.models import FlightMode, VehicleSnapshot
 from ground_station_core.waypoint_io import Waypoint
 from visual_simulation import session
 from visual_simulation.sitl import isolation
@@ -390,10 +390,12 @@ def test_late_timeline_failure_does_not_erase_landing_evidence(tmp_path):
     assert "已确认落地" in error and "归档失败" in error and "时间线写入失败" in error
 
 
-def test_complete_archive_cannot_confirm_an_interrupted_landing(tmp_path):
+@pytest.mark.parametrize("armed", [True, False])
+def test_complete_archive_cannot_confirm_an_interrupted_landing(tmp_path, armed):
     visual = session.Session(tmp_path, experiment="timed")
     visual.path, visual.id, visual.stopping = tmp_path, "test", True
-    visual._snapshot = _snapshot(0)
+    mode = FlightMode.IDLE if armed else FlightMode.TAKEOFF
+    visual._snapshot = replace(_snapshot(0), armed=armed, active_mode=mode)
     (tmp_path / "manifest.json").write_text(json.dumps({
         "station_id": "test", "status": "cancelled", "landed": False, "archive_status": "complete",
     }))

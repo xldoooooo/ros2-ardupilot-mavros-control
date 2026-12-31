@@ -12,6 +12,8 @@ import time
 import traceback
 from contextlib import contextmanager, suppress
 
+from ground_station_core.models import FlightMode, VehicleSnapshot
+
 from ..recording import Recorder, write_json
 from . import STATION_DRIVER
 from .isolation import (
@@ -24,6 +26,16 @@ from .isolation import (
 )
 from .parameters import write_configs
 from .stack import Stack, Telemetry
+
+
+def _valid_status(snapshot: VehicleSnapshot) -> bool:
+    """Use the controller's freshness checks. A stale status clears armed but retains on_ground."""
+    return (snapshot.onboard_available and snapshot.connected
+            and not snapshot.endpoint_conflict and not snapshot.reboot_in_progress)
+
+
+def _grounded(snapshot: VehicleSnapshot) -> bool:
+    return _valid_status(snapshot) and snapshot.on_ground and not snapshot.flight_active
 
 
 class Mission:
@@ -43,6 +55,8 @@ class Mission:
         self.media = None
         self.inspections = []
         self.disconnected = False
+        self._settled: bool | None = None
+        self.flight_requested = False  # Includes requests still waiting for their first status.
         # A station replaces the pipe check with its ordered STOP/EOF and takeover pump.
         self.poll_control = check_stop
         self.sorties = 0
@@ -205,12 +219,13 @@ class Mission:
         if not (
             snap.local_position_valid
             and snap.control_authority
-            and snap.connected
+            and _valid_status(snap)
             and snap.thrust_mode_verified
-            and not snap.endpoint_conflict
             and not snap.setpoint_conflict
         ):
             raise RuntimeError("本地控制、定位或唯一端点未就绪")
+        if snap.flight_active:
+            raise RuntimeError("已有飞行或启动任务，禁止重复起飞")
         if self.node.feed.error or not self.node.ekf_rows or not self.node.bridge_rows:
             raise RuntimeError("缺少独立传感器、定位桥或 EKF 样本")
         ext = self.node.extnav
@@ -259,7 +274,7 @@ class Mission:
                 gates.update(configured_tag_ids=configured, required_tag_ids=sorted(required),
                              plan_hash=self.rec.manifest["scene"]["inspection_plan"]["plan_hash"])
             if self.media.plan:
-                if self.sorties and (self.node.tag.window_count or not snap.on_ground or snap.armed
+                if self.sorties and (self.node.tag.window_count or not _grounded(snap)
                                      or self.node.tag.automatic_owner
                                      or ext.revision != self.inspections[-1]["revision"]):
                     raise RuntimeError("前轮巡检尚未可靠复位，禁止起飞")
@@ -306,7 +321,8 @@ class Mission:
         try:
             self.finish(self.ctrl.request_set_rates(), 25)
         except RuntimeError as exc:
-            if "频率配置" not in str(exc) or self.ctrl.snapshot().armed:
+            snapshot = self.ctrl.snapshot()
+            if "频率配置" not in str(exc) or not _valid_status(snapshot) or snapshot.flight_active:
                 raise
             # MAVROS can time out while the FCU is initializing under concurrent load.
             # Retry only the idempotent rate setup, never a flight request.
@@ -418,11 +434,10 @@ class Mission:
                 self.media.begin()
                 self._gate()
             self._fly(self.media.route.waypoints, profile)
-            snapshot = self.ctrl.snapshot()
-            landed = snapshot.on_ground and not snapshot.armed
+            landed = self._landed()
             summary = self._complete_delivery(landed, None)
             if not landed:
-                raise RuntimeError("上轮未落地停桨，禁止复飞")
+                raise RuntimeError("上轮未确认落地停桨和任务结束，禁止复飞")
             if scenario in REJECTED:
                 expected = sum(p.is_inspection for p in self.media.route.waypoints)
                 if (summary["terminal"] != "0D" or not summary["rejected_transfer_only"]
@@ -440,15 +455,16 @@ class Mission:
             if error:
                 raise RuntimeError(error)
         height = points[0].z
-        self.finish(self.ctrl.request_takeoff(height, *profile))
-        self.wait(
-            lambda: (
-                abs(self.ctrl.snapshot().z - height) < 0.08
-                and math.hypot(self.ctrl.snapshot().vx, self.ctrl.snapshot().vy) < 0.07
-            ),
-            35,
-            "起飞悬停",
-        )
+        ticket = self.ctrl.request_takeoff(height, *profile)
+        self.flight_requested = True
+        self.finish(ticket)
+
+        def hovering():
+            snapshot = self.ctrl.snapshot()
+            return (_valid_status(snapshot) and snapshot.armed and snapshot.local_position_valid
+                    and abs(snapshot.z - height) < 0.08 and math.hypot(snapshot.vx, snapshot.vy) < 0.07)
+
+        self.wait(hovering, 35, "起飞悬停")
         if self.options["baseline_hold_s"]:
             self.finish(self.ctrl.request_waypoints(tuple(points[:1]), *profile))
             self.hold_start = time.monotonic()
@@ -482,43 +498,77 @@ class Mission:
         self.wait(self._landed, 10, "SITL 降落确认")
 
     def _landed(self):
-        """Require both ground and disarm in the same controller observation."""
-        snapshot = self.ctrl.snapshot()
-        return snapshot.on_ground and not snapshot.armed
+        """Require fresh ground, disarm and idle evidence in the same controller observation."""
+        return _grounded(self.ctrl.snapshot())
 
-    def close(self):
-        """Observe fault recovery, then freeze the landing evidence before stopping ROS."""
+    def _protect_landing(self):
+        """Bound observation, any one cleanup request and post-release confirmation together."""
+        started = time.monotonic()
+        deadline = started + 65  # Leave room for ROS shutdown within the station's 75 s grace.
+
+        def ready():
+            if not self.ctrl.preview_samples(started):
+                return None
+            snapshot = self.ctrl.snapshot()
+            if _grounded(snapshot):
+                return snapshot
+            # Give the onboard fault response its existing head start before issuing LAND.
+            if (self.gated and time.monotonic() >= started + 3 and _valid_status(snapshot) and snapshot.armed
+                    and snapshot.control_authority and snapshot.active_mode is not FlightMode.LAND
+                    and snapshot.autopilot_mode != "LAND"):
+                return snapshot
+            return None
+
+        if not self.disconnected:
+            snapshot = self.wait(ready, deadline - time.monotonic(), "保护降落确认")
+            if snapshot.armed:
+                try:
+                    self.finish(self.ctrl.request_land(), min(50, deadline - time.monotonic()))
+                except (RuntimeError, OSError, ValueError) as exc:
+                    # A rejected cleanup command can coincide with an onboard LAND.
+                    self.rec.event("cleanup", str(exc))
+            self.ctrl.release_control()
+
+        # An idle frame can precede processing of a pending TAKEOFF. Fence the old
+        # grant and observe the actual onboard state again before stopping ROS.
+        released = time.monotonic()
+
+        def settled():
+            if not self.ctrl.preview_samples(released):
+                return False
+            snapshot = self.ctrl.snapshot()
+            return _grounded(snapshot) and not snapshot.lease_active
+
+        label = "失联保护降落" if self.disconnected else "保护降落确认"
+        self.wait(settled, deadline - released, label)
+
+    def settle_flight(self):
+        """Freeze flight evidence once, keeping ROS and the receipt channel available during STOP."""
+        if self._settled is not None:
+            return self._settled
         self.cleaning = True
+        snapshot = self.ctrl.snapshot()
+        if self.gated and snapshot.flight_active:
+            self.flight_requested = True
         if self.disconnected:
             self.ctrl.release_control()
             self.rec.event("lease_lost", "地面端断开，已停止续租，不代发控制命令")
-            if self.ctrl.snapshot().armed:
-                try:
-                    self.wait(self._landed, 65, "失联保护降落")
-                    self.rec.event("landed", "机载保护已落地")
-                except (RuntimeError, OSError) as exc:
-                    self.rec.event("cleanup", str(exc))
-        elif self.gated and self.ctrl.snapshot().armed:
+        landed = self.gated and _grounded(snapshot)
+        if self.flight_requested:
             try:
-                # Observe any actual LAND response to the fault before requesting cleanup.
-                deadline = time.monotonic() + 3
-                self.wait(
-                    lambda: time.monotonic() >= deadline or not self.ctrl.snapshot().armed,
-                    5,
-                    "退出前保护观察",
-                )
-                snapshot = self.ctrl.snapshot()
-                if snapshot.armed and snapshot.autopilot_mode != "LAND":
-                    self.finish(self.ctrl.request_land(), 50)
+                self._protect_landing()
             except (RuntimeError, OSError, ValueError) as exc:
-                self.rec.event("cleanup", str(exc))
-            try:
-                # A rejected cleanup command can coincide with an onboard LAND.
-                self.wait(self._landed, 50, "保护降落确认")
-                self.rec.event("landed", "SITL 已确认落地")
-            except (RuntimeError, OSError, ValueError) as exc:
-                self.rec.event("cleanup", str(exc))
-        landed = self._landed()
+                landed = False
+                self.rec.event("cleanup", f"未确认落地停桨和任务结束 · {exc}")
+            else:
+                landed = True
+                self.rec.event("landed", "机载保护已落地" if self.disconnected else "SITL 已确认落地")
+        self._settled = landed
+        return landed
+
+    def close(self):
+        """Stop ROS only after the landing evidence and late command outcomes are settled."""
+        landed = self.settle_flight()
         self.ctrl.stop()
         write_json(
             self.rec.path / "controller.json",
@@ -619,7 +669,7 @@ def run(spec):
         except Exception as exc:  # noqa: BLE001 - preserve the primary cause and continue cleanup.
             with suppress(BrokenPipeError):
                 traceback.print_exc()
-            status, error = "failed", error or str(exc)
+            status, error = "failed", error if status == "failed" and error else str(exc)
             rec.event("cleanup", str(exc))
 
     try:
@@ -673,6 +723,8 @@ def run(spec):
             landed = False
             with cleanup_step():
                 landed = mission.close()
+            if mission.flight_requested and not landed and status != "failed":
+                status, error = "failed", "SITL 未确认落地停桨和任务结束"
             if station_fd is not None:
                 with cleanup_step():
                     rec.update(flight_status=status, landed=landed, disconnected=mission.disconnected)

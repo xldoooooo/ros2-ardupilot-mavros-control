@@ -286,17 +286,20 @@ def _dispatch(mission, command, channel):
     if op in ("takeoff", "waypoints"):
         confirmed["confirmed_navigation"] = tuple(command["navigation"])
     if op == "takeoff":
-        if before.armed:
+        if before.flight_active:
             raise ValueError("已在执行飞行，拒绝重复起飞")
         mission._gate()
         snapshot = _authorized(ctrl, command)
-        if snapshot.armed:
+        if snapshot.flight_active:
             raise ValueError("自检期间已开始飞行，拒绝重复起飞")
         _ready(mission, command["profile"], snapshot)
         x, y, _, yaw = snapshot.task_pose
         _check_layout_path(rec, snapshot, [{"x": x, "y": y, "z": command["height"], "yaw_deg": math.degrees(yaw)}])
         mission.poll_control()
-        return ctrl.request_takeoff(command["height"], *command["profile"], **confirmed)
+        ticket = ctrl.request_takeoff(command["height"], *command["profile"], **confirmed)
+        # The last IDLE sample can predate an accepted takeoff still in flight to the FCU.
+        mission.flight_requested = True
+        return ticket
     if op == "land":
         return ctrl.request_land(**confirmed)
     if op == "hover":
@@ -624,6 +627,13 @@ class _Link:
             self._reject(request, "主动停止仿真，命令未发送")
         if self.started:
             self._receipts()
+        interrupted = (not self.started or bool(self.queue) or bool(self.tickets)
+                       or self.cancelled_dispatch or not self.mission._landed())
+        if self.started and (self.tickets or self.capture_routes):
+            # Protective LAND can produce the final result of a previously accepted takeoff.
+            self._flush()
+            self.mission.settle_flight()
+            self._receipts()
         for ticket, request in self.tickets.items():
             self.rec.event("unresolved", "停止时缺少可靠终态，结果未知", ticket=ticket, number=request["number"])
         while self.replies:
@@ -632,7 +642,7 @@ class _Link:
             if self.replies and not select.select([], [self.channel], [], 2.5)[1]:
                 self.rec.event("unresolved", "回执通道已阻塞，未送达终态见时间线", count=len(self.replies))
                 return "cancelled", "停止时回执未全部送达"
-        if not self.started or self.queue or self.tickets or self.cancelled_dispatch or self.ctrl.snapshot().armed:
+        if interrupted:
             return "cancelled", "ground_station 在初始化、飞行或命令执行中结束会话"
         return "complete", None
 
