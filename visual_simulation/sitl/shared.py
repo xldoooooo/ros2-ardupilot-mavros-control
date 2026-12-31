@@ -7,7 +7,6 @@ server is started. Every reader sees a non-device address unique to this run.
 import socket
 import sys
 import threading
-import time
 from dataclasses import replace
 from inspect import getfile
 from pathlib import Path
@@ -127,7 +126,7 @@ class SharedCamera:
         self.received += 1
         self.missing += seq - self.last - 1
         self.last = seq
-        mono = time.monotonic_ns() - (time.time_ns() - row["sample_ns"])
+        mono = row["sample_mono_ns"]
         row["mono_ns"] = mono
         self.source.offer(Frame(seq, mono, row["stamp_ns"], data, gray=gray), (self.received, 0, self.missing))
         return True

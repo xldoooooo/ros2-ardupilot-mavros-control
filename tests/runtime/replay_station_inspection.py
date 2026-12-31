@@ -147,7 +147,12 @@ def test_two_inspections_on_one_station(monkeypatch, mode):
                 runs.append((staged, run, profile))
                 wait(lambda run=run: status(run, "0D") or peer.stream_ready())
                 wait(lambda run=run: status(run, "0D") or status(run, "08"))
-                assert not status(run, "0D")
+                # 临时记录在退出时回收，失败时同时保留机载原文和上位机摘要。
+                assert not status(run, "0D"), (
+                    status(run, "0D"), session.snapshot().status_message,
+                    [(r.command, r.message) for r in session.results_after(0) if r.final][-6:],
+                    [event.message for event in window.event_log.snapshot()[-8:]],
+                )
                 terminal, = status(run, "08")
                 assert len(status(run, "07")) == 1
                 assert peer.download(terminal["data"]["videoPath"]) == peer.video.read_bytes()

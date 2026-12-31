@@ -21,10 +21,10 @@
 | --- | --- |
 | 飞控日志 | `clock=fcu_log`，`t=(TimeUS-start_us)/10⁶`。保留原始 `source_us`。位姿的 `stamp_ns` 和 `arrival_ns` 均为日志时刻，表示记录可用，不代表现场接收测量。虚拟图像采样取该位姿时间，延迟和时钟偏差来自相机模型 |
 | ArduPilot 动力学 | [tap.py](sitl/tap.py) 取 JSON Master 旁路报文，记录原始 `source_s`、序号、接收 Unix ns。仿真步长约 833 µs，每三步采一条。闭环不采用该通道的 PWM，要求读回 `SIM_JSON_MASTER=0` |
-| [SampleClock](sitl/clock.py) | 先估计至少 150 ms 的相位，保留 0.5 s 滚动窗口。每 50 ms 取 `接收时刻−源时刻` 中位数，每步相位调整不超过源间隔的 10%。跳过倒退和重复源戳，拟合结果为采样 `stamp_ns`。突发到达时部分估计采样戳可略晚于接收戳 |
+| [SampleClock](sitl/clock.py) | 先估计至少 150 ms 的相位，保留 0.5 s 滚动窗口。每 50 ms 取 `接收时刻−源时刻` 中位数，每步相位调整不超过源间隔的 10%。跳过倒退和重复源戳，用同一原生时刻分别拟合系统时间和单调时间。`stamp_ns` 属于 ROS 系统时间，`sample_mono_ns` 用于排队，动力学接收端的 `monotonic_ns` 用于核对时钟。系统时间回拨会写入 `clock_step`，跨段不直接相减系统时间戳。突发到达时部分估计采样戳可略晚于接收戳 |
 | SIM_STATE | 无源采样时间，`sample_ns=null`。只用接收时间统计传输。离线在 ±250 ms 内按四元数、速度、角速度唯一配对运动样本，舍去静止和歧义匹配。位置保留给独立误差核算 |
-| 虚拟图像 | `sample_ns` 为物理曝光时刻，`t` 以此为准。`stamp_ns` 可另注入时钟偏差。`delay_s` 是目标交付延迟，实际延迟 `latency_s=(arrival_ns−sample_ns)×10⁻⁹`。闭环取完成编码、调度后的实际发布时刻，另记 `subscribed` 表示当时有无订阅者 |
-| raw / corrected / extnav | raw 保存源采样和实际交付时刻，闭环的交付时刻在发布端取。桥的 corrected 及 vision 保留原始源戳。`aux_pose` 和 `aux_velocity` 使用桥的辅助发布时间，不能替代源戳 |
+| 虚拟图像 | `sample_ns` 为物理曝光时刻，`t` 以此为准。`stamp_ns` 可另注入时钟偏差。`delay_s` 是目标交付延迟，闭环实际延迟 `latency_s=(arrival_mono_ns−sample_mono_ns)×10⁻⁹`，旧记录保留原有系统时间差。闭环取完成编码、调度后的实际发布时刻，另记 `subscribed` 表示当时有无订阅者 |
+| raw / corrected / extnav | raw 保存源采样和实际交付时刻，闭环在发布端同时取系统和单调时刻 `arrival_ns`、`arrival_mono_ns`。桥的 corrected 及 vision 保留原始源戳。`aux_pose` 和 `aux_velocity` 使用桥的辅助发布时间，不能替代源戳 |
 | EKF、控制及事件 | MAVROS 用其 ROS Header，参考与控制取同一 `TrackingSample` 的源戳和序列号。服务日志取日志内时区时间，融合诊断取 `event_ns`。阶段时刻描述观测到的状态，不倒推状态机内部切换时刻 |
 
 [Recording](recording.py) 增量读取完整 JSON 行，未写完的末行留给下次刷新。每个流按 `t` 稳定排序，同戳查最后到达的完整行。`at` 仅回看，默认最老 250 ms，`valid=false` 切断连续性。位置与航向评分只在真值覆盖内插值，左右真值各不超过 20 ms，航向先展开，误差再绕回。修正、ACK、状态和控制跳变不做平滑。缺测或证据不全写 `null`、空列或缺项，曲线留白。标识符 0 可以是有效的 Tag ID。

@@ -159,7 +159,7 @@ def test_mixed_rate_originals_video_and_receipts(tmp_path, mode, monkeypatch):
                 name = row["camera_id"]
                 jpeg = cv2.imencode(".jpg", np.full((96, 160, 3), 10*i + len(name), np.uint8))[1].tobytes()
                 row.update(frame=i, t=i/60, source_s=i/60, source_ns=row["exposure_ns"], sample_delta_ns=0,
-                           session_id=clock.session_id, rig_hash=digest, sample_ns=i, stamp_ns=i,
+                           session_id=clock.session_id, rig_hash=digest, sample_ns=i, sample_mono_ns=i, stamp_ns=i,
                            width=160, height=96, occluded=False, T_world_camera=np.eye(4).tolist(),
                            future_stage_ms=1.25, **diagnostics,
                            sha256=hashlib.sha256(jpeg).hexdigest(), jpeg_bytes=len(jpeg))

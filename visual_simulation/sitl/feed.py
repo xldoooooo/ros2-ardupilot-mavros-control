@@ -55,6 +55,9 @@ class Feed:
         self.channel = self.archive = None
         self.error = None
         self.clock = SampleClock()
+        # Unix time can step during a WSL session. Fit delivery on the tap's
+        # independent monotonic axis so clock corrections never stall a sensor.
+        self.delivery_clock = SampleClock()
         self.last = self.gimbal = self.shared = self.scan = None
         self.motor_sample = None
         self.crop = bool(rec.manifest["scene"].get("world", {}).get("crop"))
@@ -170,11 +173,12 @@ class Feed:
         # Waiting for the next real FDM tick is not scheduling latency.
         read_ns = submit_ns = 0
         previous = -1
+        last_receipt = last_mono = 0
         valid = True
         pending = []
         ground = self.rec.manifest["scene"]["ground_z"]
         while not self.stop.is_set():
-            now = time.time_ns()
+            now = time.monotonic_ns()
             while pending and pending[0][0] <= now:
                 _, stamp, observation, exposure_pose = heapq.heappop(pending)
                 if self.delay_until:
@@ -210,6 +214,12 @@ class Feed:
                 continue
             receipt, monotonic_ns, seq = HEADER.unpack_from(data)
             dequeued = time.time_ns()
+            if receipt < last_receipt:
+                offset = (receipt - last_receipt) - (monotonic_ns - last_mono)
+                detail = f"主机时间回拨 {-offset / 1e6:.2f} ms，跨段间隔请按单调时钟复核"
+                self.rec.event("clock_step", detail, seq=seq, change_ns=offset, monotonic_ns=monotonic_ns)
+                print(detail, flush=True)
+            last_receipt, last_mono = receipt, monotonic_ns
             if coalesce:
                 read_ns += max(0, time.monotonic_ns() - max(begin, monotonic_ns))
             packet = json.loads(data[HEADER.size :])
@@ -217,7 +227,8 @@ class Feed:
             previous = seq
             source = packet["timestamp"]
             stamp = self.clock.observe(source, receipt)
-            if stamp is None or seq % DECIMATION:
+            sample_mono_ns = self.delivery_clock.observe(source, monotonic_ns)
+            if stamp is None or sample_mono_ns is None or seq % DECIMATION:
                 continue
             timing = {}
             if coalesce:
@@ -241,12 +252,13 @@ class Feed:
                 arrival_ns=receipt,
                 dequeued_ns=dequeued,
                 monotonic_ns=monotonic_ns,
+                sample_mono_ns=sample_mono_ns,
                 clock="SITL",
                 pose=pose,
                 velocity=velocity,
                 gyro=gyro,
                 quaternion_frd=packet["quaternion"],
-                speed=self.clock.speed,
+                speed=self.delivery_clock.speed,
                 **timing,
             )
             self.last = (source, pose, receipt)
@@ -273,10 +285,11 @@ class Feed:
                 if not valid:
                     self.rec.append("raw", t, valid=False, stamp_ns=stamp, arrival_ns=receipt)
             if observed is not None:
-                due = stamp + round(self.cfg["odin"]["delay_s"] * 1e9)
+                due = sample_mono_ns + round(self.cfg["odin"]["delay_s"] * 1e9)
                 heapq.heappush(pending, (due, stamp, observed, pose))
             if self.rig:
-                self.rig.sample(seq, source, pose, t, stamp, self.clock.speed, gyro, drive, arrival=receipt,
+                self.rig.sample(seq, source, pose, t, stamp, self.delivery_clock.speed, gyro, drive,
+                                arrival=receipt, sample_mono_ns=sample_mono_ns,
                                 blind=self.occluded or "hide_tags" in self.schedule.until,
                                 stopped=self.camera_stopped or "camera_stop" in self.schedule.until)
             if self.exposures is None:
@@ -291,22 +304,23 @@ class Feed:
                 self.rec.append("drops", t, **exposure, reason="model" if exposure["lost"] else "render")
             else:
                 exposure["dropped"] += self.backpressure
+                exposure["sample_mono_ns"] = sample_mono_ns
                 blind = self.occluded or "hide_tags" in self.schedule.until
                 exposure["queued"] = self.jobs.qsize()
                 queued = time.monotonic_ns()
                 raw = self.pool.submit(self._draw, pose, t, blind, self.drive, queued,
                                        exposure["frame"]) if self.gpu else None
                 future = (self.encoding or self.pool).submit(self._render, pose, exposure, t, stamp,
-                                                             self.clock.speed, source, blind, queued, raw)
+                                                             self.delivery_clock.speed, source, blind, queued, raw)
                 self.drive = []
                 self.jobs.put_nowait(future)
 
     def _receipts(self, *, finish=False):
         """Release a scan pose only after the corresponding ROS publish returns."""
-        for stamp, (raw, injection), pose, emitted, published in self.odom.receipts(finish=finish):
+        for stamp, (raw, injection), pose, emitted, published, mono_ns in self.odom.receipts(finish=finish):
             self.rec.append(
                 "raw", self.rec.seconds(stamp), **raw, **injection,
-                stamp_ns=stamp, arrival_ns=emitted, published_ns=published,
+                stamp_ns=stamp, arrival_ns=emitted, published_ns=published, arrival_mono_ns=mono_ns,
                 clock="system", valid=True,
             )
             self.delivered += 1
@@ -351,6 +365,7 @@ class Feed:
         self.frames[row["stamp_ns"]] = (row["frame"], row["t"])
         if self.shared:
             row["shared"] = True
+            mono_ns = time.monotonic_ns()
             emitted = time.time_ns()
             accepted = False
             try:
@@ -369,12 +384,14 @@ class Feed:
             _stamp(msg, row["stamp_ns"])
             msg.format = "jpeg"
             msg.data = data
+            mono_ns = time.monotonic_ns()
             emitted = time.time_ns()
             self.images.publish(msg)
         else:
+            mono_ns = time.monotonic_ns()
             emitted = time.time_ns()
-        row.update(arrival_ns=emitted, subscribed=subscribed, latency_s=(emitted - row["sample_ns"]) * 1e-9,
-                   publish_s=time.perf_counter() - start)
+        row.update(arrival_ns=emitted, arrival_mono_ns=mono_ns, subscribed=subscribed,
+                   latency_s=(mono_ns - row["sample_mono_ns"]) * 1e-9, publish_s=time.perf_counter() - start)
         if self.archive:
             self.archive.submit(row, data)
         self.frame_count += 1
@@ -385,7 +402,7 @@ class Feed:
         pending = []
         future = None
         while True:
-            now = time.time_ns()
+            now = time.monotonic_ns()
             while pending and pending[0][0] <= now:
                 _, _, row, data = heapq.heappop(pending)
                 self._publish(row, data)
@@ -403,7 +420,7 @@ class Feed:
                 continue
             row, data = future.result()
             future = None
-            due = row["sample_ns"] + round(row["delay_s"] * 1e9)
+            due = row["sample_mono_ns"] + round(row["delay_s"] * 1e9)
             heapq.heappush(pending, (due, row["frame"], row, data))
         for _, number, row, _ in pending:
             self.rec.append("drops", row["t"], frame=number, missed=row["missed"], reason="shutdown")

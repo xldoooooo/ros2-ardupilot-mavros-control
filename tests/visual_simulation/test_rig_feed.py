@@ -8,6 +8,7 @@ import queue
 import socket
 import sys
 import threading
+import time
 from collections import defaultdict
 from concurrent.futures import Future
 from contextlib import contextmanager
@@ -28,7 +29,7 @@ from visual_simulation.replay import check_recording
 from visual_simulation.scene import load_scene
 from visual_simulation.sitl.feed import Feed
 from visual_simulation.sitl.odometry import MAX_PENDING, MEASUREMENT, RECEIPT, Publisher
-from visual_simulation.sitl.rig_feed import RigFeed, _AnnotationWorker
+from visual_simulation.sitl.rig_feed import RigFeed, _AnnotationWorker, _Channel
 from visual_simulation.sitl.rig_outputs import (
     PREVIEW_SLOTS,
     CameraTopics,
@@ -221,6 +222,7 @@ def _feed(monkeypatch, tmp_path, cfg, backend):
     monkeypatch.setattr("visual_simulation.sitl.isolation.check_namespace", lambda: None)
     messages = defaultdict(list)
     rec = Recorder(tmp_path, load_scene("factory"), {}, {}, cfg, 42, "sitl")
+    rec.started_mono_ns = time.monotonic_ns()
     feed = Feed(SimpleNamespace(create_publisher=create_publisher, waypoint=0), rec)
     feed.archive = None
     media = feed.rig.media = _Media(tmp_path)
@@ -235,10 +237,38 @@ def _feed(monkeypatch, tmp_path, cfg, backend):
 def _sample(feed, slot, *, stopped=False, age_s=2):
     t = slot / 60
     # Fit a causal, already-due sample time, without sleeping or touching a live clock bridge.
-    stamp = feed.rec.started_ns - round(age_s * 1e9) + round(t * 1e9)
+    offset = round(t * 1e9) - round(age_s * 1e9)
+    stamp = feed.rec.started_ns + offset
     pose = [0, 0, 1, 0, 0, 0]
     drive = {"slot": slot, "source_s": t, "pose": pose}
-    feed.rig.sample(slot, t, pose, t, stamp, 1, [0, 0, 0], drive, stopped=stopped)
+    feed.rig.sample(slot, t, pose, t, stamp, 1, [0, 0, 0], drive,
+                    sample_mono_ns=feed.rec.started_mono_ns + offset, stopped=stopped)
+
+
+@pytest.mark.parametrize("step_ns", [-618_000_000, 618_000_000])
+def test_camera_delay_ignores_wall_clock_steps(monkeypatch, step_ns):
+    """A 30 ms exposure delay survives either direction of a host clock step."""
+    row = {"sample_ns": 10_000_000_000, "sample_mono_ns": 1_000_000_000, "seq": 0, "delay_s": .03}
+    now = row["sample_mono_ns"]
+    clock = SimpleNamespace(time_ns=lambda: row["sample_ns"] + step_ns, monotonic_ns=lambda: now)
+    monkeypatch.setattr("visual_simulation.sitl.rig_feed.time", clock)
+    pixels = Future()
+    pixels.set_result((b"jpeg", None, None))
+    jobs = iter([(pixels, row, None, None), None])
+    delivered = []
+
+    def get(timeout):
+        nonlocal now
+        if timeout is None:
+            return next(jobs)
+        assert timeout == pytest.approx(.03)
+        now += round(timeout * 1e9)
+        raise queue.Empty
+
+    channel = SimpleNamespace(jobs=SimpleNamespace(get=get), decoded=0, _release=lambda: None,
+                              _publish=lambda *args, **kwargs: delivered.append(now))
+    _Channel._deliver(channel)
+    assert delivered == [row["sample_mono_ns"] + 30_000_000]
 
 
 def test_one_physics_snapshot_and_one_jpeg_per_source_tick(monkeypatch, tmp_path):
@@ -259,6 +289,8 @@ def test_one_physics_snapshot_and_one_jpeg_per_source_tick(monkeypatch, tmp_path
         assert poses["gimbal_left"][1, 2] == 1 and poses["gimbal_right"][1, 2] == -1
     rows = [json.loads(line) for line in (tmp_path / "exposures.jsonl").read_text().splitlines()]
     assert len({row["path"] for row in rows}) == 11
+    for row in rows:
+        assert row["latency_s"] == pytest.approx((row["arrival_mono_ns"] - row["sample_mono_ns"]) * 1e-9)
     assert len({row["sha256"] for row in rows if row["frame"] == 0}) == 3
     recording = Recording(tmp_path)
     identity = check_recording(tmp_path, recording.manifest)
@@ -727,8 +759,9 @@ def test_rolling_readout_uses_intermediate_physics_ticks(monkeypatch, tmp_path):
         for tick, yaw in enumerate((0., .1, 0.)):
             pose, source = [0., 0., 1., 0., 0., yaw], tick / 60
             drive = {"pose": pose, "source_s": source}
-            stamp = feed.rec.started_ns - 1_000_000_000 + round(source * 1e9)
-            feed.rig.sample(tick, source, pose, source, stamp, 1, [0., 0., 0.], drive)
+            offset = round(source * 1e9) - 1_000_000_000
+            feed.rig.sample(tick, source, pose, source, feed.rec.started_ns + offset, 1, [0., 0., 0.], drive,
+                            sample_mono_ns=feed.rec.started_mono_ns + offset)
         feed.rig.drain_media()
         assert not feed.error
     # Same pose at the two exposures. The intervening turn must affect row readout.
@@ -780,6 +813,7 @@ def test_native_clock_keeps_odin_while_required_reply_blocks_and_fails(monkeypat
     backend = _Async("down")
     with _feed(monkeypatch, tmp_path, _config(_rig(), "ue"), backend) as (feed, media, _):
         sequence = iter(range(301))
+        mono_start = time.monotonic_ns() - 1_000_000_000
         odom, polls = [], []
 
         def receive():
@@ -791,7 +825,7 @@ def test_native_clock_keeps_odin_while_required_reply_blocks_and_fails(monkeypat
             stamp = feed.rec.started_ns - 1_000_000_000 + round(t * 1e9)
             packet = {"timestamp": t, "position": [0, 0, -1], "velocity": [0, 0, 0],
                       "quaternion": [1, 0, 0, 0], "imu": {"gyro": [0, 0, 0]}}
-            return HEADER.pack(stamp, stamp, seq) + json.dumps(packet).encode()
+            return HEADER.pack(stamp, mono_start + round(t * 1e9), seq) + json.dumps(packet).encode()
 
         def receipts(**kwargs):
             polls.append(len(odom))
@@ -930,17 +964,17 @@ def test_private_odin_socket_buffers_a_discovery_stall_but_keeps_hard_cap(burst)
         with pytest.raises(RuntimeError, match="积压"):
             publisher.submit(MAX_PENDING, observation, [])
         for i in range(3):
-            peer.send(RECEIPT.pack(i, i + 1, i + 2))
+            peer.send(RECEIPT.pack(i, i + 1, i + 2, i + 3))
         # A live poll must leave the outstanding samples intact.
         assert [r[0] for r in publisher.receipts()] == [0, 1, 2]
         assert len(publisher.pending) == MAX_PENDING - 3
         for i in range(3, MAX_PENDING):
-            peer.send(RECEIPT.pack(i, i + 1, i + 2))
+            peer.send(RECEIPT.pack(i, i + 1, i + 2, i + 3))
             assert next(publisher.receipts(finish=True))[0] == i
         assert not publisher.pending
         publisher.submit(MAX_PENDING, observation, [])
         assert list(publisher.receipts()) == []
-        peer.send(RECEIPT.pack(MAX_PENDING, 1, 2) + b"x")
+        peer.send(RECEIPT.pack(MAX_PENDING, 1, 2, 3) + b"x")
         with pytest.raises(RuntimeError, match="回执不完整"):
             list(publisher.receipts())
 

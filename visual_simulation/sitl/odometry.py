@@ -15,7 +15,7 @@ from .tap import burst_reader, burst_sender
 
 # Only simulated device outputs cross this boundary. No truth pose or metadata.
 MEASUREMENT = struct.Struct("<Q12d")  # Source ns, xyz/rpy, linear velocity, gyro.
-RECEIPT = struct.Struct("<QQQ")  # Source, call start, call return (Unix ns).
+RECEIPT = struct.Struct("<QQQQ")  # Source, call start, return (Unix ns), call start (monotonic ns).
 # One second of 400 Hz odometry. AF_UNIX poll can block after just 70 default
 # packet slots during DDS discovery. Reserve room for the same bounded burst.
 MAX_PENDING = 400
@@ -85,11 +85,11 @@ class Publisher:
                 return
             if len(packet) != RECEIPT.size:
                 raise RuntimeError("模拟 Odin 发布进程已退出或回执不完整")
-            stamp, entered, returned = RECEIPT.unpack(packet)
+            stamp, entered, returned, mono_ns = RECEIPT.unpack(packet)
             expected, observation, pose = self.pending.popleft()
             if stamp != expected:
                 raise RuntimeError("模拟 Odin 回执与曝光不一致")
-            yield stamp, observation, pose, entered, returned
+            yield stamp, observation, pose, entered, returned, mono_ns
 
 
 def serve(channel):
@@ -116,9 +116,10 @@ def serve(channel):
             v, w = msg.twist.twist.linear, msg.twist.twist.angular
             v.x, v.y, v.z = data[6:9]
             w.x, w.y, w.z = data[9:12]
+            mono_ns = time.monotonic_ns()
             entered = time.time_ns()
             odom.publish(msg)
-            channel.send(RECEIPT.pack(stamp, entered, time.time_ns()))
+            channel.send(RECEIPT.pack(stamp, entered, time.time_ns(), mono_ns))
     finally:
         node.destroy_node()
         rclpy.shutdown()

@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import time
+from itertools import pairwise
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -156,8 +157,9 @@ def test_timer_and_late_onboard_identity_are_not_relabelled():
     assert [events[-1][1][key] for key in ("source_id", "lease_generation", "sequence")] == ["old", 7, 9]
 
 
-def test_no_image_feed_keeps_native_ticks_and_odin_without_an_imaging_thread(monkeypatch):
-    """Deliver finite fake tap packets through the real FDM loop and sample clock."""
+@pytest.mark.parametrize("step_ns", [0, -617_860_000, 617_860_000])
+def test_no_image_feed_keeps_native_ticks_and_odin_without_an_imaging_thread(monkeypatch, step_ns):
+    """Replay the WSL wall-clock step with an Odin delay already in flight."""
     from rclpy.node import Node
 
     from visual_simulation.sitl.observer import Observer
@@ -170,14 +172,21 @@ def test_no_image_feed_keeps_native_ticks_and_odin_without_an_imaging_thread(mon
     recorded = []
     manifest = dict(_spec(True), driver=STATION_DRIVER)
     rec = SimpleNamespace(manifest=manifest, seconds=lambda stamp: (stamp - start) * 1e-9,
-                          append=lambda stream, t, **row: recorded.append((stream, row["stamp_ns"])),
-                          update=manifest.update)
+                          append=lambda stream, t, **row: recorded.append((stream, row)),
+                          event=Mock(), update=manifest.update)
     feed = Observer(rec).feed
     assert {"/extnav/correction_status", "/mavros/local_position/pose", "/onboard_control/status"} <= set(topics)
     assert not any(topic.startswith("/correction_service/") for topic in topics)
     assert feed.renderer is feed.images is feed.rig is feed.exposures is feed.blind is None
 
-    sequence = iter(range(301))
+    # Four 400 Hz samples stay queued even while the host is adjusting its clock.
+    feed.cfg["odin"]["delay_s"] = .01
+    mono_start = time.monotonic_ns()
+    now = SimpleNamespace(wall=start, mono=mono_start)
+    monkeypatch.setattr("visual_simulation.sitl.feed.time", SimpleNamespace(
+        time_ns=lambda: now.wall, monotonic_ns=lambda: now.mono, monotonic=lambda: now.mono * 1e-9,
+    ))
+    sequence = iter(range(1213))
     pending = []
 
     def receive(_):
@@ -186,15 +195,18 @@ def test_no_image_feed_keeps_native_ticks_and_odin_without_an_imaging_thread(mon
             feed.stop.set()
             raise TimeoutError
         source = seq / 1200
-        stamp = start + round(source * 1e9)
+        now.wall = start + round(source * 1e9) + (step_ns if seq >= 360 else 0)
+        now.mono = mono_start + round(source * 1e9)
+        if seq > 1200:
+            raise TimeoutError  # Drain the final 10 ms in native steps.
         sample = {"timestamp": source, "position": [0, 0, -1], "velocity": [0, 0, 0],
                   "quaternion": [1, 0, 0, 0], "imu": {"gyro": [0, 0, 0]}}
-        return HEADER.pack(stamp, stamp, seq) + json.dumps(sample).encode()
+        return HEADER.pack(now.wall, now.mono, seq) + json.dumps(sample).encode()
 
     def receipts(**kwargs):
         while pending:
-            stamp, observed, pose = pending.pop()
-            yield stamp, observed, pose, stamp, stamp
+            stamp, observed, pose = pending.pop(0)
+            yield stamp, observed, pose, now.wall, now.wall, now.mono
 
     feed.odom = SimpleNamespace(submit=lambda *item: pending.append(item), receipts=receipts)
     feed.start(SimpleNamespace(settimeout=lambda _: None, recv=receive, close=lambda: None))
@@ -204,7 +216,16 @@ def test_no_image_feed_keeps_native_ticks_and_odin_without_an_imaging_thread(mon
         feed.close()
     assert not feed.error and len(feed.threads) == 1
     assert feed.archive is None and manifest["frames_sent"] == 0 and not feed.frames
-    truth = [stamp for stream, stamp in recorded if stream == "truth"]
-    raw = [stamp for stream, stamp in recorded if stream == "raw"]
-    assert truth == raw and manifest["odin_sent"] == len(raw) > 1
-    assert raw[-1] - raw[0] == (len(raw) - 1) * 2_500_000  # 400 Hz, original capture times.
+    truth = [row for stream, row in recorded if stream == "truth"]
+    raw = [row for stream, row in recorded if stream == "raw"]
+    assert manifest["odin_sent"] == len(raw) == len(truth) > 1
+    for sample, output in zip(truth, raw, strict=True):
+        assert sample["stamp_ns"] == output["stamp_ns"]
+        assert output["arrival_mono_ns"] - sample["sample_mono_ns"] == 10_000_000
+    for a, b in pairwise(raw):
+        assert b["arrival_mono_ns"] - a["arrival_mono_ns"] == 2_500_000
+        assert b["stamp_ns"] > a["stamp_ns"]
+    if not step_ns:
+        assert raw[-1]["stamp_ns"] - raw[0]["stamp_ns"] == (len(raw) - 1) * 2_500_000
+    changes = [call.kwargs["change_ns"] for call in rec.event.call_args_list if call.args[0] == "clock_step"]
+    assert changes == ([step_ns] if step_ns < 0 else [])

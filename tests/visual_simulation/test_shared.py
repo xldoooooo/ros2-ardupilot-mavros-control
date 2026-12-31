@@ -51,7 +51,7 @@ def test_shared_gray_preserves_packed_readonly_pixels_and_legacy_jpeg():
     jpeg = encoded.tobytes()
     gray = cv2.imdecode(encoded, cv2.IMREAD_GRAYSCALE)
     stamp = time.time_ns()
-    row = {"frame": 1, "sample_ns": stamp, "stamp_ns": stamp + 1}
+    row = {"frame": 1, "sample_ns": stamp, "stamp_ns": stamp + 1, "sample_mono_ns": 123_456_789}
     for wrong in (gray.T, gray.astype(np.uint16)):
         with pytest.raises(ValueError, match="灰度"):
             camera.offer(row, jpeg, gray=wrong)
@@ -60,6 +60,7 @@ def test_shared_gray_preserves_packed_readonly_pixels_and_legacy_jpeg():
     frame = camera.source.latest[0]
     assert frame.gray is gray and not gray.flags.writeable and frame.jpeg is jpeg
     assert (frame.sequence, frame.mono_ns, frame.stamp_ns) == (1, row["mono_ns"], stamp + 1)
+    assert frame.mono_ns == row["sample_mono_ns"]
     padded = np.repeat(gray, 2, axis=1)[:, ::2]
     assert camera.offer(dict(row, frame=2), jpeg, gray=padded)
     packed = camera.source.latest[0].gray
@@ -80,7 +81,8 @@ def test_shared_source_preserves_sequence_and_skew_across_readers(record, monkey
     ) as recorder, closing(shared_camera.Reader(camera.profile)) as detector:
         assert recorder.latest() is detector.latest() is None
         stamp = time.time_ns()
-        row = {"frame": 2, "sample_ns": stamp, "stamp_ns": stamp + 350_000_000}
+        row = {"frame": 2, "sample_ns": stamp, "stamp_ns": stamp + 350_000_000,
+               "sample_mono_ns": time.monotonic_ns()}
         camera.offer(row, data)
         camera.offer(dict(row, frame=1), b"stale")
         a, b = recorder.latest(), detector.latest()
@@ -183,7 +185,8 @@ def test_recorder_failure_does_not_block_shared_gray(record, monkeypatch):
         while time.monotonic() < deadline:
             seq += 1
             stamp = time.time_ns()
-            camera.offer({"frame": seq, "sample_ns": stamp, "stamp_ns": stamp}, data)
+            camera.offer({"frame": seq, "sample_ns": stamp, "stamp_ns": stamp,
+                          "sample_mono_ns": time.monotonic_ns()}, data)
             status = camera.recorder.status()
             if status["camera_held"] and "模拟写入失败" in status["error"]:
                 break

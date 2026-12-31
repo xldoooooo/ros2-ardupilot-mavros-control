@@ -140,6 +140,7 @@ class Track:
         self.archive = Storage(self.root, session, None, fps=camera["fps"], camera=camera)
         self.pts = self.archive.pts
         self.interval, self.receipts, self.latency = [], [], []
+        self.monotonic_arrivals = []
         self.start_ns = self.last_seq = None
         self.movie = self.stream = self.decoder = self.error = None
         self.video = self.output = None
@@ -338,7 +339,11 @@ class Track:
         self.last_seq = seq
         self.interval.append(exposure)
         self.receipts.append(row["arrival_ns"])
-        self.latency.append((row["arrival_ns"] - row["sample_ns"]) / 1e6)
+        if "arrival_mono_ns" in row:
+            self.monotonic_arrivals.append(row["arrival_mono_ns"])
+        # Current camera lanes measure this across monotonic samples. Older inputs use Unix time.
+        latency = row["latency_s"] * 1e3 if "latency_s" in row else (row["arrival_ns"] - row["sample_ns"]) / 1e6
+        self.latency.append(latency)
         self.stats["written"] += 1
         self.stats["jpeg_bytes"] += row["jpeg_bytes"]
         row.update(pts_ms=pts, video_submit_ns=time.time_ns())
@@ -369,7 +374,10 @@ class Track:
                      first_pts_ms=self.pts[0], last_pts_ms=self.pts[-1])
         if len(self.pts) >= 2:
             intervals = np.diff(self.interval) / 1e6
-            wall_ms = np.diff(np.sort(self.receipts)) / 1e6
+            arrivals = self.monotonic_arrivals
+            if len(arrivals) != len(self.receipts):
+                arrivals = self.receipts
+            wall_ms = np.diff(np.sort(arrivals)) / 1e6
             s.update(source_interval_ms=_quantiles(intervals), max_gap_ms=float(intervals.max()),
                      arrival_interval_ms=_quantiles(wall_ms),
                      source_hz=1000 / float(intervals.mean()),

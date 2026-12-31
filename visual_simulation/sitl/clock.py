@@ -1,4 +1,4 @@
-"""Clock bridge from native SITL ticks to acquisition times in ROS system time."""
+"""Fit native SITL ticks to one host clock at a time (ROS or monotonic)."""
 
 from collections import deque
 from statistics import median
@@ -15,7 +15,7 @@ class SampleClock:
         self.speed = 1.0
 
     def observe(self, sim_time, arrival_ns):
-        """Return Unix ns or None during initial fit and on duplicate/out-of-order data."""
+        """Return ns on the input axis or None during warmup or for non-advancing ticks."""
         if self.last_sim is not None and sim_time <= self.last_sim:
             return None
         dt = sim_time - self.last_sim if self.last_sim is not None else 0.0

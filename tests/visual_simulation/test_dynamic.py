@@ -113,10 +113,10 @@ def test_virtual_odin_acknowledges_source_without_sending_truth():
         publisher.submit(7, (raw, {"bias": [8., 9.]}), truth)
         assert MEASUREMENT.unpack(stack.peer.recv(1024)) == (7, *raw["pose"], *raw["velocity"], *raw["gyro"])
         assert list(publisher.receipts()) == []
-        stack.peer.send(RECEIPT.pack(7, 8, 9))
+        stack.peer.send(RECEIPT.pack(7, 8, 9, 4))
         result, = publisher.receipts(finish=True)
-        assert result[2] is truth and result[3:] == (8, 9)
+        assert result[2] is truth and result[3:] == (8, 9, 4)
         publisher.submit(10, (raw, {}), truth)
-        stack.peer.send(RECEIPT.pack(7, 11, 12))
+        stack.peer.send(RECEIPT.pack(7, 11, 12, 7))
         with pytest.raises(RuntimeError, match="不一致"):
             list(publisher.receipts())

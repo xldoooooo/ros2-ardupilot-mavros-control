@@ -176,20 +176,21 @@ class _Channel:
         if self.rig.feed.ue:
             # A stalled lens has one deadline per exposure, not one wait per queued worker.
             jpeg, diagnostics = result.result(timeout=max(0., deadline - time.monotonic()))
-            ready = time.time_ns()
+            ready = time.monotonic_ns()
             encoded = ready
         else:
             # CPU lens transfer of raw or depth-dependent pixels can overlap the next draw.
             image, diagnostics = result() if callable(result) else result
             if "_gray" not in diagnostics:
                 image = readout(image, self.camera, row["exposure_ns"], rates.get(self.name))
-            ready = time.time_ns()
+            ready = time.monotonic_ns()
             jpeg, encoded = b"", ready
             if image is not None:
                 ok, encoded_jpeg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, self.camera["jpeg_quality"]])
                 if not ok:
                     raise RuntimeError("JPEG 编码失败")
-                jpeg, encoded = encoded_jpeg.tobytes(), time.time_ns()
+                jpeg, encoded = encoded_jpeg.tobytes(), time.monotonic_ns()
+        received_ns = time.time_ns()
         # Both backends deliver the same pre-encode navigation pixels and Annex B access unit.
         if "_gray" in diagnostics:
             gray = diagnostics.pop("_gray")
@@ -208,8 +209,8 @@ class _Channel:
             if key in row and value != row[key]:
                 raise ValueError(f"{self.name} 回包 {key} 与请求不符")
             row[key] = value
-        row.update(received_ns=encoded, image_s=(ready - started) * 1e-9, jpeg_s=(encoded - ready) * 1e-9,
-                   render_wait_s=(started - row["queued_ns"]) * 1e-9, render_s=(encoded - started) * 1e-9,
+        row.update(received_ns=received_ns, image_s=(ready - started) * 1e-9, jpeg_s=(encoded - ready) * 1e-9,
+                   render_wait_s=(started - row["queued_mono_ns"]) * 1e-9, render_s=(encoded - started) * 1e-9,
                    jpeg_bytes=len(jpeg))
         if row["lost"]:
             return None
@@ -233,7 +234,7 @@ class _Channel:
         pending = []
         current = None
         while True:
-            now = time.time_ns()
+            now = time.monotonic_ns()
             while pending and pending[0][0] <= now:
                 _, _, row, media, pose, (jpeg, gray, packet) = heapq.heappop(pending)
                 try:
@@ -268,7 +269,7 @@ class _Channel:
                     self._release()
                 else:
                     self.decoded += 1
-                    due = row["sample_ns"] + round(row["delay_s"] * 1e9)
+                    due = row["sample_mono_ns"] + round(row["delay_s"] * 1e9)
                     heapq.heappush(pending, (due, row["seq"], row, media, pose, pixels))
             current = None
         for _, _, row, media, _, _ in pending:
@@ -308,8 +309,9 @@ class _Channel:
         feed = self.rig.feed
         if self.rig.direct and media is not None and not packet:
             raise ValueError(f"{self.name} 录像窗口内缺少 H.264 包")
-        now = time.time_ns()
-        row.update(arrival_ns=now, latency_s=(now - row["sample_ns"]) * 1e-9,
+        now = time.monotonic_ns()
+        row.update(arrival_ns=time.time_ns(), arrival_mono_ns=now,
+                   latency_s=(now - row["sample_mono_ns"]) * 1e-9,
                    path=f"{self.folder}/{row['seq'] + 1:07d}.jpeg")
         nav = None
         if self.down:
@@ -319,7 +321,8 @@ class _Channel:
             if not delivered:
                 self.rig.drop(row, media, "downcam_stale")
                 return
-            row.update(arrival_ns=nav["arrival_ns"], latency_s=nav["latency_s"])
+            row.update(arrival_ns=nav["arrival_ns"], arrival_mono_ns=nav["arrival_mono_ns"],
+                       latency_s=nav["latency_s"])
         if self.topics and jpeg:
             row["published"] = self.topics.publish(row["stamp_ns"], jpeg)
         if self.stream and jpeg:
@@ -396,12 +399,12 @@ class _Channel:
             self.rig.rec.append("frames", **nav)
         values = {"latency_ms": row["latency_s"] * 1000, "queued": row["queued"]}
         if self.arrivals:
-            values["interval_ms"] = (row["arrival_ns"] - self.arrivals[-1]) * 1e-6
+            values["interval_ms"] = (row["arrival_mono_ns"] - self.arrivals[-1]) * 1e-6
         for name, value in values.items():
             if name not in self.worst or value > self.worst[name]["value"]:
                 self.worst[name] = {"value": value, "seq": row["seq"], "frame": row["frame"],
                                     "t": row["t"], "source_s": row["source_s"], "pose": pose}
-        self.arrivals.append(row["arrival_ns"])
+        self.arrivals.append(row["arrival_mono_ns"])
         self.latencies.append(row["latency_s"] * 1000)
         self.offsets.append(row["sample_delta_ns"] * 1e-6)
         self.out_of_order += int(row["seq"] < self.last)
@@ -527,7 +530,8 @@ class RigFeed:
         self.backend.warmup(self.rig.cameras if self.direct else None)
         return self.backend.renderer
 
-    def sample(self, frame, source, pose, t, stamp, speed, gyro, drive, *, arrival=None, blind=False, stopped=False):
+    def sample(self, frame, source, pose, t, stamp, speed, gyro, drive, *,
+               sample_mono_ns, arrival=None, blind=False, stopped=False):
         """Group all exposures at this FDM tick without interpolating over lost samples."""
         if self.idle_since is not None:
             return
@@ -559,12 +563,13 @@ class RigFeed:
                 c = channel.camera
                 delay, lost = delivery(c, row["exposure_ns"])
                 row.update(frame=frame, source_s=source, source_ns=now, sample_delta_ns=now - row["exposure_ns"],
-                           t=t, speed=speed, sample_ns=stamp, fdm_arrival_ns=stamp if arrival is None else arrival,
+                           t=t, speed=speed, sample_ns=stamp, sample_mono_ns=sample_mono_ns,
+                           fdm_arrival_ns=stamp if arrival is None else arrival,
                            clock="system", encoding="jpeg",
                            session_id=self.clock.session_id, rig_hash=self.rig.rig_hash,
                            width=c["width"], height=c["height"], fps=c["fps"], missed=0, lost=lost,
                            rectified=c["output_mode"] == "rectified", occluded=blind,
-                           delay_s=delay * 1e-9, queued_ns=time.time_ns(),
+                           delay_s=delay * 1e-9, queued_ns=time.time_ns(), queued_mono_ns=time.monotonic_ns(),
                            stamp_ns=stamp + round(self.feed.cfg["video"]["clock_offset_s"] * 1e9))
                 if media is not None:
                     try:
@@ -630,7 +635,7 @@ class RigFeed:
 
     def _render(self, frame, pose, t, drive, group, gyro, blind):
         """Integrate the same history once and give each lens its own final optical pose."""
-        started = time.time_ns()
+        started = time.monotonic_ns()
         parents = {}
         for box in boxes_at(self.parents, t):
             transform = np.eye(4)
