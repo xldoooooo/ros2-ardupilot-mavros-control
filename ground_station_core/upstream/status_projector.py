@@ -93,7 +93,7 @@ class UpstreamStatusProjector:
         event_log: EventLog,
         standby_policy: UpstreamStandbyPolicy | None = None,
         *,
-        emit_to: Callable[[Mapping[str, Any], str], bool] | None = None,
+        emit_to: Callable[[Mapping[str, Any], CommandOrigin], bool] | None = None,
         fail_delivery: Callable[[Mapping[str, Any]], None] | None = None,
         simulation_media: Any = None,
     ) -> None:
@@ -962,7 +962,7 @@ class UpstreamStatusProjector:
             target = origin or CommandOrigin("", self._client_no(), self._flight_type)
             payload = make_status(target.client_no, status, data, command_id=command_id, flight_type=target.flight_type)
             if target.url and self._emit_to is not None:
-                return self._emit_to(payload, target.url)
+                return self._emit_to(payload, target)
             return self._emit(payload)
         except Exception as exc:  # noqa: BLE001 - 状态插件故障不得影响 GUI 刷新。
             self._events.warn("upstream", f"上位机状态 {status} 排队失败：{exc}")

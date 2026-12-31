@@ -57,20 +57,11 @@ class ExecutionPlan:
     coordinate_frame: str = ""
     navigation_map: str = ""
     command_id: str = ""
-    client_no: str = ""
-    flight_type: int | None = None
-    station_url: str = ""
+    origin: CommandOrigin | None = None
     # 本地执行没有 02；协议允许无业务编号的 02，须区分 None 与空串。
     staged_command_id: str | None = None
     profile_version: str = ""
     sample_files: SampleFiles | None = None
-
-    @property
-    def origin(self) -> CommandOrigin | None:
-        """上位机触发的组合保留收件来源，本地自动返航沿用当前连接。"""
-        if self.flight_type is None:
-            return None
-        return CommandOrigin(self.station_url, self.client_no, self.flight_type)
 
     @classmethod
     def for_inspection(
@@ -83,8 +74,7 @@ class ExecutionPlan:
         staged = state.command
         indexes, photos = state.mapping(len(waypoints))
         return cls(
-            session=session, coordinate_frame=coordinate_frame, client_no=command.client_no, flight_type=command.flight_type,
-            station_url=command.station_url, navigation_map=navigation_map,
+            session=session, coordinate_frame=coordinate_frame, origin=command.origin, navigation_map=navigation_map,
             staged_command_id=staged.command_id if staged and staged.command_no == "02" else None,
             profile_version=state.route.profile_version if state.route is not None else "",
             command_id=command.command_id, waypoints=waypoints, point_indexes=indexes, photo_nos=photos,
@@ -486,10 +476,7 @@ class StationTask:
         yield LinkLanding(ticket, command.command_id, origin=command.origin)
         if command.action is UpstreamAction.EMERGENCY_LAND:
             yield TaskSignal.BLOCK_STANDBY
-            plan = ExecutionPlan(
-                command_id=command.command_id, client_no=command.client_no, flight_type=command.flight_type,
-                station_url=command.station_url, session=session,
-            )
+            plan = ExecutionPlan(command_id=command.command_id, origin=command.origin, session=session)
             self._sequence = FlightSequence("emergency", "land", plan, ticket=ticket)
         else:
             self._sequence = None

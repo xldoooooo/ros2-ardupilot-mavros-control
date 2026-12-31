@@ -154,13 +154,13 @@ class UpstreamCommunicationService:
         self._pending_events = self._load_terminals()
         # 临时站共用同一个 writer，待发事件只在本进程内按原站补发。
         self._temporary_events: list[tuple[str, dict[str, Any]]] = []
-        # 去重时同时记下收件是否来自临时站，断开后的迟到结果仍归原站。
-        self._seen_commands: dict[tuple[CommandOrigin, str], bool] = {}
+        # 只为进程内 UUID 去重保留键，回执归属由命令和执行副本本身携带。
+        self._seen_commands: set[tuple[CommandOrigin, str]] = set()
         for station_url, envelope in self._pending_events:
             data = envelope["data"]
-            if isinstance(data.get("id"), str):
+            if isinstance(data.get("id"), str) and data["id"]:
                 origin = CommandOrigin(station_url, data["clientNo"], data.get("type", 0))
-                self._seen_commands[origin, data["id"].lower()] = False
+                self._seen_commands.add((origin, data["id"].lower()))
         self._connection_failures = 0
         self._media_warning: str | None = None
         self._media_failures = 0
@@ -192,13 +192,13 @@ class UpstreamCommunicationService:
         """返回当前机库判定和巡检待机延时策略。"""
         return self._projector.standby_policy
 
-    def set_session_mode(self, mode: str) -> None:
+    def set_session_mode(self, mode: str, *, expected_station: UpstreamConnectionSnapshot | None = None) -> None:
         """选择常规、离线手动、样例巡检或关闭媒体的仿真会话，保留旧轮待交付结果。"""
         if mode not in {"normal", "offline", "sample", "off"}:
             raise ValueError(f"不支持的上位机会话模式：{mode}")
-        # 投影器会反向发布状态，不在持通讯锁时等待投影锁。
-        self._projector.set_ground_media_enabled(mode == "normal")
         with self._state_lock:
+            if expected_station is not None and not expected_station.same_connection(self.snapshot()):
+                raise ValueError("确认期间上位机连接已变化，请重新选择仿真")
             if self._session_mode == mode:
                 return
             disconnect = self._end_temporary() or mode == "offline"
@@ -241,6 +241,8 @@ class UpstreamCommunicationService:
                 self._state = "已断开"
                 self._detail = "可手动连接上位机"
                 self._revision += 1
+        # 投影器会反向发布状态，不在持通讯锁时等待投影锁。
+        self._projector.set_ground_media_enabled(mode == "normal")
         if disconnect:
             self._signal_loop()
 
@@ -419,6 +421,7 @@ class UpstreamCommunicationService:
                 connection_failures=self._connection_failures,
                 media_error="媒体目录状态过期" if stale else self._media_warning,
                 media_failures=self._media_failures,
+                temporary=self._station_before_temporary is not None,
             )
 
     def _load_terminals(self) -> list[tuple[str, dict[str, Any]]]:
@@ -450,7 +453,7 @@ class UpstreamCommunicationService:
         except OSError as exc:
             self._events.error("upstream", f"巡检终态仅保留在内存，保存失败：{exc}")
 
-    def publish_status(self, payload: Mapping[str, Any], destination: str = "") -> bool:
+    def publish_status(self, payload: Mapping[str, Any], origin: CommandOrigin | None = None) -> bool:
         """07/08/09/0D进入独立待发列表，其余状态只在当前连接发送。"""
         with self._state_lock:
             loop = self._loop
@@ -460,21 +463,19 @@ class UpstreamCommunicationService:
             client_no = str(payload.get("clientNo") or self._client_no)
             if self._stopping:
                 return False
-            target = destination or self._url
-            current = (target, client_no) == (self._url, self._client_no)
-            temporary = self._station_before_temporary is not None
-            if temporary and payload.get("type") != 1 and (not destination or not retained):
+            flight_type = payload.get("type", 0)
+            current = self._current_origin()
+            target = origin or current
+            if (target.client_no != client_no or (origin is not None and target.flight_type != flight_type)
+                    or (target.temporary and flight_type != 1)):
                 return False
             envelope = publish_envelope(client_no, payload)
             if retained:
-                origin = CommandOrigin(target, client_no, payload.get("type", 0))
-                key = origin, str(payload.get("id", "")).lower()
-                transient = self._seen_commands.get(key, temporary and current and origin.flight_type == 1)
-                events = self._temporary_events if transient else self._pending_events
-                events.append((target, envelope))
-                if not transient and payload["uavStatus"] in ("08", "0D"):
+                events = self._temporary_events if target.temporary else self._pending_events
+                events.append((target.url, envelope))
+                if not target.temporary and payload["uavStatus"] in ("08", "0D"):
                     self._save_terminals()
-            elif not current or loop is None or queue is None or not self._connected or loop.is_closed():
+            elif target != current or loop is None or queue is None or not self._connected or loop.is_closed():
                 return False
         if loop is not None and queue is not None and not loop.is_closed():
             try:
@@ -493,7 +494,10 @@ class UpstreamCommunicationService:
     def _current_origin(self) -> CommandOrigin:
         """不带来源的旧调用者在开始关联时绑定当前站点。"""
         with self._state_lock:
-            return CommandOrigin(self._url, self._client_no, int(self._connection_mode == "simulation"))
+            return CommandOrigin(
+                self._url, self._client_no, int(self._connection_mode == "simulation"),
+                temporary=self._station_before_temporary is not None,
+            )
 
     def report_inspection_failure(
         self, command: UpstreamCommand, summary: str, *, interrupt: bool
@@ -504,7 +508,7 @@ class UpstreamCommunicationService:
         return self.publish_status(make_status(
             command.client_no, "0D", {"reason": summary},
             command_id=command.command_id, flight_type=command.flight_type,
-        ), command.station_url)
+        ), command.received_origin)
 
     def report_waypoints_staged(self, command_id: str = "", *, origin: CommandOrigin | None = None) -> bool:
         """转发 GUI 成功替换航点的 02 事件。"""
@@ -871,17 +875,15 @@ class UpstreamCommunicationService:
             self._set_state("已断开", "WebSocket 会话已关闭", connected=False)
             await websocket.close()
 
-    def _duplicate_command(self, origin: CommandOrigin, data: Mapping, *, temporary: bool) -> bool:
+    def _duplicate_command(self, origin: CommandOrigin, data: Mapping) -> bool:
         """起飞和巡检的 UUID 重传仍确认接收。保留独立降落的重发入口。"""
-        key = origin, data.get("id", "").lower()
+        if data["commandNo"] not in ("01", "02", "03") or not data.get("id"):
+            return False
+        key = origin, data["id"].lower()
         with self._state_lock:
-            if data["commandNo"] in ("01", "02", "03"):
-                if key[1] and key in self._seen_commands:
-                    return True
-                self._seen_commands[key] = temporary
-            elif temporary:
-                # 单独降落不去重，只保留迟到 07 的去向。
-                self._seen_commands.setdefault(key, True)
+            if key in self._seen_commands:
+                return True
+            self._seen_commands.add(key)
             return False
 
     async def _reader(
@@ -909,30 +911,29 @@ class UpstreamCommunicationService:
                         coordinate_frame = self._coordinate_frame
                         connection_mode = self._connection_mode
                         session = self._flight_session
-                        temporary = self._station_before_temporary is not None
+                        origin = self._current_origin()
                     if connection_mode not in {"simulation", "hardware"}:
                         continue
-                    origin = CommandOrigin(station_url, client_no, int(connection_mode == "simulation"))
                     try:
                         command = replace(
                             parse_command(data, client_no, coordinate_frame),
-                            station_url=station_url, received_session=session,
+                            received_origin=origin, received_session=session,
                         )
                     except InvalidRoute as exc:
-                        if data.get("type", 0) == int(connection_mode == "simulation"):
+                        if data.get("type", 0) == origin.flight_type:
                             self._events.warn("upstream", f"拒绝 02 航线：{exc}")
-                            if not self._duplicate_command(origin, data, temporary=temporary):
+                            if not self._duplicate_command(origin, data):
                                 self.publish_status(make_status(
                                     client_no, "0D", {"reason": "航线数据无效"},
                                     command_id=data.get("id", ""), flight_type=data.get("type", 0),
-                                ), station_url)
+                                ), origin)
                                 # 与合法命令共用同一 Qt 通道，确保下一条 03 在撤销之后处理。
                                 try:
                                     self._on_command(RejectedRoute(origin, str(exc), session))
                                 except Exception as error:
                                     self._events.error("upstream", f"无效 02 撤销通知投递失败：{error}")
                         continue
-                    if command.flight_type != int(connection_mode == "simulation"):
+                    if command.flight_type != origin.flight_type:
                         continue
                     self._queue_outbound(
                         publish_envelope(
@@ -941,7 +942,7 @@ class UpstreamCommunicationService:
                                         command_id=command.command_id, flight_type=command.flight_type),
                         )
                     )
-                    if self._duplicate_command(origin, data, temporary=temporary):
+                    if self._duplicate_command(origin, data):
                         continue
                     self._events.info(
                         "upstream",

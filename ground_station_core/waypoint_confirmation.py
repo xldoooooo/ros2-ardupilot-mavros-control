@@ -15,6 +15,16 @@ Configuration = tuple[WaypointFlightStrategy, WaypointReferenceGenerator, Waypoi
 
 
 @dataclass(frozen=True)
+class CommandOrigin:
+    """同类站点同址重连不改变归属，临时站与同址固定站独立。"""
+
+    url: str
+    client_no: str
+    flight_type: int
+    temporary: bool = False
+
+
+@dataclass(frozen=True)
 class WaypointSession:
     """只记录连接和客户端的值身份，组合跨阶段也不持有控制器。"""
 
@@ -22,7 +32,7 @@ class WaypointSession:
     domain_id: int | None
     mode: str
     active: bool
-    station: tuple[str, str] | None = None
+    station: CommandOrigin | None = None
     connection_generation: int | None = None
     lease_generation: int | None = None
     client_instance: int | None = None

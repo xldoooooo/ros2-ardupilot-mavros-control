@@ -20,6 +20,8 @@ from tests.support.qt import _close_window, _operational_snapshot, _window, _win
 # 将站点地址与编号分别改变，避免单独遗漏其中一项。
 STATION_A = ("ws://a.invalid/ws", "UAV01001")
 STATION_B = ("ws://b.invalid/ws", "UAV02002")
+# 临时与常规站故意复用地址、编号和飞行环境。
+LOOPBACK = ("ws://127.0.0.1:1/ws", "UAV01001")
 # 与适配副本中的两个纯校准点区分，原巡检点应保留点号和照片号。
 STAGED_POINT = {"index": 23, "x": 1, "y": 0, "z": 1, "forwardAngle": 0, "cameraAngle": 0, "photoNo": "23"}
 
@@ -104,6 +106,70 @@ def staged(connected):
     assert window._upstream_route.point_indexes == (23, 0, 0)
     assert not ros.calls
     return connected
+
+
+@pytest.fixture
+def temporary(connected):
+    """同一地址先作为固定站，再由临时站收件，断线后恢复固定站。"""
+    window, _, service, _ = connected
+    window._connection_mode = "simulation"
+    service.set_session_mode("sample")
+    _switch(service, LOOPBACK)
+    service.disconnect()
+    service.connect_temporary(*LOOPBACK)
+    service._set_state("已连接", "离线回放", connected=True)
+    window._refresh()
+    return connected
+
+
+@pytest.mark.parametrize("number", ["02", "03"])
+@pytest.mark.parametrize("reconnect", [False, True])
+def test_departed_temporary_station_cannot_submit_queued_commands(temporary, number, reconnect):
+    """临时命令投递前断线，即便同址固定站上线也不可执行，失败只归临时站。"""
+    window, ros, service, receive = temporary
+    if number == "03":
+        receive("02", type=1, taskPoints=[STAGED_POINT])
+
+    def leave():
+        service.disconnect()
+        if reconnect:
+            _switch(service, LOOPBACK)
+
+    fields = {"taskPoints": [STAGED_POINT]} if number == "02" else {}
+    uid = receive(number, type=1, before_delivery=leave, **fields)
+    assert not ros.calls and window._task.inspection.command is None
+    assert not service._pending_events and not service._terminal_path.exists()
+    assert [(msg["data"]["uavStatus"], msg["data"]["id"]) for _, msg in service._temporary_events] == [("0D", uid)]
+    assert "上位机" in window.activity_banner.message_label.text()
+
+
+def test_same_address_fixed_station_cannot_claim_temporary_route(temporary):
+    """不同种类的同址站点不能认领或撤销旧 02，同种站点重连仍可继续。"""
+    window, ros, service, receive = temporary
+    receive("02", type=1, taskPoints=[STAGED_POINT])
+    previous = window._task.inspection.command
+    _switch(service, LOOPBACK)
+    receive("02", type=1, taskPoints=[])
+    uid = receive("03", type=1)
+    assert not ros.calls and window._task.inspection.command is previous
+    service.disconnect()
+    service.connect_temporary(*LOOPBACK)
+    service._set_state("已连接", "离线回放", connected=True)
+    receive("03", type=1, id=uid)
+    assert [name for name, _ in ros.calls] == ["takeoff"]
+    assert window._upstream_sequence.plan.origin == previous.origin
+    assert previous.origin.temporary
+
+
+def test_queued_invalid_route_revokes_only_its_original_station(temporary):
+    """旧站无效 02 已产生 0D，投递期间切回固定站也不能让旧航线在重连后复活。"""
+    window, ros, service, receive = temporary
+    previous = receive("02", type=1, taskPoints=[STAGED_POINT])
+    rejected = receive("02", type=1, taskPoints=[], before_delivery=lambda: _switch(service, LOOPBACK))
+    assert not ros.calls and window._task.inspection.command is None
+    assert window._upstream_route is None
+    assert not service._pending_events
+    assert [msg["data"]["id"] for _, msg in service._temporary_events] == [rejected, previous]
 
 
 @pytest.mark.parametrize("with_route", [True, False])

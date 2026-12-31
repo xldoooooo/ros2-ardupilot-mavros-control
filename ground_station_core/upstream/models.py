@@ -9,7 +9,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any
 
-from ..waypoint_confirmation import WaypointSession
+from ..waypoint_confirmation import CommandOrigin, WaypointSession
 
 
 class UpstreamAction(str, Enum):
@@ -21,15 +21,6 @@ class UpstreamAction(str, Enum):
     RETURN_HOME = "return_home"
     LAND = "land"
     EMERGENCY_LAND = "emergency_land"
-
-
-@dataclass(frozen=True)
-class CommandOrigin:
-    """收件时的站点和飞行环境，同址重连不改变归属。"""
-
-    url: str
-    client_no: str
-    flight_type: int
 
 
 @dataclass(frozen=True)
@@ -57,15 +48,15 @@ class UpstreamCommand:
     command_id: str = ""
     flight_type: int = 0
     timestamp_ms: int | None = None
-    # 直接调用解析器的本地工具没有 WebSocket 地址。
-    station_url: str = ""
+    # 收件来源只在 WebSocket 层绑定，直接调用解析器的工具没有站点。
+    received_origin: CommandOrigin | None = None
     # 收件时的飞行身份随 Qt 事件一起排队，不能在执行时绑定到另一轮。
     received_session: WaypointSession | None = None
 
     @property
     def origin(self) -> CommandOrigin:
         """仅用接收时的身份关联指令，不从后续连接推断。"""
-        return CommandOrigin(self.station_url, self.client_no, self.flight_type)
+        return self.received_origin or CommandOrigin("", self.client_no, self.flight_type)
 
 
 @dataclass(frozen=True)
@@ -91,6 +82,13 @@ class UpstreamConnectionSnapshot:
     connection_failures: int = 0
     media_error: str | None = None  # None 尚未取得目录，空字符串表示读取成功。
     media_failures: int = 0
+    temporary: bool = False
+
+    def same_connection(self, other: UpstreamConnectionSnapshot) -> bool:
+        """不把媒体告警和面板提示变化当作换站。"""
+        return (self.url, self.client_no, self.temporary, self.connected) == (
+            other.url, other.client_no, other.temporary, other.connected,
+        )
 
 
 @dataclass(frozen=True)

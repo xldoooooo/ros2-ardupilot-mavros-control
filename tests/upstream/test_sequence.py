@@ -213,8 +213,8 @@ def test_inspection_plan_uses_staged_identity_and_execution_mapping(staged_task)
     )
     assert plan == ExecutionPlan(
         waypoints=route.waypoints, point_indexes=(11, 0), photo_nos=("A", ""),
-        command_id=run.command_id, client_no=run.client_no, staged_command_id=stage.command_id,
-        coordinate_frame="map", flight_type=run.flight_type, tag_search=True,
+        command_id=run.command_id, origin=run.origin, staged_command_id=stage.command_id,
+        coordinate_frame="map", tag_search=True,
     )
     assert task.inspection.command is stage and task.inspection.point_indexes == (11,)
 

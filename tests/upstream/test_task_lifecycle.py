@@ -293,7 +293,7 @@ def test_inspection_submission_and_feedback_order(station):
     window._handle_upstream_command(_command("03"))
     assert _state(window) == ("takeoff", 1, ("takeoff",), False, None, False)
     plan = window._upstream_sequence.plan
-    assert (plan.coordinate_frame, plan.client_no, plan.flight_type) == ("odom", "UAV01001", 0)
+    assert (plan.coordinate_frame, plan.origin.client_no, plan.origin.flight_type) == ("odom", "UAV01001", 0)
     assert (plan.staged_command_id, plan.command_id) == (_command("02").command_id, _command("03").command_id)
     assert not plan.route_tags
     ros.results.append(CommandResult(1, 1, "takeoff", True, "到达"))

@@ -12,6 +12,7 @@ from ground_station_core.models import (
     VideoCaptureEvent,
 )
 from ground_station_core.upstream.models import CommandOrigin, SimulationCapture
+from ground_station_core.upstream.service import UpstreamCommunicationService
 from ground_station_core.upstream.simulation_media import SampleFiles
 from ground_station_core.upstream.status_projector import UpstreamStatusProjector
 from ground_station_core.waypoint_io import Waypoint
@@ -59,7 +60,7 @@ def projection(tmp_path):
     sent = []
     projector = UpstreamStatusProjector(
         lambda: "UAV01002", lambda item: not sent.append(item), EventLog(),
-        emit_to=lambda item, url: not sent.append(dict(item, url=url)),
+        emit_to=lambda item, origin: not sent.append(dict(item, url=origin.url)),
         simulation_media=_samples(tmp_path, "legacy"),
     )
     return projector, sent
@@ -172,6 +173,26 @@ def test_late_photo_after_restart_keeps_original_files_and_station(projection, t
             assert msg["data"]["pointPic"] == f"/{msg['id']}/pictures/sample.jpg"
         if msg["uavStatus"] == "08":
             assert msg["data"]["videoPath"] == f"/{msg['id']}/videos/sample.mp4"
+
+
+@pytest.mark.parametrize("missing_video", [False, True])
+def test_late_temporary_projection_never_reaches_identical_fixed_station(tmp_path, missing_video):
+    """同名固定站已恢复时，临时 03 的 07、08/0D、迟到 09 都只能留在内存里。"""
+    origin = CommandOrigin("ws://127.0.0.1:1/ws", "UAV01001", 1, temporary=True)
+    service = UpstreamCommunicationService(
+        event_log=EventLog(), on_command=lambda _: None, auto_connect=False,
+        url=origin.url, client_no=origin.client_no, config_path=tmp_path / "upstream.json",
+    )
+    samples = _samples(tmp_path)
+    if missing_video:
+        (tmp_path / "first/videos/sample.mp4").unlink()
+    projector = service._projector
+    _begin(projector, samples, origin=origin)
+    _finish(projector)
+    projector.observe_simulation_capture(_CAPTURE)
+    assert not service._pending_events and not service._terminal_path.exists()
+    expected = ["07", "0D"] if missing_video else ["07", "08", "09"]
+    assert [msg["data"]["uavStatus"] for _, msg in service._temporary_events] == expected
 
 
 def test_reconnect_retries_unsent_events_without_field_polling(projection, tmp_path):

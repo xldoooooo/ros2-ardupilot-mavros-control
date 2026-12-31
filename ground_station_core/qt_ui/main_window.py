@@ -83,7 +83,7 @@ from ..upstream import (
 )
 from ..upstream import admission
 from ..upstream.inspection import Failure, operator_feedback, rejected_without_mission
-from ..upstream.models import RejectedRoute
+from ..upstream.models import CommandOrigin, RejectedRoute
 from ..upstream.route_adapter import AdaptedRoute, adapt_route
 from ..upstream.sequence import (
     Abort, Action, Complete, ExecutionPlan, FlightSequence, HangarCheck, Landed, LandingRequest, LinkLanding,
@@ -1620,14 +1620,15 @@ class GroundStationWindow(QMainWindow):
                 self._events.warn("upstream", reason)
             return
         if isinstance(command, RejectedRoute):
+            # 解析失败已经按收件站回报，切站也要撤销该站尚未执行的旧 02。
+            staged = self._task.inspection.command
             if (session.active and session.mode in {"simulation", "hardware"}
-                    and (command.origin.url, command.origin.client_no) == session.station
-                    and command.origin.flight_type == int(session.mode == "simulation")):
+                    and command.origin == (staged.origin if staged else session.station)):
                 self._simulation.save()
                 self._apply_task_notices(self._task.invalid_replacement(command))
             return
-        if command.station_url and (command.station_url, command.client_no) != session.station:
-            self._apply_task_notices(self._task.reject(command, "命令投递期间上位机已切换"))
+        if command.received_origin is not None and command.received_origin != session.station:
+            self._reject_upstream_command(command, "命令投递期间上位机已断开或切换")
             return
         if (command.action is UpstreamAction.EXECUTE_WAYPOINTS
                 and not self._task.inspection.accepts_execution(command)):
@@ -1869,10 +1870,10 @@ class GroundStationWindow(QMainWindow):
             float(snapshot.yaw),
         )
         strategy = self.waypoints.selected_strategy()
-        if self._connection_mode == "simulation" and not self._simulation.active and strategy.requires_avoidance:
-            strategy = WaypointFlightStrategy.STRAIGHT
         plan = ExecutionPlan(
             session=session,
+            command_id=command.command_id if command else "",
+            origin=command.origin if command else None,
             coordinate_frame="local",
             waypoints=(return_point,),
             point_indexes=(1,),
@@ -2666,10 +2667,15 @@ class GroundStationWindow(QMainWindow):
         client = self._ros
         snapshot, instance, generation, grant = client.command_context()
         station = self._upstream.snapshot() if upstream else None
+        origin = None
+        if station and station.connected:
+            origin = CommandOrigin(
+                station.url, station.client_no, int(self._connection_mode == "simulation"), station.temporary,
+            )
         return snapshot, WaypointSession(
             client.source_id, client.domain_id,
             self._connection_mode, self._environment_active,
-            (station.url, station.client_no) if station else None,
+            origin,
             generation, grant, instance, getattr(client, "id", ""),
         )
 

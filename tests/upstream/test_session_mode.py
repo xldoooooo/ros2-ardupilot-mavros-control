@@ -177,6 +177,36 @@ def test_temporary_station_never_shares_fixed_terminals_even_at_same_address(tmp
     assert drain() == ["next"]
 
 
+@pytest.mark.parametrize("identifier", [None, "23bf26d6-f6b1-439f-af0d-81ddb7eb42a9"])
+def test_late_failure_uses_received_origin_after_identical_station_reconnect(tmp_path, identifier):
+    """同址同号、无 UUID 或重复 UUID 的收件，均不允许改写旧命令的回执去向。"""
+    service = _service(tmp_path)
+    service.start = Mock()
+    service.set_session_mode("off")
+    service.observe_vehicle(VehicleSnapshot(connected=True, onboard_available=True), "simulation")
+    url = service.snapshot().url
+    service._outbound = asyncio.Queue()
+
+    async def incoming():
+        data = {"commandNo": "03", "type": 1, "clientNo": "SITL"}
+        if identifier:
+            data["id"] = identifier
+        yield json.dumps({"type": "BROADCAST", "topic": command_topic("SITL"), "data": data})
+
+    for connect in (service.connect_temporary, service.connect) * 2:
+        connect(url, "SITL")
+        asyncio.run(service._reader(incoming(), "SITL"))
+        service.disconnect()
+    assert service._outbound.qsize() == 4
+    assert service._on_command.call_count == (2 if identifier else 4)
+    temporary, fixed = (call.args[0] for call in service._on_command.call_args_list[:2])
+    assert service.report_inspection_failure(temporary, "临时站", interrupt=False)
+    assert not service._terminal_path.exists()
+    assert service.report_inspection_failure(fixed, "固定站", interrupt=False)
+    assert [msg["data"]["data"]["reason"] for _, msg in service._temporary_events] == ["临时站"]
+    assert [payload["data"]["reason"] for _, payload in json.loads(service._terminal_path.read_text())] == ["固定站"]
+
+
 @pytest.mark.parametrize("handshake", [True, False])
 def test_temporary_connection_never_retries_after_transport_loss(tmp_path, handshake):
     """监督器在一次握手失败或已建立的连接中断后停在原站点。"""
@@ -451,3 +481,17 @@ def test_pause_and_resume_during_catalog_request_discards_old_response(tmp_path,
     finally:
         resume.set()
         assert reader.stop()
+
+
+def test_switch_rechecks_live_link_before_changing_media(tmp_path):
+    """确认后握手才成功时不能无提示沿用刚连通的站点。"""
+    service = _service(tmp_path)
+    before = service.snapshot()
+    service._set_state("已连接", "", connected=True)
+    with pytest.raises(ValueError, match="上位机连接已变化"):
+        service.set_session_mode("sample", expected_station=before)
+    assert service.snapshot().connected and service._session_mode == "normal"
+    service._media_reader.pause.assert_not_called()
+    service.set_session_mode("sample", expected_station=service.snapshot())
+    assert service.snapshot().connected and service._session_mode == "sample"
+    service._media_reader.pause.assert_called_once()
