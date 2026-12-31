@@ -72,7 +72,14 @@ void MotionGuard::report(MotionGuardState state, const char * detail)
   detail_ = detail;
 }
 
-/** Measure signed travel from one anchor. A back-and-forth wobble is not accumulated progress. */
+void MotionGuard::start_window(double station)
+{
+  origin_ = station;
+  stalled_time_ = resolution_ = retreat_distance_ = 0.;
+  reverse_in_window_ = false;
+}
+
+/** Measure signed travel without accumulating path length from a back-and-forth wobble. */
 bool MotionGuard::stalled(const GuidanceInput & input, double requested, bool verified_reverse)
 {
   const double position = axis_.dot(input.measured.position.head<2>());
@@ -80,9 +87,7 @@ bool MotionGuard::stalled(const GuidanceInput & input, double requested, bool ve
   const bool waiting = stalled_time_ >= kConfirmation;
   if (!waiting && (requested * remaining <= 0. || direction_ * requested <= 0.)) {
     direction_ = std::copysign(1., requested);
-    origin_ = position;
-    stalled_time_ = resolution_ = 0.;
-    reverse_in_window_ = false;
+    start_window(position);
     return false;
   }
   if (!waiting) {
@@ -97,16 +102,26 @@ bool MotionGuard::stalled(const GuidanceInput & input, double requested, bool ve
   const double retreat = std::max(resolution_, kProgressRatio * std::abs(requested) * kConfirmation);
   // During drift cancellation the clock is paused. Travel in either direction is
   // evidence of motion. Otherwise a turn needs support in this same observation window.
-  const bool corroborated = !waiting && input.velocity_consistent && input.local_progressing &&
+  const bool sources_live = !waiting && input.local_progressing &&
     input.external_velocity && input.stationary_seconds && *input.stationary_seconds < kDebounce &&
     input.position_error && *input.position_error < kReleaseRatio * kMismatch;
+  const bool corroborated = sources_live && input.velocity_consistent;
+  // A retreat can cancel the measured return in the same window. Count displacement
+  // from the turn only if the external speed saw the retreat and both speeds now
+  // confirm the return. Never accumulate path length from jitter.
+  const bool speeds_agree = sources_live && input.velocity_error().value_or(0.) <= kVelocityTolerance;
+  const double external = speeds_agree ? direction_ * axis_.dot(*input.external_velocity) : 0.;
+  if (external < 0. && (corroborated || retreat_distance_ > 0.)) {
+    retreat_distance_ = std::max(retreat_distance_, -progress);
+  }
+  const bool returning = external > 0. &&
+    direction_ * axis_.dot(input.measured.velocity.head<2>()) > 0.;
+  const double advance = progress + (returning ? retreat_distance_ : 0.);
   const bool retreating = settling_ || verified_reverse || (corroborated && reverse_in_window_);
-  if (progress >= resolution_ || (retreating && progress <= -retreat) ||
+  if (advance >= resolution_ || (retreating && progress <= -retreat) ||
     std::abs(remaining) <= kCaptureDistance)
   {
-    origin_ = position;
-    stalled_time_ = resolution_ = 0.;
-    reverse_in_window_ = false;
+    start_window(position);
   } else if (waiting && progress <= -resolution_) {
     origin_ = position;
   }
@@ -201,8 +216,8 @@ MotionGuard::Decision MotionGuard::update(const GuidanceInput & input, const Con
     action.brake = (path_ || enforce) && !verified;
     if (!verified) {return action;}
     stopped_ = need_aux_ = need_raw_ = need_velocity_ = wait_for_progress_ = false;
-    clear_time_ = stalled_time_ = resolution_ = 0.;
-    origin_ = axis_.dot(input.measured.position.head<2>());
+    clear_time_ = 0.;
+    start_window(axis_.dot(input.measured.position.head<2>()));
     action.restart = enforce && !path_;
     if (path_) {retarget({goal_.x(), goal_.y(), 0.});}
     report(MotionGuardState::kNormal, "");

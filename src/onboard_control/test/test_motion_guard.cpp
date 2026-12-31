@@ -342,6 +342,36 @@ TEST(MotionGuard, ThePositionTurningPointMayFollowACorroboratedVelocityReversal)
   ASSERT_EQ(guard.state(), State::kBraking);
 }
 
+TEST(MotionGuard, FinalApproachCanResumeWithinTheSameHalfSecondAsARetreat)
+{
+  for (const double sign : {-1., 1.}) {
+    MotionGuard guard;
+    guard.begin(Mode::kEnforce, Method::kPathFollow, Eigen::Vector3d::Zero(), 10. * kAxis, {});
+    GuidanceInput input{kDt};
+    input.position_error = .02;
+    input.stationary_seconds = 0.;
+    input.velocity_consistent = true;
+    input.measured.position = (10. - sign * .031) * kAxis;
+    ControlReference reference;
+    reference.velocity = sign * .018 * kAxis;
+    guard.update(input, reference);
+    // Reproduce the last turn in SITL. The FCU velocity has already changed sign.
+    // 2.4 mm out then 1.2 mm back is real travel toward the target (0.9 mm required).
+    for (int tick = 0; tick < 50; ++tick) {
+      // The raw displacement check is periodic. Its last result can expire mid-turn.
+      input.velocity_consistent = tick < 31 || tick >= 36;
+      const double speed = sign * (tick < 36 ? -.0024 / .36 : .0012 / .14);
+      input.measured.position += kDt * speed * kAxis;
+      input.measured.velocity = sign * (tick < 36 ? .002 : .024) * kAxis;
+      input.external_velocity = speed * kAxis.head<2>();
+      ASSERT_FALSE(guard.update(input, reference).brake);
+    }
+    // An unchanged position with plausible forward velocities is still a stall.
+    for (int tick = 0; tick < 55; ++tick) {guard.update(input, reference);}
+    EXPECT_EQ(guard.state(), State::kBraking);
+  }
+}
+
 TEST(MotionGuard, OneSchedulingGapDoesNotCertifyAConflictOrARecovery)
 {
   MotionGuard guard;

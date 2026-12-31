@@ -42,6 +42,7 @@ public:
   const char * detail() const {return detail_;}
 
 private:
+  void start_window(double station);
   bool stalled(const GuidanceInput & input, double requested, bool verified_reverse);
   void damp_residual_motion(const GuidanceInput & input, ControlReference & control);
   void report(MotionGuardState state, const char * detail);
@@ -54,6 +55,7 @@ private:
   Eigen::Vector2d goal_{Eigen::Vector2d::Zero()};
   double cruise_{}, acceleration_{}, deceleration_{};
   double origin_{}, resolution_{}, stalled_time_{}, direction_{};
+  double retreat_distance_{};  // Largest externally supported retreat in this observation window.
   bool reverse_in_window_{};  // A corroborated velocity reversal can precede the position turn.
   double conflict_time_{}, clear_time_{}, speed_time_{};
   double expected_station_{};  // m along the leg, integrated only during requalification.
