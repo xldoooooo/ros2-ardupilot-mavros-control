@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
+from time import monotonic
+from typing import NamedTuple
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen, QRadialGradient
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QWidget
 
@@ -12,6 +14,25 @@ from .theme import COLORS
 
 # 盘面高度不足以单列按键和杆量时，将两者放到方向标签旁。
 _COMPACT_HEIGHT = 210
+# 低于半个百分刻度且不足半个逻辑像素时吸附到目标，静止后停止刷新。
+_SETTLED = 0.003
+
+
+class StickFeel(NamedTuple):
+    """两杆共用的试操参数。推杆与回中时间常数以秒为单位，Expo 为三次项比例。"""
+
+    name: str
+    hint: str
+    push: float
+    release: float
+    expo: float
+
+
+STICK_FEELS = (
+    StickFeel("直接", "即时跟随，松手立即回中", 0, 0, 0),
+    StickFeel("标准", "平滑推杆，快速回中，保持线性杆量", 0.080, 0.025, 0),
+    StickFeel("柔和", "缓慢推杆，60% Expo 降低中心灵敏度，保留满杆行程", 0.165, 0.045, 0.60),
+)
 
 
 class _Stick(QWidget):
@@ -26,15 +47,55 @@ class _Stick(QWidget):
         self._labels = labels
         self._held: set[str] = set()
         self._dragging = False
+        self.feel = STICK_FEELS[0]
+        self._input = QPointF()
+        self._target = QPointF()
         self.offset = QPointF()
+        self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.setInterval(16)  # 约 60 Hz 绘制，阻尼按实际经过时间计算。
+        self._timer.timeout.connect(self._advance)
         self.setMouseTracking(True)
 
     def reset(self) -> None:
         """终止当前手势，后续移动和按键自动重复不能重新激活它。"""
         self._dragging = False
         self._held.clear()
+        self._timer.stop()
+        self._input = QPointF()
+        self._target = QPointF()
         self.offset = QPointF()
         self.unsetCursor()
+        self.update()
+
+    def _set_input(self, raw: QPointF) -> None:
+        """径向 Expo 保持方向和满杆，键盘与鼠标共用同一曲线。"""
+        self._input = raw
+        if self.feel.push == 0:
+            self.offset = raw
+        else:
+            # 在换目标前结算上一段，避免密集鼠标事件使定时器一直等不到首帧。
+            if self._timer.isActive():
+                self._advance()
+            scale = 1 - self.feel.expo * (1 - QPointF.dotProduct(raw, raw))
+            self._target = raw * scale
+            if not self._timer.isActive() and self._target != self.offset:
+                self._last_tick = monotonic()
+                self._timer.start()
+        self.update()
+
+    def _advance(self) -> None:
+        """用一阶响应的精确时间步进，切换目标时从当前杆位连续过渡。"""
+        now = monotonic()
+        dt = now - self._last_tick
+        self._last_tick = now
+        tau = self.feel.release if self._target.isNull() else self.feel.push
+        remaining = (self.offset - self._target) * math.exp(-dt / tau)
+        if math.hypot(remaining.x(), remaining.y()) <= _SETTLED:
+            self.offset = self._target
+            self._timer.stop()
+        else:
+            self.offset = self._target + remaining
         self.update()
 
     def key_change(self, key: str, pressed: bool, strength: float) -> None:
@@ -47,8 +108,7 @@ class _Stick(QWidget):
             self._held.discard(key)
         up, left, down, right = (k in self._held for k in self.keys)
         x, y = right - left, down - up
-        self.offset = QPointF(x, y) * (strength / max(1.0, math.hypot(x, y)))
-        self.update()
+        self._set_input(QPointF(x, y) * (strength / max(1.0, math.hypot(x, y))))
 
     def _geometry(self) -> tuple[QPointF, float, float]:
         """命中、偏移与绘制共用圆心、底盘半径和手柄行程，短屏把键位移到方向旁。"""
@@ -61,8 +121,7 @@ class _Stick(QWidget):
     def _drag(self, position: QPointF) -> None:
         center, _, travel = self._geometry()
         delta = position - center
-        self.offset = delta / max(travel, math.hypot(delta.x(), delta.y()))
-        self.update()
+        self._set_input(delta / max(travel, math.hypot(delta.x(), delta.y())))
 
     def mousePressEvent(self, event) -> None:
         """Qt 在按下后自动捕获鼠标，拖出底盘仍按原杆计算，直到松手。"""
@@ -91,7 +150,9 @@ class _Stick(QWidget):
 
     def mouseReleaseEvent(self, event) -> None:
         if self._dragging and event.button() == Qt.MouseButton.LeftButton:
-            self.reset()
+            self._dragging = False
+            self.unsetCursor()
+            self._set_input(QPointF())
 
     def event(self, event) -> bool:
         if event.type() == QEvent.Type.UngrabMouse and self._dragging:
@@ -144,7 +205,7 @@ class _Stick(QWidget):
             font.setBold(bold)
             p.setFont(font)
             p.setPen(QColor(color))
-            p.drawText(QRectF(x - 75, y - 12, 150, 24), Qt.AlignmentFlag.AlignCenter, value)
+            p.drawText(QRectF(x - 90, y - 12, 180, 24), Qt.AlignmentFlag.AlignCenter, value)
 
         muted = COLORS["muted"]
         x = radius + (30 if compact else 25)
@@ -154,8 +215,11 @@ class _Stick(QWidget):
             text(dx, dy, f"{key} {label}" if compact else label, accent if lit else muted, lit)
 
         amount = f"{math.hypot(self.offset.x(), self.offset.y()):.0%}"
+        raw = f"{math.hypot(self._input.x(), self._input.y()):.0%}"
         if compact:
-            text(65, y, amount, accent, True)
+            if self.feel.push:
+                text(68, -y, f"输入 {raw}", muted)
+            text(68, y, f"杆量 {amount}" if self.feel.push else amount, accent, True)
             text(-65, -y, self.accessibleName(), COLORS["text"], True)
             return
         # 充足高度时把按键排成一行，百分比与盘面分离。
@@ -170,7 +234,8 @@ class _Stick(QWidget):
             size = step - 4
             p.drawRoundedRect(QRectF(x - size / 2, header - size / 2, size, size), 4, 4)
             text(x, header, key, "white" if lit else COLORS["text"], True)
-        text(0, radius + 43, f"杆量  {amount}", accent, True)
+        readout = f"输入 {raw}    杆量 {amount}" if self.feel.push else f"杆量  {amount}"
+        text(0, radius + 43, readout, accent, True)
 
 
 class VirtualSticks(QWidget):
@@ -196,6 +261,12 @@ class VirtualSticks(QWidget):
     def reset(self) -> None:
         self.left.reset()
         self.right.reset()
+
+    def set_feel(self, index: int) -> None:
+        """切档丢弃上一档的残余输入，重新按键或拖动才会开始响应。"""
+        self.reset()
+        self.left.feel = self.right.feel = STICK_FEELS[index]
+        self.setFocus()
 
     def event(self, event) -> bool:
         """在窗口快捷键解析之前保留试杆按键，忽略系统长按重复和失焦后的迟到事件。"""

@@ -680,6 +680,71 @@ def test_virtual_sticks_mix_mouse_and_keyboard_offline() -> None:
         _close_window(window)
 
 
+def test_virtual_sticks_response_profiles() -> None:
+    """按同一段输入比较推杆、回中和 Expo，按实际时间步进，不依赖桌面帧率。"""
+    window, ros = _window(VehicleSnapshot())
+    try:
+        window.activateWindow()
+        window.manual_button.click()
+        panel = window.operations
+        panel.layout_button.click()
+        _application().processEvents()
+        sticks = panel.virtual_sticks
+        left, right = sticks.left, sticks.right
+        assert panel.feel_group.checkedButton().text() == "直接"
+        with patch("ground_station_core.qt_ui.virtual_sticks.monotonic") as clock:
+            for index, steady in ((1, 0.60), (2, 0.3696)):
+                QTest.mouseClick(panel.feel_group.button(index), Qt.MouseButton.LeftButton)
+                assert sticks.hasFocus()
+                clock.return_value = 0.0
+                QTest.keyPress(sticks, Qt.Key.Key_W)
+                # 鼠标推到右上方的圆周，验证径向曲线不改变方向或满杆行程。
+                point = right.rect().center() + QPoint(20, -20)
+                QTest.mousePress(right, Qt.MouseButton.LeftButton, pos=point)
+                QTest.mouseMove(right, point + QPoint(200, -200))
+                clock.return_value = 0.08
+                left._advance()
+                right._advance()
+                pushed = -left.offset.y()
+                assert 0 < pushed < steady
+                if index == 1:
+                    standard = pushed
+                else:
+                    assert pushed < standard
+                clock.return_value = 2.0
+                left._advance()
+                right._advance()
+                assert math.isclose(-left.offset.y(), steady)
+                assert math.isclose(right.offset.x(), math.sqrt(0.5))
+                assert right.offset.y() == -right.offset.x()
+                QTest.keyRelease(sticks, Qt.Key.Key_W)
+                QTest.mouseRelease(right, Qt.MouseButton.LeftButton)
+                clock.return_value = 2.08
+                left._advance()
+                right._advance()
+                assert 0 < -left.offset.y() < steady - pushed
+                assert 0 < right.offset.x() < math.sqrt(0.5)
+                clock.return_value = 3.0
+                left._advance()
+                right._advance()
+                assert left.offset.isNull() and right.offset.isNull()
+                assert not left._timer.isActive() and not right._timer.isActive()
+
+            QTest.keyPress(sticks, Qt.Key.Key_A)
+            clock.return_value = 3.1
+            left._advance()
+            assert left.offset.x() < 0
+            panel.feel_group.button(0).click()
+            assert left.offset.isNull() and not left._timer.isActive()
+            QTest.keyRelease(sticks, Qt.Key.Key_A)
+            QTest.keyPress(sticks, Qt.Key.Key_S)
+            assert left.offset == QPointF(0, 0.6)
+            QTest.keyRelease(sticks, Qt.Key.Key_S)
+            assert left.offset.isNull() and not ros.calls
+    finally:
+        _close_window(window)
+
+
 def test_virtual_sticks_reset_and_isolate_classic_flight_commands() -> None:
     """模拟持权时，试杆不提交运动，制动仍可用，切回后经典快捷键可重新启用。"""
     window, ros = _window(_operational_snapshot(armed=True))
@@ -748,7 +813,8 @@ def test_virtual_sticks_layout_restores_and_fits_short_screen() -> None:
         sticks = panel.virtual_sticks
         assert sticks.isVisible() and sticks.left.offset.isNull() and sticks.right.offset.isNull()
         assert window.workspace.pages.currentWidget().horizontalScrollBar().maximum() == 0
-        for item in (panel.layout_button, panel.key_strength, panel.trial_note, sticks.left, sticks.right):
+        for item in (panel.layout_button, panel.key_strength, *panel.feel_group.buttons(),
+                     panel.trial_note, sticks.left, sticks.right):
             assert item.visibleRegion().contains(item.rect().center())
     finally:
         _close_window(window)

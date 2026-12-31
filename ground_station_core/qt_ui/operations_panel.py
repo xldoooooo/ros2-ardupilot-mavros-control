@@ -17,6 +17,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QBoxLayout,
+    QButtonGroup,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -51,7 +52,7 @@ from ..models import VehicleSnapshot
 from .flight_details import FlightDetails
 from .state import UiAvailability
 from .theme import COLORS, CONTROL_HEIGHT
-from .virtual_sticks import VirtualSticks
+from .virtual_sticks import STICK_FEELS, VirtualSticks
 from .widgets import (
     Card,
     DownwardComboBox,
@@ -324,6 +325,7 @@ class OperationsPanel(QWidget):
         if self._manual_status_wrapped is wrapped:
             return
         self._manual_status_wrapped = wrapped
+        self._arrange_trial_header()
         layout = self.manual_status_chip_group.layout()
         columns = 3 if wrapped else 5
         for index, chip in enumerate(self._manual_chips):
@@ -550,6 +552,30 @@ class OperationsPanel(QWidget):
         self.key_strength.setCurrentIndex(1)
         self.key_strength.hide()
         card.title_row.insertWidget(3, self.key_strength)
+        self.feel_switch = QWidget()
+        self.feel_switch.setAccessibleName("摇杆手感")
+        self.feel_group = QButtonGroup(self.feel_switch)
+        choices = QHBoxLayout(self.feel_switch)
+        choices.setContentsMargins(0, 0, 0, 0)
+        choices.setSpacing(2)
+        self.feel_label = QLabel("手感")
+        self.feel_label.setObjectName("mutedLabel")
+        self.feel_label.setContentsMargins(6, 0, 4, 0)
+        choices.addWidget(self.feel_label)
+        self.feel_switch.setStyleSheet(
+            "QPushButton { padding: 0 7px; }"
+            f"QPushButton:checked {{ background: {COLORS['success']}; color: white;"
+            f" border-color: {COLORS['success']}; }}"
+        )
+        for index, feel in enumerate(STICK_FEELS):
+            button = QPushButton(feel.name)
+            button.setCheckable(True)
+            button.setToolTip(feel.hint)
+            self.feel_group.addButton(button, index)
+            choices.addWidget(button)
+        self.feel_group.button(0).setChecked(True)
+        self.feel_switch.hide()
+        card.title_row.insertWidget(4, self.feel_switch)
         self.trial_note = QLabel("试杆 · 不发运动指令")
         self.trial_note.setObjectName("manualStatusChip")
         self.trial_note.setProperty("tone", "good")
@@ -678,6 +704,7 @@ class OperationsPanel(QWidget):
         card.content_layout.addWidget(self.virtual_sticks, 1)
         self.key_strength.currentIndexChanged.connect(self._set_key_strength)
         self.key_strength.activated.connect(lambda: self.virtual_sticks.setFocus())
+        self.feel_group.idClicked.connect(self.virtual_sticks.set_feel)
         self.layout_button.toggled.connect(self._switch_manual_layout)
         card.content_layout.addWidget(self.manual_status_chip_group)
 
@@ -749,14 +776,22 @@ class OperationsPanel(QWidget):
         """只改变试操的按键杆量，保留经典布局的左右杆独立设置。"""
         self.virtual_sticks.strength = self.key_strength.currentData()
 
+    def _arrange_trial_header(self) -> None:
+        """窄栏为三档手感让出标题位置，始终保留试杆提示。"""
+        compact = self._manual_status_wrapped and self.layout_button.isChecked()
+        self.manual_card.title_label.setVisible(not compact)
+        self.feel_label.setVisible(not compact)
+        self.trial_note.setText("不发指令" if compact else "试杆 · 不发运动指令")
+
     def _switch_manual_layout(self, trial: bool) -> None:
         """试操只显示本地杆量。控制权和电池等状态仍来自机载快照。"""
         self.layout_button.setText("切回按键" if trial else "虚拟摇杆")
         self.manual_card.title_label.setText("虚拟摇杆" if trial else "手动操纵")
         for widget in (self.classic_sticks, self.coordinate_status_group, self.keyboard_hint, self.manual_summary_panel):
             widget.setVisible(not trial)
-        for widget in (self.virtual_sticks, self.key_strength, self.trial_note):
+        for widget in (self.virtual_sticks, self.key_strength, self.feel_switch, self.trial_note):
             widget.setVisible(trial)
+        self._arrange_trial_header()
         self.manual_card.setFocusProxy(self.virtual_sticks if trial else None)
         if trial and self.virtual_sticks.isVisible():
             self.virtual_sticks.setFocus()
