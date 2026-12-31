@@ -15,7 +15,9 @@ from .config import INTERFACE_VERSION
 from .control_lease import ControlLease
 from .event_log import EventLog
 from .flight_checks import flight_checks
-from .models import AvoidanceBackendSnapshot, CommandRequest, FlightMode, VehicleSnapshot, WaypointFlightStrategy
+from .models import (
+    AvoidanceBackendSnapshot, CommandRequest, FlightMode, VehicleSnapshot, WaypointFlightStrategy, motion_guard_error,
+)
 from .route_tag_upload import RouteTagTransfer
 from .waypoint_submission import path_follow_error
 
@@ -56,9 +58,13 @@ def check_confirmed_navigation(snapshot: VehicleSnapshot, expected: tuple[str, s
         raise ValueError("导航坐标系或地图已改变，请重新确认")
 
 
-def check_waypoint_protocol(snapshot: VehicleSnapshot, strategy: int, generator: int, controller: int) -> None:
-    """提交和实际发送均需确认本次连接的路径跟随和巡线能力。"""
+def check_waypoint_protocol(
+    snapshot: VehicleSnapshot, strategy: int, generator: int, controller: int, motion_guard: int,
+) -> None:
+    """提交和实际发送均复核路径跟随、巡线能力与运动保护模式。"""
     if reason := path_follow_error(snapshot, strategy, generator, controller):
+        raise ValueError(reason)
+    if reason := motion_guard_error(strategy, motion_guard, snapshot):
         raise ValueError(reason)
     if strategy == WaypointFlightStrategy.LINE_FOLLOW:
         reason = snapshot.strategy_error(WaypointFlightStrategy.LINE_FOLLOW)
@@ -246,7 +252,8 @@ class CommandTransport:
             settings = payload if isinstance(payload, dict) else {}
             strategy = int(settings.get("strategy", 0))
             check_waypoint_protocol(
-                snapshot, strategy, int(settings.get("reference_generator", 0)), int(settings.get("tracking_controller", 0)),
+                snapshot, strategy, int(settings.get("reference_generator", 0)),
+                int(settings.get("tracking_controller", 0)), settings.get("motion_guard", 0),
             )
             if self._hardware and command.name == "takeoff":
                 # 兼容单高度请求，确认和排队期间都可能收到新遥测。

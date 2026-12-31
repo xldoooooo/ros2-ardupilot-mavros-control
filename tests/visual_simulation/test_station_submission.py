@@ -69,7 +69,7 @@ def test_station_freezes_only_the_effective_table(tmp_path, monkeypatch, mode, p
                 assert request["tags"] == {"2": list(route_tag)}
             else:
                 assert not request["tags"]
-            assert request["profile"] == [0, 2, 1] and not request["search"]
+            assert request["profile"] == [0, 2, 1, 0] and not request["search"]
             assert client.scene["tags"] == physical
         finally:
             client._received_at = None
@@ -143,7 +143,7 @@ def test_cli_uses_frozen_experiment_and_observation_stays_local(tmp_path, monkey
         window.waypoints.tag_search.setChecked(True)
         window._refresh()
         draft = json.loads((tmp_path / "draft.json").read_text())
-        assert draft["profile"] == [3, 2, 1] and draft["search"] and not client.number
+        assert draft["profile"] == [3, 2, 1, 0] and draft["search"] and not client.number
         window._simulation.save()
         assert prefs.read_text() == text
         assert len(window.waypoints.waypoints) == len(client.scene["waypoints"])

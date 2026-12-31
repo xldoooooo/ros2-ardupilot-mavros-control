@@ -126,6 +126,14 @@ def visual_issues(root, options, *, manual):
     return issues
 
 
+def _require_tracking_guard(fields):
+    """The observer distinguishes guard indications from actual longitudinal overrides."""
+    for name, kind in (("motion_guard", "uint8"), ("motion_guard_state", "uint8"),
+                       ("along_track_braking", "boolean")):
+        if fields.get(name) != kind:
+            raise ValueError(f"TrackingSample.{name} 缺少运动保护字段或类型不兼容")
+
+
 def check_stack(root):
     """Validate the selected overlay before leaving a working session, without a subprocess."""
     from ground_station_core.config import INTERFACE_VERSION
@@ -144,6 +152,7 @@ def check_stack(root):
             raise ValueError(f"{name} {version} 与宿主飞行接口 {INTERFACE_VERSION} 不匹配")
     fields = _generated_fields(root)
     require_flight_interfaces(fields)
+    _require_tracking_guard(fields.get("TrackingSample", {}))
     if fields.get("VideoCapture", {}).get("lease_generation") != "uint64":
         raise ValueError("VideoCapture 缺少任务持权代次")
     missing = _missing_files(root, (PROFILE / "control.yaml", PROFILE / "mavros/apm_config.yaml"))
@@ -161,7 +170,7 @@ def check_stack(root):
         raise ValueError("机载程序或 extnav 与本次隔离构建不匹配")
     # Ignore changes to the UI, docs and long-running research scripts.
     for name in ("config.py", "models.py", "ros_connection.py", "ros_controller.py", "ros_session.py",
-                 "command_results.py", "command_transport.py", "service_telemetry.py", "vehicle_telemetry.py",
+                 "command_codec.py", "command_results.py", "command_transport.py", "service_telemetry.py", "vehicle_telemetry.py",
                  "waypoint_submission.py"):
         relative = Path("ground_station_core") / name
         if file_digest(root / relative) != file_digest(ROOT / relative):
@@ -176,12 +185,14 @@ def loaded_stack(root):
     from ground_station_core.config import INTERFACE_VERSION
     from ground_station_core.ros_connection import require_flight_interfaces
     from ground_station_core.ros_controller import GroundStationRosController
-    from guided_interfaces.msg import ControlStatus, VideoCapture
-    from guided_interfaces.srv import ExecuteWaypoints
+    from guided_interfaces.msg import ControlStatus, TrackingSample, VideoCapture
+    from guided_interfaces.srv import ExecuteWaypoints, FlightCommand
 
     require_flight_interfaces()
+    _require_tracking_guard(TrackingSample.get_fields_and_field_types())
     modules = {}
-    for kind in (GroundStationRosController, ControlStatus, ExecuteWaypoints, VideoCapture, ExtnavCorrectionStatus):
+    for kind in (GroundStationRosController, ControlStatus, FlightCommand, ExecuteWaypoints, TrackingSample,
+                 VideoCapture, ExtnavCorrectionStatus):
         source = Path(inspect.getfile(kind)).resolve()
         package = kind.__module__.split(".")[0]
         # A local --symlink-install resolves the generated modules under build/.

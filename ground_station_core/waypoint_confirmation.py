@@ -5,13 +5,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .models import (
-    VehicleSnapshot, WaypointFlightStrategy, WaypointReferenceGenerator, WaypointTrackingController,
+    MotionGuardMode, VehicleSnapshot, WaypointFlightStrategy, WaypointReferenceGenerator, WaypointTrackingController,
+    motion_guard_error,
 )
 from .waypoint_io import WaypointCollection
 
 
-# Flight strategy and the reference/tracking pair shown at confirmation.
-Configuration = tuple[WaypointFlightStrategy, WaypointReferenceGenerator, WaypointTrackingController]
+# Flight strategy, reference, tracking and motion protection locked at takeoff.
+Configuration = tuple[
+    WaypointFlightStrategy, WaypointReferenceGenerator, WaypointTrackingController, MotionGuardMode | int,
+]
 
 
 @dataclass(frozen=True)
@@ -80,7 +83,10 @@ class WaypointSession:
 
 
 def _onboard_configuration(snapshot: VehicleSnapshot) -> Configuration:
-    return snapshot.flight_strategy, snapshot.locked_reference_generator, snapshot.locked_tracking_controller
+    return (
+        snapshot.flight_strategy, snapshot.locked_reference_generator,
+        snapshot.locked_tracking_controller, snapshot.locked_motion_guard,
+    )
 
 
 @dataclass(frozen=True)
@@ -110,6 +116,8 @@ class ManualConfirmation:
             or onboard != _onboard_configuration(previous)
         ):
             return "航点配置已改变"
+        if reason := motion_guard_error(selected[0], selected[3], snapshot):
+            return reason
         if not waypoint_send:
             return "当前飞行状态不允许发送航点"
         return None

@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include <Eigen/Core>
 
@@ -30,6 +31,9 @@ enum class TrackingControllerType : std::uint8_t
   kPositionPdDob = 0,
   kTrajectoryPdDob = 1,
 };
+
+/** 起飞锁的一部分。零值对应只记录，不改变控制输出。 */
+enum class MotionGuardMode : std::uint8_t {kMonitor = 0, kOff = 1, kEnforce = 2};
 
 /** 参考生成器当前阶段，用于状态回读与实验数据解释。 */
 enum class ReferencePhase : std::uint8_t
@@ -119,14 +123,28 @@ YawReference limit_yaw_reference(
 
 class NavigationReferenceJoin;
 
+// 近点收尾范围由引导和运动保护共用，避免把悬停时厘米级的修正当作巡航。
+inline constexpr double kCaptureDistance = .03;  // m
+inline constexpr double kCaptureSpeed = .05;  // m/s
+
 /** 航段内每拍输入；测量与航段起点都已扣除循线伺服的偏移。 */
 struct GuidanceInput
 {
   double dt;
   VehicleKinematics measured{};
-  bool raw_stationary{false};
-  double progress_timeout{0.5};  // 沿用机载位姿超时，单位秒。
-  bool position_conflict{false};  // 外部定位已更新但飞控还未重新收敛。
+  std::optional<double> stationary_seconds{};  // 原始定位连续不变时长，缺流时无值。
+  std::optional<double> position_error{};  // 同一局部坐标系中外部位置和飞控的水平距离，m。
+  std::optional<Eigen::Vector2d> external_velocity{};  // 经坐标修正的外部水平速度，m/s。
+  bool velocity_consistent{};  // 原始位移已与同一窗口的速度积分核对。
+  bool local_progressing{true};  // 飞控消息的源时间戳是否在推进。
+  double evidence_age{};  // 最老的有效观测距今的秒数，等待新帧不算稳定时间。
+  bool pause{false};  // 制导执行器传入，算法只负责生成减速曲线。
+
+  std::optional<double> velocity_error() const
+  {
+    if (!external_velocity) {return std::nullopt;}
+    return (*external_velocity - measured.velocity.head<2>()).norm();
+  }
 };
 
 /** 航点制导接口。算法决定将地图修正作用于生成的参考还是空间目标。 */

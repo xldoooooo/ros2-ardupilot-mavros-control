@@ -64,6 +64,7 @@ bool CalibrationEvidence::observe(const geometry_msgs::msg::PoseStamped & messag
   samples_.pose = message;
   samples_.pose_time = Clock::now();
   const auto previous = std::exchange(samples_.pose_stamp, stamp_ns(message.header.stamp));
+  if (samples_.pose_stamp > previous) {samples_.pose_advanced = entered;}
   return samples_.pose_stamp > previous;
 }
 
@@ -75,6 +76,7 @@ bool CalibrationEvidence::observe(const geometry_msgs::msg::TwistStamped & messa
   samples_.velocity = {v.x, v.y, v.z};
   samples_.velocity_time = Clock::now();
   const auto previous = std::exchange(samples_.velocity_stamp, stamp_ns(message.header.stamp));
+  if (samples_.velocity_stamp > previous) {samples_.velocity_advanced = entered;}
   return samples_.velocity_stamp > previous;
 }
 

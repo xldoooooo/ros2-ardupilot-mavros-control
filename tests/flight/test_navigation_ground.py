@@ -70,7 +70,9 @@ def test_navigation_switch_preserves_waypoints_and_follows_real_status(restart_c
 def test_map_pose_capture_and_return_keep_their_respective_frames() -> None:
     """Captured points use map pose; an explicit home command still uses FCU local."""
     snapshot = replace(_operational_snapshot(armed=True), navigation_frame="map",
-                       task_position=(10.0, -4.0, -2.0), task_yaw=1.2)
+                       task_position=(10.0, -4.0, -2.0), task_yaw=1.2,
+                       waypoint_configuration_locked=True, locked_reference_generator=2,
+                       locked_tracking_controller=1, locked_motion_guard=2)
     window, ros = _window(snapshot)
     try:
         window._environment_active = True
@@ -83,7 +85,7 @@ def test_map_pose_capture_and_return_keep_their_respective_frames() -> None:
         assert window._start_return_sequence("return", snapshot)
         assert calls[-1][0][0][0][:3] == (0.0, 0.0, window.operations.takeoff_altitude())
         assert calls[-1][1] == {
-            "local_coordinates": True, "confirmed_navigation": ("map", ""),
+            "local_coordinates": True, "motion_guard": 2, "confirmed_navigation": ("map", ""),
             "confirmed_generation": 1, "confirmed_lease_generation": 41,
         }
         assert window.waypoints.waypoints == (Waypoint(10.0, -4.0, -2.0, 1.2),)

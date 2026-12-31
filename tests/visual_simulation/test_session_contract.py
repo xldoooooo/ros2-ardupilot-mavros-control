@@ -16,7 +16,13 @@ from ground_station_core.command_results import (
 from ground_station_core.command_transport import CommandEndpoints, ServiceEndpoint
 from ground_station_core.config import INTERFACE_VERSION
 from ground_station_core.event_log import EventLog
-from ground_station_core.models import CommandResult, FlightMode, VehicleSnapshot
+from ground_station_core.models import (
+    CommandResult,
+    FlightMode,
+    MotionGuardMode,
+    MotionGuardState,
+    VehicleSnapshot,
+)
 from ground_station_core.ros_controller import GroundStationRosController
 from ground_station_core.waypoint_io import Waypoint
 from visual_simulation.disturbances import Schedule
@@ -174,6 +180,38 @@ def test_actual_enqueue_receives_original_grant_for_every_command(pair, monkeypa
         if action in ("request_takeoff", "request_waypoints"):
             assert kwargs["confirmed_navigation"] == ("odom", "")
     assert ctrl.request_waypoints.call_args.args[-1] == ["photo-A"]
+
+
+def test_motion_guard_crosses_both_station_hops_and_rechecks_lock(pair, monkeypatch):
+    client, server = pair
+    server.next_frame = float("inf")  # Only deliver the two explicit snapshots below.
+    monkeypatch.setattr(link, "verify_sockets", lambda *_: None)
+    ctrl = server.ctrl
+    ctrl.snapshot.return_value = replace(ctrl.snapshot(), waypoint_configuration_locked=False)
+    server._display()
+    client._accept(packets.receive(client.channel))
+    client.request_takeoff(1, *_PROFILE, motion_guard=MotionGuardMode.ENFORCE)
+    request = packets.receive(server.channel)
+    link._dispatch(server.mission, request, server.channel)
+    assert ctrl.request_takeoff.call_args.kwargs["motion_guard"] == MotionGuardMode.ENFORCE
+    ctrl.snapshot.return_value = replace(
+        ctrl.snapshot(), armed=True, waypoint_configuration_locked=True,
+        locked_motion_guard=MotionGuardMode.ENFORCE, motion_guard_state=MotionGuardState.NORMAL,
+    )
+    server._display()
+    client._accept(packets.receive(client.channel))
+    assert client.snapshot().locked_motion_guard is MotionGuardMode.ENFORCE
+    assert client.snapshot().motion_guard_state is MotionGuardState.NORMAL
+    points = (Waypoint(1, 0, 1, 0),)
+    with pytest.raises(ValueError, match="运动保护"):
+        client.request_waypoints(points, *_PROFILE)
+    client.request_waypoints(points, *_PROFILE, motion_guard=MotionGuardMode.ENFORCE)
+    request = packets.receive(server.channel)
+    with pytest.raises(ValueError, match="运动保护"):
+        link._dispatch(server.mission, dict(request, profile=[*_PROFILE, 1]), server.channel)
+    ctrl.request_waypoints.assert_not_called()
+    link._dispatch(server.mission, request, server.channel)
+    assert ctrl.request_waypoints.call_args.kwargs["motion_guard"] == MotionGuardMode.ENFORCE
 
 
 @pytest.fixture

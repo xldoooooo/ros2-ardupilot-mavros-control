@@ -149,9 +149,11 @@ def test_compact_editor_and_parameters_keep_inputs_across_resize() -> None:
         assert _visible(panel.reference_combo) and _visible(panel.backend_combo)
         assert _visible(panel.strategy_combo) and _visible(panel.send_button)
         assert _visible(panel.mode_combo) and _visible(panel.tracking_combo)
+        assert _visible(panel.motion_guard_combo) and _visible(panel.motion_guard_summary)
         panel.mode_combo.setCurrentIndex(1)
         QTest.qWait(40)
         assert _visible(panel.mode_combo) and _visible(panel.path_description)
+        assert _visible(panel.motion_guard_combo) and _visible(panel.motion_guard_summary)
         assert not any(widget.isVisible() for widget in (
             panel.reference_combo, panel.tracking_combo, panel.backend_combo,
         ))

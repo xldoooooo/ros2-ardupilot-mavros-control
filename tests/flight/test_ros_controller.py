@@ -52,11 +52,13 @@ def test_all_flight_inputs_share_monotonic_sequence() -> None:
     queued = [controller._command_queue.get_nowait() for _ in range(3)]
     assert [item.ticket for item in queued] == [takeoff, motion, waypoint]
     assert [item.name for item in queued] == ["takeoff", "motion", "waypoints"]
+    assert queued[0].argument["motion_guard"] == 0
     assert queued[2].argument == {
         "waypoints": ((1.0, 0.0, 1.0, 0.0),),
         "strategy": 1,
         "reference_generator": 0,
         "tracking_controller": 0,
+        "motion_guard": 0,
         "photo_nos": (),
         "coordinate_frame": "odom",
         "local_coordinates": False,
@@ -457,7 +459,7 @@ def test_preflight_is_rechecked_after_queueing_on_hardware(monkeypatch, legacy):
     assert not result.success and "高度基准不一致" in result.message
 
 
-@pytest.mark.parametrize("old", ["3.7", "3.8", "3.9", "3.10"])
+@pytest.mark.parametrize("old", ["3.7", "3.8", "3.9", "3.10", "3.11"])
 def test_previous_interface_version_is_rejected_before_command_transport(old) -> None:
     """旧机载端不得在飞行接口升级后被误判为兼容。"""
     controller = GroundStationRosController(source_id="gcs-version-gate")
@@ -474,7 +476,7 @@ def test_previous_interface_version_is_rejected_before_command_transport(old) ->
     controller._command_transport(CommandEndpoints(node=None)).send_one()
     result = controller.wait_for_result(ticket, timeout=0.1)
 
-    assert INTERFACE_VERSION == "3.11"
+    assert INTERFACE_VERSION == "3.12"
     assert result is not None
     assert not result.success
     assert "接口版本不兼容" in result.message

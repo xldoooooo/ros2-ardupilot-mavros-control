@@ -7,7 +7,7 @@ import pytest
 
 from ground_station_core.command_transport import CommandEndpoints, ServiceEndpoint
 from ground_station_core.config import INTERFACE_VERSION
-from ground_station_core.models import FlightMode
+from ground_station_core.models import FlightMode, MotionGuardMode
 from ground_station_core.ros_controller import GroundStationRosController
 from ground_station_core.upstream.mapping import parse_command
 from ground_station_core.waypoint_io import Waypoint
@@ -61,7 +61,8 @@ def test_g3_manual_takeoff_rechecks_after_confirmation(editor, changed):
 
 
 @pytest.mark.parametrize("change", [
-    "authority", "mode", "domain", "reconnect", "frame", "map", "profile", "tracking", "capability", "height", "01",
+    "authority", "mode", "domain", "reconnect", "frame", "map", "profile", "tracking", "capability", "guard",
+    "height", "01",
 ])
 def test_g3_takeoff_binds_the_confirmed_intent(editor, change):
     """起飞确认期间插入 01 或改变配置、坐标和会话，最多只能执行原确认一次。"""
@@ -76,6 +77,7 @@ def test_g3_takeoff_binds_the_confirmed_intent(editor, change):
     def confirm(title, message, **_kwargs):
         """不刷新控件，确保提交前重新读取输入。"""
         assert ("路径跟随" if path else "轨迹跟踪") in message
+        assert "运动保护仅监测（不干预）" in message
         prompts.append(title)
         if change == "01" and len(prompts) == 1:
             command = parse_command({"clientNo": "UAV01001", "commandNo": "01"}, "UAV01001")
@@ -90,6 +92,9 @@ def test_g3_takeoff_binds_the_confirmed_intent(editor, change):
             window.waypoints.reference_combo.setCurrentIndex(0)
         elif change == "tracking":
             window.waypoints.mode_combo.setCurrentIndex(0)
+        elif change == "guard":
+            combo = window.waypoints.motion_guard_combo
+            combo.setCurrentIndex(combo.findData(MotionGuardMode.ENFORCE))
         elif change == "capability":
             ros.current_snapshot = replace(ros.current_snapshot, path_follow_available=False)
         elif change == "height":
@@ -281,6 +286,7 @@ def test_simulation_uses_confirmed_authority_and_navigation(editor, operation):
     expected = {"confirmed_generation": 1, "confirmed_lease_generation": 41}
     if operation != "land":
         expected["confirmed_navigation"] = ("odom", "")
+        expected["motion_guard"] = MotionGuardMode.MONITOR
     assert options == expected
 
 

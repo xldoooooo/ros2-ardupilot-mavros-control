@@ -37,3 +37,8 @@ float64 max_acceleration_z
 float64 max_disturbance
 float64 max_tilt_rad
 float64 gravity
+# Match ControlStatus guard state and mode in the same controller cycle.
+uint8 motion_guard_state
+uint8 motion_guard
+# Actual longitudinal override, including the path follower's own stop in off/monitor.
+bool along_track_braking

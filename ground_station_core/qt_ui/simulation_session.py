@@ -17,6 +17,7 @@ from ..config import MAX_WAYPOINT_COUNT, PROJECT_ROOT
 from ..connection_workflow import StationSource
 from ..event_log import LogLevel
 from ..models import (
+    MotionGuardMode,
     WaypointFlightStrategy,
     WaypointReferenceGenerator,
     WaypointTrackingController,
@@ -36,6 +37,7 @@ class _Draft:
     tracker: int
     controls: tuple[int, int, int]
     path_follow: bool = False  # 旧草稿只有轨迹跟踪参数。
+    motion_guard: int = MotionGuardMode.MONITOR.value  # 旧草稿保持仅监测。
 
     @classmethod
     def current(cls, window):
@@ -47,6 +49,7 @@ class _Draft:
             (ops.coordinate_mode_combo.currentIndex(), ops.left_sensitivity_combo.currentIndex(),
              ops.right_sensitivity_combo.currentIndex()),
             panel.selected_reference_generator() == WaypointReferenceGenerator.PATH_FOLLOW,
+            int(panel.selected_motion_guard()),
         )
 
     @classmethod
@@ -56,13 +59,18 @@ class _Draft:
         if saved is None:
             points = session.initial_points()
             generator = WaypointReferenceGenerator[cfg["generator"].upper()]
+            strategy = session.strategies[cfg["strategy"]]
+            guard = MotionGuardMode.MONITOR if strategy.requires_avoidance else MotionGuardMode[
+                cfg.get("motion_guard", "monitor").upper()
+            ]
             path = generator == WaypointReferenceGenerator.PATH_FOLLOW
             if path:
                 # 跟踪模式独立于下方四项轨迹生成设置，协议值 5 不是下拉框行号。
                 generator = WaypointReferenceGenerator.TRAPEZOIDAL_PROFILE
             return cls(
-                points, {}, points[0].z if points else 1.2, session.strategies[cfg["strategy"]].value,
+                points, {}, points[0].z if points else 1.2, strategy.value,
                 generator.value, WaypointTrackingController[cfg["tracker"].upper()].value, (0, 0, 0), path,
+                guard.value,
             )
         draft = cls(**saved)
         if not isinstance(draft.points, (list, tuple)) or len(draft.points) > MAX_WAYPOINT_COUNT:
@@ -72,7 +80,9 @@ class _Draft:
         if (draft.strategy not in tuple(WaypointFlightStrategy)
                 or draft.generator not in range(4) or draft.tracker not in range(2)
                 or type(draft.path_follow) is not bool
-                or (draft.path_follow and WaypointFlightStrategy(draft.strategy).requires_avoidance)
+                or type(draft.motion_guard) is not int or draft.motion_guard not in tuple(MotionGuardMode)
+                or (WaypointFlightStrategy(draft.strategy).requires_avoidance
+                    and (draft.path_follow or draft.motion_guard != MotionGuardMode.MONITOR))
                 or not 0.1 <= draft.altitude <= 50 or len(draft.controls) != 3):
             raise ValueError("飞行设置与本轮能力不符")
         return draft
@@ -89,6 +99,9 @@ class _Draft:
                 combo.setCurrentIndex(value)
         panel.mode_combo.setCurrentIndex(
             panel.mode_combo.findData(WaypointReferenceGenerator.PATH_FOLLOW) if self.path_follow else 0
+        )
+        panel.motion_guard_combo.setCurrentIndex(
+            panel.motion_guard_combo.findData(MotionGuardMode(self.motion_guard))
         )
         window.workspace.clear_business()
         panel.replace_waypoints(self.points, name, tags=self.tags)

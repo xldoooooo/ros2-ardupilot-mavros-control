@@ -59,10 +59,12 @@ from ..event_log import EventLog, LogLevel
 from ..models import (
     AvoidanceBackendSnapshot,
     FlightMode,
+    MotionGuardMode,
     VehicleSnapshot,
     WaypointFlightStrategy,
     WaypointReferenceGenerator,
     WaypointTrackingController,
+    motion_guard_error,
 )
 from ..navigation_restart import NavigationRestart
 from ..process_manager import CleanupReport
@@ -1128,6 +1130,7 @@ class GroundStationWindow(QMainWindow):
         self.waypoints.send_requested.connect(self._send_waypoints)
         self.waypoints.strategy_combo.currentIndexChanged.connect(self._refresh)
         self.waypoints.mode_combo.currentIndexChanged.connect(self._refresh)
+        self.waypoints.motion_guard_combo.currentIndexChanged.connect(self._refresh)
         self.waypoints.backend_combo.activated.connect(self._switch_avoidance_backend)
         self.waypoints.clear_requested.connect(self._confirm_clear_waypoints)
         self.waypoints.import_file_requested.connect(self._choose_waypoint_file)
@@ -1741,6 +1744,7 @@ class GroundStationWindow(QMainWindow):
             strategy=settings.strategy,
             reference_generator=settings.generator,
             tracking_controller=settings.controller,
+            motion_guard=settings.motion_guard,
             tag_search=self.waypoints.tag_search.isChecked(),
         )
         try:
@@ -1792,7 +1796,7 @@ class GroundStationWindow(QMainWindow):
         command: UpstreamCommand | None = None,
         session: WaypointSession | None = None,
     ) -> bool:
-        """以当前三项航点组合执行原点航点，稳定后降落。"""
+        """以当前锁定的航点配置执行原点航点，稳定后降落。"""
         if self._upstream_countdown is not None:
             return False
         active = self._upstream_sequence
@@ -1833,6 +1837,7 @@ class GroundStationWindow(QMainWindow):
             strategy=strategy,
             reference_generator=self.waypoints.selected_reference_generator(),
             tracking_controller=self.waypoints.selected_tracking_controller(),
+            motion_guard=self.waypoints.selected_motion_guard(),
         )
         sequence = self._task.begin_return(kind, plan)
         self._set_standby_blocked(True)
@@ -1916,7 +1921,8 @@ class GroundStationWindow(QMainWindow):
             plan.strategy,
             plan.reference_generator,
             plan.tracking_controller,
-            plan.photo_nos,
+            motion_guard=plan.motion_guard,
+            photo_nos=plan.photo_nos,
             allow_running_override=request.returning,
             refresh_after_queue=False,
             local_coordinates=request.returning,
@@ -2161,7 +2167,9 @@ class GroundStationWindow(QMainWindow):
                 message = f"规划后端切换确认超时；当前显示 {backend.backend.upper()}，请核对机载状态"
                 self._events.warn("avoidance", message)
                 self.activity_banner.set_message(message, LogLevel.WARN)
-        if self.waypoints.selected_reference_generator() is WaypointReferenceGenerator.PATH_FOLLOW:
+        if self.waypoints.guard_alert:
+            status = ("warn", "机载运动保护提示")
+        elif self.waypoints.selected_reference_generator() is WaypointReferenceGenerator.PATH_FOLLOW:
             # 路径跟随不使用规划后端，避免把可选避障模块离线显示为跟随故障。
             error = snapshot.path_follow_error()
             status = ("warn", error) if error else ("good", "路径跟随接口已确认")
@@ -2345,6 +2353,12 @@ class GroundStationWindow(QMainWindow):
         reason = "" if gates.takeoff else gates.flight_reason
         if snapshot.armed or snapshot.active_mode is not FlightMode.IDLE:
             reason = "当前飞行状态不允许起飞"
+        if not reason and owner is not None and owner.kind == "inspection":
+            plan = owner.plan
+            if self._selected_settings() != SubmissionSettings(
+                plan.strategy, plan.reference_generator, plan.tracking_controller, plan.motion_guard,
+            ):
+                reason = "巡检航点配置已改变，请重新下发 03"
         if not reason and self._upstream_sequence and self._upstream_sequence.plan.tag_search:
             reason = snapshot.tag_search_error()
         if not reason:
@@ -2363,6 +2377,7 @@ class GroundStationWindow(QMainWindow):
         errors = waypoint_errors(
             points, self._ros.snapshot(), strategy=panel.selected_strategy(),
             generator=panel.selected_reference_generator(), controller=panel.selected_tracking_controller(),
+            motion_guard=panel.selected_motion_guard(),
             search=panel.tag_search.isChecked(), simulation=self._connection_mode == "simulation",
             tags=self._editor_route().tags, calibration_mode=getattr(self._ros, "calibration_mode", None),
         )
@@ -2387,6 +2402,7 @@ class GroundStationWindow(QMainWindow):
         settings = self._selected_settings()
         strategy = settings.strategy
         mode = self.waypoints.mode_combo.currentText()
+        guard = "" if strategy.requires_avoidance else f" · 运动保护{settings.motion_guard.description}"
         simulation = self._connection_mode == "simulation"
         self._takeoff_confirming = True
         try:
@@ -2396,7 +2412,7 @@ class GroundStationWindow(QMainWindow):
             if not simulation and not self._confirm_action(
                 "确认起飞",
                 f"飞行器将尝试切换 GUIDED、武装并起飞至 {snapshot.navigation_frame} 系 Z={altitude:.1f} m。\n"
-                f"本次锁定策略：{strategy.label} · {mode}，起飞后禁止修改。\n\n"
+                f"本次锁定策略：{strategy.label} · {mode}{guard}，起飞后禁止修改。\n\n"
                 f"{SEARCH_WARNING if search else ''}"
                 "请确认螺旋桨区域无人、飞行空间安全且可随时人工接管。",
                 critical=True,
@@ -2438,7 +2454,10 @@ class GroundStationWindow(QMainWindow):
         else:
             self._events.info("operator", f"仿真模式请求起飞至 {snapshot.navigation_frame} 系 Z={altitude:.1f} m")
         try:
-            ticket = client.request_takeoff(altitude, *settings, **session.confirmed_options(snapshot))
+            ticket = client.request_takeoff(
+                altitude, settings.strategy, settings.generator, settings.controller,
+                motion_guard=settings.motion_guard, **session.confirmed_options(snapshot),
+            )
         except ValueError as exc:
             self._events.warn("takeoff", f"拒绝起飞：{exc}")
             self.activity_banner.set_message(str(exc), LogLevel.WARN)
@@ -2604,7 +2623,7 @@ class GroundStationWindow(QMainWindow):
         """冻结操作者选择的策略，能力不足由预检明确拒绝。"""
         return SubmissionSettings(
             self.waypoints.selected_strategy(), self.waypoints.selected_reference_generator(),
-            self.waypoints.selected_tracking_controller(),
+            self.waypoints.selected_tracking_controller(), self.waypoints.selected_motion_guard(),
         )
 
     def _command_context(self, *, upstream: bool = False) -> tuple[VehicleSnapshot, WaypointSession]:
@@ -2697,8 +2716,9 @@ class GroundStationWindow(QMainWindow):
         strategy: object | None = None,
         reference_generator: object | None = None,
         tracking_controller: object | None = None,
-        photo_nos: object | None = None,
+        motion_guard: MotionGuardMode | int | None = None,
         *,
+        photo_nos: object | None = None,
         allow_running_override: bool = False,
         refresh_after_queue: bool = True,
         local_coordinates: bool = False,
@@ -2706,7 +2726,7 @@ class GroundStationWindow(QMainWindow):
         tag_search: bool = False,
         submission_session: WaypointSession | None = None,
     ) -> int | None:
-        """确认组合语义后原子上传航点与三项飞行前锁定配置。"""
+        """确认组合语义后原子上传航点与飞行前锁定配置。"""
         client = self._ros
         snapshot, session = self._command_context(upstream=upstream)
         if submission_session is not None:
@@ -2747,7 +2767,8 @@ class GroundStationWindow(QMainWindow):
             WaypointReferenceGenerator.PLANNER_TRAJECTORY.label
             if flight_strategy is WaypointFlightStrategy.AVOID else generator.label
         )
-        settings = SubmissionSettings(flight_strategy, generator, controller)
+        guard = self.waypoints.selected_motion_guard() if motion_guard is None else motion_guard
+        settings = SubmissionSettings(flight_strategy, generator, controller, guard)
         if submitting_sequence and submitting_sequence.kind == "inspection":
             # 03 起飞到提交之间可能已换图，不能在新坐标系重新解释旧执行副本。
             plan = submitting_sequence.plan
@@ -2792,6 +2813,7 @@ class GroundStationWindow(QMainWindow):
             ))
         simulation = self._connection_mode == "simulation"
         if not simulation:
+            guard_note = "" if flight_strategy.requires_avoidance else f"运动保护：{MotionGuardMode(guard).description}\n"
             tag_note = ""
             if tags:
                 tag_note = (
@@ -2806,6 +2828,7 @@ class GroundStationWindow(QMainWindow):
                 f"飞行策略：{flight_strategy.label}\n"
                 f"命令生成：{generator_label}\n"
                 f"跟踪控制：{controller.label}\n"
+                f"{guard_note}"
                 f"首点 ({first[0]:+.1f}, {first[1]:+.1f}, {first[2]:+.1f})，"
                 f"末点 ({last[0]:+.1f}, {last[1]:+.1f}, {last[2]:+.1f})。\n\n"
                 f"{SEARCH_WARNING if search else ''}"
@@ -2850,7 +2873,7 @@ class GroundStationWindow(QMainWindow):
                 )
             ticket = client.request_waypoints(
                 values, flight_strategy, generator, controller, prepared.photo_nos,
-                **coordinate_options,
+                motion_guard=settings.motion_guard, **coordinate_options,
             )
         except ValueError as exc:
             message = f"航点提交被拒绝：{exc}"
@@ -3088,6 +3111,10 @@ class GroundStationWindow(QMainWindow):
         # 起飞入队后配置已经随请求发出，不能在解锁状态回传前再改动。
         if gates.waypoint_configuration and "takeoff" in self._pending_commands:
             gates = replace(gates, waypoint_configuration=False)
+        if gates.takeoff or gates.waypoint_send:
+            guard = plan.motion_guard if plan else self.waypoints.selected_motion_guard()
+            if reason := motion_guard_error(plan.strategy if plan else inspection_strategy, guard, snapshot):
+                return replace(gates, takeoff=False, waypoint_send=False, flight_reason=reason)
         # 03 使用已确认的执行副本。路径能力缺失只阻止起飞和航点上传。
         generator = plan.reference_generator if plan else self.waypoints.selected_reference_generator()
         if (

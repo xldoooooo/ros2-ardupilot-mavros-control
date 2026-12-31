@@ -32,6 +32,7 @@ DEFAULTS = {
 
     "generator": "trapezoidal_profile",
     "tracker": "trajectory_pd_dob",
+    "motion_guard": "monitor",  # Observe only unless the experiment explicitly requests braking.
     "tag_search": False,
     "search_forward_clearance_m": 0.0,  # Explicitly surveyed space beyond the final point.
     "search_step_m": 0.0,  # Nonzero requires the experimental controller build.
@@ -394,6 +395,10 @@ def load_experiment(path=None, *, camera_rig=None, sensors=None, backend=None, r
         raise ValueError("未知轨迹生成器")
     if cfg["tracker"] not in ("position_pd_dob", "trajectory_pd_dob"):
         raise ValueError("未知航点跟踪控制器")
+    if cfg["motion_guard"] not in ("monitor", "off", "enforce"):
+        raise ValueError("motion_guard 须为 monitor、'off' 或 enforce，YAML 中 off 要加引号")
+    if cfg["motion_guard"] != "monitor" and cfg["strategy"] not in ("straight", "line", "line_no_camera"):
+        raise ValueError("运动保护模式仅支持直线或巡线，其他策略须使用默认 monitor")
     if cfg["generator"] == "path_follow" and (
         cfg["strategy"] not in ("straight", "line", "line_no_camera") or cfg["tracker"] != "trajectory_pd_dob"
     ):

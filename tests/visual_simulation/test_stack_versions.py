@@ -70,7 +70,14 @@ def test_missing_flight_profiles_and_stale_transport_reject_setup(tmp_path, monk
     for package in ("guided_interfaces", "onboard_control"):
         _manifest(root, package, INTERFACE_VERSION)
     monkeypatch.setattr("ground_station_core.ros_connection.require_flight_interfaces", lambda fields: None)
-    monkeypatch.setattr(versions, "_generated_fields", lambda _: {"VideoCapture": {"lease_generation": "uint64"}})
+    fields = {"VideoCapture": {"lease_generation": "uint64"}}
+    monkeypatch.setattr(versions, "_generated_fields", lambda _: fields)
+    with pytest.raises(ValueError, match=r"TrackingSample\.motion_guard"):
+        versions.check_stack(root)
+    fields["TrackingSample"] = {"motion_guard": "uint8", "motion_guard_state": "uint8"}
+    with pytest.raises(ValueError, match=r"TrackingSample\.along_track_braking"):
+        versions.check_stack(root)
+    fields["TrackingSample"]["along_track_braking"] = "boolean"
     with pytest.raises(ValueError, match=r"control\.yaml.*mavros/apm_config\.yaml"):
         versions.check_stack(root)
     for name in ("control.yaml", "mavros/apm_config.yaml"):
@@ -82,12 +89,12 @@ def test_missing_flight_profiles_and_stale_transport_reject_setup(tmp_path, monk
     _file(root / "flight.sha256", "\n".join(checksums))
     monkeypatch.setattr(versions, "ROOT", tmp_path / "host")
     for name in ("config.py", "models.py", "ros_connection.py", "ros_controller.py", "ros_session.py",
-                 "command_results.py", "command_transport.py", "service_telemetry.py", "vehicle_telemetry.py",
+                 "command_codec.py", "command_results.py", "command_transport.py", "service_telemetry.py", "vehicle_telemetry.py",
                  "waypoint_submission.py"):
         _file(versions.ROOT / "ground_station_core" / name)
         _file(root / "ground_station_core" / name)
     versions.check_stack(root)
-    for name in ("command_transport", "vehicle_telemetry"):
+    for name in ("command_codec", "command_transport", "vehicle_telemetry"):
         stale = root / "ground_station_core" / f"{name}.py"
         stale.write_text("# stale")
         with pytest.raises(ValueError, match=name):
@@ -179,8 +186,8 @@ def test_actual_overlay_types_and_no_ros_node():
     active = rclpy.ok()
     result = versions.loaded_stack(versions.ROOT)
     assert result["interface"] == INTERFACE_VERSION
-    assert {"GroundStationRosController", "ControlStatus", "VideoCapture", "ExtnavCorrectionStatus"} <= set(
-        result["modules"])
+    assert {"GroundStationRosController", "ControlStatus", "FlightCommand", "ExecuteWaypoints", "TrackingSample",
+            "VideoCapture", "ExtnavCorrectionStatus"} <= set(result["modules"])
     assert rclpy.ok() == active
 
 

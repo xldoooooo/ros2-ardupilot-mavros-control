@@ -13,6 +13,7 @@ import pytest
 
 from ground_station_core.models import FlightMode, VehicleSnapshot
 from ground_station_core.vehicle_telemetry import VehicleTelemetry
+from ground_station_core.waypoint_io import Waypoint
 from visual_simulation import profile_run
 from visual_simulation.line.collect import trace, trace_file
 from visual_simulation.sitl import isolation, mission, stack
@@ -221,6 +222,24 @@ def test_automatic_takeoff_marks_pending_flight_before_waiting_for_result(tmp_pa
         owner._fly([SimpleNamespace(z=1.0)], ())
     assert owner.flight_requested
     owner.finish.assert_called_once_with(owner.ctrl.request_takeoff.return_value)
+
+
+@pytest.mark.parametrize("locked", [0, 2])
+def test_automatic_route_requires_takeoff_guard_readback(tmp_path, locked):
+    snapshot = replace(_IDLE, waypoint_configuration_locked=True, locked_motion_guard=locked)
+    owner = _closing(tmp_path, snapshot)
+    owner.options = {"strategy": "straight", "motion_guard": "enforce", "baseline_hold_s": 0, "tag_search": False}
+    owner.rec.manifest["scene"] = {}
+    owner.media, owner.finish, owner.wait = None, Mock(), Mock()
+    points = [Waypoint(1, 0, 1, 0)]
+    if locked == 2:
+        owner._fly(points, (0, 2, 1))
+        assert owner.ctrl.request_waypoints.call_args.kwargs["motion_guard"] == 2
+    else:
+        with pytest.raises(RuntimeError, match="运动保护"):
+            owner._fly(points, (0, 2, 1))
+        owner.ctrl.request_waypoints.assert_not_called()
+    assert owner.ctrl.request_takeoff.call_args.kwargs["motion_guard"] == 2
 
 
 def test_expired_armed_status_cannot_claim_landing_or_complete_an_inspection(tmp_path):

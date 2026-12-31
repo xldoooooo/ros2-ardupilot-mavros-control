@@ -37,6 +37,11 @@ uint8 TAG_SEARCH_PROTOCOL=1
 uint8 tag_search_protocol 0
 # 绑定机载签发的连续持权代次，释放或租约到期后失效。
 uint64 lease_generation
+# 与起飞时锁定的运动保护一致，默认仅监测。避障策略保留默认值。
+uint8 MOTION_GUARD_MONITOR=0
+uint8 MOTION_GUARD_OFF=1
+uint8 MOTION_GUARD_ENFORCE=2
+uint8 motion_guard 0
 ---
 bool accepted
 string message

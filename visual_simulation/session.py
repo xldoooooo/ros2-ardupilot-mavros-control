@@ -21,6 +21,8 @@ from ground_station_core.event_log import EventLog, LogLevel
 from ground_station_core.models import (
     CalibrationConfig,
     FlightMode,
+    MotionGuardMode,
+    MotionGuardState,
     VehicleSnapshot,
     WaypointFlightStrategy,
     WaypointReferenceGenerator,
@@ -59,6 +61,10 @@ def decode_snapshot(data):
         ("locked_tracking_controller", WaypointTrackingController),
     ):
         data[key] = kind(data[key])
+    for key, kind in (("locked_motion_guard", MotionGuardMode), ("motion_guard_state", MotionGuardState)):
+        # Keep unknown telemetry values visible to the UI instead of silently selecting a mode.
+        if data.get(key) in tuple(kind):
+            data[key] = kind(data[key])
     for key in ("task_position", "task_velocity", "task_to_local"):
         if data[key] is not None:
             data[key] = tuple(data[key])
@@ -464,9 +470,10 @@ class Session:
                 self._pending[number] = op, grant
             return number
 
-    def request_takeoff(self, altitude, strategy=0, reference_generator=0, tracking_controller=0, **confirmed):
+    def request_takeoff(self, altitude, strategy=0, reference_generator=0, tracking_controller=0,
+                        *, motion_guard=MotionGuardMode.MONITOR, **confirmed):
         """Submit a profile to be checked again after the worker's flight gate."""
-        profile = (strategy, reference_generator, tracking_controller)
+        profile = (strategy, reference_generator, tracking_controller, motion_guard)
         with self.lock:
             check_profile(profile, self.strategies, self.snapshot())
             return self._send("takeoff", height=altitude, profile=profile, **confirmed)
@@ -495,7 +502,7 @@ class Session:
 
     def validate_inspection(self, plan):
         """Reject a known unsendable 03 before takeoff. The worker checks the final grant again."""
-        profile = plan.strategy, plan.reference_generator, plan.tracking_controller
+        profile = plan.strategy, plan.reference_generator, plan.tracking_controller, plan.motion_guard
         with self.lock:
             snapshot = self.snapshot()
             check_profile(profile, self.strategies, snapshot)
@@ -519,11 +526,12 @@ class Session:
             self._packet("waypoints", self.number + 2, **data)
 
     def request_waypoints(self, waypoints, strategy=0, reference_generator=0, tracking_controller=0,
-                          photo_nos=(), *, local_coordinates=False, route_tags=None, tag_search=False,
+                          photo_nos=(), *, motion_guard=MotionGuardMode.MONITOR,
+                          local_coordinates=False, route_tags=None, tag_search=False,
                           point_indexes=(), command_id="", staged_command_id="", profile_version="",
                           confirmed_navigation=None, confirmed_generation=None, confirmed_lease_generation=None):
         """Freeze this submission as a single datagram, independent of later editor changes."""
-        profile = (strategy, reference_generator, tracking_controller)
+        profile = (strategy, reference_generator, tracking_controller, motion_guard)
         with self.lock:
             check_profile(profile, self.strategies, self.snapshot(), armed=True)
             route, data = self._waypoint_data(

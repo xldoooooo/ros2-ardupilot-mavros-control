@@ -13,7 +13,7 @@ from ground_station_core.config import INTERFACE_VERSION, LINE_FOLLOW_PROTOCOL
 from ground_station_core.ros_connection import _path_interfaces_compatible
 from ground_station_core.ros_session import RosSession
 from ground_station_core.waypoint_io import Waypoint
-from ground_station_core.models import CommandRequest, VehicleSnapshot
+from ground_station_core.models import CommandRequest, MotionGuardMode, MotionGuardState, VehicleSnapshot
 from ground_station_core.ros_controller import (
     GroundStationRosController,
     PREVIEW_FRAME_ID,
@@ -61,8 +61,8 @@ def test_waypoint_result_keeps_authoritative_terminal_progress() -> None:
     assert result.waypoint_count == 3
 
 
-def test_waypoint_request_preserves_three_independent_gui_choices() -> None:
-    """锁定策略、命令生成和跟踪控制必须作为独立字段原子排队。"""
+def test_waypoint_request_preserves_all_locked_choices() -> None:
+    """策略、命令生成、跟踪控制和运动保护必须作为独立字段原子排队。"""
     controller = GroundStationRosController(source_id="pytest-waypoint-methods")
 
     controller.request_waypoints(
@@ -78,6 +78,7 @@ def test_waypoint_request_preserves_three_independent_gui_choices() -> None:
         "strategy": 2,
         "reference_generator": 3,
         "tracking_controller": 1,
+        "motion_guard": 0,
         "photo_nos": (),
         "coordinate_frame": "odom",
         "local_coordinates": False,
@@ -86,7 +87,7 @@ def test_waypoint_request_preserves_three_independent_gui_choices() -> None:
 
 
 def test_waypoint_transport_writes_all_method_fields_to_ros_request() -> None:
-    """队列中的三项选择必须进入同一个 ExecuteWaypoints 服务请求。"""
+    """队列中的四项选择必须进入同一个 ExecuteWaypoints 服务请求。"""
 
     class FakeWaypoint:
         """提供 ExecuteWaypoints 所需的最小几何字段。"""
@@ -164,6 +165,7 @@ def test_waypoint_transport_writes_all_method_fields_to_ros_request() -> None:
     assert request.flight_strategy == 2
     assert request.reference_generator == 3
     assert request.tracking_controller == 1
+    assert request.motion_guard == MotionGuardMode.MONITOR
     waypoint = request.waypoints[0]
     assert (waypoint.position.x, waypoint.position.y, waypoint.position.z) == (
         4.0,
@@ -387,12 +389,13 @@ def test_calibration_rejects_unsupported_task_modes_before_queue(frame, strategy
     assert not controller._command_queue.empty()
 
 
+@pytest.mark.parametrize("motion_guard", list(MotionGuardMode))
 @pytest.mark.parametrize("strategy,generator,tracking", [
     *((3, generator, tracking) for generator in range(4) for tracking in range(2)),
-    (0, 5, 1), (3, 5, 1),
+    (0, 2, 1), (0, 5, 1), (3, 5, 1),
 ])
-def test_takeoff_and_waypoints_preserve_negotiated_methods(strategy, generator, tracking) -> None:
-    """真实 ROS 序列化原有巡线组合和两种策略下的路径跟随，兼容巡检与校准点。"""
+def test_takeoff_and_waypoints_preserve_negotiated_methods(strategy, generator, tracking, motion_guard) -> None:
+    """真实 ROS 序列化直线和巡线的参考、跟踪与保护设置，兼容巡检与校准点。"""
     from builtin_interfaces.msg import Time
     from guided_interfaces.msg import ControlStatus, Waypoint as RosWaypoint
     from guided_interfaces.srv import ExecuteWaypoints, FlightCommand
@@ -422,9 +425,9 @@ def test_takeoff_and_waypoints_preserve_negotiated_methods(strategy, generator, 
         flight=ServiceEndpoint(client, FlightCommand.Request),
         waypoints=ServiceEndpoint(client, ExecuteWaypoints.Request), waypoint_type=RosWaypoint,
     ))
-    controller.request_takeoff(0.9, strategy, generator, tracking)
+    controller.request_takeoff(0.9, strategy, generator, tracking, motion_guard=motion_guard)
     point = Waypoint(2.0, 0.0, 0.9, 1.5, True, True, 42, True)
-    controller.request_waypoints((point,), strategy, generator, tracking)
+    controller.request_waypoints((point,), strategy, generator, tracking, motion_guard=motion_guard)
     for _ in range(2):
         transport.send_one()
     assert not controller.results_after(0)
@@ -433,11 +436,56 @@ def test_takeoff_and_waypoints_preserve_negotiated_methods(strategy, generator, 
     for request in requests:
         assert (request.flight_strategy, request.line_follow_protocol) == (strategy, int(strategy == 3))
         assert (request.reference_generator, request.tracking_controller) == (generator, tracking)
+        assert request.motion_guard == motion_guard
     assert mission.coordinate_frame == "odom" and not mission.local_coordinates
     goal, = mission.waypoints
     assert (goal.is_inspection, goal.is_calibration, goal.calibration_tag_id, goal.continue_window) == (
         True, True, 42, True,
     )
+
+
+@pytest.mark.parametrize("strategy,guard", [
+    (0, True), (0, 1.5), (0, "1"), (0, -1), (0, 3), (1, 1), (2, 2),
+])
+def test_invalid_motion_guard_never_queues(strategy, guard):
+    """禁止将布尔值或截断的输入误作关闭，避障仅允许默认占位值。"""
+    controller = GroundStationRosController()
+    with pytest.raises(ValueError, match="运动保护"):
+        controller.request_takeoff(0.9, strategy, 2, 1, motion_guard=guard)
+    with pytest.raises(ValueError, match="运动保护"):
+        controller.request_waypoints((Waypoint(1., 0., 0.9, 0.),), strategy, 2, 1, motion_guard=guard)
+    assert controller._command_queue.empty()
+
+
+def test_motion_guard_lock_is_rechecked_after_queueing():
+    """禁止将锁定保护模式覆盖成缺省值，未知遥测值需保留供诊断。"""
+    from guided_interfaces.msg import ControlStatus
+
+    controller = GroundStationRosController(source_id="guard-test")
+    controller.enable_control()
+    status = ControlStatus(
+        interface_version=INTERFACE_VERSION, lease_active=True, lease_owner=controller.source_id,
+        lease_generation=41, lease_client_instance=controller._lease.client_instance,
+        lease_grant_sequence=controller._lease.next_sequence(), navigation_frame="odom",
+        waypoint_configuration_locked=True, locked_motion_guard=2, motion_guard_state=3,
+        motion_guard_detail="沿程异常",
+    )
+    controller._state.update(status)
+    snapshot = controller.snapshot()
+    assert snapshot.locked_motion_guard is MotionGuardMode.ENFORCE
+    assert snapshot.motion_guard_state is MotionGuardState.BRAKING
+    assert snapshot.motion_guard_detail == "沿程异常"
+    points = (Waypoint(1., 0., 0.9, 0.),)
+    with pytest.raises(ValueError, match="运动保护与起飞锁定值不一致"):
+        controller.request_waypoints(points)
+    ticket = controller.request_waypoints(points, motion_guard=MotionGuardMode.ENFORCE)
+    status.locked_motion_guard, status.motion_guard_state = 99, 98
+    controller._state.update(status)
+    assert controller.snapshot().locked_motion_guard == 99
+    assert controller.snapshot().motion_guard_state == 98
+    controller._command_transport(CommandEndpoints(node=None)).send_one()
+    result, = controller.results_after(0)
+    assert not result.success and result.ticket == ticket and "运动保护与起飞锁定值不一致" in result.message
 
 
 @pytest.mark.parametrize("strategy,generator,tracking,reason", [
@@ -672,7 +720,7 @@ def test_control_status_preserves_authoritative_calibration_fields() -> None:
 
 @pytest.mark.parametrize("failure", [
     "timeout", "rejected", "mismatch", "new_instance", "revision", "authority", "reacquire", "takeover", "conflict",
-    "same_ticket_other_source", "same_ticket_other_grant",
+    "same_ticket_other_source", "same_ticket_other_grant", "guard_changed",
     "missing_fingerprint", "invalid_window", "unsupported_search", "land_during_encoding",
     "release_during_encoding", "cancel", "land", "disconnect",
 ])
@@ -782,6 +830,8 @@ def test_failed_tag_upload_does_not_submit_waypoints(failure, monkeypatch):
         controller._state._snapshot = replace(controller._state._snapshot, active_command_source_id="other")
     elif failure == "same_ticket_other_grant":
         controller._state._snapshot = replace(controller._state._snapshot, active_command_lease_generation=40)
+    elif failure == "guard_changed":
+        controller._state._snapshot = replace(controller._state._snapshot, locked_motion_guard=MotionGuardMode.ENFORCE)
     elif failure == "takeover":
         controller.request_hover()
     elif failure == "cancel":

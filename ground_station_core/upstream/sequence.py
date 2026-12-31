@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from ..models import (
     CommandResult,
+    MotionGuardMode,
     VehicleSnapshot,
     WaypointFlightStrategy,
     WaypointReferenceGenerator,
@@ -51,6 +52,7 @@ class ExecutionPlan:
     strategy: WaypointFlightStrategy = WaypointFlightStrategy.STRAIGHT
     reference_generator: WaypointReferenceGenerator = WaypointReferenceGenerator.STEP_POSITION
     tracking_controller: WaypointTrackingController = WaypointTrackingController.POSITION_PD_DOB
+    motion_guard: MotionGuardMode = MotionGuardMode.MONITOR
     tag_search: bool = False
     # 适配航线只使用机载缓存。本地航线保留原始 Tag 表副本，避免引用可变编辑器。
     route_tags: tuple[tuple[int, RouteTag], ...] = ()
@@ -68,7 +70,7 @@ class ExecutionPlan:
         cls, state: InspectionState, command: UpstreamCommand, *, waypoints: tuple[Waypoint, ...],
         coordinate_frame: str, strategy: WaypointFlightStrategy, reference_generator: WaypointReferenceGenerator,
         tracking_controller: WaypointTrackingController, tag_search: bool, navigation_map: str = "",
-        session: WaypointSession | None = None,
+        session: WaypointSession | None = None, motion_guard: MotionGuardMode = MotionGuardMode.MONITOR,
     ) -> ExecutionPlan:
         """03 的点号和照片来自本轮映射，执行身份来自 03，另保留 02 业务号供确认。"""
         staged = state.command
@@ -79,7 +81,7 @@ class ExecutionPlan:
             profile_version=state.route.profile_version if state.route is not None else "",
             command_id=command.command_id, waypoints=waypoints, point_indexes=indexes, photo_nos=photos,
             strategy=strategy, reference_generator=reference_generator, tracking_controller=tracking_controller,
-            tag_search=tag_search,
+            tag_search=tag_search, motion_guard=motion_guard,
         )
 
 

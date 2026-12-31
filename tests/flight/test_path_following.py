@@ -14,7 +14,7 @@ SPEED = .7
 ACCELERATION = .35
 
 
-def submit(h, strategy, generator, tracking):
+def submit(h, strategy, generator, tracking, guard=None):
     """Use the production waypoint service, including the line protocol handshake."""
     from guided_interfaces.srv import ExecuteWaypoints
 
@@ -24,6 +24,8 @@ def submit(h, strategy, generator, tracking):
     if strategy == req.STRATEGY_LINE_FOLLOW:
         req.line_follow_protocol = req.LINE_FOLLOW_PROTOCOL
     req.reference_generator, req.tracking_controller = generator, tracking
+    if guard is not None:
+        req.motion_guard = guard
     # A long horizontal leg keeps endpoint braking outside the observation window.
     req.waypoints = [point(12., calibration=False)]
     return h.call(h.waypoints, req)
@@ -42,9 +44,43 @@ def test_path_following_rejects_incompatible_methods(avoidance_node):
     ]:
         refused = submit(h, strategy, req.REFERENCE_PATH_FOLLOW, tracking)
         assert not refused.accepted and "路径跟随" in refused.message
+    for strategy, guard in ((req.STRATEGY_STRAIGHT, 255), (req.STRATEGY_AVOID, req.MOTION_GUARD_ENFORCE)):
+        refused = submit(h, strategy, req.REFERENCE_TRAPEZOIDAL_PROFILE, req.TRACKING_TRAJECTORY_PD_DOB, guard)
+        assert not refused.accepted and "运动保护" in refused.message
     count = len(h.status)
     h.until(lambda: len(h.status) > count)
     assert not h.status[-1].waypoint_configuration_locked and not h.requests
+
+
+@pytest.mark.parametrize("guard", [None, 1, 2], ids=["default-monitor", "off", "enforce"])
+def test_trajectory_guard_is_locked_and_only_enforce_changes_control(avoidance_node, guard):
+    """The isolated FCU publishes fresh, stationary coordinates during a requested translation."""
+    from guided_interfaces.msg import ControlStatus as Status
+
+    h = avoidance_node
+    samples = h.tracking_samples()
+    strategy = Status.STRATEGY_STRAIGHT
+    generator, tracker = Status.REFERENCE_TRAPEZOIDAL_PROFILE, Status.TRACKING_TRAJECTORY_PD_DOB
+    assert submit(h, strategy, generator, tracker, guard).accepted
+    h.until(lambda: h.status[-1].control_mode == Status.MODE_WAYPOINT and samples)
+    mode = Status.MOTION_GUARD_MONITOR if guard is None else guard
+    assert h.status[-1].locked_motion_guard == mode
+    refused = submit(h, strategy, generator, tracker, (mode + 1) % 3)
+    assert not refused.accepted and "禁止修改" in refused.message
+    h.spin(1.4)
+    state = Status.GUARD_IDLE if mode == Status.MOTION_GUARD_OFF else Status.GUARD_BRAKING
+    assert h.status[-1].motion_guard_state == state
+    last = [s for s in samples if s.monotonic_s > samples[-1].monotonic_s - .2]
+    assert all(s.motion_guard == mode and s.motion_guard_state == state for s in last)
+    assert all(s.along_track_braking == (mode == Status.MOTION_GUARD_ENFORCE) for s in last)
+    if mode == Status.MOTION_GUARD_ENFORCE:
+        assert max(s.mapped_acceleration.x for s in last) <= 1e-6
+        assert all(abs(s.reference_position.x - s.position.x) < 1e-6 for s in last)
+        h.position_x += .1
+        h.until(lambda: h.status[-1].motion_guard_state == Status.GUARD_NORMAL)
+    else:
+        assert min(s.mapped_acceleration.x for s in last) > 0.
+        assert all(s.reference_position.x > s.position.x for s in last)
 
 
 @pytest.mark.parametrize("avoidance_node", [{
@@ -108,7 +144,7 @@ def test_fresh_but_stuck_position(avoidance_node, monkeypatch, strategy, fault_s
     assert any(s.mapped_acceleration.y < 0. for s in active)
     assert max(abs(s.reference_position.x - s.position.x) for s in active) < 1e-6
     assert max(s.mapped_acceleration.x for s in active) <= ACCELERATION + 1e-6
-    # The no-progress guard shares the pose timeout. Allow it to brake or abort.
+    # With the default half-second observation window, allow the follower to brake or abort.
     terminal = [r for r in h.results if r.final and r.command == "waypoints"]
     assert all(r.status in (r.STATUS_FAILED, r.STATUS_CANCELLED) for r in terminal)
     assert terminal or fault[-1].monotonic_s - fault[0].monotonic_s > 2 * timeout

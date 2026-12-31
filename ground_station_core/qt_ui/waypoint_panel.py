@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import (
+    INTERFACE_VERSION,
     MAX_WAYPOINT_COUNT,
     WAYPOINT_HORIZONTAL_LIMIT_METERS,
     WAYPOINT_YAW_LIMIT_DEGREES,
@@ -41,6 +42,8 @@ from ..config import (
 from ..models import (
     AvoidanceBackendSnapshot,
     FlightMode,
+    MotionGuardMode,
+    MotionGuardState,
     VehicleSnapshot,
     WaypointFlightStrategy,
     WaypointReferenceGenerator,
@@ -249,8 +252,8 @@ class WaypointPanel(QWidget):
     # 表头、三行航点和常驻执行区按常规行高至少需要 175 个逻辑像素。
     _DENSE_HEIGHT = 175
 
-    # 参数依次为航点、飞行策略、命令生成方式和跟踪控制方式。
-    send_requested = Signal(object, object, object, object)
+    # 参数依次为航点、飞行策略、命令生成、跟踪控制和运动保护。
+    send_requested = Signal(object, object, object, object, object)
     clear_requested = Signal()
     import_file_requested = Signal()
     export_file_requested = Signal()
@@ -280,6 +283,9 @@ class WaypointPanel(QWidget):
         self._configuration_enabled = False
         self._locked_configuration = False
         self._path_error = ""
+        self._guard_readback = ""
+        self.guard_alert = ""
+        self._locked_guard: MotionGuardMode | int | None = None
         self._current_pose: tuple[float, float, float, float] | None = None
         self._progress_tracking = False
         root = QVBoxLayout(self)
@@ -351,7 +357,8 @@ class WaypointPanel(QWidget):
         self.editor_card.layout().setContentsMargins(*margins)
         self.editor_card.layout().setSpacing(0 if short else 6)
         self.editor_card.content_layout.setSpacing(2 if short else 6)
-        self.table.setMinimumHeight(60 if short else 112)
+        # 参数展开时优先保留可操作的完整控件，表格仍可独立滚动。
+        self.table.setMinimumHeight(60 if short or parameters else 112)
         self.action_row.setSpacing(3 if short else 6)
         self.execution_card.layout().setContentsMargins(*margins)
         self.execution_card.content_layout.setSpacing(1 if short else 5)
@@ -737,6 +744,8 @@ class WaypointPanel(QWidget):
         selection_row.addWidget(self.path_description, 9)
         self.path_description.hide()
         fields.addLayout(selection_row)
+        self.guard_fields = self._build_motion_guard()
+        fields.addWidget(self.guard_fields)
         backend_fields = QWidget()
         self._trajectory_fields.append(backend_fields)
         backend_row = QHBoxLayout(backend_fields)
@@ -757,10 +766,39 @@ class WaypointPanel(QWidget):
         fields.addWidget(backend_fields)
         self.strategy_combo.currentIndexChanged.connect(self._apply_strategy_constraints)
         self.mode_combo.currentIndexChanged.connect(self._apply_strategy_constraints)
-        for combo in (self.strategy_combo, self.mode_combo, self.tracking_combo, self.reference_combo):
+        for combo in (
+            self.strategy_combo, self.mode_combo, self.tracking_combo, self.reference_combo, self.motion_guard_combo,
+        ):
             combo.currentTextChanged.connect(self._summarize_parameters)
         self._summarize_parameters()
         return card
+
+    def _build_motion_guard(self) -> QWidget:
+        """直线和巡线共用保护选择，独立于轨迹生成和跟踪参数。"""
+        fields = QWidget()
+        row = QHBoxLayout(fields)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        combo = self.motion_guard_combo = DownwardComboBox()
+        combo.setObjectName("waypointMotionGuardCombo")
+        combo.setAccessibleName("运动保护")
+        combo.setPlaceholderText("未知")
+        combo.setToolTip(
+            "直线和巡线可用，起飞后锁定。仅监测时只报告异常，正式启用后可限制追赶和制动。"
+            "三种设置都保留路径跟随原有的限速与停滞制动。"
+        )
+        combo.setProperty("baseToolTip", combo.toolTip())
+        for mode in (MotionGuardMode.OFF, MotionGuardMode.MONITOR, MotionGuardMode.ENFORCE):
+            combo.addItem(mode.label, mode)
+        combo.setCurrentIndex(combo.findData(MotionGuardMode.MONITOR))
+        label = QLabel("运动保护")
+        label.setBuddy(combo)
+        row.addWidget(label)
+        row.addWidget(combo)
+        self.motion_guard_summary = ElidedLabel()
+        self.motion_guard_summary.setObjectName("mutedLabel")
+        row.addWidget(self.motion_guard_summary, 1)
+        return fields
 
     def _summarize_parameters(self) -> None:
         """收起参数时仍显示实际选择及飞行锁。"""
@@ -772,6 +810,18 @@ class WaypointPanel(QWidget):
             labels.append("沿程速度 + 横向位置控制")
         else:
             labels.extend((self.reference_combo.currentText(), self.tracking_combo.currentText()))
+        if not self.selected_strategy().requires_avoidance:
+            guard = self.selected_motion_guard()
+            summary = self._guard_readback or {
+                MotionGuardMode.MONITOR: "只报告异常，不干预飞行",
+                MotionGuardMode.OFF: "不监测运动异常",
+                MotionGuardMode.ENFORCE: "检测到异常时可制动",
+            }[guard]
+            if self._path_selected() and guard in (MotionGuardMode.MONITOR, MotionGuardMode.OFF):
+                summary += " · 保留路径自身制动"
+            labels.append(f"运动保护 · {self._guard_readback or guard.description}")
+            set_text_if_changed(self.motion_guard_summary, summary)
+            set_tooltip_if_changed(self.motion_guard_summary, summary)
         if self._locked_configuration:
             labels.append("已锁定")
         self.parameters_button.set_hint("  ·  ".join(labels) + "\n点击查看航点参数")
@@ -823,7 +873,11 @@ class WaypointPanel(QWidget):
         path = self._path_selected()
         self.mode_combo.model().item(self._path_mode_index).setEnabled(not obstacle and not self._path_error)
         self.mode_combo.setEnabled(self._configuration_enabled and not obstacle)
+        self.guard_fields.setHidden(obstacle)
+        self.motion_guard_combo.setEnabled(self._configuration_enabled and not obstacle)
         if obstacle:
+            with QSignalBlocker(self.motion_guard_combo):
+                self.motion_guard_combo.setCurrentIndex(self.motion_guard_combo.findData(MotionGuardMode.MONITOR))
             set_tooltip_if_changed(self.mode_combo, "避障策略固定使用轨迹跟踪。")
         elif self._configuration_enabled:
             set_tooltip_if_changed(self.mode_combo, self._path_error or self.mode_combo.property("baseToolTip"))
@@ -886,13 +940,22 @@ class WaypointPanel(QWidget):
             return data
         return WaypointTrackingController.from_value(data)
 
+    def selected_motion_guard(self) -> MotionGuardMode | int:
+        """避障沿用协议零值。未知锁值必须交给提交检查，禁止静默改成监测。"""
+        if self.selected_strategy().requires_avoidance:
+            return MotionGuardMode.MONITOR
+        if self._locked_guard is not None:
+            return self._locked_guard
+        return self.motion_guard_combo.currentData()
+
     def _emit_send_requested(self) -> None:
-        """原子发出航点和飞行前锁定的三项选择。"""
+        """原子发出航点和飞行前锁定的四项选择。"""
         self.send_requested.emit(
             tuple(self._waypoints),
             self.selected_strategy(),
             self.selected_reference_generator(),
             self.selected_tracking_controller(),
+            self.selected_motion_guard(),
         )
 
     @staticmethod
@@ -1239,6 +1302,7 @@ class WaypointPanel(QWidget):
         method_combos = (
             self.strategy_combo,
             self.mode_combo,
+            self.motion_guard_combo,
             self.reference_combo,
             self.tracking_combo,
         )
@@ -1288,7 +1352,7 @@ class WaypointPanel(QWidget):
                 combo.setToolTip(str(combo.property("baseToolTip") or ""))
         else:
             configuration_tip = (
-                "飞行过程中禁止修改航点策略、跟踪模式和控制参数。"
+                "起飞请求发送后禁止修改航点策略、跟踪模式、运动保护和控制参数。"
                 "请在降落并解除武装后选择下一组实验配置。"
                 if state.waypoint_edit
                 else state.flight_reason
@@ -1319,6 +1383,46 @@ class WaypointPanel(QWidget):
         tip = "\n".join(filter(None, (context, self.progress_summary, self._progress_detail, self._result_note)))
         set_tooltip_if_changed(self.execution_card, tip)
 
+    def _sync_motion_guard(self, snapshot: VehicleSnapshot) -> str:
+        """回读起飞锁值和实际判据。仅监测也会上报制动阶段，不能显示成已执行制动。"""
+        self._guard_readback = ""
+        self._locked_guard = None
+        combo = self.motion_guard_combo
+        if not self._locked_configuration or self.selected_strategy().requires_avoidance:
+            if combo.currentIndex() < 0:
+                with QSignalBlocker(combo):
+                    combo.setCurrentIndex(combo.findData(MotionGuardMode.MONITOR))
+            return ""
+        raw = snapshot.locked_motion_guard
+        self._locked_guard = raw
+        if snapshot.interface_version != INTERFACE_VERSION:
+            self._guard_readback = "机载协议不兼容，保护模式未确认"
+        elif raw not in tuple(MotionGuardMode):
+            self._guard_readback = f"未知保护模式 {raw}，请核对接口版本"
+        else:
+            self._locked_guard = MotionGuardMode(raw)
+        with QSignalBlocker(combo):
+            combo.setCurrentIndex(-1 if self._guard_readback else combo.findData(self._locked_guard))
+        if self._guard_readback:
+            return f"运动保护 · {self._guard_readback}"
+
+        mode = self._locked_guard
+        state = snapshot.motion_guard_state
+        enforcing = mode is MotionGuardMode.ENFORCE
+        phase = {
+            MotionGuardState.IDLE: "待机",
+            MotionGuardState.NORMAL: "正常",
+            MotionGuardState.SUSPECT: "疑似异常",
+            MotionGuardState.BRAKING: "正在制动" if enforcing else "达到制动条件",
+            MotionGuardState.RECOVERING: "正在恢复" if enforcing else "达到恢复条件",
+        }.get(state, f"未知状态 {state}")
+        if mode is MotionGuardMode.OFF:
+            phase = "" if state == MotionGuardState.IDLE else "状态与关闭设置不符"
+        self._guard_readback = " · ".join(filter(None, (mode.description, phase, snapshot.motion_guard_detail)))
+        if state in (MotionGuardState.IDLE, MotionGuardState.NORMAL):
+            return ""
+        return f"运动保护 · {self._guard_readback}"
+
     def update_progress(self, snapshot: VehicleSnapshot) -> None:
         """同步机载锁定配置，按关联的目标索引推算已完成数量。"""
         available = snapshot.onboard_available and not snapshot.endpoint_conflict
@@ -1346,8 +1450,11 @@ class WaypointPanel(QWidget):
                         combo.setCurrentIndex(combo.findData(value))
         if self._locked_configuration or capability_changed:
             self._apply_strategy_constraints()
+        self.guard_alert = self._sync_motion_guard(snapshot)
         self._summarize_parameters()
         details = []
+        if self.guard_alert:
+            details.append(self.guard_alert)
         if search := tag_search_status(snapshot, self.status_label):
             details.append(search)
         linked = self.matches_task(snapshot)

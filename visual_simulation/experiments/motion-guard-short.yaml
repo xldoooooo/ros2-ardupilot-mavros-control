@@ -1,0 +1,28 @@
+# Exercise brake/recovery without a raw-position jump, plus a transient below the brake delay.
+defaults:
+  mode: sitl
+  camera: refresh
+  scene: broken
+  seed: 42
+  check: {actions: [odin_freeze], waypoints: 2, landed: true}
+  replace:
+    lines: [[0, 13]]
+    waypoints:
+      - {x: 0, y: 0, z: 1.5, yaw_deg: 0}
+      - {x: 13, y: 0, z: 1.5, yaw_deg: 0}
+  overrides:
+    tracker: trajectory_pd_dob
+    motion_guard: enforce
+    video: {backend: opencv, fps: 15, rectify: false}
+matrix:
+  strategy: [straight, line]
+  generator: [trapezoidal_profile, path_follow]
+cases:
+  - name: smooth
+    experiment:
+      disturbances:
+        - {action: odin_freeze, waypoint: 2, delay_s: 5, duration_s: 0.8, resume_s: 4}
+  - name: transient
+    experiment:
+      disturbances:
+        - {action: odin_freeze, waypoint: 2, delay_s: 5, duration_s: 0.08}

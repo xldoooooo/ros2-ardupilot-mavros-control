@@ -23,8 +23,8 @@ namespace onboard_control
 namespace
 {
 
-// 3.11 reserves reference ID 5 for path following in the existing flight lock.
-constexpr char kInterfaceVersion[] = "3.11";
+// 3.12 adds the motion guard to the flight lock, status and tracking samples.
+constexpr char kInterfaceVersion[] = "3.12";
 // Fixed reliable progress text shared with ground_station. Only after both dispatch and FCU readback.
 constexpr char kLandConfirmed[] = "飞控已回读 LAND，等待落地和解除武装";
 // State has no RC provenance. ground_station also uses “模式被外部切换” to classify interruptions.
@@ -38,6 +38,14 @@ constexpr double kMinTakeoffVerticalProjection = 0.99;
 
 // Keep the ROS-free mission's output modes aligned with the public ground protocol.
 using WireStatus = guided_interfaces::msg::ControlStatus;
+static_assert(static_cast<std::uint8_t>(MotionGuardMode::kMonitor) == WireStatus::MOTION_GUARD_MONITOR);
+static_assert(static_cast<std::uint8_t>(MotionGuardMode::kOff) == WireStatus::MOTION_GUARD_OFF);
+static_assert(static_cast<std::uint8_t>(MotionGuardMode::kEnforce) == WireStatus::MOTION_GUARD_ENFORCE);
+static_assert(static_cast<std::uint8_t>(MotionGuardState::kIdle) == WireStatus::GUARD_IDLE);
+static_assert(static_cast<std::uint8_t>(MotionGuardState::kNormal) == WireStatus::GUARD_NORMAL);
+static_assert(static_cast<std::uint8_t>(MotionGuardState::kSuspect) == WireStatus::GUARD_SUSPECT);
+static_assert(static_cast<std::uint8_t>(MotionGuardState::kBraking) == WireStatus::GUARD_BRAKING);
+static_assert(static_cast<std::uint8_t>(MotionGuardState::kRecovering) == WireStatus::GUARD_RECOVERING);
 static_assert(static_cast<std::uint8_t>(FlightMode::kIdle) == WireStatus::MODE_IDLE);
 static_assert(static_cast<std::uint8_t>(FlightMode::kTakeoff) == WireStatus::MODE_TAKEOFF);
 static_assert(static_cast<std::uint8_t>(FlightMode::kMotion) == WireStatus::MODE_MOTION);
@@ -921,9 +929,10 @@ void OnboardControlNode::on_flight_command(
       }
       const Mission::Configuration requested{
         request->flight_strategy, static_cast<ReferenceGeneratorType>(request->reference_generator),
-        static_cast<TrackingControllerType>(request->tracking_controller)};
+        static_cast<TrackingControllerType>(request->tracking_controller),
+        static_cast<MotionGuardMode>(request->motion_guard)};
       if (!validate_waypoint_configuration(request->flight_strategy, request->line_follow_protocol,
-          request->reference_generator, request->tracking_controller, reason) ||
+          request->reference_generator, request->tracking_controller, request->motion_guard, reason) ||
         waypoint_task_.change_locked(state.armed, requested))
       {
         response->message = reason.empty() ? "飞行配置已锁定，禁止中途更换" : reason;
@@ -1090,14 +1099,15 @@ void OnboardControlNode::on_execute_waypoints(
 
   const Mission::Configuration requested{
     request->flight_strategy, static_cast<ReferenceGeneratorType>(request->reference_generator),
-    static_cast<TrackingControllerType>(request->tracking_controller)};
+    static_cast<TrackingControllerType>(request->tracking_controller),
+    static_cast<MotionGuardMode>(request->motion_guard)};
   if (waypoint_task_.change_locked(fcu_.state().armed, requested)) {
-    response->message = "飞行过程中禁止修改航点策略、命令生成或跟踪控制；请先降落并解除武装";
+    response->message = "飞行过程中禁止修改航点策略、命令生成、跟踪控制或运动保护，请先降落并解除武装";
     return;
   }
 
   if (!validate_waypoint_configuration(request->flight_strategy, request->line_follow_protocol,
-      request->reference_generator, request->tracking_controller, reason))
+      request->reference_generator, request->tracking_controller, request->motion_guard, reason))
   {
     response->message = reason;
     return;
@@ -1115,7 +1125,7 @@ void OnboardControlNode::on_execute_waypoints(
   cancel_active_task("旧任务已被新的航点任务覆盖");
   waypoint_task_.accept(requested, request->waypoints, request->local_coordinates);
   search_.begin_task(request->tag_search_protocol != 0);
-  start_waypoint_task(command, local_waypoints, requested.generator, requested.tracking);
+  start_waypoint_task(command, local_waypoints, requested);
   response->accepted = true;
   response->message = "航点任务已上传至机载执行器";
 }
@@ -1170,16 +1180,16 @@ void OnboardControlNode::start_takeoff(
 void OnboardControlNode::start_waypoint_task(
   const CommandIdentity & command,
   const std::vector<guided_interfaces::msg::Waypoint> & waypoints,
-  const ReferenceGeneratorType reference_generator,
-  const TrackingControllerType tracking_controller)
+  const Mission::Configuration & configuration)
 {
   flight_.start_waypoints(command);
   waypoint_task_.start(waypoints);
   calibration_.begin_task();
-  segment_.select(reference_generator);
-  active_tracking_controller_ = tracking_controller;
+  segment_.select(configuration.generator);
+  active_tracking_controller_ = configuration.tracking;
   segment_.prepare(waypoint_reference_parameters(
-    waypoint_task_.strategy(), reference_generator_parameters_, avoidance_motion_limits_));
+    waypoint_task_.strategy(), reference_generator_parameters_, avoidance_motion_limits_),
+    uses_avoidance(configuration.strategy) ? MotionGuardMode::kOff : configuration.motion_guard);
   flight_.waypoints_prepared();
   clear_failsafe_locked();
   publish_result(
@@ -1853,12 +1863,17 @@ void OnboardControlNode::update_waypoint_executor(
   if (!uses_avoidance(waypoint_task_.strategy())) {
     GuidanceInput input{dt_seconds, measurements_.motion()};
     if (line_run_.active()) {input.measured.position.head<2>() -= line_reference_.offset();}
-    input.progress_timeout = pose_timeout_seconds_;
-    input.raw_stationary = odin_health_.raw_stationary(
-      now, calibration_evidence_.samples(), pose_timeout_seconds_);
-    input.position_conflict = odin_health_.position_conflict(
-      now, calibration_evidence_.samples(), measurements_, pose_timeout_seconds_, waypoint_tolerance_);
+    odin_health_.motion_evidence(input, now, calibration_evidence_, measurements_, pose_timeout_seconds_);
+    const auto previous = segment_.guard().state();
     const auto generated = segment_.advance(input);
+    const auto & guard = segment_.guard();
+    if (guard.state() != previous && diagnostic_log_ && guard_events_.size() < 64) {
+      guard_events_.push_back({get_clock()->now().nanoseconds(), flight_.command().sequence,
+        waypoint_task_.number(), static_cast<unsigned>(guard.mode()),
+        static_cast<unsigned>(guard.state()), generated.control.along_track.braking.has_value(),
+        input.stationary_seconds.value_or(-1.), input.position_error.value_or(-1.),
+        input.velocity_error().value_or(-1.), guard.detail()});
+    }
     reference_state_.sample(generated);
     reference_finished = segment_.sampled(generated);
     if (line_run_.active()) {
@@ -1887,6 +1902,7 @@ void OnboardControlNode::update_waypoint_executor(
     publish_waypoint_capture(*waypoint_task_.current());
   }
   if (arrival.calibrate) {
+    segment_.suspend_guard();
     start_waypoint_calibration(now);
     return;
   }
@@ -2242,6 +2258,10 @@ void OnboardControlNode::fill_control_status(
     locked ? locked->generator : segment_.method());
   message.locked_tracking_controller = static_cast<std::uint8_t>(
     locked ? locked->tracking : active_tracking_controller_);
+  message.locked_motion_guard = static_cast<std::uint8_t>(
+    locked ? locked->motion_guard : MotionGuardMode::kMonitor);
+  message.motion_guard_state = static_cast<std::uint8_t>(segment_.guard().state());
+  message.motion_guard_detail = segment_.guard().detail();
   message.avoidance_ready = avoidance_ready(now);
   message.avoidance_state = land_latch_ == LandLatch::kAvoidance ? 4 : avoidance_state_;
   message.avoidance_wait_remaining_seconds = avoidance_wait_started_ ?
@@ -2273,7 +2293,7 @@ void OnboardControlNode::fill_control_status(
   message.status_message = status_message_;
   const auto & along = reference_state_.current().along_track;
   if (flight_.task() == ActiveTask::kWaypoint && along.braking) {
-    message.status_message = "路径跟随检测到定位停滞或偏差，已暂停沿程推进，请检查定位";
+    message.status_message = "检测到定位停滞或偏差，已暂停沿程推进，请检查定位";
   }
   if (const auto failures = outputs_->failures()) {
     message.status_message += "；机载通知发布失败累计 " + std::to_string(failures) +

@@ -39,6 +39,7 @@ public:
     Eigen::Vector3d velocity{Eigen::Vector3d::Zero()};
     Time status_time{}, extnav_time{}, raw_time{}, pose_time{}, velocity_time{};
     Time pose_entered{}, velocity_entered{};  // Before the control lock, unlike the timeout clocks.
+    Time pose_advanced{}, velocity_advanced{};  // Repeated source stamps cannot certify recovery.
     std::int64_t raw_arrival_ns{}, pose_stamp{}, velocity_stamp{};
   };
   struct Fcu

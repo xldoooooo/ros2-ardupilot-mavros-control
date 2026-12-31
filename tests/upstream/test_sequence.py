@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ground_station_core.models import CommandResult, FlightMode, VehicleSnapshot
+from ground_station_core.models import CommandResult, FlightMode, MotionGuardMode, VehicleSnapshot
 from ground_station_core.upstream import admission
 from ground_station_core.upstream.inspection import Failure, interruption_reason
 from ground_station_core.upstream.models import UpstreamAction, UpstreamCommand
@@ -209,12 +209,12 @@ def test_inspection_plan_uses_staged_identity_and_execution_mapping(staged_task)
     plan = ExecutionPlan.for_inspection(
         task.inspection, run, waypoints=route.waypoints, coordinate_frame="map",
         strategy=ExecutionPlan.strategy, reference_generator=ExecutionPlan.reference_generator,
-        tracking_controller=ExecutionPlan.tracking_controller, tag_search=True,
+        tracking_controller=ExecutionPlan.tracking_controller, tag_search=True, motion_guard=MotionGuardMode.ENFORCE,
     )
     assert plan == ExecutionPlan(
         waypoints=route.waypoints, point_indexes=(11, 0), photo_nos=("A", ""),
         command_id=run.command_id, origin=run.origin, staged_command_id=stage.command_id,
-        coordinate_frame="map", tag_search=True,
+        coordinate_frame="map", tag_search=True, motion_guard=MotionGuardMode.ENFORCE,
     )
     assert task.inspection.command is stage and task.inspection.point_indexes == (11,)
 

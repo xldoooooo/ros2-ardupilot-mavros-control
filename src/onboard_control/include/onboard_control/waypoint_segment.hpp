@@ -11,6 +11,7 @@
 #include <optional>
 
 #include "onboard_control/navigation_frame.hpp"
+#include "onboard_control/motion_guard.hpp"
 #include "onboard_control/reference_generator.hpp"
 
 namespace onboard_control
@@ -43,9 +44,12 @@ public:
 
   /** The node selects both profiles before attempting to construct the generator. */
   void select(ReferenceGeneratorType method) {method_ = method;}
-  void prepare(const ReferenceGeneratorParameters & parameters)
+  void prepare(const ReferenceGeneratorParameters & parameters,
+    MotionGuardMode mode = MotionGuardMode::kMonitor)
   {
     replace_profile(parameters);
+    guard_mode_ = mode;
+    limits_ = parameters;
     index_.reset();
   }
 
@@ -66,8 +70,10 @@ public:
 
   GeneratedReference initial_sample(const Eigen::Vector3d & start, double yaw)
   {
+    guard_.begin(guard_mode_, method_, start, base_.position, limits_);
     generator_->reset(start, yaw, base_.position, normalize_angle(base_.yaw));
-    return generator_->sample();
+    nominal_ = generator_->sample();
+    return nominal_;
   }
 
   /** Commit the index only after the initial reference has reached the controller. */
@@ -77,12 +83,27 @@ public:
     index_ = index;
   }
 
-  GeneratedReference advance(const GuidanceInput & input)
+  /** Evaluate once per ordinary waypoint tick. The planner, calibration and manual modes bypass it. */
+  GeneratedReference advance(GuidanceInput input)
   {
-    return generator_->advance(input, join_);
+    const auto decision = guard_.update(input, nominal_.control);
+    if (decision.restart) {
+      // Resume at the measured station, never replay the missed time or chase a stale point.
+      Eigen::Vector3d position = input.measured.position;
+      position.z() = nominal_.control.position.z();
+      resume_line(position, nominal_.control.yaw, latest_);
+      guard_.begin(guard_mode_, method_, position, latest_.position, limits_);
+    }
+    input.pause = decision.brake;
+    if (method_ == ReferenceGeneratorType::kPathFollow || (!decision.brake && !decision.hold_clock)) {
+      nominal_ = generator_->advance(input, join_);
+    }
+    return guard_.constrain(input, nominal_, decision);
   }
-
-  GeneratedReference advance(double dt) {return advance(GuidanceInput{dt});}
+  const MotionGuard & guard() const {return guard_;}
+  void suspend_guard() {guard_ = {};}
+  // The obstacle-checked profile owns its braking policy and has no regular-leg measurements.
+  GeneratedReference advance(double dt) {return generator_->advance(GuidanceInput{dt}, join_);}
 
   /** Record movement relative to the last accepted target, before restarting arrival checks. */
   bool accept_retarget(Time now, const Goal & goal, RetargetLimits limits)
@@ -102,6 +123,7 @@ public:
   /** Corrections are absolute offsets from the original profile, including after a second join. */
   void join_target(const Goal & goal, double duration)
   {
+    guard_.retarget(goal.position);
     join_.retarget(goal.position - base_.position, normalize_angle(goal.yaw - base_.yaw), duration);
   }
 
@@ -158,8 +180,8 @@ public:
   }
 
   void wait_for_plan() {phase_ = ReferencePhase::kIdle;}
-  void hold_final_point() {phase_ = ReferencePhase::kComplete;}
-  void next_point() {index_.reset();}
+  void hold_final_point() {phase_ = ReferencePhase::kComplete; guard_ = {};}
+  void next_point() {index_.reset(); guard_ = {};}
   void calibration_finished()
   {
     join_ = NavigationReferenceJoin{};
@@ -169,7 +191,7 @@ public:
   // Clear the join before cancelling native goals, release the profile afterwards, then retire
   // the reported method only after the waypoint task has cleared its retry state.
   void clear_join() {join_.clear();}
-  void release_profile() {generator_.reset(); index_.reset();}
+  void release_profile() {generator_.reset(); index_.reset(); guard_ = {};}
   void retire()
   {
     method_ = ReferenceGeneratorType::kStepPosition;
@@ -180,6 +202,10 @@ private:
   ReferenceGeneratorType method_{ReferenceGeneratorType::kStepPosition};
   ReferencePhase phase_{ReferencePhase::kIdle};
   std::unique_ptr<WaypointGuidance> generator_;
+  MotionGuardMode guard_mode_{MotionGuardMode::kMonitor};
+  ReferenceGeneratorParameters limits_;
+  MotionGuard guard_;
+  GeneratedReference nominal_;  // Keep line corrections out of progress and restart geometry.
   std::optional<std::size_t> index_;
   NavigationReferenceJoin join_;
   Goal base_, latest_;

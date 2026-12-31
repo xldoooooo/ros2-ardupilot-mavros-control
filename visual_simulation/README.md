@@ -99,8 +99,11 @@ d=$v/local/research
 ```
 
 - [基线](experiments/baselines.yaml)含零偏、横向和沿向偏差、正负航向、组合、重复保持及独立侧向受力。[轴向](experiments/axes.yaml)另有原地转向、升高、错误表值、不同首点和慢融合。[故障](experiments/faults.yaml)按实际终态、拒绝原因与指定证据判定。`status=failed` 与 `passed=true` 同时出现表示观测到预期保护。
+- [运动保护对照](experiments/motion-guard.yaml)将下述 8 个场景分别以 `motion_guard` 的 `monitor`（默认）、`'off'`、`enforce` 跑一遍。[短时异常](experiments/motion-guard-short.yaml)另测正式启用下的 80 ms 冻结，以及冻结 0.8 s 后在 4 s 内平滑消除 XYZ 偏差。平滑恢复只修正位置，速度仍使用实时观测。
+  - 经 `bash visual_simulation/build_sitl.sh` 重建后，运行 `.venv/bin/python -B -m visual_simulation batch visual_simulation/experiments/motion-guard.yaml --jobs 1`。短时场景替换计划文件名。用 `.venv/bin/python -B -m visual_simulation.path_follow 批次目录` 只读分析。
+  - `guard.verified` 核对锁定值、控制采样和启用时的制动执行。正常场景检查 `false_suspects`、`false_triggers` 与 `along_track_brakes`。异常时分开看首次触发、实际制动、正向指令持续时间、FDM 真值前移和最终恢复时间。路径跟随的固有限速和停滞制动在关闭与监测时仍有效。
 - [路径跟随对照](experiments/path-follow.yaml)在 13 m 连续黑线上分别跑直线和巡线，每组仅切换默认梯形参考与 `generator: path_follow`，共用 `tracker: trajectory_pd_dob`。正常组不注入扰动，冻结组在向第二点飞行 5 秒后固定 Odin 位姿、速度和角速度 3 秒，继续更新时戳。[只读分析](path_follow.py)接受单次记录或批次目录，逐行输出 JSON。沿程取两航点水平连线方向，横偏取真值到该直线的距离。比较全航段、冻结和恢复至任务终态的 FDM 实速与加速度、控制器加速度及参考超前距离。冻结三等分的速度增量和控制加速度均值可区分瞬间峰值与持续加速。到点用时从第二航点指令开始计算。
-  - 冻结解除的原始位置跳变会使巡线基准失效。该组分别检查保护原因、仅到达首点和落地停桨。分析保留失败终态和非零退出码，`after_abort` 单列任务中止到降落指令间的运动。未确认落地仍判未达标。
+  - 冻结解除的原始位置跳变会使巡线基准失效。该组分别检查保护原因、仅到达首点和落地停桨。`after_abort` 单列任务中止到降落指令间的运动，`abort_to_record_end` 统计从中止到记录结束的真值最高水平速度和越界距离。预期中止仍保留失败终态，未确认落地时分析返回非零退出码。
   - 任务完成只说明到点判定通过。务必同时检查冻结窗口 `freeze`、恢复窗口 `recovery`、越过终点距离 `overshoot_m` 和落地证据 `landed`。
 - [时间配对](experiments/timing.yaml)在 400 ms 交付延迟下只改变相机时钟。第二例复现实测风险，即使服务接受样本，曝光与 raw 仍可能相差约 350 ms。可在导出的 `synchronization.csv` 核对。
 - [航线](experiments/routes.yaml)覆盖长缺线、重获、全程无黑线、真实纹理成败及[复合扰动](experiments/stress.yaml)。批处理逐项写入 `batch.json`。续跑时使用原计划、相同 `--output` 和 `--resume`。保留所有原记录，未完成案例自动写入新目录 `.attempt-N`，以批次清单中的 `record` 为准。

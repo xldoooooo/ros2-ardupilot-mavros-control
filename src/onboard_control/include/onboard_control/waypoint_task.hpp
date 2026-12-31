@@ -31,6 +31,7 @@ public:
     std::uint8_t strategy;
     ReferenceGeneratorType generator;
     TrackingControllerType tracking;
+    MotionGuardMode motion_guard{MotionGuardMode::kMonitor};
   };
   struct Retry
   {
@@ -62,7 +63,8 @@ public:
   bool change_locked(bool armed, const Configuration & requested) const
   {
     return armed && locked_ && (locked_->strategy != requested.strategy ||
-      locked_->generator != requested.generator || locked_->tracking != requested.tracking);
+      locked_->generator != requested.generator || locked_->tracking != requested.tracking ||
+      locked_->motion_guard != requested.motion_guard);
   }
 
   // Starting takeoff may cancel an old unarmed task. Commit the lock only after that boundary.

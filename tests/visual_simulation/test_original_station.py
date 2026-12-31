@@ -10,7 +10,11 @@ import pytest
 from PySide6.QtCore import QSignalBlocker
 from PySide6.QtWidgets import QMenu, QWidget
 
-from ground_station_core.models import CommandResult, WaypointReferenceGenerator
+from ground_station_core.models import (
+    CommandResult,
+    MotionGuardMode,
+    WaypointReferenceGenerator,
+)
 from ground_station_core.process_manager import CleanupReport
 from ground_station_core.waypoint_io import RouteTag, Waypoint
 from tests.support.qt import (
@@ -353,7 +357,8 @@ def test_timed_session_keeps_the_visual_draft_and_original_strategy(station, tmp
     assert not errors
     assert w.waypoints.selected_strategy() == 3
     assert w.waypoints.selected_reference_generator() == WaypointReferenceGenerator.PATH_FOLLOW
-    assert json.loads(w._simulation.preferences.read_text())["drafts"]["fuyang"] == dict(draft, path_follow=False)
+    assert json.loads(w._simulation.preferences.read_text())["drafts"]["fuyang"] == dict(
+        draft, path_follow=False, motion_guard=0)
 
 
 def test_session_mode_is_saved_separately_from_trajectory_settings(station, tmp_path, monkeypatch):
@@ -364,13 +369,16 @@ def test_session_mode_is_saved_separately_from_trajectory_settings(station, tmp_
         session, _ = _session(tmp_path, monkeypatch, launch)
         if not attempt:
             session.options["generator"] = "path_follow"
+            session.options["motion_guard"] = "enforce"
         w._simulation.choose()
         _wait_for(lambda current=session: w._ros is current)
         launch.call_args.args[1](True, "模拟就绪")
         assert w.waypoints.selected_reference_generator() == WaypointReferenceGenerator.PATH_FOLLOW
+        assert w.waypoints.selected_motion_guard() == MotionGuardMode.ENFORCE
         w._stop_simulation()
         _wait_for(lambda: w._ros is old)
         assert w.waypoints.selected_reference_generator() != WaypointReferenceGenerator.PATH_FOLLOW
+        assert w.waypoints.selected_motion_guard() == MotionGuardMode.MONITOR
 
 
 def test_setup_failure_after_cleanup_stays_idle(station, tmp_path, monkeypatch):

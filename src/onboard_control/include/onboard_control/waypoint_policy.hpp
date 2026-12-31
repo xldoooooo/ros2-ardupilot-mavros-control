@@ -32,7 +32,7 @@ constexpr bool uses_avoidance(std::uint8_t strategy)
 /** Keep the first refusal common to takeoff and waypoint requests. Each caller owns its lock check. */
 inline bool validate_waypoint_configuration(
   std::uint8_t strategy, std::uint8_t line_protocol, std::uint8_t generator, std::uint8_t tracking,
-  std::string & reason)
+  std::uint8_t motion_guard, std::string & reason)
 {
   using Request = guided_interfaces::srv::ExecuteWaypoints::Request;
   if (strategy > kLineFollow || !known_waypoint_method(generator) ||
@@ -43,6 +43,12 @@ inline bool validate_waypoint_configuration(
   }
   if (strategy == kLineFollow && line_protocol != Request::LINE_FOLLOW_PROTOCOL) {
     reason = "巡线协议未确认或版本不匹配，请同步更新地面站与机载接口";
+    return false;
+  }
+  if (motion_guard > Request::MOTION_GUARD_ENFORCE ||
+    (uses_avoidance(strategy) && motion_guard != Request::MOTION_GUARD_MONITOR))
+  {
+    reason = "运动保护模式无效，只有直线或巡线允许选择运动保护";
     return false;
   }
   if (generator == Request::REFERENCE_PATH_FOLLOW &&

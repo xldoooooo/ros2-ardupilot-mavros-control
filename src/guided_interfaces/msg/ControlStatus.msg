@@ -149,3 +149,16 @@ string active_command_source_id
 uint64 active_command_lease_generation
 # 产生 lease_generation 的实际申请或断期恢复心跳序号。续租和拒绝不改变，无持有者时为 0。
 uint64 lease_grant_sequence
+
+# 运动保护的起飞锁定值与实时状态分开回读，仅监测时不干预控制。
+uint8 MOTION_GUARD_MONITOR=0
+uint8 MOTION_GUARD_OFF=1
+uint8 MOTION_GUARD_ENFORCE=2
+uint8 locked_motion_guard
+uint8 GUARD_IDLE=0
+uint8 GUARD_NORMAL=1
+uint8 GUARD_SUSPECT=2
+uint8 GUARD_BRAKING=3
+uint8 GUARD_RECOVERING=4
+uint8 motion_guard_state
+string motion_guard_detail

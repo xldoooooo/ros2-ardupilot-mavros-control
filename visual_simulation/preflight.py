@@ -117,6 +117,8 @@ def describe(spec, *, manual=False, output=None, missing=None):
     if spec["mode"] != "sitl":
         control = "记录生成 · 无飞控"
     lines = [f"{site} · {options['video']['backend'].upper()} · {control} · 种子 {spec['seed']}"]
+    if spec["mode"] == "sitl" and not manual:
+        lines.append(f"参考 · {options['generator']} · 运动保护 · {options['motion_guard']}")
     calibration = "定时 · 每个校准点停留 5 秒" if options.get("timed_calibration") else {
         "off": "关闭", "single": "视觉单码", "multi": "视觉多码",
     }[options["correction"]]

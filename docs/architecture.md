@@ -48,9 +48,17 @@ RotorStack 是基于 ROS 2 和 ArduPilot 的旋翼无人机软件平台。地面
 
 [路径跟随](../src/onboard_control/src/path_following.cpp) 复用所选机型的 `straight_max_*` 限额及 `s_curve_max_deceleration_*`、`s_curve_max_jerk_*`。平缓段沿水平投影测距，陡坡按高度测距。水平航程超过 3 cm 时，[控制器](../src/onboard_control/src/dob_controller.cpp) 去除水平切向位置反馈，并在扰动补偿和输出变化率限制后约束正向指令。高度环保留配平能力。近竖直段保持水平位置，低速收尾交还完整位置控制。
 
-水平运动期间，原始坐标连续重复或沿程没有足够进展达 `pose_timeout_seconds` 时暂停推进。一次有效进展需要达到当前参考速度在超时窗口内对应距离的 10%。新鲜外部位姿与飞控本地位置的水平差超过 `waypoint_tolerance` 时也暂停，防止外部定位恢复后飞控仍在反向外推。暂停时沿程只下发参考速度减至零所需的有限制动，横向和高度保持闭环。异常消除后重新按当前位置控速，越过终点也按剩余距离限速返回。
+[MotionGuard](../src/onboard_control/src/motion_guard.cpp) 只处理普通直线与巡线的水平航段。[OdinHealth](../src/onboard_control/src/odin_health.cpp) 提供原始 XY 重复时长、同坐标系的位置差和可用的外部速度。飞控位置与外部位置先在 FCU local 比较，循线进度另扣掉上一拍视觉偏移。航段管理器在采样前判定、采样后施加约束，控制器在 DOB 和输出变化率限制后执行。航段切换清空状态。避障、寻码、校准、手动和末点悬停不走这一分支。
 
-巡线若因原始定位不连续失去已确认的基准，仍然触发保护中止。路径跟随已进入制动时，[巡线执行器](../src/onboard_control/src/line_execution.cpp) 锁住保护原因，停止采用图像，待沿程制动保护解除后才把当前位置交给悬停并回报任务失败。期间不再推进航点。
+- `motion_guard` 缺省 0 仅监测，1 关闭，2 正式启用。关闭和仅监测的控制输出相同。路径跟随三档均保留自身限速和停滞制动，使用同一判定消除瞬时偏差误停。查看 `TrackingSample.along_track_braking` 可区分实际制动和监测提示。
+- 正式启用时，定时参考沿程超前接近 0.80 m 暂停时钟，回落到 0.64 m 后继续。位置阶跃没有轨迹时钟。超过该算法巡航速度 0.15 m/s 持续 0.10 s，或运动中原始 XY 持续重复 0.10 s 且有明显速度时，限制继续加速。
+- 持续 0.5 s 的位置偏差超过 0.30 m、运动时重复定位且有停滞或速度等证据、沿程推进不足均可进入制动。将实测净位移和同一窗口内逐拍累加的参考行程比较，进展不足 10% 时检查停滞。两路一致且实测后退时允许顶风纠偏。单帧异常、静止悬停或缺少可选辅助话题不单独触发。
+- 制动时保留横向位置和高度控制，冻结高度参考，消减已有沿程速度。正式启用且原始位置恢复更新后，辅助速度可减轻接近静止时的反推。原始位移通过速度积分校验后才允许补充阻尼，额外制动的速度变化量不超过触发前的沿程参考速率。
+- 恢复时检查曾参与判定的数据源是否持续更新，位置差低于 0.24 m，有速度对照时速度差不超过 0.24 m/s，稳定 0.5 s。单纯无进展还需重新看到可信位移，仅有飞控时按实测进展放行。轨迹跟踪从当前水平位置重新起步，路径跟随从实测投影继续，不补走暂停时间。
+
+巡线若因原始定位不连续失去已确认的基准，仍然触发保护中止。已进入沿程制动时，[巡线执行器](../src/onboard_control/src/line_execution.cpp) 锁住保护原因，停止采用图像，待沿程制动保护解除后才把当前位置交给悬停并回报任务失败。期间不再推进航点。
+
+控制诊断日志在状态切换时记录 `[MOTION_GUARD]`。按任务序号和航点查看原始 XY 重复时长、位置差、速度差及实际制动标志，负数表示对应观测缺失。
 
 这项保护无法识别所有带偏差的移动定位，也不保证真实速度或停车距离。横向、竖直方向仍依赖定位反馈。原有定位失效、遥测中断和控制权保护继续独立运行。
 
@@ -95,7 +103,7 @@ FPGA 模块是可移除的另一后端，内部仍包含 CPU 处理，真实求�
 | 边界 | 协议 / 核心接口 | 内容 |
 | --- | --- | --- |
 | 上位机 ↔ 地面站 | WebSocket；[协议说明](websocket/上位机-WebSocket%20对接.md) | 高层业务命令、状态和巡检回执 |
-| 地面站 ↔ 机载控制器 | ROS 2；[guided_interfaces](../src/guided_interfaces/) 飞行接口 3.11 | `AcquireControl`、`FlightCommand`、`ExecuteWaypoints`、`ControlHeartbeat`、`ControlStatus` |
+| 地面站 ↔ 机载控制器 | ROS 2；[guided_interfaces](../src/guided_interfaces/) 飞行接口 3.12 | `AcquireControl`、`FlightCommand`、`ExecuteWaypoints`、`ControlHeartbeat`、`ControlStatus` |
 | 控制器 ↔ 避障桥 | ROS 2；`AvoidanceRequest` / `AvoidanceResult` | 带任务身份的请求、轨迹段、规划状态与运动限额 |
 | 避障桥 ↔ 规划后端 | 外部 `path_planning` 接口 | `SetGoal`、`PlanMotion`、`PlanResult`；CPU / FPGA 使用不同命名空间 |
 | 修正调用方 ↔ 修正服务 ↔ extnav | ROS 2；[correction_interfaces](../src/correction_interfaces/) 2.0 | 资源所有权、采样/清窗/停止、候选应用、修正及最终样本身份 |
@@ -104,7 +112,7 @@ FPGA 模块是可移除的另一后端，内部仍包含 CPU 处理，真实求�
 | FPGA 进程 ↔ 板卡 | UDP | 板卡身份、求解请求和结果；不传飞行控制命令 |
 | 飞机 ↔ 地面媒体 ↔ 外部客户端 | RTSP、HTTP、rsync/SSH、FTP | 视频流、媒体文件、事件通知、入库确认和交付路径 |
 
-飞行接口 3.11 新增路径跟随参考，使用 `reference_generator=5` 和 `tracking_controller=1`。仅直线和巡线支持，起飞时锁定，航点上传时复核。已有轨迹配置和默认值保持不变。
+飞行接口 3.12 将运动保护加入飞行配置、状态和控制采样。路径跟随使用 `reference_generator=5` 和 `tracking_controller=1`。仅直线和巡线支持，起飞时锁定，航点上传时复核。已有轨迹配置和默认值保持不变。
 
 飞行接口按一次连续持权识别命令。地面客户端启动时生成非零 `client_instance`，同名重启可从自己的第一张票开始。首次申请用 `lease_generation=0`，机载端在授权响应和状态中给出非零代次。`ControlStatus` 的来源名、实例号、版本和有效持权状态均匹配后，地面端才可发送命令。
 
@@ -128,7 +136,7 @@ FPGA 模块是可移除的另一后端，内部仍包含 CPU 处理，真实求�
 
 构建分为主 ROS 工作区、`drivers/odin`、外部 CPU 规划器、生产 extnav 工作区和可选 FPGA 工作区。它们通过生成接口与 overlay 连接。跨架构设备各自原生构建。构建入口见 [机载部署](../src/onboard_control/deploy/ONBOARD_DEPLOYMENT.md)，验证选择见 [tests/README.md](../tests/README.md)。
 
-本次飞行 3.11 和视频 3.3 需成套升级，所有使用 `guided_interfaces` 的进程均须重建并重启。开发分支上缺少 `lease_grant_sequence` 的中间构建也须重建。进行中的任务和录像应先结束，新持权期另开录像。
+本次飞行 3.12 和视频 3.3 需成套升级，所有使用 `guided_interfaces` 的进程均须重建并重启。开发分支上缺少 `lease_grant_sequence` 的中间构建也须重建。进行中的任务和录像应先结束，新持权期另开录像。
 
 ## 修改功能时从哪里入手
 

@@ -15,7 +15,7 @@ uint32 ttl_ms
 uint8 command
 # TAKEOFF: target Z in the active map/odom task frame, not a relative climb.
 float64 value
-# TAKEOFF 锁定本次飞行策略、参考生成器和跟踪器；其它命令忽略此配置。
+# TAKEOFF 锁定本次飞行策略、参考生成器、跟踪器和运动保护，其他命令忽略此配置。
 uint8 STRATEGY_STRAIGHT=0
 uint8 STRATEGY_AVOID=1
 uint8 STRATEGY_HOVER_ON_OBSTACLE=2
@@ -36,6 +36,11 @@ uint8 tracking_controller 0
 uint8 line_follow_protocol 0
 # 绑定机载签发的连续持权代次，释放或租约到期后失效。
 uint64 lease_generation
+# 直线和巡线共用运动保护，默认仅监测。避障策略保留默认值。
+uint8 MOTION_GUARD_MONITOR=0
+uint8 MOTION_GUARD_OFF=1
+uint8 MOTION_GUARD_ENFORCE=2
+uint8 motion_guard 0
 ---
 bool accepted
 string message

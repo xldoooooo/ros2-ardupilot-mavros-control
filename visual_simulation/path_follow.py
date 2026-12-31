@@ -1,4 +1,4 @@
-"""Compare one-leg SITL runs from experiments/path-follow.yaml, without writing any data."""
+"""Compare one-leg path-follow and motion-guard SITL runs without writing any data."""
 
 import argparse
 import itertools
@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 
 import numpy as np
+
+from ground_station_core.models import MotionGuardMode, MotionGuardState
 
 from .line.score import motion
 from .recording import Recording, batch_records
@@ -24,7 +26,8 @@ def _window(streams, start, end, origin, axis):
     v = data["vel"] @ axis
     a = data["acc"] @ axis
     lateral = (data["xy"] - origin) @ [-axis[1], axis[0]]
-    cmd = np.array([r["acceleration"][:2] for r in controls]) @ axis
+    # Prefer the issued attitude mapping, preserving compatibility with old recordings.
+    cmd = np.array([r.get("mapped_acceleration", r["acceleration"])[:2] for r in controls]) @ axis
     measured_v = np.array([r["velocity"][:2] for r in controls]) @ axis
     v_ref = np.array([r["velocity"][:2] for r in refs]) @ axis
     measured = np.array([r["position"][:2] for r in controls]) @ axis
@@ -41,6 +44,15 @@ def _window(streams, start, end, origin, axis):
     lag = data["xy"][idx[valid]] @ axis - measured[valid]
     peak = data["t"][v.argmax()]
     before_peak = cmd[t <= peak]
+    # Do not count gaps in the diagnostic feed as a sustained controller command.
+    run = longest = positive_dv = 0.0
+    for i, dt in enumerate(np.diff(t)):
+        if cmd[i] > 0 and refs[i + 1]["seq"] == refs[i]["seq"] + 1:
+            run += dt
+            positive_dv += dt * cmd[i]
+            longest = max(longest, run)
+        else:
+            run = 0.0
     return {
         "fdm_v_start_m_s": v[0],
         "fdm_v_end_m_s": v[-1],
@@ -62,10 +74,84 @@ def _window(streams, start, end, origin, axis):
         "measured_lag_peak_at_s": t[valid][lag.argmax()] - start,
         "measured_v_mean_m_s": measured_v.mean(),
         "control_a_until_v_peak_m_s2": before_peak.mean() if before_peak.size else None,
+        "control_positive_longest_s": longest,
+        "control_positive_dv_m_s": positive_dv,
         "control_a_mean_m_s2": cmd.mean(),
         "control_a_peak_m_s2": cmd.max(),
         "control_a_min_m_s2": cmd.min(),
     }
+
+
+def _guard_evidence(streams, statuses, start, end, freeze, expected, origin, axis):
+    """Distinguish a guard indication from an actual override, including intrinsic path braking."""
+    controls = [r for r in streams["control"] if start <= r["t"] < end]
+    if not expected and not any("motion_guard" in r for r in controls):
+        return None  # Pre-3.12 recordings have no guard evidence.
+    mode = MotionGuardMode[(expected or "monitor").upper()]
+    locked = sorted({r["locked_motion_guard"] for r in statuses if "locked_motion_guard" in r})
+    active = sorted({r["motion_guard"] for r in controls if "motion_guard" in r})
+    verified = locked == active == [mode] and all(
+        "motion_guard_state" in r and "motion_guard" in r and "along_track_braking" in r for r in controls
+    )
+    onset = freeze.get("disturbance", {}).get("t")
+    release = freeze.get("disturbance_end", {}).get("t")
+    transitions = []
+    for state, rows in itertools.groupby(controls, key=lambda r: r.get("motion_guard_state")):
+        if state is not None:
+            transitions.append((next(rows)["t"], MotionGuardState(state)))
+    suspects = [t for t, state in transitions if state == MotionGuardState.SUSPECT]
+    # The brake remains applied while checking recovery. A failed check is the same episode.
+    held = (MotionGuardState.BRAKING, MotionGuardState.RECOVERING)
+    overrides = None
+    if all("along_track_braking" in r for r in controls):
+        overrides = sum(int(applied) for applied, _ in itertools.groupby(
+            controls, key=lambda r: r["along_track_braking"]))
+        if mode == MotionGuardMode.ENFORCE:
+            verified = verified and all(
+                r["along_track_braking"] == (r.get("motion_guard_state") in held) for r in controls
+            )
+    triggers = [t for i, (t, state) in enumerate(transitions)
+                if state == MotionGuardState.BRAKING and (i == 0 or transitions[i - 1][1] not in held)]
+    detected = next((t for t in triggers if onset is not None and t >= onset), None)
+    normal = next((t for t, state in transitions if detected is not None and t > detected
+                   and state == MotionGuardState.NORMAL), None)
+    # A normal tick need not be a durable return: a second stall can follow the restart.
+    resumed = next((t for t, state in transitions if detected is not None and t > triggers[-1]
+                    and state == MotionGuardState.NORMAL), None)
+    result = {
+        "requested": expected,
+        "locked": locked,
+        "active": active,
+        "verified": verified,
+        "states": [state.name.lower() for _, state in transitions],
+        "details": list(dict.fromkeys(r["motion_guard_detail"] for r in statuses if r.get("motion_guard_detail"))),
+        "suspects": len(suspects),
+        "triggers": len(triggers),
+        "false_suspects": sum(onset is None or t < onset for t in suspects),
+        "false_triggers": sum(onset is None or t < onset for t in triggers),
+        "along_track_brakes": overrides,
+        "brakes": overrides if verified and mode == MotionGuardMode.ENFORCE else 0,
+        "trigger_delay_s": detected - onset if detected is not None else None,
+        "recovered": resumed is not None if detected is not None else None,
+        "recovery_delay_s": normal - release if normal is not None and release is not None else None,
+        "final_recovery_delay_s": resumed - release if resumed is not None and release is not None else None,
+    }
+    if triggers:
+        # Measure the same interval even in monitor-only mode. Path following also has
+        # its own controller limits, so falling FDM speed alone does not prove intervention.
+        first = detected if detected is not None else triggers[0]
+        stop = next((t for t, state in transitions if t > first and state not in held), end)
+        result["first_brake_s"] = stop - first if result["brakes"] else None
+        try:
+            interval = _window(streams, first, stop, origin, axis)
+        except ValueError as exc:
+            result["triggered_incomplete"] = str(exc)
+        else:
+            for key in ("fdm_v_peak_m_s", "fdm_speed_xy_peak_m_s", "fdm_dv_m_s", "fdm_v_min_m_s",
+                        "fdm_v_end_m_s", "fdm_progress_m", "control_a_mean_m_s2", "control_a_peak_m_s2",
+                        "control_positive_longest_s", "control_positive_dv_m_s"):
+                result["triggered_" + key] = interval[key]
+    return result
 
 
 def score(record):
@@ -115,6 +201,17 @@ def score(record):
     }
     if not arrived:
         result["error"] = (final or {}).get("detail") or "缺少航点任务终态"
+        # An abort and even a LAND request do not prove the aircraft has stopped.
+        # The FDM may outlive the controller logs. Do not infer a new mission from it.
+        tail = [r for r in streams["truth"] if r["t"] >= end] if final else []
+        if tail:
+            xy = np.array([r["pose"][:2] for r in tail])
+            velocity = np.array([r["velocity"][:2] for r in tail])
+            result["abort_to_record_end"] = {
+                "observed_s": tail[-1]["t"] - end,
+                "fdm_speed_xy_peak_m_s": np.linalg.norm(velocity, axis=1).max(),
+                "overshoot_m": max(0.0, ((xy - target) @ axis).max()),
+            }
         # Recovery of the mission controller and handover to hover are different control modes.
         land = next((r["t"] for r in events if r["t"] > end and r.get("command") == "land"), None)
         if land is not None:
@@ -123,6 +220,11 @@ def score(record):
             except ValueError as exc:
                 result["incomplete"] = str(exc)
     freeze = {r["stage"]: r for r in events if r.get("detail") == "odin_freeze" and start <= r["t"] < end}
+    guard = _guard_evidence(streams, statuses, start, end, freeze, cfg.get("motion_guard"), origin, axis)
+    if guard is not None:
+        result["guard"] = guard
+        if not guard["verified"]:
+            result["incomplete"] = "运动保护缺少回读，或模式、状态与制动执行不一致"
     if not freeze and not any(d["action"] == "odin_freeze" for d in cfg["disturbances"]):
         return result
     if "disturbance" not in freeze:
@@ -168,7 +270,10 @@ def main():
             result = score(Recording(folder))
         except (KeyError, OSError, ValueError) as exc:
             result = {"error": str(exc)}
-        failed |= "error" in result or "incomplete" in result
+        if "passed" in row:
+            result["batch_passed"] = row["passed"]
+        expected_abort = row.get("passed") and row.get("expected") == "failed" and "leg" in result
+        failed |= ("error" in result and not expected_abort) or "incomplete" in result or row.get("passed") is False
         print(json.dumps({"name": row["name"], **result}, ensure_ascii=False, allow_nan=False))
     return int(failed)
 

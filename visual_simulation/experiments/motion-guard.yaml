@@ -1,0 +1,35 @@
+# Same strip, video and hard jump as path-follow.yaml. Change only guidance and guard mode.
+defaults:
+  mode: sitl
+  camera: refresh
+  scene: broken
+  seed: 42
+  check: {actions: [], waypoints: 2, landed: true}
+  replace:
+    lines: [[0, 13]]
+    waypoints:
+      - {x: 0, y: 0, z: 1.5, yaw_deg: 0}
+      - {x: 13, y: 0, z: 1.5, yaw_deg: 0}
+  overrides:
+    tracker: trajectory_pd_dob
+    video: {backend: opencv, fps: 15, rectify: false}
+matrix:
+  generator: [trapezoidal_profile, path_follow]
+  motion_guard: [monitor, 'off', enforce]
+cases:
+  - name: straight
+    experiment: {strategy: straight}
+  - name: line
+    experiment: {strategy: line}
+  - name: straight-freeze
+    check: {actions: [odin_freeze], waypoints: 2, landed: true}
+    experiment:
+      strategy: straight
+      disturbances: &freeze
+        - {action: odin_freeze, waypoint: 2, delay_s: 5, duration_s: 3}
+  - name: line-freeze
+    # Releasing the frozen solution jumps across the original line continuity limit.
+    expect: failed
+    reason: 巡线任务原始定位不连续
+    check: {actions: [odin_freeze], waypoints: 1, landed: true}
+    experiment: {strategy: line, disturbances: *freeze}

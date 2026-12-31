@@ -6,7 +6,7 @@ import pytest
 
 from ground_station_core.config import INTERFACE_VERSION, TAG_SEARCH_PROTOCOL
 from ground_station_core.models import (
-    VehicleSnapshot, WaypointFlightStrategy as Strategy, WaypointReferenceGenerator as Generator,
+    MotionGuardMode, VehicleSnapshot, WaypointFlightStrategy as Strategy, WaypointReferenceGenerator as Generator,
     WaypointTrackingController as Controller,
 )
 from ground_station_core.upstream.sequence import ExecutionPlan
@@ -114,3 +114,20 @@ def test_path_capability_is_required_for_manual_and_inspection_submission():
     valid = replace(live, path_follow_available=True)
     assert not settings.refusal(valid)
     assert not inspection_error(plan, valid, simulation=True, tags={})
+
+
+def test_manual_and_inspection_reject_motion_guard_lock_changes():
+    """同一批航点前后确认都使用起飞锁定值，与实时判据状态无关。"""
+    settings = SubmissionSettings(Strategy.STRAIGHT, Generator.TRAPEZOIDAL_PROFILE, Controller.TRAJECTORY_PD_DOB)
+    assert settings.motion_guard is MotionGuardMode.MONITOR
+    plan = ExecutionPlan(
+        waypoints=(_POINT._replace(is_calibration=False),), strategy=settings.strategy,
+        reference_generator=settings.generator, tracking_controller=settings.controller,
+    )
+    locked = replace(_LIVE, connected=True, waypoint_configuration_locked=True,
+                     locked_reference_generator=settings.generator, locked_tracking_controller=settings.controller,
+                     locked_motion_guard=MotionGuardMode.OFF)
+    assert "运动保护与起飞锁定值不一致" in settings.refusal(locked)
+    assert "运动保护与起飞锁定值不一致" in inspection_error(plan, locked, simulation=True, tags={})
+    assert not settings._replace(motion_guard=MotionGuardMode.OFF).refusal(locked)
+    assert not inspection_error(replace(plan, motion_guard=MotionGuardMode.OFF), locked, simulation=True, tags={})

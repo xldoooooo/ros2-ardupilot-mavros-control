@@ -207,6 +207,7 @@ void OnboardControlNode::flush_control_diagnostics()
   };
   std::optional<FusionLog> fusion;
   std::vector<LineEvent> line_events;
+  std::vector<GuardEvent> guard_events;
   std::array<std::optional<OutputInFlight>, 2> inflight;
   std::array<double, 2> inflight_age_ms{};
   std::array<double, 3> input_age_ms{};  // Ages when the active-publication snapshot was captured.
@@ -235,6 +236,7 @@ void OnboardControlNode::flush_control_diagnostics()
       if (inflight_age_ms[i] < kDiagnosticSlowMs) {inflight[i].reset();}
     }
     line_events.swap(line_events_);
+    guard_events.swap(guard_events_);
     fault.swap(pending_fault_diagnostic_);
     timing.swap(pending_timing_diagnostic_);
     after_pose.swap(post_fault_pose_);
@@ -377,7 +379,14 @@ void OnboardControlNode::flush_control_diagnostics()
       active.sequence, active.tid, inflight_age_ms[i], input_age_ms[0], input_age_ms[1], input_age_ms[2]);
   }
   flush_line_events(line_events);
-  if (!line_events.empty() || fault || timing || fusion || after_pose || after_velocity ||
+  for (const auto & event : guard_events) {
+    std::fprintf(diagnostic_log_.get(),
+      "[MOTION_GUARD] time_ns=%" PRId64 " command_seq=%" PRIu64
+      " waypoint=%u mode=%u state=%u braking=%d still_s=%.3f pos_gap_m=%.3f vel_gap_m_s=%.3f reason=%s\n",
+      event.timestamp_ns, event.sequence, event.waypoint, event.mode, event.state, event.applied,
+      event.stationary_s, event.position_gap, event.velocity_gap, event.reason);
+  }
+  if (!guard_events.empty() || !line_events.empty() || fault || timing || fusion || after_pose || after_velocity ||
     after_raw || inflight[0] || inflight[1])
   {
     std::fflush(diagnostic_log_.get());

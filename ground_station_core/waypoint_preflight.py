@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING
 
 from .config import INTERFACE_VERSION, MAX_WAYPOINT_COUNT, TAG_SEARCH_PROTOCOL
 from .models import (
-    VehicleSnapshot, WaypointFlightStrategy, WaypointReferenceGenerator, WaypointTrackingController,
+    MotionGuardMode, VehicleSnapshot, WaypointFlightStrategy, WaypointReferenceGenerator, WaypointTrackingController,
+    motion_guard_error,
 )
 from .waypoint_coordinates import task_waypoint_to_local
 from .waypoint_io import RouteTag, WaypointCollection, normalize_waypoint
@@ -26,6 +27,7 @@ def waypoint_errors(
     points: WaypointCollection, snapshot: VehicleSnapshot, *, strategy: WaypointFlightStrategy,
     generator: WaypointReferenceGenerator, controller: WaypointTrackingController,
     search: bool, simulation: bool, tags: Mapping[int, RouteTag], calibration_mode: str | None = None,
+    motion_guard: MotionGuardMode = MotionGuardMode.MONITOR,
 ) -> list[str]:
     """汇总确定会被当前提交链路拒绝的原因，不从暂时未就绪推断任务失败。"""
     if not points:
@@ -44,6 +46,8 @@ def waypoint_errors(
         and snapshot.interface_version == INTERFACE_VERSION
     )
     if trusted and (reason := path_follow_error(snapshot, strategy, generator, controller)):
+        errors.append(reason)
+    if reason := motion_guard_error(strategy, motion_guard, snapshot if trusted else None):
         errors.append(reason)
     if not simulation:
         calibration_mode = None
@@ -123,7 +127,7 @@ def inspection_error(
     """按 03 实际执行副本和本次生效的 Tag 检查，保留错误顺序与原提示。"""
     errors = waypoint_errors(
         plan.waypoints, snapshot, strategy=plan.strategy,
-        generator=plan.reference_generator, controller=plan.tracking_controller,
+        generator=plan.reference_generator, controller=plan.tracking_controller, motion_guard=plan.motion_guard,
         search=plan.tag_search, simulation=simulation, tags=tags, calibration_mode=calibration_mode,
     )
     if not errors:

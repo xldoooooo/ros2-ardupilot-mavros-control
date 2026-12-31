@@ -1,0 +1,261 @@
+/** @file test_motion_guard.cpp
+ * @brief Exercise the shared leg guard and post-DOB limits with deterministic measurements.
+ */
+#include <gtest/gtest.h>
+
+#include "onboard_control/waypoint_segment.hpp"
+
+namespace onboard_control
+{
+namespace
+{
+using Mode = MotionGuardMode;
+using State = MotionGuardState;
+using Method = ReferenceGeneratorType;
+constexpr double kDt = .01;  // Nominal 100 Hz control period.
+const Eigen::Vector3d kAxis(.6, -.8, 0.), kLeft(.8, .6, 0.);
+
+WaypointSegment begin(Method method, Mode mode)
+{
+  WaypointSegment leg;
+  leg.select(method);
+  leg.prepare({}, mode);
+  leg.anchor({10. * kAxis, 0.});
+  leg.started(1, leg.initial_sample(Eigen::Vector3d::Zero(), 0.));
+  return leg;
+}
+
+/** The same nominal flight drives every exercised method before injecting a bad measurement. */
+GuidanceInput cruise(WaypointSegment & leg)
+{
+  GuidanceInput input{kDt};
+  input.position_error = .03;
+  input.stationary_seconds = 0.;
+  for (int i = 0; i < 400; ++i) {
+    const auto reference = leg.advance(input).control;
+    input.measured.velocity = reference.velocity;
+    input.measured.position += kDt * reference.velocity;
+  }
+  return input;
+}
+}  // namespace
+
+TEST(MotionGuard, MonitorRecordsFaultWithoutChangingAnyCommandOrCompletion)
+{
+  for (const auto method : {Method::kStepPosition, Method::kSecondOrderFilter,
+    Method::kTrapezoidalProfile, Method::kJerkLimitedSCurve, Method::kPathFollow})
+  {
+    auto off = begin(method, Mode::kOff);
+    auto monitor = begin(method, Mode::kMonitor);
+    auto input = cruise(off);
+    cruise(monitor);
+    DobController a({}), b({});
+    for (int tick = 0; tick < 300; ++tick) {
+      input.stationary_seconds = .5;
+      input.position_error = .8;
+      input.measured.velocity = -.7 * kAxis;
+      const auto disabled = off.advance(input), observed = monitor.advance(input);
+      EXPECT_EQ(off.guard().state(), State::kIdle);
+      EXPECT_EQ(monitor.guard().state(), State::kBraking);
+      ASSERT_EQ(disabled.finished, observed.finished);
+      ASSERT_EQ(disabled.control.position, observed.control.position);
+      ASSERT_EQ(disabled.control.velocity, observed.control.velocity);
+      ASSERT_EQ(disabled.control.acceleration, observed.control.acceleration);
+      const auto left = a.compute(input.measured, disabled.control, kDt, true);
+      const auto right = b.compute(input.measured, observed.control, kDt, true);
+      ASSERT_TRUE(left.valid && right.valid);
+      ASSERT_EQ(left.mapped_acceleration, right.mapped_acceleration);
+      ASSERT_EQ(left.thrust, right.thrust);
+    }
+  }
+}
+
+TEST(MotionGuard, BrakeOutranksObserverAndSlewUntilBothSourcesHaveRecovered)
+{
+  for (auto method : {Method::kTrapezoidalProfile, Method::kJerkLimitedSCurve, Method::kPathFollow}) {
+    auto leg = begin(method, Mode::kEnforce);
+    auto input = cruise(leg);
+    ControllerParameters gains;
+    gains.max_jerk_xy = 1.;
+    DobController controller(gains);
+    input.measured.velocity = -3.6 * kAxis;
+    input.measured.position += .3 * kLeft;
+    for (int tick = 0; tick < 500; ++tick) {
+      input.stationary_seconds = tick < 100 ? .5 : 0.;
+      input.position_error = tick < 300 ? 1. : .02;
+      if (tick >= 300 && tick < 380) {input.position_error.reset();}
+      if (tick >= 380 && tick <= 460) {input.stationary_seconds.reset();}
+      const auto frozen = leg.advance(input);
+      ASSERT_FALSE(frozen.finished);
+      ASSERT_TRUE(frozen.control.along_track.braking);
+      const auto out = controller.compute(input.measured, frozen.control, kDt, true, true);
+      ASSERT_TRUE(out.valid);
+      EXPECT_LE(kAxis.dot(out.mapped_acceleration), 1.e-9);
+      if (tick > 300) {EXPECT_NEAR(kAxis.dot(out.mapped_acceleration), 0., 1.e-9);}
+    }
+    EXPECT_EQ(leg.guard().state(), State::kRecovering);
+    input.measured.velocity.setZero();
+    input.position_error = .5;  // A second conflict invalidates the recovery window.
+    leg.advance(input);
+    input.position_error = 0.;
+    input.measured.position = 4. * kAxis;
+    for (int i = 0; i < 49; ++i) {ASSERT_TRUE(leg.advance(input).control.along_track.braking);}
+    const auto resumed = leg.advance(input);
+    EXPECT_EQ(leg.guard().state(), State::kNormal);
+    EXPECT_FALSE(resumed.control.along_track.braking);
+    EXPECT_LT((resumed.control.position - input.measured.position).norm(), .001);
+    EXPECT_LT(resumed.control.velocity.norm(), .01);
+  }
+}
+
+TEST(MotionGuard, ShortDisagreementAndVerifiedHeadwindDoNotLatchStop)
+{
+  for (auto method : {Method::kTrapezoidalProfile, Method::kPathFollow}) {
+    auto leg = begin(method, Mode::kEnforce);
+    auto input = cruise(leg);
+    input.measured.velocity = -.1 * kAxis;
+    for (int tick = 0; tick < 600; ++tick) {
+      input.measured.position += input.measured.velocity * kDt;
+      input.position_error = tick < 8 ? .45 : .03;
+      const auto sample = leg.advance(input);
+      ASSERT_FALSE(sample.control.along_track.braking);
+      ASSERT_LE(kAxis.dot(sample.control.position - input.measured.position), .800001);
+      if (tick < 8) {ASSERT_EQ(leg.guard().state(), State::kNormal);}
+    }
+    for (int tick = 0; tick < 400; ++tick) {
+      input.measured.velocity = .3 * kAxis;
+      input.measured.position += input.measured.velocity * kDt;
+      ASSERT_FALSE(leg.advance(input).control.along_track.braking);
+    }
+    EXPECT_EQ(leg.guard().state(), State::kNormal);
+    leg.next_point();
+    EXPECT_EQ(leg.guard().state(), State::kIdle);
+  }
+}
+
+TEST(MotionGuard, SlowStartOnShortLegUsesTravelOverTheSameInterval)
+{
+  // A rising velocity applied retroactively over half a second overstates the distance.
+  MotionGuard guard;
+  guard.begin(Mode::kEnforce, Method::kPathFollow, Eigen::Vector3d::Zero(), .049 * kAxis, {});
+  GuidanceInput input{kDt};
+  input.position_error = .004;
+  input.stationary_seconds = 0.;
+  ControlReference reference;
+  for (int tick = 1; tick <= 70; ++tick) {
+    const double t = tick * kDt;
+    reference.velocity = .2 * t * t * kAxis;
+    input.measured.velocity = .2 * reference.velocity;
+    input.measured.position += kDt * input.measured.velocity;
+    ASSERT_FALSE(guard.update(input, reference).brake);
+  }
+}
+
+TEST(MotionGuard, ABriefFreezeDoesNotBrakeAndABackwardsEstimateCannotIncreaseThrust)
+{
+  for (auto method : {Method::kTrapezoidalProfile, Method::kPathFollow}) {
+    auto leg = begin(method, Mode::kEnforce);
+    auto input = cruise(leg);
+    DobController controller({});
+    for (int tick = 0; tick <= 60; ++tick) {
+      input.stationary_seconds = tick * kDt;
+      input.measured.velocity = -3.6 * kAxis;
+      const auto sample = leg.advance(input);
+      const auto output = controller.compute(input.measured, sample.control, kDt, true, true);
+      ASSERT_TRUE(output.valid);
+      if (tick < 9) {ASSERT_EQ(leg.guard().state(), State::kNormal);}
+      if (tick >= 10) {ASSERT_LE(kAxis.dot(output.mapped_acceleration), 1.e-9);}
+      if (tick < 45) {ASSERT_FALSE(sample.control.along_track.braking);}
+      if (tick >= 50) {ASSERT_TRUE(sample.control.along_track.braking);}
+    }
+  }
+}
+
+TEST(MotionGuard, OneSchedulingGapDoesNotCertifyAConflictOrARecovery)
+{
+  MotionGuard guard;
+  guard.begin(Mode::kEnforce, Method::kTrapezoidalProfile, Eigen::Vector3d::Zero(), kAxis, {});
+  GuidanceInput input{.8};
+  ControlReference reference;
+  input.position_error = .7;
+  EXPECT_FALSE(guard.update(input, reference).brake);
+  input.dt = kDt;
+  for (int i = 0; i < 50; ++i) {guard.update(input, reference);}
+  ASSERT_EQ(guard.state(), State::kBraking);
+  input.dt = .8;
+  input.position_error = .01;
+  EXPECT_TRUE(guard.update(input, reference).brake);
+  EXPECT_EQ(guard.state(), State::kRecovering);
+}
+
+TEST(MotionGuard, AuxiliaryAgreementAtRestCannotClearStalledFeedback)
+{
+  for (auto method : {Method::kTrapezoidalProfile, Method::kPathFollow}) {
+    for (const bool raw : {false, true}) {
+      auto leg = begin(method, Mode::kEnforce);
+      auto input = cruise(leg);
+      if (!raw) {input.stationary_seconds.reset();}
+      input.measured.velocity.setZero();
+      input.external_velocity = Eigen::Vector2d::Zero();
+      for (int i = 0; i < 500; ++i) {
+        input.measured.position.z() += .001;
+        const auto sample = leg.advance(input);
+        if (i > 60) {ASSERT_TRUE(sample.control.along_track.braking);}
+      }
+      input.measured.position += .1 * kAxis;
+      input.local_progressing = false;
+      for (int i = 0; i < 130; ++i) {ASSERT_TRUE(leg.advance(input).control.along_track.braking);}
+      input.local_progressing = true;
+      input.evidence_age = .03;
+      for (int i = 0; i < 52; ++i) {ASSERT_TRUE(leg.advance(input).control.along_track.braking);}
+      EXPECT_FALSE(leg.advance(input).control.along_track.braking);
+    }
+  }
+}
+
+TEST(MotionGuard, AStuckAuxiliaryVelocityCannotSustainBraking)
+{
+  for (auto method : {Method::kTrapezoidalProfile, Method::kPathFollow}) {
+    auto leg = begin(method, Mode::kEnforce);
+    auto input = cruise(leg);
+    input.external_velocity = kAxis.head<2>();
+    input.position_error = 1.;
+    input.velocity_consistent = true;
+    double impulse = 0.;
+    for (int tick = 0; tick < 1500; ++tick) {
+      input.stationary_seconds = tick < 200 ? .7 : 0.;
+      const auto sample = leg.advance(input);
+      ASSERT_TRUE(sample.control.along_track.braking);
+      const double brake = *sample.control.along_track.braking;
+      ASSERT_LE(brake, 0.);
+      impulse -= brake * kDt;
+      if (tick > 1000) {ASSERT_NEAR(brake, 0., 1.e-9);}
+    }
+    EXPECT_GT(impulse, .3);
+    EXPECT_LE(impulse, .6 + 1.e-8);
+  }
+}
+
+TEST(MotionGuard, OnASlopeAFrozenStationCannotDriveTheHeightReference)
+{
+  for (auto method : {Method::kTrapezoidalProfile, Method::kPathFollow}) {
+    WaypointSegment leg;
+    leg.select(method);
+    leg.prepare({}, Mode::kEnforce);
+    leg.anchor({{6., 0., 1.}, 0.});
+    leg.started(1, leg.initial_sample(Eigen::Vector3d::Zero(), 0.));
+    auto input = cruise(leg);
+    const auto previous = leg.advance(input);
+    input.stationary_seconds = .6;
+    input.position_error = 1.;
+    input.measured.position.x() = 5.9;
+    for (int i = 0; i < 400; ++i) {
+      const auto paused = leg.advance(input);
+      ASSERT_TRUE(paused.control.along_track.braking);
+      ASSERT_EQ(paused.control.position.z(), previous.control.position.z());
+      ASSERT_EQ(paused.control.velocity.z(), 0.);
+      ASSERT_EQ(paused.control.acceleration.z(), 0.);
+    }
+  }
+}
+}  // namespace onboard_control

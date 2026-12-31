@@ -9,7 +9,7 @@ import pytest
 
 from ground_station_core.config import INTERFACE_VERSION
 from ground_station_core.models import (
-    CalibrationConfig, FlightMode, VehicleSnapshot, WaypointFlightStrategy as Strategy,
+    CalibrationConfig, FlightMode, MotionGuardMode, VehicleSnapshot, WaypointFlightStrategy as Strategy,
     WaypointReferenceGenerator as Generator, WaypointTrackingController as Controller,
 )
 from ground_station_core.upstream.sequence import ExecutionPlan
@@ -41,7 +41,7 @@ def intent():
             active_command_source_id="client", active_command_sequence=17, active_command_lease_generation=41,
         ),
         (Waypoint(1., 2., 3., 0.),),
-        (Strategy.STRAIGHT, Generator.TRAPEZOIDAL_PROFILE, Controller.TRAJECTORY_PD_DOB),
+        (Strategy.STRAIGHT, Generator.TRAPEZOIDAL_PROFILE, Controller.TRAJECTORY_PD_DOB, MotionGuardMode.ENFORCE),
     )
 
 
@@ -84,6 +84,7 @@ def test_session_identity_precedes_authority_and_payload(intent, change):
     ({"flight_strategy": Strategy.LINE_FOLLOW}, "航点配置已改变"),
     ({"locked_reference_generator": Generator.TRAPEZOIDAL_PROFILE}, "航点配置已改变"),
     ({"locked_tracking_controller": Controller.TRAJECTORY_PD_DOB}, "航点配置已改变"),
+    ({"locked_motion_guard": MotionGuardMode.OFF}, "航点配置已改变"),
     ({"waypoint_configuration_locked": True}, "航点配置已改变"),
 ])
 def test_snapshot_changes_take_priority_over_availability(intent, change, reason):
@@ -96,9 +97,10 @@ def test_configuration_comparison_includes_both_old_and_new_locks(intent):
     locked = replace(intent.snapshot, waypoint_configuration_locked=True)
     assert _reject(replace(intent, snapshot=locked)) == "航点配置已改变"
     matched = replace(locked, locked_reference_generator=intent.configuration[1],
-                      locked_tracking_controller=intent.configuration[2])
+                      locked_tracking_controller=intent.configuration[2], locked_motion_guard=intent.configuration[3])
     locked_intent = replace(intent, snapshot=matched)
     assert _reject(locked_intent) is None
+    assert _reject(locked_intent, selected=(*intent.configuration[:3], MotionGuardMode.OFF)) == "航点配置已改变"
     assert _reject(locked_intent, replace(matched, waypoint_configuration_locked=False)) == "航点配置已改变"
     other = (Strategy.LINE_FOLLOW, *intent.configuration[1:])
     assert _reject(intent, points=(), selected=other, waypoint_send=False) == "航点列表已改变"

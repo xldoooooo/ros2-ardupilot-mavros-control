@@ -460,7 +460,7 @@ def test_ground_station_uses_local_waypoint_transport_and_renders_locked_progres
             station._refresh()
             app.processEvents()
             draft, _ = _read_preview(tmp_path, visual.id, 0)
-            assert not visual.number and draft["selected"] == 1 and draft["profile"] == [3, 2, 1]
+            assert not visual.number and draft["selected"] == 1 and draft["profile"] == [3, 2, 1, 0]
             assert len(draft["points"]) == len(visual.scene["waypoints"])
             assert panel.strategy_combo.isEnabled()
             visual._snapshot = replace(
@@ -475,7 +475,7 @@ def test_ground_station_uses_local_waypoint_transport_and_renders_locked_progres
             assert panel.send_button.isEnabled()
             panel.send_button.click()
             command = json.loads(stub.recv(131072))
-            assert command["op"] == "waypoints" and command["profile"] == [3, 2, 1]
+            assert command["op"] == "waypoints" and command["profile"] == [3, 2, 1, 0]
             assert (command["client_instance"], command["connection_generation"], command["lease_generation"]) == (5, 2, 41)
             count = len(panel.waypoints)
             assert command["session"] == visual.id and len(command["points"]) == count

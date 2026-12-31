@@ -2,6 +2,7 @@
  * @brief 按空间投影控速，保留横向位置闭环和终点定点保持。
  */
 #include "onboard_control/navigation_frame.hpp"
+#include "onboard_control/reference_generator.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,11 +12,6 @@ namespace onboard_control
 {
 namespace
 {
-// 在到点半径内留出低速、短距离的定点收尾，避免渐近减速永远进不了保持。
-constexpr double kCaptureDistance = .03;  // m
-constexpr double kCaptureSpeed = .05;  // m/s
-constexpr double kProgressRatio = .10;  // 每个超时窗口至少应看到同向参考位移的十分之一。
-
 class PathFollowing final : public WaypointGuidance
 {
 public:
@@ -35,9 +31,8 @@ public:
     sample_.control.position = start;
     sample_.control.yaw = yaw;
     sample_.phase = ReferencePhase::kAccelerating;
-    speed_ = acceleration_ = stalled_seconds_ = 0.;
-    paused_ = reversing_ = false;
-    progress_origin_ = start;
+    speed_ = acceleration_ = 0.;
+    reversing_ = false;
   }
 
   GeneratedReference sample() const override {return sample_;}
@@ -63,7 +58,7 @@ public:
       const double remaining = length - station;
       const bool horizontal = leg.head<2>().norm() > kCaptureDistance;
       if (std::abs(remaining) > kCaptureDistance || std::abs(speed_) > kCaptureSpeed ||
-        (horizontal && (input.position_conflict || (paused_ && input.raw_stationary))))
+        (horizontal && input.pause))
       {
         // 高度始终留在航段内。近竖直移动只需要守住 XY，不能把厘米级偏差当成航向。
         out.position = start_ + tangent * std::clamp(station, 0., length);
@@ -77,9 +72,8 @@ public:
       }
     }
 
-    speed_ = acceleration_ = stalled_seconds_ = 0.;
-    paused_ = reversing_ = false;
-    progress_origin_ = input.measured.position;
+    speed_ = acceleration_ = 0.;
+    reversing_ = false;
     out.position = goal.control.position;
     sample_.finished = goal.finished && yaw.finished;
     sample_.phase = sample_.finished ? ReferencePhase::kComplete : ReferencePhase::kCruising;
@@ -87,35 +81,6 @@ public:
   }
 
 private:
-  /** 只看最近一次实质推进，既不累计任务进度，也不将反向抖动算作前进。 */
-  bool stalled(const GuidanceInput & input, const Eigen::Vector3d & tangent, double remaining)
-  {
-    const auto & position = input.measured.position;
-    // 原始数据恢复后 EKF 仍可能持续反向外推，在两者重新一致前保持制动。
-    const bool conflict = input.position_conflict || (input.raw_stationary && (paused_ || speed_ != 0.));
-    const bool stopped = stalled_seconds_ >= input.progress_timeout;
-    if (conflict || (!stopped && speed_ * remaining <= 0.)) {
-      progress_origin_ = position;
-      stalled_seconds_ = 0.;
-      return conflict;
-    }
-    if (!stopped) {
-      // 低速收尾仍检查冻结。制动时保留触发前的分辨率，避免噪声反复解锁。
-      progress_resolution_ = kProgressRatio * std::abs(speed_) * input.progress_timeout;
-    }
-    const double movement = tangent.dot(input.measured.position - progress_origin_);
-    const double progress = remaining < 0. ? -movement : movement;
-    if (progress >= progress_resolution_) {
-      progress_origin_ = position;
-      stalled_seconds_ = 0.;
-    } else if (!stopped) {
-      stalled_seconds_ += input.dt;
-    } else if (progress <= -progress_resolution_) {
-      progress_origin_ = position;
-    }
-    return stalled_seconds_ >= input.progress_timeout;
-  }
-
   /** 以剩余距离决定目标速度。仅对速度变化限加速度与 jerk，不积分虚拟位置。 */
   void follow(const GuidanceInput & input, const Eigen::Vector3d & tangent, double remaining)
   {
@@ -126,11 +91,11 @@ private:
     // 在 v²/(2b) 之外预留 v*b/j 距离，用于建立制动加速度。
     const double margin = brake * brake / jerk;
     auto & along = sample_.control.along_track;
-    paused_ = along.active() && stalled(input, tangent, remaining);
+    const bool paused = along.active() && input.pause;
     const double magnitude = std::min(cruise,
       std::sqrt(margin * margin + 2. * brake * std::abs(remaining)) - margin);
     // 越过终点后反向控速返回，不能将大幅定位跳变直接交给定点位置环。
-    const double target = paused_ ? 0. : std::copysign(magnitude, remaining);
+    const double target = paused ? 0. : std::copysign(magnitude, remaining);
     const double delta = target - speed_;
     const double step = jerk * std::max(0., input.dt);
     // 越接近目标速度，允许的加速度越小，留够以同一 jerk 回零的空间。
@@ -139,7 +104,7 @@ private:
       reversing_ ? -drive : -brake, reversing_ ? brake : drive);
     const double previous = speed_;
     speed_ = std::clamp(speed_ + next * input.dt, -cruise, cruise);
-    if (paused_) {
+    if (paused) {
       speed_ = std::clamp(speed_, std::min(previous, 0.), std::max(previous, 0.));
     } else {
       reversing_ = speed_ < 0.;
@@ -148,20 +113,20 @@ private:
     sample_.control.velocity = tangent * speed_;
     sample_.control.acceleration = tangent * acceleration_;
     if (reversing_) {along.tangent *= -1.;}
-    if (paused_) {
+    if (paused) {
       // 速度测量也可能失真，只允许有限的减速过程，参考归零后不再施加沿程推力。
       along.braking = along.tangent.dot(sample_.control.acceleration.head<2>());
     }
-    sample_.phase = paused_ || speed_ * delta < 0. ? ReferencePhase::kDecelerating :
+    sample_.phase = paused || speed_ * delta < 0. ? ReferencePhase::kDecelerating :
       (std::abs(speed_) < cruise - 1.e-6 ? ReferencePhase::kAccelerating : ReferencePhase::kCruising);
   }
 
   JerkLimitedSCurveParameters limits_;
   double yaw_limit_;
-  Eigen::Vector3d start_, progress_origin_;
+  Eigen::Vector3d start_;
   GeneratedReference goal_, sample_;
-  double speed_{}, acceleration_{}, stalled_seconds_{}, progress_resolution_{};
-  bool paused_{}, reversing_{};
+  double speed_{}, acceleration_{};
+  bool reversing_{};
 };
 }  // namespace
 

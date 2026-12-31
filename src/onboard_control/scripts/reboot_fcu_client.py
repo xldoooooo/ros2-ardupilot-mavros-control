@@ -14,8 +14,16 @@ from guided_interfaces.srv import AcquireControl, FlightCommand
 
 def main() -> int:
     """Bound discovery and completion; release our lease even after a rejected command."""
-    if ControlStatus.get_fields_and_field_types().get("lease_grant_sequence") != "uint64":
+    status_fields = ControlStatus.get_fields_and_field_types()
+    if status_fields.get("lease_grant_sequence") != "uint64":
         print("请重建 guided_interfaces，ControlStatus 缺少持权序号", flush=True)
+        return 1
+    # This standalone client also uses the 3.12 status and flight command wire layouts.
+    if (status_fields.get("locked_motion_guard") != "uint8"
+            or status_fields.get("motion_guard_state") != "uint8"
+            or status_fields.get("motion_guard_detail") != "string"
+            or FlightCommand.Request.get_fields_and_field_types().get("motion_guard") != "uint8"):
+        print("请重建 guided_interfaces，ControlStatus 或 FlightCommand 缺少运动保护字段", flush=True)
         return 1
     rclpy.init()
     node = rclpy.create_node("onboard_reboot_client")
@@ -85,8 +93,8 @@ def main() -> int:
             raise RuntimeError("onboard_control 服务异常或不可用")
         if node.count_publishers(prefix + "/status") != 1:
             raise RuntimeError("机载服务端点不唯一")
-        if status.interface_version != "3.11":
-            raise RuntimeError("机载接口版本不匹配，要求 3.11")
+        if status.interface_version != "3.12":
+            raise RuntimeError("机载接口版本不匹配，要求 3.12")
         if not status.fcu_connected or status.armed or not status.on_ground or status.reboot_in_progress or status.control_mode != ControlStatus.MODE_IDLE:
             raise RuntimeError("飞控不满足在线、未解锁、已落地、待机条件")
         request = envelope(AcquireControl.Request())

@@ -28,7 +28,7 @@ def test_waypoint_rejection_order_preserves_active_configuration(avoidance_node)
             h.until(lambda: h.status[-1].waypoint_configuration_locked)
         for strategy, generator, tracking, reason in invalid:
             if locked and generator <= 3 and tracking <= 1:
-                reason = "飞行过程中禁止修改航点策略、命令生成或跟踪控制；请先降落并解除武装"
+                reason = "飞行过程中禁止修改航点策略、命令生成、跟踪控制或运动保护，请先降落并解除武装"
             response = h.execute(strategy, generator, tracking)
             assert not response.accepted and response.message == reason
         after = h.node.get_clock().now()
@@ -36,7 +36,8 @@ def test_waypoint_rejection_order_preserves_active_configuration(avoidance_node)
         assert h.status[-1].waypoint_configuration_locked == locked
         assert not h.requests and not any(r.final for r in h.results)
     status = h.status[-1]
-    assert (status.flight_strategy, status.locked_reference_generator, status.locked_tracking_controller) == (0, 0, 0)
+    assert (status.flight_strategy, status.locked_reference_generator,
+            status.locked_tracking_controller, status.locked_motion_guard) == (0, 0, 0, 0)
     assert status.target_position.x == 4.
 
 

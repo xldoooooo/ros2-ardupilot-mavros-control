@@ -72,7 +72,7 @@ def origin_request(request_type, command: CommandRequest, source_id: str, send_s
 
 
 def flight_request(request_type, command: CommandRequest, source_id: str, send_stamp):
-    """起飞锁定三项航点配置，兼容原有的单一高度参数。"""
+    """起飞锁定四项航点配置，兼容原有的单一高度参数。"""
     codes = {
         "reboot_fcu": request_type.COMMAND_REBOOT_FCU,
         "takeoff": request_type.COMMAND_TAKEOFF,
@@ -95,6 +95,7 @@ def flight_request(request_type, command: CommandRequest, source_id: str, send_s
             request.line_follow_protocol = LINE_FOLLOW_PROTOCOL
         request.reference_generator = int(payload["reference_generator"])
         request.tracking_controller = int(payload["tracking_controller"])
+        request.motion_guard = int(payload.get("motion_guard", 0))
     else:
         request.value = float(payload or 0.0)
     return request
@@ -110,11 +111,12 @@ def waypoint_request(
         strategy = int(payload.get("strategy", 0))
         generator = int(payload.get("reference_generator", 0))
         tracking = int(payload.get("tracking_controller", 0))
+        motion_guard = int(payload.get("motion_guard", 0))
         photo_nos = tuple(payload.get("photo_nos", ()))
     else:
         # 旧内部调用仅给航点列表，沿用直线、阶跃和位置跟踪。
         values = payload
-        strategy = generator = tracking = 0
+        strategy = generator = tracking = motion_guard = 0
         photo_nos = ()
     request = request_type()
     if search_enabled:
@@ -125,6 +127,7 @@ def waypoint_request(
         request.line_follow_protocol = LINE_FOLLOW_PROTOCOL
     request.reference_generator = generator
     request.tracking_controller = tracking
+    request.motion_guard = motion_guard
     request.coordinate_frame = (
         str(payload.get("coordinate_frame", "")) if isinstance(payload, dict) else ""
     )

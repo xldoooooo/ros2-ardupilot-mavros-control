@@ -104,7 +104,7 @@ def test_manual_route_frozen_from_warning_through_receipt(manual_window, monkeyp
 
 @pytest.mark.parametrize("change", [
     "cancel", "authority", "lease", "domain", "mode", "frame", "map",
-    "navigation", "setpoint", "configuration", "locked", "edit", "takeover",
+    "navigation", "setpoint", "configuration", "locked", "guard", "edit", "takeover",
 ])
 def test_manual_submission_rechecks_even_before_next_refresh(manual_window, change):
     """模拟最后一次刷新与确认返回之间的变化，失效后允许重收、重新确认。"""
@@ -135,6 +135,7 @@ def test_manual_submission_rechecks_even_before_next_refresh(manual_window, chan
                 "navigation": dict(navigation_ready=False),
                 "setpoint": dict(setpoint_conflict=True),
                 "locked": dict(waypoint_configuration_locked=True),
+                "guard": {"locked_motion_guard": 2},
             }
             ros.current_snapshot = replace(original, **fields[change])
         return True
@@ -378,6 +379,7 @@ def test_manual_tags_are_rechecked_before_search_after_confirmation(manual_windo
     def confirm(title, body, **_kwargs):
         assert title == "确认执行航点任务"
         assert "1 个 Tag" in body and "寻码" in body
+        assert "运动保护：仅监测（不干预）" in body
         if change == "tags_and_search":
             panel.table.tags[4] = RouteTag(3., 4., 0., 0., .15)
         if change != "none":
@@ -393,7 +395,7 @@ def test_manual_tags_are_rechecked_before_search_after_confirmation(manual_windo
         assert ticket == 7 and len(sent) == 1
         assert sent[0][0][0] == points
         assert sent[0][1] == {
-            "route_tags": tags, "tag_search": True, "confirmed_navigation": ("odom", ""),
+            "route_tags": tags, "tag_search": True, "motion_guard": 0, "confirmed_navigation": ("odom", ""),
             "confirmed_generation": 1, "confirmed_lease_generation": 41,
         }
         assert not panel.tag_search.isChecked()

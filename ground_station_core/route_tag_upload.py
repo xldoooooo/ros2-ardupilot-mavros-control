@@ -49,7 +49,7 @@ def _check_flight(previous: VehicleSnapshot, current: VehicleSnapshot) -> None:
         raise ValueError("飞机状态异常、客户端冲突或校准进行中")
     fields = ("lease_owner", "lease_generation", "active_mode", "active_command_identity", "navigation_frame",
               "navigation_map", "flight_strategy", "waypoint_configuration_locked",
-              "locked_reference_generator", "locked_tracking_controller")
+              "locked_reference_generator", "locked_tracking_controller", "locked_motion_guard")
     if any(getattr(current, key) != getattr(previous, key) for key in fields):
         raise ValueError("等待 Tag 期间任务、控制权或飞行配置改变")
 

@@ -24,6 +24,7 @@ from .models import (
     CommandRequest,
     CommandResult,
     FlightMode,
+    MotionGuardMode,
     VideoCaptureEvent,
     VideoServiceSnapshot,
     VehicleSnapshot,
@@ -247,11 +248,11 @@ class GroundStationRosController:
     def request_takeoff(
         self, altitude: float, strategy: object = 0,
         reference_generator: object = 0, tracking_controller: object = 0,
-        *, confirmed_navigation: tuple[str, str] | None = None,
+        *, motion_guard: int = MotionGuardMode.MONITOR, confirmed_navigation: tuple[str, str] | None = None,
         confirmed_generation: int | None = None,
         confirmed_lease_generation: int | None = None,
     ) -> int:
-        """请求起飞并原子提交本次飞行锁定的策略及跟踪配置。"""
+        """请求起飞并原子提交本次飞行锁定的策略、跟踪和运动保护配置。"""
         # 快照读取和参数转换都可能跨越同域重连，不能在入队时重新认领旧意图。
         captured = self.connection_generation, self.lease_generation
         strategy_value = int(WaypointFlightStrategy(int(strategy)))
@@ -261,13 +262,14 @@ class GroundStationRosController:
             raise ValueError("规划器带时间轨迹仅用于状态回读，不能作为起飞输入")
         snapshot = self.snapshot()
         check_confirmed_navigation(snapshot, confirmed_navigation)
-        check_waypoint_protocol(snapshot, strategy_value, generator_value, controller_value)
+        check_waypoint_protocol(snapshot, strategy_value, generator_value, controller_value, motion_guard)
         return self._enqueue(
             "takeoff",
             {
                 "altitude": float(altitude), "strategy": strategy_value,
                 "reference_generator": generator_value,
                 "tracking_controller": controller_value,
+                "motion_guard": int(motion_guard),
             },
             confirmed_navigation=confirmed_navigation, captured=captured,
             connection_generation=confirmed_generation, lease_generation=confirmed_lease_generation,
@@ -326,6 +328,7 @@ class GroundStationRosController:
         tracking_controller: int | object = 0,
         photo_nos: object = (),
         *,
+        motion_guard: int = MotionGuardMode.MONITOR,
         local_coordinates: bool = False,
         route_tags: dict[int, RouteTag] | None = None,
         tag_search: bool = False,
@@ -333,7 +336,7 @@ class GroundStationRosController:
         confirmed_generation: int | None = None,
         confirmed_lease_generation: int | None = None,
     ) -> int:
-        """上传航点和起飞时锁定的三项配置，由机载端复核一致性。"""
+        """上传航点和起飞时锁定的四项配置，由机载端复核一致性。"""
         # 同一次提交的航点、标记表和导航快照必须属于同一连接。
         captured = self.connection_generation, self.lease_generation
         strategy_value = int(WaypointFlightStrategy(int(strategy)))
@@ -348,7 +351,7 @@ class GroundStationRosController:
             records, coordinate_frame=snapshot.navigation_frame,
             strategy=strategy_value, local_coordinates=local_coordinates,
         )
-        check_waypoint_protocol(snapshot, strategy_value, generator_value, controller_value)
+        check_waypoint_protocol(snapshot, strategy_value, generator_value, controller_value, motion_guard)
         # 保留旧四项调用的队列载荷形状；传输层仍显式填写普通点默认值。
         waypoint_values = tuple(
             point[:4] if isinstance(record, (tuple, list)) and len(record) == 4 else point
@@ -375,6 +378,7 @@ class GroundStationRosController:
                 "strategy": strategy_value,
                 "reference_generator": generator_value,
                 "tracking_controller": controller_value,
+                "motion_guard": int(motion_guard),
                 "photo_nos": photo_no_values,
                 "coordinate_frame": snapshot.navigation_frame,
                 "local_coordinates": bool(local_coordinates),

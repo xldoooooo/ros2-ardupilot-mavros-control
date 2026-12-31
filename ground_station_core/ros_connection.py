@@ -10,6 +10,8 @@ from .config import INTERFACE_PREFIX, LINE_FOLLOW_PROTOCOL, TAG_SEARCH_PROTOCOL
 from .control_lease import LeaseEndpoints
 from .event_log import EventLog
 from .models import (
+    MotionGuardMode,
+    MotionGuardState,
     VehicleSnapshot,
     WaypointFlightStrategy,
     WaypointReferenceGenerator,
@@ -22,6 +24,25 @@ from .vehicle_telemetry import VehicleTelemetry
 STATUS_TOPIC = f"{INTERFACE_PREFIX}/status"
 _BACKEND_STATUS_TOPIC = "/avoidance/backend/status"
 _BACKEND_SELECT_SERVICE = "/avoidance/backend/select"
+
+
+def _require_motion_guard(name, fields, generated) -> None:
+    """起飞、航点和状态都改变了线协议，混用旧生成物不能按默认模式发送。"""
+    if name == "ControlStatus":
+        required = {"locked_motion_guard": "uint8", "motion_guard_state": "uint8", "motion_guard_detail": "string"}
+    else:
+        required = {"motion_guard": "uint8"}
+    for field, kind in required.items():
+        if fields.get(field) != kind:
+            raise RuntimeError(f"请重建 guided_interfaces，{name}.{field} 运动保护字段缺失或类型不兼容")
+    if generated is None:
+        return  # 宿主在隔离栈外仅静态读取字段，实际加载时再核对常量。
+    codes = {f"MOTION_GUARD_{mode.name}": mode for mode in MotionGuardMode}
+    if name == "ControlStatus":
+        codes.update({f"GUARD_{state.name}": state for state in MotionGuardState})
+    for code, value in codes.items():
+        if getattr(generated, code, None) != value:
+            raise RuntimeError(f"请重建 guided_interfaces，{name}.{code} 运动保护常量不兼容")
 
 
 def require_flight_interfaces(fields_by_type: dict[str, dict[str, str]] | None = None) -> None:
@@ -39,6 +60,7 @@ def require_flight_interfaces(fields_by_type: dict[str, dict[str, str]] | None =
             kind = getattr(getattr(srv, service), part) if part else getattr(msg, name)
             fields = kind.get_fields_and_field_types()
         else:
+            kind = None
             fields = fields_by_type.get(name, {})
         required = ["lease_generation"]
         if name == "AcquireControl_Request":
@@ -50,6 +72,8 @@ def require_flight_interfaces(fields_by_type: dict[str, dict[str, str]] | None =
         for field in required:
             if fields.get(field) != "uint64":
                 raise RuntimeError(f"请重建 guided_interfaces，缺少 {name}.{field} 持权字段")
+        if name in ("ControlStatus", "FlightCommand_Request", "ExecuteWaypoints_Request"):
+            _require_motion_guard(name, fields, kind)
 
 
 def _line_interfaces_compatible(status_type, flight_type, waypoints_type) -> bool:

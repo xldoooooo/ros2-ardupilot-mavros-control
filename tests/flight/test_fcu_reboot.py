@@ -272,7 +272,7 @@ def test_reboot_requires_ground_and_boot_evidence_then_recovers(tmp_path):
             rclpy.shutdown(context=context)
 
 
-@pytest.mark.parametrize("version, grant, expected", [("3.10", 41, 1), ("3.11", 0, 1), ("3.11", 41, 0)])
+@pytest.mark.parametrize("version, grant, expected", [("3.11", 41, 1), ("3.12", 0, 1), ("3.12", 41, 0)])
 def test_reboot_client_binds_lease_and_result_to_one_command(monkeypatch, version, grant, expected):
     """Drive the CLI through in-memory calls only. A late result must not close this reboot."""
     import runpy
@@ -326,23 +326,26 @@ def test_reboot_client_binds_lease_and_result_to_one_command(monkeypatch, versio
     path = Path(__file__).resolve().parents[2] / "src/onboard_control/scripts/reboot_fcu_client.py"
     assert runpy.run_path(str(path))["main"]() == expected
     if expected:
-        assert len(requests) == (1 if version == "3.11" else 0) and not beats
+        assert len(requests) == (1 if version == "3.12" else 0) and not beats
     else:
         assert [r.lease_generation for r in requests] == [0, grant, grant] and requests[-1].release
         assert requests[0].client_instance == requests[-1].client_instance != 0
         assert [r.lease_generation for r in beats] == [grant] * 3
 
 
-def test_reboot_cli_refuses_partial_lease_overlay_before_ros_init(monkeypatch):
-    """A partially rebuilt 3.11 status message cannot be used for the standalone CLI."""
+@pytest.mark.parametrize("field", ["lease_grant_sequence", "motion_guard_state", "motion_guard"])
+def test_reboot_cli_refuses_partial_overlay_before_ros_init(monkeypatch, field):
+    """A partially rebuilt 3.12 status or request cannot be used for the standalone CLI."""
     import runpy
 
     import rclpy
     from guided_interfaces.msg import ControlStatus
+    from guided_interfaces.srv import FlightCommand
 
-    fields = ControlStatus.get_fields_and_field_types().copy()
-    del fields["lease_grant_sequence"]
-    monkeypatch.setattr(ControlStatus, "get_fields_and_field_types", staticmethod(lambda: fields))
+    kind = FlightCommand.Request if field == "motion_guard" else ControlStatus
+    fields = kind.get_fields_and_field_types().copy()
+    del fields[field]
+    monkeypatch.setattr(kind, "get_fields_and_field_types", staticmethod(lambda: fields))
     monkeypatch.setattr(rclpy, "init", lambda: pytest.fail("旧生成物不得建立连接"))
     path = Path(__file__).resolve().parents[2] / "src/onboard_control/scripts/reboot_fcu_client.py"
     assert runpy.run_path(str(path))["main"]() == 1

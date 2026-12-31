@@ -3,6 +3,7 @@
  */
 #include <gtest/gtest.h>
 #include "onboard_control/odin_health.hpp"
+#include "onboard_control/reference_generator.hpp"
 
 namespace onboard_control
 {
@@ -43,6 +44,46 @@ TEST(OdinHealth, LossRequiresCorroborationAndAdmissionRequiresProgress)
   EXPECT_NE(health.failure(now, s, .5, true), nullptr);
   health.observe_vision(vision(555), now + 25ms, s, .5);
   EXPECT_EQ(health.failure(now + 25ms, s, .5, true), nullptr);
+}
+
+TEST(OdinHealth, HeightChangesDoNotHideFrozenHorizontalCoordinates)
+{
+  CalibrationEvidence evidence;
+  OdinHealth health;
+  for (int ms = 0; ms <= 550; ms += 25) {
+    const auto now = t0 + std::chrono::milliseconds(ms);
+    const auto frame = vision(ms);
+    auto raw = std::make_shared<nav_msgs::msg::Odometry>();
+    raw->header = frame.header;
+    raw->child_frame_id = "fcu";
+    raw->pose.pose.orientation.w = 1.;
+    raw->pose.pose.position.z = .0001 * ms;
+    evidence.observe(raw, 0, now, false);
+    health.observe_vision(frame, now, evidence.samples(), .5);
+  }
+  GuidanceInput input{.01};
+  health.motion_evidence(input, t0 + 600ms, evidence, {}, .5);
+  ASSERT_TRUE(input.stationary_seconds);
+  EXPECT_NEAR(*input.stationary_seconds, .525, 1.e-6);
+  // A new output with the old raw stamp does not extend the time spent motionless.
+  health.observe_vision(vision(650), t0 + 650ms, evidence.samples(), .5);
+  health.motion_evidence(input, t0 + 650ms, evidence, {}, .5);
+  ASSERT_TRUE(input.stationary_seconds);
+  EXPECT_NEAR(*input.stationary_seconds, .525, 1.e-6);
+  // A new, unanchored raw session may start with a lower source timestamp.
+  CalibrationEvidence restarted;
+  auto old = std::make_shared<nav_msgs::msg::Odometry>(*evidence.samples().raw);
+  old->header = vision(200).header;
+  restarted.observe(old, 0, t0 + 700ms, false);
+  health.observe_vision(vision(700), t0 + 700ms, restarted.samples(), .5);
+  health.motion_evidence(input, t0 + 700ms, restarted, {}, .5);
+  EXPECT_FALSE(input.stationary_seconds);
+  input.position_error = .01;
+  input.external_velocity = Eigen::Vector2d::Zero();
+  input.velocity_consistent = true;
+  health.motion_evidence(input, t0 + 1100ms, evidence, {}, .5);
+  EXPECT_FALSE(input.stationary_seconds);
+  EXPECT_FALSE(input.position_error || input.external_velocity || input.velocity_consistent);
 }
 
 TEST(OdinHealth, UndiscoveredRawIsNotASecondFailureWhileAuxiliaryKeepsUpdating)

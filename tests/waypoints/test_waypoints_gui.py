@@ -27,7 +27,7 @@ from PySide6.QtWidgets import QMessageBox, QProgressBar
 from ground_station_core.config import INTERFACE_VERSION, LINE_FOLLOW_PROTOCOL, PROJECT_ROOT, SIMULATION_DOMAIN_ID
 from ground_station_core.event_log import LogLevel
 from ground_station_core.command_results import poll_services
-from ground_station_core.models import CommandResult, FlightMode
+from ground_station_core.models import CommandResult, FlightMode, MotionGuardMode, MotionGuardState
 from ground_station_core.qt_ui import main_window
 from ground_station_core.qt_ui.widgets import NoWheelDoubleSpinBox
 from ground_station_core.ros_controller import GroundStationRosController
@@ -144,6 +144,9 @@ def test_waypoint_configuration_defaults_and_airborne_lock() -> None:
         assert window.waypoints.strategy_combo.isEnabled()
         assert window.waypoints.mode_combo.isEnabled()
         assert window.waypoints.mode_combo.currentText() == "轨迹跟踪"
+        assert window.waypoints.selected_motion_guard() is MotionGuardMode.MONITOR
+        assert window.waypoints.motion_guard_combo.isEnabled()
+        assert "仅监测（不干预）" in window.waypoints.parameters_button.toolTip()
         assert window.waypoints.reference_combo.isEnabled()
         assert window.waypoints.tracking_combo.isEnabled()
         assert window.waypoints.strategy_combo.count() == 4
@@ -171,6 +174,7 @@ def test_waypoint_configuration_defaults_and_airborne_lock() -> None:
         assert window.waypoints.send_button.isEnabled()
         assert not window.waypoints.strategy_combo.isEnabled()
         assert not window.waypoints.mode_combo.isEnabled()
+        assert not window.waypoints.motion_guard_combo.isEnabled()
         assert not window.waypoints.reference_combo.isEnabled()
         assert not window.waypoints.tracking_combo.isEnabled()
 
@@ -191,6 +195,8 @@ def test_path_follow_switch_and_reconnect_keep_takeoff_settings(strategy) -> Non
         panel = window.waypoints
         panel.add_button.click()
         panel.strategy_combo.setCurrentIndex(strategy)
+        guard = panel.motion_guard_combo
+        guard.setCurrentIndex(guard.findData(MotionGuardMode.ENFORCE))
         panel.reference_combo.setCurrentIndex(3)
         panel.tracking_combo.setCurrentIndex(0)
         assert panel.mode_combo.model().item(1).isEnabled()
@@ -203,31 +209,96 @@ def test_path_follow_switch_and_reconnect_keep_takeoff_settings(strategy) -> Non
         assert (panel.selected_reference_generator(), panel.selected_tracking_controller()) == (5, 1)
         panel.mode_combo.setCurrentIndex(0)
         assert (panel.selected_reference_generator(), panel.selected_tracking_controller()) == (3, 0)
+        assert panel.selected_motion_guard() is MotionGuardMode.ENFORCE
         panel.mode_combo.setCurrentIndex(1)
         window._takeoff()
-        assert ros.calls == [("takeoff", (0.3, strategy, 5, 1))]
+        assert ros.calls == [("takeoff", (0.3, strategy, 5, 1, 2))]
         assert not panel.mode_combo.isEnabled()
+        assert not guard.isEnabled()
 
         # 模拟另一台地面站以旧的控件初值接入本次飞行。
         panel.mode_combo.setCurrentIndex(0)
+        guard.setCurrentIndex(guard.findData(MotionGuardMode.MONITOR))
         ros.current_snapshot = replace(
             _operational_snapshot(armed=True), path_follow_available=True,
             line_follow_protocol=LINE_FOLLOW_PROTOCOL, flight_strategy=strategy,
             waypoint_configuration_locked=True, locked_reference_generator=5,
-            locked_tracking_controller=1, active_reference_generator=0,
+            locked_tracking_controller=1, locked_motion_guard=2, active_reference_generator=0,
         )
         window._refresh()
         assert panel.mode_combo.currentText() == "路径跟随"
+        assert guard.currentText() == "正式启用" and not guard.isEnabled()
         assert not panel.mode_combo.isEnabled()
         assert "已锁定" in panel.parameters_button.toolTip()
         panel.send_button.click()
         assert ros.calls[-1][0] == "waypoints"
         assert ros.calls[-1][1][1:4] == (strategy, 5, 1)
+        assert ros.calls[-1][1][5] == 2
 
         ros.current_snapshot = replace(ros.current_snapshot, locked_reference_generator=2)
         window._refresh()
         assert panel.mode_combo.currentText() == "轨迹跟踪"
         assert (panel.selected_reference_generator(), panel.selected_tracking_controller()) == (2, 1)
+    finally:
+        _close_window(window)
+
+
+@pytest.mark.parametrize("guard,braking,recovering", (
+    (MotionGuardMode.MONITOR, "达到制动条件", "达到恢复条件"),
+    (MotionGuardMode.ENFORCE, "正在制动", "正在恢复"),
+))
+def test_motion_guard_reports_monitoring_and_intervention_separately(guard, braking, recovering) -> None:
+    """相同的机载阶段码分别表示仅触发判据和实际动作，异常在参数折叠时也可见。"""
+    locked = replace(
+        _operational_snapshot(armed=True), waypoint_configuration_locked=True, locked_motion_guard=guard,
+        locked_reference_generator=2, locked_tracking_controller=1,
+    )
+    window, ros = _window(locked)
+    try:
+        _connect_simulation(window)
+        panel = window.waypoints
+        assert not panel.parameters_button.isChecked()
+        for state, phase in (
+            (MotionGuardState.SUSPECT, "疑似异常"),
+            (MotionGuardState.BRAKING, braking),
+            (MotionGuardState.RECOVERING, recovering),
+        ):
+            ros.current_snapshot = replace(locked, motion_guard_state=state.value, motion_guard_detail="定位异常")
+            window._refresh()
+            for text in (panel.status_label.text(), panel.parameters_button.toolTip()):
+                assert guard.description in text and phase in text and "定位异常" in text
+                if guard is MotionGuardMode.MONITOR:
+                    assert "正在制动" not in text and "正在恢复" not in text
+            assert panel.status_label.isVisible() and panel.parameters_button.tone == "warn"
+        ros.current_snapshot = replace(locked, motion_guard_state=MotionGuardState.NORMAL)
+        window._refresh()
+        assert "正常" in panel.motion_guard_summary.text()
+        assert panel.status_label.isHidden()
+        assert not ros.calls
+    finally:
+        _close_window(window)
+
+
+def test_unknown_motion_guard_lock_blocks_only_waypoint_submission() -> None:
+    """未知保护模式不得伪装成默认模式，悬停和降落保持可用。"""
+    locked = replace(
+        _operational_snapshot(armed=True), waypoint_configuration_locked=True,
+        locked_reference_generator=2, locked_tracking_controller=1, locked_motion_guard=99,
+    )
+    window, ros = _window(locked)
+    try:
+        _connect_simulation(window)
+        panel = window.waypoints
+        panel.add_button.click()
+        window._refresh()
+        assert "未知保护模式 99" in panel.status_label.text()
+        assert not panel.send_button.isEnabled() and panel.selected_motion_guard() == 99
+        assert window.operations.hover_button.isEnabled() and window.operations.land_button.isEnabled()
+        ros.current_snapshot = replace(locked, locked_motion_guard=0, motion_guard_state=99)
+        window._refresh()
+        assert "未知状态 99" in panel.status_label.text()
+        assert panel.send_button.isEnabled()
+        assert not ros.calls
     finally:
         _close_window(window)
 
@@ -300,7 +371,7 @@ def test_line_follow_requires_protocol_but_not_planner_or_visible_line() -> None
         panel.reference_combo.setCurrentIndex(0)
         panel.tracking_combo.setCurrentIndex(0)
         window._takeoff()
-        assert ros.calls == [("takeoff", (0.3, 3, 0, 0))]
+        assert ros.calls == [("takeoff", (0.3, 3, 0, 0, 0))]
         ros.current_snapshot = replace(
             ros.current_snapshot, armed=True, active_mode=FlightMode.HOVER,
             flight_strategy=3, waypoint_configuration_locked=True,
@@ -342,7 +413,7 @@ def test_simulation_upstream_03_keeps_selected_strategy(strategy) -> None:
             ros.current_snapshot = replace(ros.current_snapshot, avoidance_ready=True)
         window._handle_upstream_command(command)
         assert window.waypoints.selected_strategy() == strategy
-        assert ros.calls == [("takeoff", (0.3, strategy, 2, 1))]
+        assert ros.calls == [("takeoff", (0.3, strategy, 2, 1, 0))]
         assert window._upstream_sequence.plan.strategy == strategy
         ros.current_snapshot = replace(
             _operational_snapshot(armed=True), waypoint_configuration_locked=True,
@@ -383,6 +454,28 @@ def test_simulation_return_preserves_locked_avoidance_strategy(strategy) -> None
         _close_window(window)
 
 
+def test_motion_guard_change_during_inspection_admission_cancels_takeoff() -> None:
+    """执行副本已冻结后即使程序改写了控件，也不能按意外保护设置起飞。"""
+    window, ros = _window(_operational_snapshot(armed=False))
+    try:
+        _connect_simulation(window)
+        panel = window.waypoints
+        panel.add_button.click()
+        original = window._lock_waypoint_editor
+
+        def change_guard():
+            original()
+            combo = panel.motion_guard_combo
+            combo.setCurrentIndex(combo.findData(MotionGuardMode.ENFORCE))
+
+        window._lock_waypoint_editor = change_guard
+        window._handle_upstream_command(_inspection_command("03"))
+        assert not ros.calls and window._upstream_sequence is None
+        assert any("巡检航点配置已改变" in event.message for event in window._events.snapshot())
+    finally:
+        _close_window(window)
+
+
 @pytest.mark.parametrize("generator", (2, 5))
 def test_upstream_line_follow_preserves_selection_and_recovers_armed_lock(generator) -> None:
     """仿真 03 不得静默重置巡线，重连时按锁值而非悬停中的当前参考上传。"""
@@ -395,6 +488,8 @@ def test_upstream_line_follow_preserves_selection_and_recovers_armed_lock(genera
         point = Waypoint(1.0, 0.0, 0.9, 0.0, True, True, 7, False)
         panel.replace_waypoints((point,), "巡线校准")
         panel.strategy_combo.setCurrentIndex(3)
+        guard = panel.motion_guard_combo
+        guard.setCurrentIndex(guard.findData(MotionGuardMode.OFF))
         if generator == 5:
             panel.mode_combo.setCurrentIndex(1)
         command = parse_command({"clientNo": "UAV01001", "type": 1, "commandNo": "03"}, "UAV01001")
@@ -403,15 +498,17 @@ def test_upstream_line_follow_preserves_selection_and_recovers_armed_lock(genera
         assert panel.selected_strategy() == 3 and "巡线协议不兼容" in panel.status_label.text()
         ros.current_snapshot = replace(ros.current_snapshot, line_follow_protocol=LINE_FOLLOW_PROTOCOL)
         window._handle_upstream_command(command)
-        assert ros.calls[-1] == ("takeoff", (0.3, 3, generator, 1))
+        assert ros.calls[-1] == ("takeoff", (0.3, 3, generator, 1, 1))
+        assert window._upstream_sequence.plan.motion_guard is MotionGuardMode.OFF
         # 重连时各控件可能仍是启动时或断线前的值。
         panel.strategy_combo.setCurrentIndex(0)
         panel.mode_combo.setCurrentIndex(0)
         panel.reference_combo.setCurrentIndex(0)
+        guard.setCurrentIndex(guard.findData(MotionGuardMode.MONITOR))
         ros.current_snapshot = replace(
             _operational_snapshot(armed=True), line_follow_protocol=LINE_FOLLOW_PROTOCOL, path_follow_available=True,
             flight_strategy=3, waypoint_configuration_locked=True,
-            locked_reference_generator=generator, locked_tracking_controller=1,
+            locked_reference_generator=generator, locked_tracking_controller=1, locked_motion_guard=1,
         )
         ros.results.append(CommandResult(1, 1, "takeoff", True, "起飞完成"))
         window._refresh()
@@ -419,6 +516,7 @@ def test_upstream_line_follow_preserves_selection_and_recovers_armed_lock(genera
         assert not panel.strategy_combo.isEnabled()
         assert ros.calls[-1][0] == "waypoints"
         assert ros.calls[-1][1][:4] == ((point,), 3, generator, 1)
+        assert ros.calls[-1][1][5] == 1
     finally:
         _close_window(window)
 
@@ -470,6 +568,7 @@ def test_waypoint_simulation_and_hardware_confirmation() -> None:
             generator_arg,
             controller_arg,
             photo_nos_arg,
+            guard_arg,
         ) = ros.calls[-1][1]
         assert len(waypoints_arg) == 2
         # 规划轨迹实际由机载回读 4；输入保留 2 用于 yaw 参考管理。
@@ -477,6 +576,7 @@ def test_waypoint_simulation_and_hardware_confirmation() -> None:
         assert generator_arg is WaypointReferenceGenerator.TRAPEZOIDAL_PROFILE
         assert controller_arg is WaypointTrackingController.TRAJECTORY_PD_DOB
         assert photo_nos_arg == ()
+        assert guard_arg == MotionGuardMode.MONITOR
 
     finally:
         _close_window(window)
@@ -1539,7 +1639,7 @@ def test_tag_search_is_one_shot_and_displays_motion(tmp_path) -> None:
             assert "1.00 m" in text and "1.12 m" in text
         assert send.call_args.args[0] == points
         assert send.call_args.kwargs == {
-            "tag_search": True, "confirmed_navigation": ("odom", ""),
+            "tag_search": True, "motion_guard": 0, "confirmed_navigation": ("odom", ""),
             "confirmed_generation": 1, "confirmed_lease_generation": 41,
         }
         assert not panel.tag_search.isChecked() and not panel.tag_search.isEnabled()
@@ -1592,7 +1692,7 @@ def test_upstream_search_uses_adapted_route_and_checks_before_takeoff() -> None:
         assert send.call_args.args[0] == sequence.plan.waypoints
         assert send.call_args.args[4] == sequence.plan.photo_nos
         assert send.call_args.kwargs == {
-            "tag_search": True, "confirmed_navigation": ("odom", ""),
+            "tag_search": True, "motion_guard": 0, "confirmed_navigation": ("odom", ""),
             "confirmed_generation": 1, "confirmed_lease_generation": 41,
         }
         assert ("mission", (2, "inspection", sequence.plan.point_indexes)) in window._upstream.calls

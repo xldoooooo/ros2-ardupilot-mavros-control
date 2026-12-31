@@ -203,8 +203,7 @@ private:
   void start_waypoint_task(
     const CommandIdentity & command,
     const std::vector<guided_interfaces::msg::Waypoint> & waypoints,
-    ReferenceGeneratorType reference_generator,
-    TrackingControllerType tracking_controller);
+    const Mission::Configuration & configuration);
   void start_land(const CommandIdentity & command, bool failsafe);
   void enter_hover(
     const std::string & reason,
@@ -467,6 +466,16 @@ private:
   bool vehicle_abnormal_{false};
   std::string vehicle_abnormal_reason_;
   WaypointSegment segment_;
+  // Transition evidence is available even without a subscriber to TrackingSample.
+  struct GuardEvent {
+    std::int64_t timestamp_ns;
+    std::uint64_t sequence;
+    unsigned waypoint, mode, state;
+    bool applied;
+    double stationary_s, position_gap, velocity_gap;  // Negative values indicate unavailable streams.
+    const char * reason;  // Static guard reason, never a pointer into a ROS message.
+  };
+  std::vector<GuardEvent> guard_events_;
   TrackingControllerType active_tracking_controller_{
     TrackingControllerType::kPositionPdDob};
 

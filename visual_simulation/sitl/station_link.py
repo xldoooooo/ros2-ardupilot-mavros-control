@@ -15,6 +15,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from ground_station_core.command_results import reconcile_gap
+from ground_station_core.models import MotionGuardMode, motion_guard_error
 from ground_station_core.models import (
     WaypointFlightStrategy as Strategy,
 )
@@ -101,14 +102,21 @@ def strategies(options):
     return allowed
 
 
+def _guard(profile):
+    """Treat pre-3.12 three-field profiles as monitor-only."""
+    return profile[3] if len(profile) == 4 else MotionGuardMode.MONITOR
+
+
 def check_profile(profile, allowed, snapshot, *, armed=False):
     """Validate before UI submission and again in the isolated worker."""
-    if len(profile) != 3 or any(isinstance(value, bool) or not isinstance(value, int) for value in profile):
-        raise ValueError("需要合法的策略、生成器与跟踪器")
+    if len(profile) not in (3, 4) or any(isinstance(value, bool) or not isinstance(value, int) for value in profile):
+        raise ValueError("需要合法的策略、生成器、跟踪器与运动保护")
     strategy, generator, tracker = (kind(value) for kind, value in zip((Strategy, Generator, Tracker), profile))
     if strategy not in allowed.values() or generator == Generator.PLANNER_TRAJECTORY:
         raise ValueError("当前仿真会话不支持该策略或生成器")
     if error := path_follow_error(snapshot, strategy, generator, tracker):
+        raise ValueError(error)
+    if error := motion_guard_error(strategy, _guard(profile), snapshot):
         raise ValueError(error)
     if strategy.requires_avoidance and (
         tracker != Tracker.TRAJECTORY_PD_DOB or generator == Generator.STEP_POSITION
@@ -119,7 +127,7 @@ def check_profile(profile, allowed, snapshot, *, armed=False):
         raise ValueError("ground_station 隔离会话只支持 odom 绝对坐标")
     if error := snapshot.strategy_error(strategy):
         raise ValueError(error)
-    if armed and (not snapshot.waypoint_configuration_locked or tuple(profile) != (
+    if armed and (not snapshot.waypoint_configuration_locked or tuple(profile[:3]) != (
         snapshot.flight_strategy, snapshot.locked_reference_generator, snapshot.locked_tracking_controller,
     )):
         raise ValueError("飞行配置与机载锁定策略、生成器或跟踪器不符")
@@ -316,6 +324,7 @@ def _dispatch(mission, command, channel):
     }
     if op in ("takeoff", "waypoints"):
         confirmed["confirmed_navigation"] = tuple(command["navigation"])
+        confirmed["motion_guard"] = _guard(command["profile"])
     if op == "takeoff":
         if before.flight_active:
             raise ValueError("已在执行飞行，拒绝重复起飞")
@@ -327,7 +336,7 @@ def _dispatch(mission, command, channel):
         x, y, _, yaw = snapshot.task_pose
         _check_layout_path(rec, snapshot, [{"x": x, "y": y, "z": command["height"], "yaw_deg": math.degrees(yaw)}])
         mission.poll_control()
-        ticket = ctrl.request_takeoff(command["height"], *command["profile"], **confirmed)
+        ticket = ctrl.request_takeoff(command["height"], *command["profile"][:3], **confirmed)
         # The last IDLE sample can predate an accepted takeoff still in flight to the FCU.
         mission.flight_requested = True
         return ticket
@@ -376,7 +385,7 @@ def _dispatch(mission, command, channel):
         checked = _check_layout_path(rec, after, rows, search=search)
     mission.poll_control()
     ticket = ctrl.request_waypoints(
-        points, *profile, command["photo_nos"], tag_search=search,
+        points, *profile[:3], command["photo_nos"], tag_search=search,
         local_coordinates=command.get("local_coordinates", False), **confirmed,
     )
     node.points = rows

@@ -106,6 +106,54 @@ class WaypointTrackingController(int, Enum):
             return cls.POSITION_PD_DOB
 
 
+class MotionGuardMode(int, Enum):
+    """直线和巡线共用的运动保护设置，协议零值仅监测。"""
+
+    MONITOR = 0
+    OFF = 1
+    ENFORCE = 2
+
+    @property
+    def label(self) -> str:
+        return {
+            MotionGuardMode.MONITOR: "仅监测",
+            MotionGuardMode.OFF: "关闭",
+            MotionGuardMode.ENFORCE: "正式启用",
+        }[self]
+
+    @property
+    def description(self) -> str:
+        """确认和状态回读都要明确是否会干预飞行。"""
+        return {
+            MotionGuardMode.MONITOR: "仅监测（不干预）",
+            MotionGuardMode.OFF: "关闭",
+            MotionGuardMode.ENFORCE: "正式启用（可制动）",
+        }[self]
+
+
+def motion_guard_error(strategy: int, motion_guard: int, snapshot: VehicleSnapshot | None = None) -> str:
+    """仅直线和巡线允许选择保护模式，已锁定时不接受不同的配置。"""
+    # 布尔 true 的整数值等于 OFF，必须在转换前拒绝。
+    if isinstance(motion_guard, bool) or not isinstance(motion_guard, int) or motion_guard not in tuple(MotionGuardMode):
+        return "运动保护模式无效，请明确选择关闭、仅监测或正式启用。"
+    if (strategy not in (WaypointFlightStrategy.STRAIGHT, WaypointFlightStrategy.LINE_FOLLOW)
+            and motion_guard != MotionGuardMode.MONITOR):
+        return "运动保护仅支持直线飞行和巡线，避障策略须保留默认值。"
+    if snapshot and snapshot.waypoint_configuration_locked and snapshot.locked_motion_guard != motion_guard:
+        return "运动保护与起飞锁定值不一致，请核对机载配置。"
+    return ""
+
+
+class MotionGuardState(int, Enum):
+    """机载判据阶段，须结合锁定模式判断是否真的在制动。"""
+
+    IDLE = 0
+    NORMAL = 1
+    SUSPECT = 2
+    BRAKING = 3
+    RECOVERING = 4
+
+
 @dataclass(frozen=True)
 class AvoidanceBackendSnapshot:
     """独立可选避障管理器状态，不属于公共飞行协议。"""
@@ -201,6 +249,9 @@ class VehicleSnapshot:
     waypoint_configuration_locked: bool = False
     locked_reference_generator: WaypointReferenceGenerator = WaypointReferenceGenerator.STEP_POSITION
     locked_tracking_controller: WaypointTrackingController = WaypointTrackingController.POSITION_PD_DOB
+    locked_motion_guard: MotionGuardMode | int = MotionGuardMode.MONITOR
+    motion_guard_state: MotionGuardState | int = MotionGuardState.IDLE
+    motion_guard_detail: str = ""
     avoidance_ready: bool = False
     avoidance_state: int = 0
     avoidance_wait_remaining_seconds: float = 0.0

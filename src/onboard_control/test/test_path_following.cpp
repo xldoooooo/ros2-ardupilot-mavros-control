@@ -119,9 +119,12 @@ TEST(PathFollowing, FrozenFeedbackBlocksForwardThrustAfterObserverAndReleasesOnM
     if (tick > 200) {ASSERT_LE(output.mapped_acceleration.x(), 1.e-9);}
   }
   input.measured.position.x() = .05;
-  input.raw_stationary = true;
+  input.stationary_seconds = .5;
   EXPECT_TRUE(segment.advance(input).control.along_track.braking);
-  input.raw_stationary = false;
+  input.stationary_seconds = 0.;
+  for (int tick = 0; tick < 49; ++tick) {
+    ASSERT_TRUE(segment.advance(input).control.along_track.braking);
+  }
   EXPECT_FALSE(segment.advance(input).control.along_track.braking);
   reference.hold_target();
   EXPECT_FALSE(reference.current().along_track.active());
@@ -139,8 +142,8 @@ TEST(PathFollowing, ResumedOdinDoesNotReleaseBrakingWhileFcuExtrapolatesBackward
   DobController controller({});
   input.measured.velocity.x() = -.3;
   for (int tick = 0; tick < 1000; ++tick) {
-    input.raw_stationary = tick < 300;
-    input.position_conflict = tick >= 300;
+    input.stationary_seconds = tick < 300 ? .5 : 0.;
+    input.position_error = tick >= 300 ? 1. : 0.;
     input.measured.position.x() -= .003;
     const auto ref = segment.advance(input).control;
     ASSERT_TRUE(ref.along_track.braking);
@@ -149,8 +152,11 @@ TEST(PathFollowing, ResumedOdinDoesNotReleaseBrakingWhileFcuExtrapolatesBackward
     ASSERT_LE(out.acceleration.x(), 1.e-9);
     if (tick > 500) {ASSERT_NEAR(out.acceleration.x(), 0., 1.e-9);}
   }
-  input.position_conflict = false;
+  input.position_error = 0.;
   input.measured.position.x() = 18.;
+  for (int tick = 0; tick < 49; ++tick) {
+    ASSERT_TRUE(segment.advance(input).control.along_track.braking);
+  }
   const auto recovery = segment.advance(input);
   ASSERT_FALSE(recovery.finished);
   EXPECT_DOUBLE_EQ(recovery.control.position.x(), 18.);
@@ -166,7 +172,7 @@ TEST(PathFollowing, PostTakeoffAltitudeCorrectionPreservesVerticalBrakingAndTrim
     GuidanceInput input{kDt};
     input.measured.position.z() = .15;
     input.measured.velocity.z() = .28;
-    input.raw_stationary = true;
+    input.stationary_seconds = .5;
     ControlReference ref;
     for (int i = 0; i < 100; ++i) {ref = segment.advance(input).control;}
     EXPECT_EQ(ref.along_track.active(), x > .03);

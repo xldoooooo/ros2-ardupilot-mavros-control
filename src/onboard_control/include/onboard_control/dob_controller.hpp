@@ -50,6 +50,7 @@ struct AlongTrackControl
   Eigen::Vector2d tangent{Eigen::Vector2d::Zero()};  // 水平单位切向，零向量表示位置控制。
   double forward_limit{};  // DOB 补偿之后允许的最大正向加速度，m/s²。
   std::optional<double> braking{};  // 位置不可信时仅退出已有的沿程速度，避免错误反馈持续施力。
+  bool velocity_only{true};  // 轨迹跟踪仅限速时仍保留位置反馈。
   bool active() const {return !tangent.isZero(0.);}
 };
 

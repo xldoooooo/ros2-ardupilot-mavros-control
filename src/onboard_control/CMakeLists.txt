@@ -36,6 +36,7 @@ add_library(dob_controller
   src/dob_controller.cpp
   src/reference_generator.cpp
   src/path_following.cpp
+  src/motion_guard.cpp
   src/line_task_frame.cpp
   src/line_reference.cpp
   src/tag_search.cpp
@@ -122,7 +123,7 @@ if(BUILD_TESTING)
   endif()
   ament_add_gtest(test_reference_generator
     test/test_reference_generator.cpp test/test_reference_state.cpp test/test_waypoint_segment.cpp
-    test/test_tag_search.cpp test/test_path_following.cpp)
+    test/test_tag_search.cpp test/test_path_following.cpp test/test_motion_guard.cpp)
   if(TARGET test_reference_generator)
     target_include_directories(test_reference_generator PRIVATE include ${EIGEN3_INCLUDE_DIRS})
     target_link_libraries(test_reference_generator dob_controller Eigen3::Eigen)

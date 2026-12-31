@@ -247,7 +247,7 @@ ControlOutput DobController::compute(
   const double kd_z = 2.0 * parameters_.zeta_z * parameters_.wn_z;
 
   Eigen::Vector3d position_error = reference.position - state.position;
-  if (along.active()) {
+  if (along.active() && along.velocity_only) {
     // 循线修正也不能把沿程位置差带回速度环。
     position_error.head<2>() -= along.tangent * along.tangent.dot(position_error.head<2>());
   }
@@ -290,6 +290,18 @@ ControlOutput DobController::compute(
       parameters_.max_disturbance);
   }
 
+  if (along.braking) {
+    // 速度源受疑时，不把制动期的测量偏差作为恢复后沿程扰动。保持横向和竖直补偿。
+    const auto & axis = along.tangent;
+    const double estimate = axis.dot(observer_state_.head<2>()) +
+      parameters_.observer_xy * axis.dot(state.velocity.head<2>());
+    observer_state_.head<2>() -= axis * estimate;
+    disturbance_.head<2>() -= axis * axis.dot(disturbance_.head<2>());
+    const double peak = disturbance_.head<2>().cwiseAbs().maxCoeff();
+    if (peak > parameters_.max_disturbance) {
+      disturbance_.head<2>() *= parameters_.max_disturbance / peak;
+    }
+  }
   Eigen::Vector3d motion_acceleration = nominal - disturbance_;
   if (handover_) {
     // 仅淡出首拍差额，PD 和 DOB 每拍照常响应；后续限幅与上一输入记录保持生效。

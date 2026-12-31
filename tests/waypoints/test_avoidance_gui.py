@@ -7,7 +7,7 @@ import time
 import pytest
 
 from ground_station_core.config import INTERFACE_VERSION
-from ground_station_core.models import CommandResult, FlightMode, VehicleSnapshot
+from ground_station_core.models import CommandResult, FlightMode, MotionGuardMode, VehicleSnapshot
 from ground_station_core.command_transport import CommandEndpoints, ServiceEndpoint
 from ground_station_core.ros_controller import GroundStationRosController
 from ground_station_core.upstream.mapping import parse_command
@@ -63,12 +63,16 @@ def test_ready_avoidance_takeoff_locks_configuration_and_displays_wait_state() -
         window._connection_mode = "simulation"
         window._refresh()
         window.waypoints.mode_combo.setCurrentIndex(1)
+        guard = window.waypoints.motion_guard_combo
+        guard.setCurrentIndex(guard.findData(MotionGuardMode.ENFORCE))
         window.waypoints.strategy_combo.setCurrentIndex(1)
+        assert not guard.isEnabled()
+        assert window.waypoints.selected_motion_guard() == MotionGuardMode.MONITOR
         assert window.waypoints.mode_combo.currentText() == "轨迹跟踪"
         assert not window.waypoints.mode_combo.isEnabled()
         assert window.operations.takeoff_button.isEnabled()
         window._takeoff()
-        assert ros.calls[-1] == ("takeoff", (0.3, 1, 2, 1))
+        assert ros.calls[-1] == ("takeoff", (0.3, 1, 2, 1, 0))
         ros.current_snapshot = replace(
             snapshot, armed=True, active_mode=FlightMode.WAYPOINT,
             flight_strategy=1, avoidance_state=1,
@@ -99,7 +103,7 @@ def test_hover_on_obstacle_keeps_smooth_generator_and_forces_trajectory_tracking
         assert window.waypoints.reference_combo.isEnabled()
         window.waypoints.reference_combo.setCurrentIndex(3)
         window._takeoff()
-        assert ros.calls[-1] == ("takeoff", (0.3, 2, 3, 1))
+        assert ros.calls[-1] == ("takeoff", (0.3, 2, 3, 1, 0))
         assert not window.waypoints.strategy_combo.isEnabled()
         ros.results.append(CommandResult(1, 1, "takeoff", False, "未受理"))
         window._refresh()

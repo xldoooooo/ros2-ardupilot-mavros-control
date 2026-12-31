@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from .config import MAX_WAYPOINT_COUNT
 from .models import (
-    VehicleSnapshot, WaypointFlightStrategy, WaypointReferenceGenerator, WaypointTrackingController,
+    MotionGuardMode, VehicleSnapshot, WaypointFlightStrategy, WaypointReferenceGenerator, WaypointTrackingController,
+    motion_guard_error,
 )
 from .waypoint_io import Route, RouteTag, WaypointCollection, normalize_waypoint
 
@@ -100,15 +101,18 @@ def path_follow_error(snapshot: VehicleSnapshot, strategy: int, generator: int, 
 
 
 class SubmissionSettings(NamedTuple):
-    """航点提交的三项选择；已锁定值与本地选择仍由确认策略复核。"""
+    """航点提交的四项选择，已锁定值与本地选择仍由确认策略复核。"""
 
     strategy: WaypointFlightStrategy
     generator: WaypointReferenceGenerator
     controller: WaypointTrackingController
+    motion_guard: MotionGuardMode = MotionGuardMode.MONITOR
 
     def refusal(self, snapshot: VehicleSnapshot) -> str:
         """检查链路、策略和参考与控制器的组合。"""
         if reason := path_follow_error(snapshot, self.strategy, self.generator, self.controller):
+            return reason
+        if reason := motion_guard_error(self.strategy, self.motion_guard, snapshot):
             return reason
         if reason := snapshot.strategy_error(self.strategy):
             return reason

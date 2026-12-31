@@ -13,7 +13,7 @@ import time
 import traceback
 from contextlib import contextmanager, suppress
 
-from ground_station_core.models import FlightMode, VehicleSnapshot
+from ground_station_core.models import FlightMode, MotionGuardMode, VehicleSnapshot
 
 from ..recording import Recorder, write_json
 from . import STATION_DRIVER
@@ -467,12 +467,13 @@ class Mission:
     def _fly(self, points, profile):
         """Execute one flight from takeoff to confirmed disarm without replacing the controller."""
         strategy = self.options["strategy"]
+        guard = MotionGuardMode[self.options.get("motion_guard", "monitor").upper()]
         if strategy != "straight":
             error = self.ctrl.snapshot().strategy_error(profile[0])
             if error:
                 raise RuntimeError(error)
         height = points[0].z
-        ticket = self.ctrl.request_takeoff(height, *profile)
+        ticket = self.ctrl.request_takeoff(height, *profile, motion_guard=guard)
         self.flight_requested = True
         self.finish(ticket)
 
@@ -482,8 +483,11 @@ class Mission:
                     and abs(snapshot.z - height) < 0.08 and math.hypot(snapshot.vx, snapshot.vy) < 0.07)
 
         self.wait(hovering, 35, "起飞悬停")
+        locked = self.ctrl.snapshot()
+        if not locked.waypoint_configuration_locked or locked.locked_motion_guard != guard:
+            raise RuntimeError("起飞锁定的运动保护与实验配置不符")
         if self.options["baseline_hold_s"]:
-            self.finish(self.ctrl.request_waypoints(tuple(points[:1]), *profile))
+            self.finish(self.ctrl.request_waypoints(tuple(points[:1]), *profile, motion_guard=guard))
             self.hold_start = time.monotonic()
             self.rec.event("baseline_hold", "首个绝对航点保持，不申请校准")
             self.wait(
@@ -500,12 +504,12 @@ class Mission:
             search = {"tag_search": True} if self.options["tag_search"] else {}
             if self.media:
                 search["photo_nos"] = self.media.route.photo_nos
-            ticket = self.ctrl.request_waypoints(tuple(points), *profile, **search)
+            ticket = self.ctrl.request_waypoints(tuple(points), *profile, motion_guard=guard, **search)
             if self.media:
                 self.media.bind(ticket)
             if plan := self.rec.manifest["scene"].get("inspection_plan"):
                 search["plan_hash"] = plan["plan_hash"]
-            self.rec.event("submitted", "已提交执行副本", ticket=ticket, profile=profile,
+            self.rec.event("submitted", "已提交执行副本", ticket=ticket, profile=(*profile, guard),
                            points=[p._asdict() for p in points], **search)
             self.finish(ticket, timeout)
         # Retain end-of-mission evidence while the original final-point hold is active.

@@ -344,7 +344,10 @@ RULES = {
     "src/onboard_control/include/onboard_control/dob_controller.hpp": ("flight", "waypoints"),
     "src/onboard_control/src/reference_generator.cpp": ("waypoints", "waypoint-methods"),
     "src/onboard_control/src/path_following.cpp": ("waypoints", "waypoint-methods"),
+    "src/onboard_control/src/motion_guard.cpp": ("flight", "waypoints", "waypoint-methods", "odometry-chain"),
+    "src/onboard_control/include/onboard_control/motion_guard.hpp": ("flight", "waypoints", "waypoint-methods", "odometry-chain"),
     "src/onboard_control/test/test_path_following.cpp": ("waypoints", "waypoint-methods"),
+    "src/onboard_control/test/test_motion_guard.cpp": ("waypoints", "waypoint-methods"),
     "src/onboard_control/include/onboard_control/reference_generator.hpp": ("waypoints", "waypoint-methods"),
     "src/onboard_control/include/onboard_control/waypoint_arrival_tracker.hpp": (
         "waypoints",

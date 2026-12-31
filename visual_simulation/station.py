@@ -306,7 +306,8 @@ class ResearchTools:
         if not active:
             return
         row = panel.table.currentRow() if panel.table.selectedIndexes() else None
-        profile = (panel.selected_strategy(), panel.selected_reference_generator(), panel.selected_tracking_controller())
+        profile = (panel.selected_strategy(), panel.selected_reference_generator(),
+                   panel.selected_tracking_controller(), panel.selected_motion_guard())
         try:
             if w._task.inspecting:
                 plan = w._upstream_sequence.plan

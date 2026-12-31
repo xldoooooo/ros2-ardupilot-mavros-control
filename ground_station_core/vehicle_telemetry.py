@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from .config import INTERFACE_VERSION
 from .event_log import EventLog
 from .models import (
-    CalibrationConfig, FlightMode, VehicleSnapshot, WaypointFlightStrategy,
+    CalibrationConfig, FlightMode, MotionGuardMode, MotionGuardState, VehicleSnapshot, WaypointFlightStrategy,
     WaypointReferenceGenerator, WaypointTrackingController,
 )
 
@@ -29,6 +29,14 @@ _REMOTE_MODE_MAP = {
 
 # 连续多个图查询周期均发现重复状态发布者才锁定冲突，过滤 DDS 发现瞬态。
 _ENDPOINT_CONFLICT_OBSERVATIONS = 10
+
+
+def _guard_value(enum, value: int):
+    """保留未知回读值，避免向操作者误报为仅监测或空闲。"""
+    try:
+        return enum(value)
+    except ValueError:
+        return value
 
 
 @dataclass(frozen=True)
@@ -157,6 +165,9 @@ class VehicleTelemetry:
             locked_tracking_controller=WaypointTrackingController.from_value(
                 getattr(message, "locked_tracking_controller", 0)
             ),
+            locked_motion_guard=_guard_value(MotionGuardMode, getattr(message, "locked_motion_guard", 0)),
+            motion_guard_state=_guard_value(MotionGuardState, getattr(message, "motion_guard_state", 0)),
+            motion_guard_detail=str(getattr(message, "motion_guard_detail", "")),
             avoidance_ready=bool(getattr(message, "avoidance_ready", False)),
             avoidance_state=int(getattr(message, "avoidance_state", 0)),
             avoidance_wait_remaining_seconds=float(
@@ -371,6 +382,8 @@ class VehicleTelemetry:
                 line_follow_protocol=0,
                 line_follow_detail="",
                 path_follow_available=False,
+                motion_guard_state=MotionGuardState.IDLE,
+                motion_guard_detail="",
                 navigation_ready=False,
             )
         return VehicleSnapshot(**values)

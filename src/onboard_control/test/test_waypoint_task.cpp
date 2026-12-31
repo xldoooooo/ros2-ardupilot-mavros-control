@@ -41,6 +41,7 @@ TEST(WaypointTask, TakeoffLockFollowsCancellationAndSurvivesArmedHandover)
   EXPECT_TRUE(task.change_locked(true, {0, line.generator, line.tracking}));
   EXPECT_TRUE(task.change_locked(true, {3, straight.generator, line.tracking}));
   EXPECT_TRUE(task.change_locked(true, {3, line.generator, straight.tracking}));
+  EXPECT_TRUE(task.change_locked(true, {3, line.generator, line.tracking, MotionGuardMode::kEnforce}));
   task.release_if_disarmed(false);
   EXPECT_FALSE(task.change_locked(true, straight));
 }

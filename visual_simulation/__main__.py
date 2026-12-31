@@ -419,7 +419,7 @@ def _batch_fields(layer, base):
 def _expand(plan, *, base=None):
     """Use explicit Cartesian axes. Never mutate aliases shared between YAML cases."""
     axes = plan.get("matrix", {})
-    allowed = {"scene", "camera", "seed", "strategy", "fault", "correction", "generator", "tracker",
+    allowed = {"scene", "camera", "seed", "strategy", "fault", "correction", "generator", "tracker", "motion_guard",
                "camera_rig", "sensors", "rig_retention", "backend", "timed_calibration"}
     if (
         not isinstance(axes, dict)

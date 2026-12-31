@@ -65,6 +65,9 @@ void OnboardControlNode::capture_tracking_sample(
   sample.velocity_age_s = std::chrono::duration<double>(now - measurements_.velocity().received).count();
   sample.control_mode = flight_.mode_code();
   sample.tracking_controller = static_cast<std::uint8_t>(active_tracking_controller_);
+  const auto & locked = waypoint_task_.locked();
+  sample.motion_guard = static_cast<std::uint8_t>(locked ? locked->motion_guard : MotionGuardMode::kMonitor);
+  sample.motion_guard_state = static_cast<std::uint8_t>(segment_.guard().state());
   sample.calibration_active = calibration_.active();
   sample.acceleration_feedforward = feedforward;
   sample.output_jerk = output_jerk;
@@ -75,6 +78,7 @@ void OnboardControlNode::capture_tracking_sample(
   vector(sample.position, state.position);
   vector(sample.velocity, state.velocity);
   const auto & reference = reference_state_.current();
+  sample.along_track_braking = reference.along_track.braking.has_value();
   vector(sample.reference_position, reference.position);
   vector(sample.reference_velocity, reference.velocity);
   vector(sample.reference_acceleration, reference.acceleration);

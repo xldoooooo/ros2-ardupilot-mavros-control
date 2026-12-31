@@ -2,6 +2,7 @@
  * @brief Check the actual vision output against raw Odin and the bridge's auxiliary outputs.
  */
 #include "onboard_control/odin_health.hpp"
+#include "onboard_control/reference_generator.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -88,18 +89,26 @@ void OdinHealth::observe_vision(const geometry_msgs::msg::PoseStamped & pose, Ti
     return;
   }
   if (next.raw_ns == last_.raw_ns) {return;}
+  // A clock rollback can establish a new baseline, but cannot certify recovery.
+  raw_advanced_ = next.raw_ns > last_.raw_ns ? entered : Time{};
   const double dt = (next.raw_ns - last_.raw_ns) * 1.e-9;
   const bool gap = !last_.raw_ns || dt <= 0. || dt > timeout;
   if (!gap && next.jumped_from(last_.raw, last_.attitude, dt)) {jump_ = entered;}
   if (gap || next.raw != last_.raw) {stationary_since_ = entered;}
+  if (gap || next.raw.head<2>() != last_.raw.head<2>()) {stationary_xy_since_ = entered;}
   // Each velocity is in the body axes of its own sample.
   const Eigen::Vector3d velocity = next.attitude * body_velocity;
   if (!gap) {integrated_ += .5 * (last_velocity_ + velocity) * dt;}
   last_velocity_ = velocity;
   if (gap || (next.raw_ns - start_ns_) * 1.e-9 >= timeout) {
     // Use the same position noise allowance as the existing raw discontinuity check.
-    if (!gap && (next.raw - start_ - integrated_).norm() > RawObservation::kPositionSlack) {
-      inconsistent_ = entered;
+    motion_confirmed_ = {};
+    if (!gap) {
+      if ((next.raw - start_ - integrated_).norm() > RawObservation::kPositionSlack) {
+        inconsistent_ = entered;
+      } else {
+        motion_confirmed_ = entered;
+      }
     }
     start_ = next.raw;
     start_ns_ = next.raw_ns;
@@ -165,26 +174,52 @@ const char * OdinHealth::failure(Time now, const Samples & s, double timeout, bo
   return nullptr;
 }
 
-bool OdinHealth::raw_stationary(Time now, const Samples & samples, double timeout) const
+void OdinHealth::motion_evidence(GuidanceInput & input, Time now, const CalibrationEvidence & evidence,
+  const LocalMeasurements<> & local, double timeout) const
 {
-  return stationary_since_ != Time{} && !stale(now, samples.raw_time, timeout) &&
-    !stale(now, vision_, timeout) && stale(now, stationary_since_, timeout);
+  const auto & s = evidence.samples();
+  auto oldest = std::min(local.pose().entered, local.velocity().entered);
+  input.stationary_seconds = stationary_for(now, s, timeout);
+  input.position_error.reset();
+  input.external_velocity.reset();
+  input.velocity_consistent = false;
+  if (input.stationary_seconds) {oldest = std::min(oldest, raw_advanced_);}
+  if (!stale(now, s.pose_advanced, timeout)) {
+    input.position_error = position_error(now, s, local, timeout);
+    oldest = std::min(oldest, s.pose_advanced);
+  }
+  if (!stale(now, s.velocity_advanced, timeout) && evidence.velocity_ready(now, timeout)) {
+    input.external_velocity = s.velocity.head<2>();
+    input.velocity_consistent = !stale(now, motion_confirmed_, timeout) &&
+      stale(now, jump_, timeout) && stale(now, invalid_raw_, timeout);
+    oldest = std::min(oldest, s.velocity_advanced);
+  }
+  input.evidence_age = std::chrono::duration<double>(now - oldest).count();
+  input.local_progressing = local.pose().progressing && local.velocity().progressing;
 }
 
-bool OdinHealth::position_conflict(Time now, const Samples & s, const LocalMeasurements<> & local,
-  double timeout, double tolerance) const
+std::optional<double> OdinHealth::stationary_for(Time now, const Samples & samples, double timeout) const
 {
+  if (stationary_xy_since_ == Time{} || stale(now, raw_advanced_, timeout) ||
+    stale(now, samples.raw_time, timeout) || stale(now, vision_, timeout)) {return std::nullopt;}
+  // Waiting for the next frame is not evidence of repeated coordinates.
+  return std::chrono::duration<double>(raw_advanced_ - stationary_xy_since_).count();
+}
+
+std::optional<double> OdinHealth::position_error(Time now, const Samples & s,
+  const LocalMeasurements<> & local, double timeout) const
+{
+  if (stale(now, s.pose_entered, timeout) || !local.fresh(now, timeout)) {return std::nullopt;}
   const auto & p = s.pose.pose.position;
   const auto & position = local.motion().position;
-  return !stale(now, s.pose_entered, timeout) && local.fresh(now, timeout) &&
-    std::hypot(p.x - position.x(), p.y - position.y()) > tolerance;
+  return std::hypot(p.x - position.x(), p.y - position.y());
 }
 
 /** Keep comparisons involving shared estimator inputs advisory. */
 const char * OdinHealth::warning(Time now, const Samples & s, const LocalMeasurements<> & local,
   bool moving, double timeout, double tolerance)
 {
-  const bool disagree = position_conflict(now, s, local, timeout, tolerance);
+  const bool disagree = position_error(now, s, local, timeout).value_or(0.) > tolerance;
   const bool diverged = sustained(now, disagreement_since_, disagree, timeout);
   const bool stalled = sustained(now, fcu_stalled_since_, local.fresh(now, timeout) &&
     (!local.pose().progressing || !local.velocity().progressing), timeout);

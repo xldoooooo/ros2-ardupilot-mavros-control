@@ -8,6 +8,8 @@
 
 namespace onboard_control
 {
+struct GuidanceInput;
+
 class OdinHealth
 {
 public:
@@ -20,11 +22,9 @@ public:
   void observe_fcu(Time entered, bool vision_fault, bool ahrs_fault);
   void disarm();
 
-  /** Only fresh, repeating coordinates count. A missing auxiliary topic is not a freeze. */
-  bool raw_stationary(Time now, const Samples & samples, double timeout) const;
-  /** Compare the corrected external pose and FCU in the same local frame. */
-  bool position_conflict(Time now, const Samples & samples, const LocalMeasurements<> & local,
-    double timeout, double tolerance) const;
+  /** Supply only measurements available for this leg. A missing auxiliary stream is not a fault. */
+  void motion_evidence(GuidanceInput & input, Time now, const CalibrationEvidence & evidence,
+    const LocalMeasurements<> & local, double timeout) const;
 
   /** A single observer missing data is insufficient to initiate an airborne LAND. */
   const char * failure(Time now, const Samples & samples, double timeout, bool admission) const;
@@ -33,6 +33,12 @@ public:
     bool moving, double timeout, double tolerance);
 
 private:
+  /** Return observed stationary seconds only while both streams continue to advance. */
+  std::optional<double> stationary_for(Time now, const Samples & samples, double timeout) const;
+  /** Compare the corrected external pose and FCU in the same local frame. */
+  std::optional<double> position_error(Time now, const Samples & samples,
+    const LocalMeasurements<> & local, double timeout) const;
+
   std::int64_t candidate_stamp_{}, confirmed_stamp_{}, last_advance_stamp_{};
   Time vision_{}, first_vision_{}, vision_received_{}, candidate_time_{}, invalid_since_{};
   std::string session_;
@@ -42,6 +48,7 @@ private:
 
   // Raw coordinates never include a Tag rebase. Compare only across contiguous source times.
   RawObservation last_;
+  Time raw_advanced_{}, stationary_xy_since_{}, motion_confirmed_{};
   Eigen::Vector3d start_{Eigen::Vector3d::Zero()}, integrated_{Eigen::Vector3d::Zero()};
   std::int64_t start_ns_{};
   Eigen::Vector3d last_velocity_{Eigen::Vector3d::Zero()};

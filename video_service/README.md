@@ -279,7 +279,7 @@ ROS 航点抓拍不使用这条事件路径，而是逐条排队、逐条发布�
 
 航点抓拍和媒体交付使用原航点命令的 `source_id`、`lease_generation` 和 `mission_sequence`。抓拍计数 `sequence` 仅在该任务内去重。机载控制从受理的指令填入原代次，`VideoCaptureResult` 成功和失败均回显。视频进程中途启动时读取 `ControlStatus.active_command_source_id`、`active_command_lease_generation` 和 `active_command_sequence`，交接控制权不会改写已发指令归属。到点时间早于本轮录像启动的命令无法从新画面取图。飞控和视频进程应使用同一 ROS 时钟，手动截图不比较两台机器的时间。
 
-手动截图、无任务录像和旧库记录可保留零代次或缺省值。新任务不能用这些记录交付。地面报告带代次的交付失败时使用 `POST /api/delivery` 的 `action=fail_mission`，旧服务会拒绝并由地面站保留待重试通知。旧记录仍使用 `fail`。机载核对原片任务与地面决定，证据不足时保留原片并提示。协议升级须同时更新地面媒体服务、地面站和机载端，原生重建 `guided_interfaces` 和消费这些消息的节点，重启后核对飞行 3.11 与视频 3.3。旧版生成物无法可靠解码新字段，混用期间暂停相关操作。
+手动截图、无任务录像和旧库记录可保留零代次或缺省值。新任务不能用这些记录交付。地面报告带代次的交付失败时使用 `POST /api/delivery` 的 `action=fail_mission`，旧服务会拒绝并由地面站保留待重试通知。旧记录仍使用 `fail`。机载核对原片任务与地面决定，证据不足时保留原片并提示。协议升级须同时更新地面媒体服务、地面站和机载端，原生重建 `guided_interfaces` 和消费这些消息的节点，重启后核对飞行 3.12 与视频 3.3。旧版生成物无法可靠解码新字段，混用期间暂停相关操作。
 
 机载配置直接读取项目 `config/aircraft/<AIRCRAFT_ID>/video/camera.conf` 和
 `lens.conf`，由 `config/aircraft.local.env` 的 `AIRCRAFT_ID` 选择飞机。
