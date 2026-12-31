@@ -220,7 +220,7 @@ def test_early_onboard_arrival_uses_frozen_metadata_even_before_first_receipt(pa
     request, = [c.kwargs for c in mission.rec.event.call_args_list if c.args[:2] == ("request", "waypoints")]
     assert request == {
         "ticket": 63, "number": ticket, "source_id": client.source_id, "lease_generation": 45,
-        "profile": [0, 2, 1], "point_indexes": list(_INDEXES), "photo_nos": list(_PHOTOS),
+        "profile": [0, 2, 1, 0], "point_indexes": list(_INDEXES), "photo_nos": list(_PHOTOS),
         "command_id": "03-id", "staged_command_id": "02-id", "profile_version": "mixed-v1",
     }
     logged, = [call.kwargs for call in mission.rec.event.call_args_list if call.args[0] == "gimbal_capture"]
