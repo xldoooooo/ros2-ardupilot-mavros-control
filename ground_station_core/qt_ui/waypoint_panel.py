@@ -319,6 +319,8 @@ class WaypointPanel(QWidget):
                 if editing_tools or self.table.state() == self.table.State.EditingState:
                     self.parameters_button.setChecked(False)
         self._arrange_editor()
+        # 紧凑模式会改变执行卡的上下边距，立即让父布局按新的高度分配操作行。
+        self.execution_card.updateGeometry()
 
     def _arrange_editor(self) -> None:
         """短屏默认只显示可独立滚动的航点表，复用原有工具和参数控件。"""
