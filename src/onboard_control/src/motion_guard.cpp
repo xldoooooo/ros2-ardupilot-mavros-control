@@ -55,6 +55,7 @@ void MotionGuard::retarget(const Eigen::Vector3d & goal)
   const Eigen::Vector2d delta = goal_ - start_;
   if (delta.norm() <= kCaptureDistance) {
     axis_.setZero();
+    settling_ = false;
     report(MotionGuardState::kIdle, "");
   } else {
     axis_ = delta.normalized();
@@ -114,7 +115,8 @@ MotionGuard::Decision MotionGuard::update(const GuidanceInput & input, const Con
   // A step encodes its entire leg in position. It has neither a time lead nor a speed profile.
   const double nominal_speed = axis_.dot(ref.velocity.head<2>());
   const bool position_only = !path_ && std::abs(lead) > kMismatch && (step_ || nominal_speed == 0.);
-  const double requested = position_only ? std::copysign(cruise_, lead) : nominal_speed;
+  double requested = position_only ? std::copysign(cruise_, lead) : nominal_speed;
+  if (settling_) {requested = std::max(0., -velocity);}
   const bool moving = std::abs(requested) > 0.;
   const bool conflict = input.position_error && *input.position_error > kMismatch;
   const bool aligned = input.position_error && *input.position_error < kReleaseRatio * kMismatch;
@@ -126,9 +128,10 @@ MotionGuard::Decision MotionGuard::update(const GuidanceInput & input, const Con
   const double dt = observation_time(input.dt);
   speed_time_ = too_fast ? speed_time_ + dt : 0.;
   conflict_time_ = conflict ? conflict_time_ + dt : 0.;
-  // Actual travel against the wind is evidence of motion. Fresh but stationary values are not.
+  // During a real retreat the FCU speed can lag the turn-around. Require the same
+  // direction and either close speeds or raw displacement confirming the velocity.
   const bool verified_reverse = raw_live && aligned && input.local_progressing &&
-    velocity_ok && velocity * direction_ < 0. &&
+    (velocity_ok || input.velocity_consistent) && velocity * direction_ < 0. &&
     (!input.external_velocity || axis_.dot(*input.external_velocity) * direction_ < 0.);
   // Once genuine movement clears a stall, a paused profile must not demand further
   // progress during the recovery dwell. Replayed FCU samples cannot clear it.
@@ -144,7 +147,8 @@ MotionGuard::Decision MotionGuard::update(const GuidanceInput & input, const Con
     wait_for_progress_ = no_progress && !repeated && !mismatch;
     // A position step has no nominal speed. Do not invent a reverse impulse at rest.
     const double speed = position_only ? (velocity * requested > 0. ? velocity : 0.) : requested;
-    brake_speed_ = std::clamp(speed, -cruise_, cruise_);
+    brake_speed_ = settling_ ? 0. : std::clamp(speed, -cruise_, cruise_);
+    settling_ = false;
     brake_sign_ = std::copysign(1., brake_speed_);
     brake_height_ = ref.position.z();
     damping_budget_ = std::abs(brake_speed_);
@@ -176,6 +180,17 @@ MotionGuard::Decision MotionGuard::update(const GuidanceInput & input, const Con
     action.restart = enforce && !path_;
     if (path_) {retarget({goal_.x(), goal_.y(), 0.});}
     report(MotionGuardState::kNormal, "");
+    return action;
+  }
+
+  if (settling_) {
+    // A second freeze must still pass through the normal fault checks above.
+    action.limit_speed = repeated || conflict || (!velocity_ok && !verified_reverse) ||
+      !input.local_progressing;
+    action.restart = !action.limit_speed && velocity >= -kCaptureSpeed;
+    action.hold_clock = !action.restart;
+    report(action.limit_speed ? MotionGuardState::kSuspect : MotionGuardState::kNormal,
+      action.limit_speed ? "消除反向余速时定位未稳定" : "");
     return action;
   }
 
@@ -222,19 +237,31 @@ GeneratedReference MotionGuard::constrain(const GuidanceInput & input,
 {
   auto result = nominal;
   auto & control = result.control;
-  if (decision.brake && !path_) {
+  if (decision.restart) {
+    // The newly rebased leg can point the other way after crossing the endpoint.
+    settling_ = axis_.dot(input.measured.velocity.head<2>()) < -kCaptureSpeed;
+  }
+  if (!path_ && (decision.brake || settling_)) {
+    control.position.head<2>() += axis_ * axis_.dot((input.measured.position - control.position).head<2>());
+    result.yaw_rate = 0.;
+    result.phase = ReferencePhase::kDecelerating;
+    result.finished = false;
+    if (settling_) {
+      // A clean position does not imply zero velocity. Cancel retreat with bounded
+      // velocity feedback before restarting the profile at the measured station.
+      control.velocity.setZero();
+      control.acceleration.setZero();
+      control.along_track = {axis_, decision.limit_speed ? 0. : acceleration_};
+      return result;
+    }
     // Use finite open-loop braking only until the commanded speed reaches zero. A corrupt
     // velocity feedback or observer must not accelerate the vehicle in either direction.
     const double change = std::clamp(-brake_speed_, -deceleration_ * input.dt, deceleration_ * input.dt);
     brake_speed_ += change;
     const double braking = input.dt > 0. ? change / input.dt : 0.;
-    control.position.head<2>() += axis_ * axis_.dot((input.measured.position - control.position).head<2>());
     control.velocity << axis_ * brake_speed_, 0.;
     control.acceleration << axis_ * braking, 0.;
     control.along_track = {brake_sign_ * axis_, 0., brake_sign_ * braking};
-    result.yaw_rate = 0.;
-    result.phase = ReferencePhase::kDecelerating;
-    result.finished = false;
   }
   if (decision.brake) {
     // On a slope, an extrapolating XY station must not drive the height reference.

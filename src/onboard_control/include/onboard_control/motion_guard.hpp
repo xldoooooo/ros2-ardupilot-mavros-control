@@ -56,7 +56,7 @@ private:
   double origin_{}, resolution_{}, stalled_time_{}, direction_{};
   double conflict_time_{}, clear_time_{}, speed_time_{};
   bool stopped_{}, need_raw_{}, need_aux_{}, need_velocity_{}, holding_clock_{};
-  bool wait_for_progress_{};
+  bool wait_for_progress_{}, settling_{};  // Cancel residual retreat before starting a timed leg.
   double brake_speed_{}, brake_sign_{}, brake_height_{}, damping_budget_{}, live_time_{};
 };
 }  // namespace onboard_control

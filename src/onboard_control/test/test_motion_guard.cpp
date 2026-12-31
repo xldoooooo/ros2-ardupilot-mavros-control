@@ -133,6 +133,65 @@ TEST(MotionGuard, ShortDisagreementAndVerifiedHeadwindDoNotLatchStop)
   }
 }
 
+TEST(MotionGuard, TimedResumeCancelsReverseDriftBeforeStartingTheRemainingLeg)
+{
+  // The FCU and external estimates agree again but the vehicle is still moving backwards.
+  auto leg = begin(Method::kTrapezoidalProfile, Mode::kEnforce);
+  auto input = cruise(leg);
+  DobController controller({});
+  input.stationary_seconds = .6;
+  for (int i = 0; i < 200; ++i) {leg.advance(input);}
+  ASSERT_EQ(leg.guard().state(), State::kBraking);
+  input.stationary_seconds = 0.;
+  input.measured.velocity = -.6 * kAxis;
+  input.external_velocity = input.measured.velocity.head<2>();
+  for (int i = 0; i < 49; ++i) {
+    ASSERT_TRUE(leg.advance(input).control.along_track.braking);
+  }
+  const auto limit = ReferenceGeneratorParameters{}.trapezoidal.max_acceleration_xy;
+  for (int i = 0; i < 110; ++i) {
+    input.measured.position += kDt * input.measured.velocity;
+    const auto sample = leg.advance(input);
+    const auto out = controller.compute(input.measured, sample.control, kDt, true);
+    ASSERT_TRUE(out.valid);
+    ASSERT_LE(kAxis.dot(out.mapped_acceleration), limit + 1.e-9);
+    ASSERT_FALSE(sample.finished || sample.control.along_track.braking);
+    ASSERT_NEAR(kAxis.dot(sample.control.velocity), 0., 1.e-9);
+    ASSERT_NEAR(kAxis.dot(sample.control.position - input.measured.position), 0., 1.e-9);
+  }
+  input.measured.velocity.setZero();
+  input.external_velocity->setZero();
+  const auto resumed = leg.advance(input);
+  EXPECT_LT((resumed.control.position - input.measured.position).norm(), .001);
+  EXPECT_LT(resumed.control.velocity.norm(), .01);
+  EXPECT_GT(kAxis.dot(resumed.control.velocity), 0.);
+  EXPECT_EQ(leg.guard().state(), State::kNormal);
+}
+
+TEST(MotionGuard, ASecondFreezeDuringReverseDriftCannotKeepApplyingThrust)
+{
+  auto leg = begin(Method::kJerkLimitedSCurve, Mode::kEnforce);
+  auto input = cruise(leg);
+  input.stationary_seconds = .6;
+  for (int i = 0; i < 220; ++i) {leg.advance(input);}
+  input.stationary_seconds = 0.;
+  input.measured.velocity = -.3 * kAxis;
+  for (int i = 0; i < 50; ++i) {leg.advance(input);}
+  ASSERT_EQ(leg.guard().state(), State::kNormal);
+  DobController controller({});
+  for (int i = 1; i <= 120; ++i) {
+    input.stationary_seconds = i * kDt;
+    const auto sample = leg.advance(input);
+    const auto out = controller.compute(input.measured, sample.control, kDt, true);
+    ASSERT_TRUE(out.valid);
+    if (i >= 10) {ASSERT_LE(kAxis.dot(out.mapped_acceleration), 1.e-9);}
+    if (i >= 50) {
+      ASSERT_TRUE(sample.control.along_track.braking);
+      ASSERT_NEAR(kAxis.dot(out.mapped_acceleration), 0., 1.e-9);
+    }
+  }
+}
+
 TEST(MotionGuard, SlowStartOnShortLegUsesTravelOverTheSameInterval)
 {
   // A rising velocity applied retroactively over half a second overstates the distance.
@@ -149,6 +208,25 @@ TEST(MotionGuard, SlowStartOnShortLegUsesTravelOverTheSameInterval)
     input.measured.position += kDt * input.measured.velocity;
     ASSERT_FALSE(guard.update(input, reference).brake);
   }
+}
+
+TEST(MotionGuard, ConfirmedReverseMotionSurvivesSpeedLagAfterRecovery)
+{
+  // Both sources see retreat. Raw displacement confirms its speed even while the
+  // FCU estimate lags the turn-around by more than the recovery tolerance.
+  auto leg = begin(Method::kPathFollow, Mode::kMonitor);
+  auto input = cruise(leg);
+  input.position_error = .2;
+  input.external_velocity = -.25 * kAxis.head<2>();
+  input.measured.velocity = -.54 * kAxis;
+  input.velocity_consistent = true;
+  for (int i = 0; i < 75; ++i) {
+    input.measured.position += kDt * input.measured.velocity;
+    ASSERT_FALSE(leg.advance(input).control.along_track.braking);
+  }
+  input.velocity_consistent = false;
+  for (int i = 0; i < 65; ++i) {leg.advance(input);}
+  EXPECT_EQ(leg.guard().state(), State::kBraking);
 }
 
 TEST(MotionGuard, ABriefFreezeDoesNotBrakeAndABackwardsEstimateCannotIncreaseThrust)
