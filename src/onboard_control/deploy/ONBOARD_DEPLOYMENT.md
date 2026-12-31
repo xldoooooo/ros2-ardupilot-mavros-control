@@ -7,12 +7,13 @@
 
 ## 检出、配置与构建
 
-在部署用户自己的目录检出源码，目标机必须原生构建，不能复制开发机 `build/`、`install/`
-或跨架构二进制。已有现场仓库先保留本地修改，不使用 reset/clean 或整仓覆盖。
+在部署用户自己的目录检出 RotorStack。示例保留 `ros2-ardupilot-mavros-control` 目录名，
+以匹配逐机配置中的 OpenCV 和地图路径。已有现场仓库保留原路径及本地修改，不使用 reset/clean
+或整仓覆盖。目标机必须原生构建，不能复制开发机 `build/`、`install/` 或跨架构二进制。
 
 ```bash
 git clone --filter=blob:none --no-checkout \
-  https://github.com/xldoooooo/ros2-ardupilot-mavros-control.git
+  https://github.com/xldoooooo/ros2-ardupilot-mavros-control.git ros2-ardupilot-mavros-control
 cd ros2-ardupilot-mavros-control
 git sparse-checkout init --no-cone
 git sparse-checkout set '/.gitignore' '/project_configuration.py' \

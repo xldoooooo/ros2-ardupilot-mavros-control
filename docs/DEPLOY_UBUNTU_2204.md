@@ -9,10 +9,10 @@
 
 先安装目标发行版 ROS、编译工具、FFmpeg/ffprobe、v4l2-ctl、匹配架构的 MediaMTX，
 视频依赖见[地面视频部署](../video_service/deploy/GROUND_VIDEO_DEPLOYMENT.md)。
-然后在普通用户目录检出：
+在普通用户目录检出 RotorStack。示例沿用现有工作区名称，已有部署无需改名。
 
 ```bash
-git clone https://github.com/xldoooooo/ros2-ardupilot-mavros-control.git
+git clone https://github.com/xldoooooo/ros2-ardupilot-mavros-control.git ros2-ardupilot-mavros-control
 cd ros2-ardupilot-mavros-control
 bash scripts/ground/setup_ground_station.sh
 ```

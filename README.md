@@ -1,9 +1,15 @@
-<!-- ROS 2 地面站、机载控制及独立媒体/定位服务的使用入口。 -->
-# ROS 2 ArduPilot 地面站与机载控制
+# RotorStack
 
-用于内部无人机巡检与 SITL 验证的 ROS 2 项目，包含 PySide6 地面站、机载 PD+DOB 控制器、Odin 定位、航点避障、AprilTag 校准与集中媒体服务。当前部署环境为 Ubuntu 24.04 / ROS 2 Jazzy；机载计算机使用 Jetson Orin NX。
+An integrated software stack for rotorcraft autonomy, flight control and simulation.
 
-支持 odom/map 航点、直线/遇障悬停/自主避障策略、上位机 WebSocket 接入，以及地面 RTSP 直播、录像和 FTP 下载。可选 FPGA 避障模块独立于默认 CPU 路径。
+RotorStack 是基于 ROS 2 和 ArduPilot 的旋翼无人机软件平台。实机与软件在环仿真（SITL）共用[地面站和机载控制器](docs/architecture.md)，可以在同一界面规划航线、手动操纵和验证自主飞行任务。
+
+- **地面站**基于 PySide6，支持航线编辑、三维预览、实时遥测和飞行控制，也可通过 WebSocket 接收上位机任务。
+- **机载控制**使用 PD+DOB 跟踪航迹，支持 Odin 定位、AprilTag 校准和视觉巡线。[odom/map 航点](docs/odom-map.md)可选直线飞行、遇障悬停或自主避障。
+- **[仿真与评测](visual_simulation/README.md)**支持隔离 SITL、三维场景、多相机成像、扰动注入和飞行回放。
+- **[自动巡检示例](docs/simulation-workflow.md)**展示如何按航点抓拍，并通过[媒体服务](video_service/README.md)直播、录像和下载影像。
+
+当前部署环境为 Ubuntu 24.04 和 ROS 2 Jazzy，机载计算机使用 Jetson Orin NX。
 
 **实机解锁与起飞只能由用户手动操作。构建、静态检查与 SITL 结果不能替代实机验收。**
 
@@ -52,3 +58,7 @@ bash scripts/ground/start_ground_station.sh
 地面媒体服务独立于 GUI 运行，默认提供 HTTP 8090、只读 FTP 2121 和 RTSP 8554；实际地址由本机媒体配置指定。下载路径相对于媒体 `root/public`，不再使用飞机旧 `/home/share`。
 
 [手工部署与现场笔记](docs/README-manual.md)保留了旧版说明和调试记录，使用历史路径和命令前请核对当前环境。
+
+## 致谢
+
+RotorStack 最初基于 Sidharth Mohan Nair 的 [ros2-ardupilot-sitl-hardware](https://github.com/sidharthmohannair/ros2-ardupilot-sitl-hardware) 项目开发。感谢原作者以及 ROS 2、ArduPilot 和 MAVROS 社区。
