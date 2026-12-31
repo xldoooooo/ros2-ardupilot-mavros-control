@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from io import StringIO
 from unittest.mock import Mock
 
 import pytest
@@ -10,6 +11,27 @@ import pytest
 from ground_station_core import process_manager
 from ground_station_core.event_log import EventLog, LogLevel
 from ground_station_core.process_manager import ProcessSupervisor
+
+
+def test_reopened_helper_gets_distinct_ownership_and_private_log(monkeypatch):
+    """用内存管道验证重开同名辅助进程不会复用上次的归属标记。"""
+    supervisor = ProcessSupervisor()
+    children = [Mock(pid=123, stdout=StringIO("ready\n")) for _ in range(2)]
+    for child in children:
+        child.poll.return_value = 0
+    start = Mock(side_effect=children)
+    monkeypatch.setattr(process_manager.subprocess, "Popen", start)
+    monkeypatch.setattr(ProcessSupervisor, "_group_alive", Mock(return_value=False))
+    first = supervisor.start("probe", ["helper"])
+    second = supervisor.start("probe", ["helper"])
+    assert supervisor.terminate_all().success
+    assert first.launch_id != second.launch_id
+    for record, call in zip((first, second), start.call_args_list, strict=True):
+        assert call.kwargs["stdin"] == process_manager.subprocess.DEVNULL
+        assert call.kwargs["start_new_session"]
+        assert call.kwargs["env"]["ROS2_ARDUPILOT_SUPERVISOR"] == record.launch_id
+        assert record.log_stream.closed
+    assert second.log_path.read_text().splitlines().count("ready") == 2
 
 
 @pytest.mark.integration
@@ -50,21 +72,24 @@ def test_process_output_is_teed_to_file_and_structured_log() -> None:
 def test_disk_failure_does_not_block_child_or_drop_later_output(monkeypatch) -> None:
     """首行落盘失败后继续排空超过管道容量的输出，保留无换行尾行。"""
     supervisor = ProcessSupervisor()
-    # 等待注入故障后再输出；按实际管道容量制造背压。
+    capture = supervisor._capture_output
+    write = Mock(side_effect=OSError("disk full"))
+
+    def fail_first_write(record):
+        record.log_stream.write = write
+        capture(record)
+
+    # 在读线程收到首行前注入故障，按实际管道容量制造背压。
+    monkeypatch.setattr(supervisor, "_capture_output", fail_first_write)
     code = (
-        "import fcntl, sys\n"
-        "sys.stdin.readline()\n"
+        "import fcntl\n"
         "chunk = 'x' * fcntl.fcntl(1, fcntl.F_GETPIPE_SZ)\n"
         "print('first')\n"
         "for _ in range(4): print(chunk)\n"
         "print('[ERROR] last', end='')\n"
     )
-    record = supervisor.start("disk_failure", [sys.executable, "-u", "-c", code], keep_stdin_open=True)
-    write = Mock(side_effect=OSError("disk full"))
+    record = supervisor.start("disk_failure", [sys.executable, "-u", "-c", code])
     try:
-        monkeypatch.setattr(record.log_stream, "write", write)
-        record.process.stdin.write("go\n")
-        record.process.stdin.flush()
         assert record.process.wait(timeout=3.0) == 0
     finally:
         supervisor.terminate(record.name)
@@ -122,24 +147,11 @@ def test_inaccessible_log_directory_keeps_live_events(monkeypatch, tmp_path) -> 
     assert blocked.read_text() == "keep"
 
 
-def test_sitl_mavros_startup_noise_is_demoted_to_debug() -> None:
-    """生产源名的 SITL/MAVROS 刷屏降级，显式告警仍保持高可见度。"""
+def test_preview_log_levels_preserve_explicit_warnings_and_errors() -> None:
+    """只降级预览常规信息，保留通用子进程的显式等级。"""
     classify = ProcessSupervisor._explicit_output_level
-    embedding = (
-        "Embedding file default_params/quadplane.parm:"
-        "Tools/autotest/default_params/quadplane.parm"
-    )
-    assert classify(embedding, "sitl") is LogLevel.DEBUG
-    assert classify(embedding, "mavros") is LogLevel.DEBUG
-    # EnvironmentInitializer 的真实受管进程名是 mavros_sim，不能只测别名。
-    assert (
-        classify(
-            "[INFO] [1723000000.1] [mavros_node]: Starting mavros_node container",
-            "mavros_sim",
-        )
-        is LogLevel.DEBUG
-    )
-    assert classify("[WARN] link down", "mavros_sim") is LogLevel.WARN
-    assert classify("[ERROR] fcu crashed", "sitl") is LogLevel.ERROR
-    # 非 chatty 源的普通输出仍为 INFO。
-    assert classify("mission accepted", "operator") is LogLevel.INFO
+    assert classify("[INFO] initialising", "rviz") is LogLevel.DEBUG
+    assert classify("[WARN] link down", "rviz") is LogLevel.WARN
+    assert classify("[ERROR] process failed", "helper") is LogLevel.ERROR
+    assert classify("[DEBUG] details", "helper") is LogLevel.DEBUG
+    assert classify("ready", "helper") is LogLevel.INFO

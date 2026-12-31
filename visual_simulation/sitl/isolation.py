@@ -28,6 +28,8 @@ PRIVATE_TMP = "/dev/shm/sitl-tmp"  # Recreated inside each worker's mount namesp
 # Ubuntu may attach a userns permission only to the installed, root-owned copy.
 _LAUNCHER = Path(__file__).with_name("enter_namespace.sh")
 _INSTALLED = Path("/usr/local/libexec/ros2-ardupilot-sitl")
+# Standard system locations after the checkout's sibling and user installations.
+_ARDUPILOT_SYSTEM_ROOTS = (Path("/opt/ardupilot"), Path("/usr/local/src/ardupilot"))
 
 
 def _namespace_command():
@@ -75,6 +77,34 @@ def planner_available():
             and (root / "install/avoidance_bridge/lib/avoidance_bridge/avoidance_bridge_node").is_file())
 
 
+def _ardupilot_installation():
+    """Select one complete binary/defaults pair. Never fall back from an explicit path."""
+    if configured := os.environ.get("ARDUPILOT_ROOT"):
+        roots = (Path(configured).expanduser(),)
+    elif configured := os.environ.get("GROUND_STATION_SIM_VEHICLE"):
+        # Historical host setting is a path under Tools/autotest. No script is required.
+        roots = (Path(configured).expanduser().resolve().parent.parent.parent,)
+    else:
+        roots = (ROOT.parent / "ardupilot", Path.home() / "ardupilot", Path.home() / "ArduPilot",
+                 *_ARDUPILOT_SYSTEM_ROOTS)
+    incomplete = None
+    for root in roots:
+        base = root.resolve()
+        issues = []
+        copter = base / "build/sitl/bin/arducopter"
+        if not copter.is_file() or not os.access(copter, os.X_OK):
+            issues.append(f"缺少可执行的 ArduCopter SITL，请设置 ARDUPILOT_ROOT，当前为 {base}")
+        defaults = base / "Tools/autotest/default_params/copter.parm"
+        if not defaults.is_file() or not os.access(defaults, os.R_OK):
+            issues.append(f"缺少 ArduCopter 默认参数 {defaults}")
+        if not issues:
+            return base, []
+        # Report a partial installation in preference to an absent directory.
+        if incomplete is None or len(issues) < len(incomplete[1]):
+            incomplete = base, issues
+    return incomplete
+
+
 def runtime_paths(backend):
     """Check only the files required for this local simulation, without opening any sockets."""
     from .versions import check_stack, host_issues
@@ -82,25 +112,8 @@ def runtime_paths(backend):
     stack = workspace()
     # Pin the checked prefix even if a concurrent rebuild replaces local/stack.
     paths = {"VISUAL_SIM_STACK": str(stack)}
-    missing = host_issues()
-    if configured := os.environ.get("ARDUPILOT_ROOT"):
-        base = Path(configured).expanduser().resolve()
-    else:
-        # Accept the station's ArduPilot path without invoking its legacy launcher.
-        from ground_station_core.config import ardupilot_root, find_sim_vehicle
-
-        base = ROOT.parent / "ardupilot"
-        if configured := os.environ.get("GROUND_STATION_SIM_VEHICLE"):
-            # A minimal installation needs the binary and defaults only.
-            base = ardupilot_root(Path(configured).expanduser())
-        elif not base.is_dir() and (vehicle := find_sim_vehicle()):
-            base = ardupilot_root(vehicle)
-    copter = base / "build/sitl/bin/arducopter"
-    if not copter.is_file() or not os.access(copter, os.X_OK):
-        missing.append(f"缺少可执行的 ArduCopter SITL，请设置 ARDUPILOT_ROOT，当前为 {base}")
-    defaults = base / "Tools/autotest/default_params/copter.parm"
-    if not defaults.is_file() or not os.access(defaults, os.R_OK):
-        missing.append(f"缺少 ArduCopter 默认参数 {defaults}")
+    base, missing = _ardupilot_installation()
+    missing.extend(host_issues())
     try:
         check_stack(stack)
     except (OSError, ValueError, RuntimeError) as exc:

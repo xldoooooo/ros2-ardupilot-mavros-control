@@ -45,8 +45,8 @@ apt=()
 case "${role}" in
   ground)
     packages=("${INTERFACE_PACKAGES[@]}" guided_sim)
-    # ground_station uses its built-in scene. No external preview process is required.
-    runtime=("${GROUND_ROS_PACKAGES[@]}")
+    # Check the embedded preview's runtime, independent of the full installer and calibration build.
+    runtime=(tf2_ros)
     ;;
   onboard)
     packages=("${INTERFACE_PACKAGES[@]}" onboard_control)

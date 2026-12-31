@@ -1533,13 +1533,10 @@ class GroundStationWindow(QMainWindow):
         self._hardware_low_power_notice_latched = False
         self._hardware_abnormal_notice_latched = False
         if report.success:
-            message = (
-                f"断开完成：终止 {report.managed_stopped} 个受管进程、"
-                f"{len(report.stale_stopped)} 个历史残留；远端机载服务未终止。"
-            )
+            message = f"已断开连接，本次停止 {report.managed_stopped} 个受管进程。远端机载服务保持原状。"
             level = LogLevel.INFO
         else:
-            message = f"清理不完整：残留={report.remaining}，错误={report.errors}"
+            message = f"清理不完整，{'，'.join(report.errors)}"
             level = LogLevel.ERROR
         self.activity_banner.set_message(message, level)
         self._refresh()
@@ -3894,7 +3891,7 @@ class GroundStationWindow(QMainWindow):
         else:
             self._events.error(
                 "shutdown",
-                f"退出清理仍有残留：{report.remaining}，错误={report.errors}",
+                f"退出清理不完整，{'，'.join(report.errors)}",
             )
         self.log_panel.poll()
         self._timer.stop()

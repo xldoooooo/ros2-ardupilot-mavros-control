@@ -28,6 +28,9 @@ def matching_rules(path: str) -> list[tuple[str, tuple[str, ...]]]:
         return [("独立回放输入", (REPLAY_INPUTS[path],))]
     parts = Path(path).parts
     if len(parts) > 2 and parts[0] == "tests" and parts[1] in GROUPS:
+        # 跨组专项脚本按显式规则选回归，实际飞行实验仍由操作者单独运行。
+        if path in RULES:
+            return [(path, RULES[path])]
         if Path(path).name.startswith(("test_", "replay_")) and path.endswith(".py") and (ROOT / path).is_file():
             return [("本次测试文件", (path,))]
         return [(f"tests/{parts[1]}/*", (parts[1],))]

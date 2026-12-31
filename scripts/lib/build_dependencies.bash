@@ -7,7 +7,7 @@ readonly -a ONBOARD_BUILD_PACKAGES=(
   "${INTERFACE_PACKAGES[@]}" correction_native onboard_control correction_service avoidance_bridge
 )
 readonly -a GROUND_BUILD_PACKAGES=(
-  guided_interfaces onboard_control guided_sim correction_interfaces correction_native correction_service
+  "${INTERFACE_PACKAGES[@]}" guided_sim correction_native correction_service
 )
 readonly -a PLANNER_BUILD_PACKAGES=(path_searching path_planning)
 readonly -a BRIDGE_PACKAGES=("${INTERFACE_PACKAGES[@]}" avoidance_bridge)
@@ -21,8 +21,15 @@ readonly -a ONBOARD_ROS_PACKAGES=(
   rosidl_default_generators rosidl_default_runtime sensor_msgs std_msgs tf2 tf2_geometry_msgs
   tf2_ros visualization_msgs
 )
-# ground_station uses its built-in scene and only needs the transform listener.
-readonly -a GROUND_ROS_PACKAGES=(tf2_ros)
+# The station builds interfaces, model/TF helpers and calibration, without sensor drivers.
+readonly -a GROUND_ROS_PACKAGES=(
+  ament_cmake ament_cmake_python ament_index_python builtin_interfaces geographic_msgs
+  geometry_msgs launch launch_ros nav_msgs rcl_interfaces rclcpp rclpy
+  rosidl_default_generators rosidl_default_runtime sensor_msgs std_msgs
+  tf2_geometry_msgs tf2_ros visualization_msgs
+)
+# The flight controller and MAVROS run only in the private Jazzy workspace.
+readonly -a SITL_ROS_PACKAGES=(ament_cmake_gtest libmavconn mavros mavros_extras mavros_msgs tf2 tf2_msgs)
 
 # Native controller libraries declared by src/onboard_control/package.xml.
 readonly -a CONTROL_BUILD_APT_PACKAGES=(libeigen3-dev nlohmann-json3-dev)

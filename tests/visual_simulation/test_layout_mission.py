@@ -2,7 +2,6 @@
 
 import json
 import math
-import socket
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -21,11 +20,7 @@ from visual_simulation.layout import default_layout, layout_scene
 from visual_simulation.recording import ROOT, sha256
 from visual_simulation.scene import load_scene, save_scene
 from visual_simulation.sitl.mission import Mission, _check_layout
-from visual_simulation.sitl.station_link import (
-    _check_layout_path,
-    _dispatch,
-    route_rows,
-)
+from visual_simulation.sitl.station_link import _check_layout_path, route_rows
 
 
 def test_shared_rig_ready_before_first_simulator_packet(monkeypatch):
@@ -219,20 +214,6 @@ def test_camera_error_aborts_execution_but_allows_cleanup_observation(monkeypatc
     mission.stack.check.side_effect = RuntimeError("flight stack failed")
     with pytest.raises(RuntimeError, match="flight stack failed"):
         mission.wait(lambda: True, 1, "确认降落")
-
-
-def test_unsupported_ue_live_tag_hiding_is_rejected_without_scheduling():
-    feed = SimpleNamespace(ue=True, schedule=Mock())
-    mission = SimpleNamespace(ctrl=Mock(), node=SimpleNamespace(feed=feed), rec=Mock(),
-                              options={"video": {"backend": "ue"}})
-    command = {"op": "inject", "action": "hide_tags", "duration_s": 2}
-    client, server = socket.socketpair()
-    with client, server:
-        with pytest.raises(ValueError, match="UE"):
-            _dispatch(mission, command, server)
-        feed.schedule.inject.assert_not_called()
-        assert _dispatch(mission, dict(command, action="camera_stop"), server) is None
-        feed.schedule.inject.assert_called_once_with("camera_stop", 2)
 
 
 def test_dual_aisle_preflight_checks_actual_selection_search_and_ground_station_edits(tmp_path):

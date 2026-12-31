@@ -25,7 +25,7 @@ REQUIRED = {
     "EK3_SRC1_VELZ": 0,
     "GUID_OPTIONS": 8,
 }
-# As in the existing lightweight simulation, do not model battery depletion.
+# Keep the simulated battery available throughout repeated inspection runs.
 PARAMS = {
     **REQUIRED,
     "BATT_FS_LOW_ACT": 0,

@@ -1,20 +1,15 @@
-"""地面站薄客户端、共享接口和本地 SITL 环境配置。"""
+"""地面站客户端、共享飞行接口与 ROS 环境配置。"""
 
 from __future__ import annotations
 
 import math
 import os
-import shutil
-import sys
 from pathlib import Path
-from typing import Iterable
 
 
 # 仓库根目录；所有项目内路径均从此处推导，避免依赖启动目录。
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 INSTALL_SETUP = PROJECT_ROOT / "install" / "setup.bash"
-# SITL always uses its own profile, regardless of this host's aircraft selector.
-ONBOARD_PARAM_FILE = PROJECT_ROOT / "config" / "aircraft" / "simulation" / "control.yaml"
 
 # 实机 domain 可按地面主机设置；仿真固定使用本机隔离 domain。
 SIMULATION_DOMAIN_ID = 231
@@ -115,86 +110,7 @@ def ros_setup_file() -> Path:
     return ros_root / detect_ros_distro() / "setup.bash"
 
 
-def ros_discovery_environment(discovery_range: str) -> dict[str, str]:
-    """生成当前 ROS 发行版支持的 DDS 发现环境变量。"""
-    normalized = discovery_range.strip().upper()
-    if detect_ros_distro() == "humble":
-        return {"ROS_LOCALHOST_ONLY": "1" if normalized == "LOCALHOST" else "0"}
-    return {"ROS_AUTOMATIC_DISCOVERY_RANGE": normalized}
-
-
-def ros_setup_files(extra: Iterable[Path] = ()) -> tuple[Path, ...]:
-    """返回子进程需要依次 source 的 ROS/工作空间 setup 文件。"""
-    candidates = [ros_setup_file()]
-    if INSTALL_SETUP.is_file():
-        candidates.append(INSTALL_SETUP)
-    candidates.extend(Path(item).expanduser() for item in extra)
-
-    # 保序去重，防止同一工作空间被重复 source。
-    result: list[Path] = []
-    for candidate in candidates:
-        if candidate not in result:
-            result.append(candidate)
-    return tuple(result)
-
-
-def find_sim_vehicle() -> Path | None:
-    """从环境变量、PATH 和常见源码位置自动定位 sim_vehicle.py。"""
-    configured = os.environ.get("GROUND_STATION_SIM_VEHICLE")
-    if configured:
-        path = Path(configured).expanduser()
-        return path if path.is_file() else None
-    located = shutil.which("sim_vehicle.py")
-    if located:
-        return Path(located).resolve()
-
-    candidates = (
-        PROJECT_ROOT.parent / "ardupilot" / "Tools" / "autotest" / "sim_vehicle.py",
-        Path.home() / "ardupilot" / "Tools" / "autotest" / "sim_vehicle.py",
-        Path.home() / "ArduPilot" / "Tools" / "autotest" / "sim_vehicle.py",
-        Path("/opt/ardupilot/Tools/autotest/sim_vehicle.py"),
-        Path("/usr/local/src/ardupilot/Tools/autotest/sim_vehicle.py"),
-    )
-    return next((path.resolve() for path in candidates if path.is_file()), None)
-
-
-def find_mavproxy() -> Path | None:
-    """定位 sim_vehicle.py 启动链需要的可执行 MAVProxy 入口。"""
-    configured = os.environ.get("GROUND_STATION_MAVPROXY")
-    if configured:
-        path = Path(configured).expanduser()
-        return path.resolve() if path.is_file() and os.access(path, os.X_OK) else None
-
-    located = shutil.which("mavproxy.py")
-    if located:
-        return Path(located).resolve()
-
-    # 项目安装环境与 ArduPilot 官方常见独立 venv 都可能没有被加入
-    # 启动终端 PATH；找到后由仿真编排器只为 SITL 子进程补入对应 bin。
-    candidates = (
-        Path(sys.executable).resolve().parent / "mavproxy.py",
-        PROJECT_ROOT / ".venv" / "bin" / "mavproxy.py",
-        Path.home() / "venv-ardupilot" / "bin" / "mavproxy.py",
-        Path.home() / "ardupilot" / "venv" / "bin" / "mavproxy.py",
-    )
-    return next(
-        (
-            path.resolve()
-            for path in candidates
-            if path.is_file() and os.access(path, os.X_OK)
-        ),
-        None,
-    )
-
-
-def ardupilot_root(sim_vehicle: Path) -> Path:
-    """根据 Tools/autotest/sim_vehicle.py 推导 ArduPilot 源码根目录。"""
-    try:
-        return sim_vehicle.resolve().parents[2]
-    except IndexError:
-        return sim_vehicle.resolve().parent
-
-
-def mavros_apm_config() -> Path:
-    """Return the project-managed MAVROS configuration used by local SITL."""
-    return PROJECT_ROOT / "config" / "aircraft" / "simulation" / "mavros" / "apm_config.yaml"
+def ros_setup_files() -> tuple[Path, ...]:
+    """按顺序加载宿主 ROS 与本工作区已构建的接口。"""
+    underlay = ros_setup_file()
+    return (underlay, INSTALL_SETUP) if INSTALL_SETUP.is_file() else (underlay,)

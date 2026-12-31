@@ -1,4 +1,4 @@
-"""ground_station 原生场景的只读数据源。直接读取执行路径、仿真标记、可选点云和详情中的 Odin 原始位姿。
+"""ground_station 实机场景的只读数据源。直接读取执行路径、可选点云和详情中的 Odin 原始位姿。
 沿用主窗已接收的机载状态，不启动转发器，不创建控制发布者或服务客户端。
 """
 
@@ -13,7 +13,7 @@ from time import monotonic
 
 from PySide6.QtGui import QQuaternion
 
-from ..config import HARDWARE_DOMAIN_ID, INTERFACE_PREFIX, SIMULATION_DOMAIN_ID
+from ..config import HARDWARE_DOMAIN_ID, INTERFACE_PREFIX
 from ..models import VehicleSnapshot
 from .odin_readout import OdinFeed, OdinReading
 
@@ -26,12 +26,11 @@ _CLOUD_TIMEOUT = 1.5
 CLOUD_LIMIT = 1500
 # ControlStatus.AVOIDANCE_EXECUTING，对应 VehicleSnapshot.avoidance_state。
 AVOIDANCE_EXECUTING = 2
-PREVIEW_DOMAINS = {"simulation": SIMULATION_DOMAIN_ID, "hardware": HARDWARE_DOMAIN_ID}
 
 
 @dataclass(frozen=True, slots=True)
 class SceneObstacle:
-    """仿真发布的竖直圆柱，中心为几何中心，长度单位为米。"""
+    """隔离场景的竖直圆柱，中心为几何中心，长度单位为米。"""
 
     center: Point
     radius: float
@@ -129,19 +128,16 @@ def _in_task_frame(scene: SceneFrame, transform: tuple[float, ...]) -> SceneFram
             raise ValueError("地图坐标超出范围")
         return task
 
-    return SceneFrame(
-        tuple(SceneObstacle(project(item.center), item.radius, item.height) for item in scene.obstacles),
-        tuple(map(project, scene.path)), tuple(map(project, scene.cloud)), scene.reason,
-    )
+    return SceneFrame(path=tuple(map(project, scene.path)), cloud=tuple(map(project, scene.cloud)),
+                      reason=scene.reason)
 
 
 class _Subscriber(threading.Thread):
-    """每个通信域和定位会话一条接收线程。解析放在锁外，只交换最新不可变数据。"""
+    """每个实机定位会话一条接收线程。解析放在锁外，只交换最新不可变数据。"""
 
-    def __init__(self, domain_id: int, frame: str) -> None:
+    def __init__(self, frame: str) -> None:
         # 切页时只发退出信号，不阻塞 Qt。进程退出则必须等 DDS 资源释放后再卸载原生库。
         super().__init__(name="preview-scene", daemon=False)
-        self.domain_id = domain_id
         self._frame = frame
         self.stopping = threading.Event()
         self._lock = threading.Lock()
@@ -151,14 +147,12 @@ class _Subscriber(threading.Thread):
         self._executing_at = -math.inf
         self._path: tuple[Point, ...] = ()
         self._path_at = -math.inf
-        self._markers: dict[tuple[str, int], tuple[float, SceneObstacle]] = {}
         self._cloud: tuple[Point, ...] = ()
         self._cloud_at = -math.inf
         self._want_cloud = False
         self.odin = OdinFeed()
         self._error = ""
         self._path_error = ""
-        self._marker_error = ""
         self._cloud_error = ""
 
     def _on_result(self, message) -> None:
@@ -169,7 +163,6 @@ class _Subscriber(threading.Thread):
             if ((self._session is not None and self._session != key)
                     or (controller and self._controller and controller != self._controller)):
                 self._path = self._cloud = ()
-                self._markers.clear()
                 self._executing_at = -math.inf
                 self._reset_at = monotonic()
             self._session = key
@@ -188,24 +181,6 @@ class _Subscriber(threading.Thread):
         with self._lock:
             self._path = points if now - self._executing_at <= _TIMEOUT else ()
             self._path_at = now
-
-    def _on_markers(self, message) -> None:
-        """仿真 Marker 的 map 始终是 MAVROS local；保留同批 ADD、DELETE 和 DELETEALL 顺序。"""
-        now = monotonic()
-        with self._lock:
-            for item in message.markers:
-                if item.action == item.DELETEALL:
-                    self._markers.clear()
-                    continue
-                key = item.ns, item.id
-                self._markers.pop(key, None)
-                if item.action != item.ADD or item.type != item.CYLINDER or item.header.frame_id != "map":
-                    continue
-                center = _position(item.pose.position)
-                diameter, width, height = _position(item.scale)
-                if (all(map(math.isfinite, (*center, diameter, width, height)))
-                        and diameter > 0 and width == diameter and height > 0):
-                    self._markers[key] = now, SceneObstacle(center, diameter / 2, height)
 
     def _on_cloud(self, message) -> None:
         now = monotonic()
@@ -229,14 +204,12 @@ class _Subscriber(threading.Thread):
                 self._executing_at = -math.inf
             if now - self._executing_at > _TIMEOUT or now - self._path_at > _TIMEOUT:
                 self._path = ()
-            self._markers = {key: pair for key, pair in self._markers.items() if now - pair[0] <= _TIMEOUT}
-            obstacles = tuple(obstacle for _, obstacle in self._markers.values())
             if self._error:
                 return SceneFrame(reason=self._error)
-            reason = self._path_error or self._marker_error
+            reason = self._path_error
             if cloud and not self._cloud:
                 reason = reason or self._cloud_error or "等待点云更新"
-            return SceneFrame(obstacles, self._path, self._cloud, reason)
+            return SceneFrame(path=self._path, cloud=self._cloud, reason=reason)
 
     def run(self) -> None:
         """仅在已确认的域内创建独立 context，不修改进程环境或主控制器的执行器。"""
@@ -248,7 +221,7 @@ class _Subscriber(threading.Thread):
                 if self.stopping.is_set():
                     return
                 context = rclpy.Context()
-                rclpy.init(args=[], context=context, domain_id=self.domain_id,
+                rclpy.init(args=[], context=context, domain_id=HARDWARE_DOMAIN_ID,
                            signal_handler_options=rclpy.SignalHandlerOptions.NO)
                 cleanup.callback(context.try_shutdown)
                 if self.stopping.is_set():
@@ -280,13 +253,6 @@ class _Subscriber(threading.Thread):
             node.create_subscription(Path, f"{INTERFACE_PREFIX}/avoidance_path", self._on_path, reliable)
         except Exception as exc:  # noqa: BLE001 - 允许旧工作区保留其余图层。
             self._path_error = f"避障路径不可用 · {exc}"
-        if self.domain_id == SIMULATION_DOMAIN_ID:
-            try:
-                from visualization_msgs.msg import MarkerArray
-
-                node.create_subscription(MarkerArray, "/simulation/obstacles", self._on_markers, reliable)
-            except Exception as exc:  # noqa: BLE001
-                self._marker_error = f"仿真障碍物不可用 · {exc}"
         subscription = None
         sensor_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
                                 durability=DurabilityPolicy.VOLATILE)
@@ -330,7 +296,8 @@ class PreviewScene:
         self, snapshot: VehicleSnapshot, mode: str, domain_id: int | None, *, cloud: bool = False, odin: bool = False,
     ) -> SceneFrame:
         """仅读取主窗口确认的现行域，定位无效或飞机失联时立即清除所有叠加物。"""
-        if (domain_id is None or PREVIEW_DOMAINS.get(mode) != domain_id or not snapshot.onboard_available
+        if (mode != "hardware" or type(domain_id) is not int or domain_id != HARDWARE_DOMAIN_ID
+                or not snapshot.onboard_available
                 or not snapshot.connected or snapshot.endpoint_conflict
                 or snapshot.navigation_frame not in ("map", "odom")
                 or not 0 <= snapshot.status_age_seconds <= _TIMEOUT):
@@ -343,12 +310,12 @@ class PreviewScene:
         if not scene_ready and not odin:
             self.close()
             return SceneFrame(reason=reason)
-        key = mode, domain_id, snapshot.navigation_frame, snapshot.navigation_map, scene_ready
+        key = snapshot.navigation_frame, snapshot.navigation_map, scene_ready
         if self._key != key:
             self.close()
             # 两个机载预览话题始终发 FCU local。选 map 后通过 fcu_local 与真正的地图区分。
             frame = "fcu_local" if snapshot.navigation_frame == "map" else "map"
-            self._subscriber = _Subscriber(domain_id, frame)
+            self._subscriber = _Subscriber(frame)
             self._key = key
             try:
                 self._subscriber.start()

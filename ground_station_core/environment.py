@@ -1,37 +1,25 @@
-"""本地完整 SITL 编排与远端机载服务连接工作流。"""
+"""实机机载服务连接、会话内维护与只读通讯检测。"""
 
 from __future__ import annotations
 
-import os
-import socket
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from itertools import pairwise
 
 from .config import (
     HARDWARE_DISCOVERY_RANGE,
     HARDWARE_DOMAIN_ID,
     INTERFACE_VERSION,
-    ONBOARD_PARAM_FILE,
-    PROJECT_ROOT,
-    SIMULATION_DISCOVERY_RANGE,
-    SIMULATION_DOMAIN_ID,
-    ardupilot_root,
-    find_mavproxy,
-    find_sim_vehicle,
-    mavros_apm_config,
     ros_setup_files,
-    ros_discovery_environment,
 )
 from .connection_workflow import can_prepare_hardware
 from .event_log import EventLog, LogLevel
 from .models import VehicleSnapshot
-from .process_manager import CleanupReport, ManagedProcess, ProcessSupervisor
+from .process_manager import CleanupReport, ProcessSupervisor
 from .ros_controller import GroundStationRosController
-
 
 StatusCallback = Callable[[LogLevel, str], None]
 DoneCallback = Callable[[bool, str], None]
@@ -40,7 +28,7 @@ DoneCallback = Callable[[bool, str], None]
 _COMMUNICATION_OBSERVATION_SECONDS = 3.0
 _COMMUNICATION_MIN_RATE_HZ = 5.0
 _COMMUNICATION_MAX_GAP_SECONDS = 0.5
-_CLEANUP_JOIN_TIMEOUT_SECONDS = 15.0
+_CLEANUP_JOIN_TIMEOUT_SECONDS = 15.0  # 等待并发断开的上限，覆盖租约释放、进程与 DDS 收尾。
 
 
 @dataclass(frozen=True)
@@ -62,7 +50,7 @@ class _PreflightFailed(RuntimeError):
 
 
 class EnvironmentInitializer:
-    """管理本地 SITL、实机连接与零命令检测。"""
+    """锁定实机传输配置，连接、维护和被动检测互斥。"""
 
     def __init__(
         self,
@@ -70,7 +58,7 @@ class EnvironmentInitializer:
         supervisor: ProcessSupervisor | None = None,
         event_log: EventLog | None = None,
     ) -> None:
-        """地面站内置预览独立于仿真和实机连接的生命周期。"""
+        """只管理当前客户端的工作流和显式托管的本地进程。"""
         self._ros = ros_controller
         self._events = event_log or ros_controller.event_log
         self._supervisor = supervisor or ProcessSupervisor(self._events)
@@ -83,29 +71,11 @@ class EnvironmentInitializer:
         self._cancel_event = threading.Event()
 
     @property
-    def supervisor(self) -> ProcessSupervisor:
-        """暴露本地仿真进程管理器以便显示日志与测试。"""
-        return self._supervisor
-
-    @property
     def busy(self) -> bool:
         """指示连接/初始化线程是否仍在执行。"""
         with self._state_lock:
             thread = self._workflow_thread
             return thread is not None and thread.is_alive()
-
-    def initialize_simulation(
-        self, status: StatusCallback, done: DoneCallback, *, avoidance_demo: bool = True
-    ) -> bool:
-        """异步启动 SITL、控制及默认避障演示；自带扫描的测试可显式关闭演示。
-        仿真使用 SITL Home 建立 EKF 原点，写入其他原点会使本地位姿偏移数百万米。
-        """
-        return self._start_workflow(
-            "simulation",
-            lambda: self._simulation_workflow(status, avoidance_demo=avoidance_demo),
-            status,
-            done,
-        )
 
     def initialize_hardware(
         self,
@@ -131,7 +101,6 @@ class EnvironmentInitializer:
             lambda: self._communication_workflow(status),
             status,
             done,
-            cleanup_on_failure=False,
             operation_label="通讯检测",
         )
 
@@ -147,8 +116,6 @@ class EnvironmentInitializer:
             lambda: self._hardware_maintenance_workflow(origin),
             status,
             done,
-            cleanup_on_failure=False,
-            preserve_session_on_failure=True,
             operation_label="实机连接维护",
         )
 
@@ -173,9 +140,7 @@ class EnvironmentInitializer:
         status: StatusCallback,
         done: DoneCallback,
         *,
-        cleanup_on_failure: bool = True,
-        preserve_session_on_failure: bool = False,
-        operation_label: str = "初始化/连接",
+        operation_label: str = "实机连接",
     ) -> bool:
         """保证工作流互斥；诊断与已有会话维护各自保留原有生命周期。"""
         with self._state_lock:
@@ -189,62 +154,23 @@ class EnvironmentInitializer:
             def runner() -> None:
                 try:
                     message = workflow()
-                except _PreflightFailed as exc:
-                    if preserve_session_on_failure:
-                        message = f"{operation_label}前检查失败: {exc}；保留当前会话"
-                    elif cleanup_on_failure:
-                        report = self._terminate_environment_session()
-                        message = (
-                            f"{operation_label}前检查失败: {exc}"
-                            f"{self._cleanup_suffix(report)}"
-                        )
-                    else:
-                        self._ros.disable_remote_logs()
-                        message = f"{operation_label}前检查失败: {exc}"
-                    self._events.error("environment", message)
-                    done(False, message)
                 except _WorkflowCancelled:
-                    if preserve_session_on_failure:
-                        message = f"{operation_label}已取消；保留当前会话"
-                        level = LogLevel.WARN
-                    elif cleanup_on_failure:
-                        report = self._terminate_environment_session()
-                        message = (
-                            "操作已取消，本地 ROS 连接、仿真进程与控制租约已清理"
-                            if report.success
-                            else "操作已取消，但本地清理仍有残留: "
-                            f"{report.remaining}"
-                        )
-                        level = LogLevel.WARN if report.success else LogLevel.ERROR
-                    else:
-                        self._ros.disable_remote_logs()
-                        message = (
-                            f"{operation_label}已取消；未申请控制权、未发送命令，"
-                            "未管理任何进程"
-                        )
-                        level = LogLevel.WARN
-                    self._events.emit(level, "environment", message)
+                    # 连接与维护只有 cleanup() 能取消，释放和停机由调用方统一完成。
+                    message = f"{operation_label}已取消"
+                    if name == "communication":
+                        message += "；未申请控制权、未发送命令，未管理任何进程"
+                    self._events.warn("environment", message)
                     done(False, message)
-                except Exception as exc:
-                    if preserve_session_on_failure:
-                        message = f"{operation_label}失败: {exc}；保留当前会话，稍后重试"
-                    elif cleanup_on_failure:
-                        self._publish_status(
-                            status,
-                            LogLevel.WARN,
-                            f"{operation_label}失败，正在清理本地环境: {exc}",
-                        )
-                        report = self._terminate_environment_session()
-                        message = (
-                            f"{operation_label}失败: {exc}"
-                            f"{self._cleanup_suffix(report)}"
-                        )
-                    else:
-                        self._ros.disable_remote_logs()
-                        message = (
-                            f"{operation_label}失败: {exc}；未申请控制权、"
-                            "未发送命令，未启动/停止任何进程"
-                        )
+                except Exception as exc:  # noqa: BLE001 - 线程边界必须通知界面工作流已结束。
+                    preflight = isinstance(exc, _PreflightFailed)
+                    message = f"{operation_label}{'前检查' if preflight else ''}失败: {exc}"
+                    if name == "hardware":
+                        self._publish_status(status, LogLevel.WARN, f"{message}，正在断开本地会话")
+                        message += self._cleanup_suffix(self._terminate_environment_session())
+                    elif name == "hardware-maintenance":
+                        message += "；保留当前会话，稍后重试"
+                    elif not preflight:
+                        message += "；未申请控制权、未发送命令，未启动/停止任何进程"
                     self._events.error("environment", message)
                     done(False, message)
                 else:
@@ -264,8 +190,8 @@ class EnvironmentInitializer:
             return True
 
     def cleanup(self) -> CleanupReport:
-        """释放租约、结束本机仿真并销毁当前 DDS context。"""
-        self._events.info("environment", "请求断开并清理本地仿真会话进程")
+        """取消工作流、释放租约并销毁当前 DDS context。"""
+        self._events.info("environment", "请求断开实机连接并释放控制租约")
         with self._state_lock:
             self._cancel_event.set()
             workflow_thread = self._workflow_thread
@@ -277,254 +203,25 @@ class EnvironmentInitializer:
             workflow_thread.join(timeout=6.0)
         return self._terminate_environment_session()
 
-    def _simulation_workflow(self, status: StatusCallback, *, avoidance_demo: bool = True) -> str:
-        """执行可取消的完整闭环仿真初始化（不写 GPS 原点，沿用 SITL Home）。"""
-        try:
-            self._ensure_ros_ready(
-                SIMULATION_DOMAIN_ID, SIMULATION_DISCOVERY_RANGE
-            )
-            sim_vehicle = find_sim_vehicle()
-            if sim_vehicle is None:
-                raise FileNotFoundError("未找到 sim_vehicle.py，请配置 ArduPilot PATH")
-            mavproxy = find_mavproxy()
-            if mavproxy is None:
-                raise FileNotFoundError(
-                    "未找到 mavproxy.py；请重新执行 scripts/ground/setup_ground_station.sh，"
-                    "或设置 GROUND_STATION_MAVPROXY"
-                )
-            mavproxy_probe = self._supervisor.run_checked(
-                (str(mavproxy), "--version"), timeout=10.0
-            )
-            if mavproxy_probe.returncode != 0:
-                detail = mavproxy_probe.stdout.strip() or "无输出"
-                raise RuntimeError(f"MAVProxy 运行检查失败: {detail}")
-            apm_config = mavros_apm_config()
-            if not apm_config.is_file():
-                raise FileNotFoundError(f"MAVROS 参数文件不存在: {apm_config}")
-            if not ONBOARD_PARAM_FILE.is_file():
-                raise FileNotFoundError(f"机载控制参数不存在: {ONBOARD_PARAM_FILE}")
-            self._verify_ros_packages_parallel(
-                ("mavros", "guided_interfaces", "onboard_control", "guided_sim"),
-                ros_setup_files(),
-            )
-        except Exception as exc:
-            raise _PreflightFailed(str(exc)) from exc
-
-        self._publish_status(
-            status, LogLevel.INFO, "正在释放旧租约并清理本地仿真环境..."
-        )
-        cleanup = self._terminate_local_processes()
-        if not cleanup.success:
-            raise RuntimeError(
-                f"旧进程清理不完整: 残留={cleanup.remaining}，错误={cleanup.errors}"
-            )
-        self._ros.enable_control()
-        self._check_cancelled()
-        simulation_environment = {
-            "ROS_DOMAIN_ID": str(SIMULATION_DOMAIN_ID),
-            **ros_discovery_environment(SIMULATION_DISCOVERY_RANGE),
-            # sim_vehicle.py 内部按命令名启动 MAVProxy；只给仿真子进程补入
-            # 已验证的入口目录，不污染地面站或实机 domain 的全局环境。
-            "PATH": os.pathsep.join(
-                (str(mavproxy.parent), os.environ.get("PATH", ""))
-            ),
-        }
-
-        self._publish_status(status, LogLevel.INFO, "1/5 正在启动 ArduPilot SITL...")
-        sitl_root = ardupilot_root(sim_vehicle)
-        sitl_command = [
-            str(sim_vehicle),
-            "-v",
-            "ArduCopter",
-            "--param",
-            "GUID_OPTIONS=8",
-            # Only local SITL ignores battery exhaustion, allowing repeated inspections.
-            "--param", "BATT_FS_LOW_ACT=0",
-            "--param", "BATT_FS_CRT_ACT=0",
-            "--param", "BATT_LOW_MAH=0",
-            "--param", "BATT_CRT_MAH=0",
-            "--param", "BATT_ARM_MAH=0",
-            "--param", "BATT_ARM_VOLT=0",
-            "--param", "SIM_BATT_CAP_AH=0",
-            # Let onboard_control own telemetry rates, including MAVProxy's UDP output.
-            "--mavproxy-args=--streamrate=-1",
-        ]
-        # 镜像网络下 WSL 的默认网关是局域网路由器，仿真遥测应和原生 Linux 一样发往本机。
-        if os.environ.get("WSL_DISTRO_NAME"):
-            sitl_command.append("--no-wsl2-network")
-        # 已有有效二进制时跳过每次启动前的重复 waf 构建；首次安装仍自动构建。
-        if (sitl_root / "build" / "sitl" / "bin" / "arducopter").is_file():
-            sitl_command.append("--no-rebuild")
-            self._events.debug("environment", "复用已有 ArduPilot SITL 二进制")
-        sitl = self._supervisor.start(
-            "sitl",
-            sitl_command,
-            cwd=sitl_root,
-            extra_environment=simulation_environment,
-            keep_stdin_open=True,
-        )
-
-        self._publish_status(status, LogLevel.INFO, "2/5 正在等待 SITL 开放本机端口...")
-        if not self._wait_tcp("127.0.0.1", 5762, 35.0, sitl):
-            raise RuntimeError(f"SITL 未开放 TCP 5762；日志: {sitl.log_path}")
-
-        self._publish_status(
-            status, LogLevel.INFO, "3/5 正在并行启动仿真 MAVROS 与机载控制服务..."
-        )
-        self._events.info(
-            "environment", f"仿真配置: MAVROS={apm_config}；控制器={ONBOARD_PARAM_FILE}"
-        )
-        mavros = self._supervisor.start(
-            "mavros_sim",
-            [
-                "ros2",
-                "run",
-                "mavros",
-                "mavros_node",
-                "--ros-args",
-                "-p",
-                "fcu_url:=tcp://127.0.0.1:5762",
-                "--params-file",
-                str(apm_config),
-            ],
-            setup_files=ros_setup_files(),
-            extra_environment=simulation_environment,
-        )
-        onboard = self._supervisor.start(
-            "onboard_control",
-            [
-                "ros2",
-                "run",
-                "onboard_control",
-                "onboard_control_node",
-                "--ros-args",
-                "--params-file",
-                str(ONBOARD_PARAM_FILE),
-                "-p",
-                "fcu_parameter_check_initial_delay_seconds:=2.0",
-                "-p",
-                "simulation_calibration:=true",
-            ],
-            setup_files=ros_setup_files(),
-            extra_environment=simulation_environment,
-        )
-        # 两个进程互相通过 ROS 异步发现；无需让机载服务等待 MAVROS 稳定窗结束。
-        self._wait_process_stable(mavros, 1.0)
-        self._wait_onboard(20.0, onboard)
-        self._wait_connected(35.0, onboard)
-        # MAVROS pulls the complete ArduPilot parameter table before these two
-        # values exist.
-        self._wait_thrust_mode(60.0, onboard)
-        self._wait_control_authority(12.0, onboard)
-
-        self._publish_status(
-            status, LogLevel.INFO, "4/5 正在由机载服务配置消息频率并等待 EKF..."
-        )
-        self._configure_simulation_rates(status)
-        # 故意不调用 set_gp_origin：SITL Home 与 GUI 缓存经纬高通常不一致，
-        # 写入错误原点会使 /mavros/local_position 偏移数百万米。
-        self._wait_local_position(45.0, onboard)
-
-        self._publish_status(status, LogLevel.INFO, "5/5 仿真定位已就绪")
-        # GUI simulation includes perception/planning. Dedicated tests may supply their own scene.
-        avoidance_ready = avoidance_demo and self._start_simulation_avoidance_demo(status)
-        message = "仿真闭环初始化完成：SITL/MAVROS/机载 C++ 控制；"
-        if avoidance_ready:
-            message += "避障演示已就绪；"
-        return message + f"日志目录: {self._supervisor.log_directory}"
-
-    def _configure_simulation_rates(self, status: StatusCallback) -> None:
-        """仿真并行启动时，飞控连接可能早于 MAVROS 服务发现。"""
-        deadline = time.monotonic() + 25.0  # 所有请求和重试间隔共用原超时。
-        ticket = None
-        retrying = False
-        while (remaining := deadline - time.monotonic()) > 0:
-            self._check_cancelled()
-            if ticket is None:
-                ticket = self._ros.request_set_rates()
-                continue
-            result = self._ros.wait_for_result(ticket, timeout=min(0.2, remaining))
-            if result is None:
-                continue
-            if result.success:
-                return
-            if result.message != "MAVROS 消息频率服务尚未就绪":
-                raise RuntimeError(result.message)
-            if not retrying:
-                self._publish_status(
-                    status, LogLevel.WARN, f"{result.message}，仿真启动将自动重试"
-                )
-                retrying = True
-            ticket = None
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
-                self._cancel_event.wait(min(0.5, remaining))
-        raise RuntimeError("消息频率配置等待超时")
-
-    def _start_simulation_avoidance_demo(self, status: StatusCallback) -> bool:
-        """自动准备本地几何扫描和真实规划服务；组件缺失不阻断原直线仿真。"""
-        if self._ros.domain_id != SIMULATION_DOMAIN_ID or self._ros.discovery_range != SIMULATION_DISCOVERY_RANGE:
-            raise RuntimeError("禁止在实机或非LOCALHOST会话启动合成避障场景")
-        process = None
-        try:
-            planner_root = Path(os.environ.get('AVOIDANCE_WORKSPACE',
-                                             str(PROJECT_ROOT.parent / 'dyn_small_obs_avoidance-ros2')))
-            planner_setup = planner_root / 'install/setup.bash'
-            if not planner_setup.is_file():
-                raise FileNotFoundError(f"本地规划库尚未安装：{planner_setup}")
-            setups = (*ros_setup_files(), planner_setup, PROJECT_ROOT / 'install/setup.bash')
-            self._verify_ros_packages_parallel(('path_planning', 'avoidance_bridge'), setups)
-            self._publish_status(status, LogLevel.INFO, "正在自动准备仿真避障扫描、地图和规划服务...")
-            process = self._supervisor.start(
-                'simulation_avoidance',
-                ('ros2', 'launch', 'guided_sim', 'avoidance_demo.launch.py'),
-                setup_files=setups,
-                extra_environment={'ROS_DOMAIN_ID': str(SIMULATION_DOMAIN_ID),
-                                   **ros_discovery_environment(SIMULATION_DISCOVERY_RANGE)},
-            )
-            deadline = time.monotonic()+12.
-            while time.monotonic() < deadline:
-                self._check_cancelled()
-                self._check_process(process)
-                if self._ros.snapshot().avoidance_ready:
-                    message = "仿真避障已就绪；起飞稳定2秒后在前方1.5m加入圆柱"
-                    self._publish_status(status, LogLevel.INFO, message)
-                    return True
-                self._cancel_event.wait(.1)
-            raise RuntimeError("仿真避障扫描/地图/规划器未在12秒内就绪")
-        except _WorkflowCancelled:
-            raise
-        except Exception as exc:
-            # Leave a slow-starting component managed so it can become ready or be cleaned normally.
-            self._publish_status(status, LogLevel.WARN,
-                                 f"仿真避障暂不可用：{exc}；直线仿真可继续。依赖缺失时请运行build_avoidance.sh。"
-                                 + (f" 日志：{process.log_path}" if process is not None else ""))
-            return False
-
     def _hardware_workflow(self, status: StatusCallback) -> str:
         """连接以唯一机载服务和持权为界，飞控初始化在会话内独立进行。"""
+        self._check_cancelled()
         try:
-            self._ensure_ros_ready(
-                HARDWARE_DOMAIN_ID, HARDWARE_DISCOVERY_RANGE
+            self._ensure_ros_ready()
+            result = self._supervisor.run_checked(
+                ["ros2", "pkg", "prefix", "guided_interfaces"], setup_files=ros_setup_files()
             )
-            self._verify_ros_package("guided_interfaces", ros_setup_files())
+            if result.returncode != 0:
+                detail = result.stdout.strip() or "package not found"
+                raise RuntimeError(f"ROS 包 guided_interfaces 不可用: {detail}")
         except Exception as exc:
             raise _PreflightFailed(str(exc)) from exc
 
-        self._publish_status(
-            status,
-            LogLevel.INFO,
-            "正在停止本地仿真；远端无人机进程不会被地面站终止...",
-        )
-        cleanup = self._terminate_local_processes()
-        if not cleanup.success:
-            raise RuntimeError(
-                f"本地仿真清理不完整: 残留={cleanup.remaining}，"
-                f"错误={cleanup.errors}"
-            )
-        self._ros.enable_remote_logs()
-        self._ros.enable_control()
-        self._check_cancelled()
+        # 依赖检查可能慢于断开请求，复用取消锁，避免断开后重新申请控制权。
+        with self._state_lock:
+            self._check_cancelled()
+            self._ros.enable_remote_logs()
+            self._ros.enable_control()
 
         self._publish_status(
             status, LogLevel.INFO, "1/2 正在等待局域网机载控制服务..."
@@ -564,16 +261,18 @@ class EnvironmentInitializer:
 
     def _communication_workflow(self, status: StatusCallback) -> str:
         """仅订阅并测量实机状态/日志链路，禁止任何控制或进程生命周期调用。"""
+        self._check_cancelled()
         try:
-            self._ensure_ros_ready(
-                HARDWARE_DOMAIN_ID, HARDWARE_DISCOVERY_RANGE
-            )
+            if self._ros.control_enabled:
+                raise RuntimeError("当前客户端已有控制会话，请先正常断开后再检测")
+            self._ensure_ros_ready()
             snapshot = self._ros.snapshot()
             if self._ros.control_enabled or snapshot.control_authority:
                 raise RuntimeError("当前客户端已有控制会话，请先正常断开后再检测")
         except Exception as exc:
             raise _PreflightFailed(str(exc)) from exc
 
+        self._check_cancelled()
         existing_events = self._events.snapshot()
         starting_log_sequence = existing_events[-1].sequence if existing_events else 0
         self._ros.enable_remote_logs()
@@ -617,27 +316,25 @@ class EnvironmentInitializer:
         finally:
             self._ros.disable_remote_logs()
 
-    def _ensure_ros_ready(self, domain_id: int, discovery_range: str) -> None:
-        """按环境重建 ROS context，避免仿真与真机共享任何 DDS 端点。"""
-        current_domain = getattr(self._ros, "domain_id", None)
-        if not self._ros.ready or current_domain != domain_id:
+    def _ensure_ros_ready(self) -> None:
+        """按需建立实机 DDS context，启动返回后复核实际域。"""
+        if not self._ros.ready or self._ros.domain_id != HARDWARE_DOMAIN_ID:
             self._events.info(
                 "ros",
-                f"正在按需启动 ROS 2 客户端：domain={domain_id}，"
-                f"发现={discovery_range}",
+                f"正在按需启动 ROS 2 客户端：domain={HARDWARE_DOMAIN_ID}，"
+                f"发现={HARDWARE_DISCOVERY_RANGE}",
             )
             self._ros.start(
-                domain_id=domain_id,
-                discovery_range=discovery_range,
+                domain_id=HARDWARE_DOMAIN_ID,
+                discovery_range=HARDWARE_DISCOVERY_RANGE,
             )
         if not self._ros.ready:
             raise RuntimeError(
                 f"地面站 ROS 客户端未就绪: {self._ros.error or '未知原因'}"
             )
-        active_domain = getattr(self._ros, "domain_id", domain_id)
-        if active_domain != domain_id:
+        if self._ros.domain_id != HARDWARE_DOMAIN_ID:
             raise RuntimeError(
-                f"ROS context domain 错误：期望 {domain_id}，实际 {active_domain}"
+                f"ROS context domain 错误：期望 {HARDWARE_DOMAIN_ID}，实际 {self._ros.domain_id}"
             )
 
     def _observe_communication_link(self, duration: float) -> _CommunicationMetrics:
@@ -656,6 +353,7 @@ class EnvironmentInitializer:
                 raise RuntimeError("通讯检测期间客户端意外进入控制态，已立即中止")
             self._cancel_event.wait(0.05)
 
+        self._check_cancelled()
         ended_at = time.monotonic()
         end_count, receive_times = self._ros.status_observation()
         samples = max(0, end_count - start_count)
@@ -664,9 +362,7 @@ class EnvironmentInitializer:
             stamp for stamp in receive_times if started_at <= stamp <= ended_at
         ]
         gap_points = [started_at, *window_times, ended_at]
-        max_gap = max(
-            later - earlier for earlier, later in zip(gap_points, gap_points[1:])
-        )
+        max_gap = max(later - earlier for earlier, later in pairwise(gap_points))
         rate_hz = samples / elapsed
         minimum_samples = max(3, int(elapsed * _COMMUNICATION_MIN_RATE_HZ + 0.999))
         if samples < minimum_samples:
@@ -681,72 +377,23 @@ class EnvironmentInitializer:
             )
         return _CommunicationMetrics(latest, samples, rate_hz, max_gap)
 
-    def _verify_ros_package(self, package: str, setup_files: tuple[Path, ...]) -> None:
-        """在指定 overlay 中验证所需 ROS 包。"""
-        result = self._supervisor.run_checked(
-            ["ros2", "pkg", "prefix", package], setup_files=setup_files
-        )
-        if result.returncode != 0:
-            detail = result.stdout.strip() or "package not found"
-            raise RuntimeError(f"ROS 包 {package} 不可用: {detail}")
-
-    def _verify_ros_packages_parallel(
-        self, packages: tuple[str, ...], setup_files: tuple[Path, ...]
-    ) -> None:
-        """并行验证仿真的独立 ROS 包依赖，缩短重复 shell 启动的墙钟时间。"""
-        if not packages:
-            return
-        with ThreadPoolExecutor(
-            max_workers=min(4, len(packages)),
-            thread_name_prefix="simulation-preflight",
-        ) as executor:
-            futures = [
-                executor.submit(self._verify_ros_package, package, setup_files)
-                for package in packages
-            ]
-            # 按输入顺序传播异常，保持依赖错误提示稳定可复现。
-            for future in futures:
-                future.result()
-
-    def _wait_onboard(
-        self, timeout: float, process: ManagedProcess | None = None
-    ) -> None:
+    def _wait_onboard(self, timeout: float) -> None:
         """等待新鲜且版本明确的机载聚合状态。"""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             self._check_cancelled()
-            self._check_process(process)
             snapshot = self._ros.snapshot()
             self._raise_on_endpoint_conflict(snapshot)
             if snapshot.onboard_available:
                 return
             self._cancel_event.wait(0.1)
-        suffix = f"；日志: {process.log_path}" if process is not None else ""
-        raise RuntimeError(f"等待机载控制服务超时{suffix}")
+        raise RuntimeError("等待机载控制服务超时")
 
-    def _wait_connected(
-        self, timeout: float, process: ManagedProcess | None = None
-    ) -> None:
-        """等待机载状态确认飞控连接。"""
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            self._check_cancelled()
-            self._check_process(process)
-            snapshot = self._ros.snapshot()
-            self._raise_on_endpoint_conflict(snapshot)
-            if snapshot.connected:
-                return
-            self._cancel_event.wait(0.1)
-        raise RuntimeError("等待机载飞控连接超时")
-
-    def _wait_control_authority(
-        self, timeout: float, process: ManagedProcess | None = None
-    ) -> None:
+    def _wait_control_authority(self, timeout: float) -> None:
         """等待本客户端获得机载端唯一控制租约。"""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             self._check_cancelled()
-            self._check_process(process)
             snapshot = self._ros.snapshot()
             self._raise_on_endpoint_conflict(snapshot)
             if snapshot.control_authority:
@@ -755,38 +402,6 @@ class EnvironmentInitializer:
         snapshot = self._ros.snapshot()
         detail = self._ros.lease_error or f"当前持有者: {snapshot.lease_owner or '无'}"
         raise RuntimeError(f"无法获得机载控制权: {detail}")
-
-    def _wait_local_position(
-        self, timeout: float, process: ManagedProcess | None = None
-    ) -> None:
-        """等待机载状态确认本地位姿新鲜。"""
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            self._check_cancelled()
-            self._check_process(process)
-            snapshot = self._ros.snapshot()
-            self._raise_on_endpoint_conflict(snapshot)
-            if snapshot.local_position_valid:
-                return
-            self._cancel_event.wait(0.1)
-        raise RuntimeError("等待机载本地位置超时")
-
-    def _wait_thrust_mode(
-        self, timeout: float, process: ManagedProcess | None = None
-    ) -> None:
-        """确认 ArduPilot 将 SET_ATTITUDE_TARGET.thrust 解释为真实推力。"""
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            self._check_cancelled()
-            self._check_process(process)
-            snapshot = self._ros.snapshot()
-            self._raise_on_endpoint_conflict(snapshot)
-            if snapshot.thrust_mode_verified:
-                return
-            self._cancel_event.wait(0.1)
-        raise RuntimeError(
-            "未确认 ArduPilot GUID_OPTIONS bit 3；请在飞控设置 GUID_OPTIONS=8"
-        )
 
     def _wait_ticket(self, ticket: int, timeout: float):
         """可取消地等待机载命令结果。"""
@@ -797,42 +412,6 @@ class EnvironmentInitializer:
             if result is not None:
                 return result
         return None
-
-    def _wait_tcp(
-        self,
-        host: str,
-        port: int,
-        timeout: float,
-        process: ManagedProcess,
-    ) -> bool:
-        """等待 SITL TCP 端口并监视其进程存活。"""
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            self._check_cancelled()
-            self._check_process(process)
-            try:
-                with socket.create_connection((host, port), timeout=0.25):
-                    return True
-            except OSError:
-                self._cancel_event.wait(0.15)
-        return False
-
-    def _wait_process_stable(self, process: ManagedProcess, duration: float) -> None:
-        """要求新进程在观察窗内持续存活。"""
-        deadline = time.monotonic() + duration
-        while time.monotonic() < deadline:
-            self._check_cancelled()
-            self._check_process(process)
-            self._cancel_event.wait(0.1)
-
-    @staticmethod
-    def _check_process(process: ManagedProcess | None) -> None:
-        """若受管进程提前退出则给出日志位置。"""
-        if process is not None and not process.running:
-            raise RuntimeError(
-                f"{process.name} 提前退出 (code={process.process.returncode})；"
-                f"日志: {process.log_path}"
-            )
 
     @staticmethod
     def _raise_on_endpoint_conflict(snapshot: VehicleSnapshot) -> None:
@@ -847,8 +426,8 @@ class EnvironmentInitializer:
         if self._cancel_event.is_set():
             raise _WorkflowCancelled()
 
-    def _terminate_local_processes(self) -> CleanupReport:
-        """合并本地仿真/预览清理；任何调用者都不会无限等待。"""
+    def _terminate_environment_session(self) -> CleanupReport:
+        """合并并发断开。任一环节失败仍尝试释放资源并销毁 DDS context。"""
         with self._cleanup_condition:
             if self._cleanup_running:
                 deadline = time.monotonic() + _CLEANUP_JOIN_TIMEOUT_SECONDS
@@ -865,25 +444,26 @@ class EnvironmentInitializer:
         errors: list[str] = []
         process_report = CleanupReport()
         report = CleanupReport(errors=("本地清理未生成结果",))
-        try:
-            self._ros.disable_remote_logs()
+
+        @contextmanager
+        def cleanup_step(action: str):
             try:
+                yield
+            except Exception as exc:  # noqa: BLE001 - 任一组件收尾异常都不能跳过其余清理。
+                errors.append(f"{action}异常: {exc}")
+
+        try:
+            with cleanup_step("关闭远端日志订阅"):
+                self._ros.disable_remote_logs()
+            with cleanup_step("释放控制租约"):
                 if not self._ros.release_control(timeout=1.0):
                     errors.append(self._ros.lease_error or "未确认控制租约释放")
-            except Exception as exc:
-                errors.append(f"释放控制租约异常: {exc}")
-            try:
+            with cleanup_step("本地进程清理"):
                 process_report = self._supervisor.terminate_all()
-            except Exception as exc:
-                errors.append(f"本地进程清理异常: {exc}")
-            try:
-                self._ros.mark_environment_stopped()
-            except Exception as exc:
-                errors.append(f"清除本地环境状态异常: {exc}")
+            with cleanup_step("停止 ROS 客户端"):
+                self._ros.stop()
             report = CleanupReport(
                 managed_stopped=process_report.managed_stopped,
-                stale_stopped=process_report.stale_stopped,
-                remaining=process_report.remaining,
                 errors=(*process_report.errors, *errors),
             )
         finally:
@@ -891,22 +471,6 @@ class EnvironmentInitializer:
                 self._last_cleanup_report = report
                 self._cleanup_running = False
                 self._cleanup_condition.notify_all()
-        return self._last_cleanup_report
-
-    def _terminate_environment_session(self) -> CleanupReport:
-        """释放租约/进程并销毁 DDS context，使失败与主动断开都回到 IDLE。"""
-        report = self._terminate_local_processes()
-        try:
-            # 任何完整环境工作流的终点都是会话边界。失败时同样必须销毁
-            # participant，否则远端状态会继续刷新并制造“失败后又连接”的假象。
-            self._ros.stop()
-        except Exception as exc:
-            report = CleanupReport(
-                managed_stopped=report.managed_stopped,
-                stale_stopped=report.stale_stopped,
-                remaining=report.remaining,
-                errors=(*report.errors, f"停止 ROS 客户端异常: {exc}"),
-            )
         return report
 
     def _publish_status(
@@ -920,5 +484,5 @@ class EnvironmentInitializer:
     def _cleanup_suffix(report: CleanupReport) -> str:
         """将本地清理结果压缩为错误消息后缀。"""
         if report.success:
-            return "；本地 ROS 连接与仿真进程已清理，远端机载端未受影响"
-        return f"；本地清理仍有残留: {report.remaining or report.errors}"
+            return "；本地 ROS 连接已断开，远端机载服务未终止"
+        return "；本地清理失败: " + "；".join(report.errors)

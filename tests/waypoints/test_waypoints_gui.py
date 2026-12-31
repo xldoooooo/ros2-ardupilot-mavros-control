@@ -7,6 +7,7 @@ from tests.support.qt import (
     _application,
     _close_window,
     _connect_simulation,
+    _local_preview_sources,
     _operational_snapshot,
     _window,
     _window_factory,
@@ -23,7 +24,7 @@ from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QTimer, QUrl
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QMessageBox, QProgressBar
-from ground_station_core.config import INTERFACE_VERSION, LINE_FOLLOW_PROTOCOL, PROJECT_ROOT
+from ground_station_core.config import INTERFACE_VERSION, LINE_FOLLOW_PROTOCOL, PROJECT_ROOT, SIMULATION_DOMAIN_ID
 from ground_station_core.event_log import LogLevel
 from ground_station_core.command_results import poll_services
 from ground_station_core.models import CommandResult, FlightMode
@@ -592,7 +593,7 @@ def test_waypoint_preview_tracks_edits_and_clear_without_upload(tmp_path) -> Non
         assert canvas.points == panel.waypoints and [p.x for p in canvas.points] == [1., 4.]
         panel.clear_waypoints()
         assert canvas.points == panel.waypoints == ()
-        assert not environment.preview_modes and not ros.calls
+        assert window.preview._scene._subscriber is None and not ros.calls
     finally:
         _close_window(window)
 
@@ -666,7 +667,7 @@ def test_waypoint_cells_update_immediately_and_refresh_active_preview() -> None:
             _application().processEvents()
             assert item.text() == (f"{float(text):+.1f}" if column == 4 else f"{float(text):+.2f}")
 
-        assert not environment.preview_modes
+        assert window.preview._scene._subscriber is None
         assert not any(call[0] in ("waypoints", "waypoint_preview") for call in ros.calls)
         edited = panel.waypoints
         panel.table.selectRow(1)
@@ -1382,7 +1383,7 @@ def test_offline_comparison_pages_do_not_restage_or_upload() -> None:
         window.manual_button.click()
         assert window.preview.canvas.points == received
         window.manual_button.click()
-        assert not changed and not ros.calls and not window._environment.preview_modes
+        assert not changed and not ros.calls and window.preview._scene._subscriber is None
         assert panel.waypoints == received and window._upstream_route is route
 
         # 手动上传活动列表时，不能给只读业务页错误标注任务进度。
@@ -1675,9 +1676,12 @@ def test_inspection_wait_preserves_route_and_business_identity() -> None:
 @pytest.mark.parametrize("view", ["original", "pan", "drag", "follow"])
 def test_inspection_fit_respects_the_operator_view(view) -> None:
     """02 查看页延后取景，手动相机、正在拖动或跟随时不抢占视角。"""
-    window, _ = _window(_operational_snapshot(armed=False))
+    window, ros = _window(_operational_snapshot(armed=False))
     try:
         window.resize(1366, 768)
+        # 跟随须从同一隔离场景和域取位姿，不能用未绑定的宿主预览。
+        window.preview.bind_source(None, **_local_preview_sources())
+        ros.domain_id = SIMULATION_DOMAIN_ID
         _connect_simulation(window)
         window._handle_upstream_command(_inspection_command("02"))
         workspace = window.workspace

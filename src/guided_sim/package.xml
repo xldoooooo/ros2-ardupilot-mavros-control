@@ -1,5 +1,5 @@
 <?xml version="1.0"?>
-<!-- SITL/RViz 模型、TF及合成观测，不包含飞行控制逻辑。 -->
+<!-- 四旋翼模型、TF 和只读 RViz 预览。 -->
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>guided_sim</name>
@@ -15,11 +15,9 @@
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>nav_msgs</exec_depend>
-  <exec_depend>python3-numpy</exec_depend>
   <exec_depend>rclpy</exec_depend>
   <!-- 独立运行 visualize.launch.py 前请自行准备 robot_state_publisher 和 rviz2。ground_station 使用内置预览。 -->
   <exec_depend>sensor_msgs</exec_depend>
-  <exec_depend>std_msgs</exec_depend>
   <exec_depend>tf2_geometry_msgs</exec_depend>
   <exec_depend>tf2_ros</exec_depend>
   <exec_depend>visualization_msgs</exec_depend>

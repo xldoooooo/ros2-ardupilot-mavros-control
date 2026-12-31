@@ -79,23 +79,12 @@ bash scripts/onboard/start_avoidance.sh
 bash scripts/onboard/stop_avoidance.sh
 ```
 
-如需演示移障后恢复，可在本地仿真已运行时执行一次
-```bash
-source /opt/ros/jazzy/setup.bash
-source install/setup.bash
-ROS_DOMAIN_ID=231 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
-  ros2 topic pub --once /simulation/obstacle_enabled std_msgs/msg/Bool '{data: false}'
-```
+演示移障恢复时，使用带原生规划器的[隔离圆柱场景](../visual_simulation/station.md#圆柱演示与执行路径)。在地面站「仿真详情 → 科研操作」撤除圆柱，确认读到新扫描并恢复原航点。宿主不存在仿真 ROS 话题。
 
 ## 新机部署完整地面站
 
-1. 安装 ROS、MAVROS、项目源码，并按
-   [地面站视频依赖](../video_service/README.md#地面站视频依赖ubuntu-2404--amd64)
-   安装 FFmpeg、v4l-utils 与 amd64 MediaMTX；
-2. 
-   ```bash
-   ./scripts/ground/setup_ground_station.sh
-   ```
+1. 按[地面站部署指南](ground-station-deployment.md)准备源码、ROS 2 和编译工具，按[地面站视频依赖](../video_service/README.md#地面站视频依赖ubuntu-2404--amd64)安装 FFmpeg、v4l-utils 与 amd64 MediaMTX。
+2. 在仓库根目录执行 `./scripts/ground/setup_ground_station.sh`。需要本地仿真时，按[隔离栈安装说明](ground-station-deployment.md#媒体与本地仿真)补充 MAVROS 等依赖，运行安装脚本时加 `--with-sitl`。
 
 
 ## 关闭防火墙

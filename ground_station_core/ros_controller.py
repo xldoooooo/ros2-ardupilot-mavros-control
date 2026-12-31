@@ -212,10 +212,6 @@ class GroundStationRosController:
         """主动释放租约但保持状态订阅运行，实机进程不受影响。"""
         return self._lease.release(self._session.running, self.snapshot, timeout)
 
-    def mark_environment_stopped(self) -> None:
-        """本地仿真被终止后立刻丢弃其旧状态。"""
-        self._state.mark_disconnected()
-
     def reset_controls(self) -> None:
         """请求机载端取消当前任务；实际安全状态仍由机载端裁决。"""
         self._enqueue("cancel")

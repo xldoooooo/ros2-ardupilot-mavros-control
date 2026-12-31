@@ -4,18 +4,15 @@
 set -Eeuo pipefail
 
 ground_setup_usage() {
-  echo "Usage: scripts/ground/setup_ground_station.sh [--ui ground_station] [--with-sitl] [--without-mavproxy]"
+  echo "Usage: scripts/ground/setup_ground_station.sh [--ui ground_station] [--with-sitl]"
   echo "--with-sitl also builds the private Jazzy flight stack from this checkout."
-  echo "--without-mavproxy skips dependencies for the legacy GPS and demo launchers."
 }
 
 with_sitl=false
-requirements=requirements-gui.txt
 while (( $# )); do
   case "$1" in
     --help|-h) ground_setup_usage; exit 0 ;;
     --with-sitl) with_sitl=true; shift ;;
-    --without-mavproxy) requirements=requirements-gui-core.txt; shift ;;
     --ui)
       [[ "${2:-}" == ground_station || "${2:-}" == v5 ]] || { ground_setup_usage >&2; exit 2; }
       shift 2 ;;
@@ -42,7 +39,15 @@ if "$with_sitl" && [[ "$ROS_DISTRO" != jazzy ]]; then
   exit 1
 fi
 source "${project_root}/scripts/lib/build_dependencies.bash"
-build_ensure_control_dependencies
+ros_packages=("${GROUND_ROS_PACKAGES[@]}")
+if "$with_sitl"; then
+  build_ensure_control_dependencies
+  build_ensure_apt_packages util-linux mount iproute2
+  ros_packages+=("${SITL_ROS_PACKAGES[@]}")
+else
+  # 离线回放直接编译算法，仅需控制器依赖中的 Eigen。
+  build_ensure_apt_packages libeigen3-dev
+fi
 build_ensure_correction_dependencies
 build_ensure_apt_packages python3-dev
 
@@ -51,7 +56,7 @@ if [[ "$(dpkg-query -W -f='${Status}' libxcb-cursor0 2>/dev/null || true)" != 'i
   command sudo apt-get install -y --no-upgrade libxcb-cursor0
 fi
 
-for command in colcon cmake g++ python3; do
+for command in colcon cmake g++ python3 ros2; do
   command -v "${command}" >/dev/null 2>&1 || {
     echo "[ground-setup] required command is missing: ${command}" >&2
     exit 1
@@ -80,11 +85,8 @@ fi
 echo "[ground-setup] MediaMTX ${mediamtx_version}"
 
 cd "${project_root}"
-ONBOARD_WORKSPACE="${project_root}" ONBOARD_ROS_DISTRO="${ROS_DISTRO}" \
-  ./src/onboard_control/deploy/onboard_workspace.sh deps-check
-
 missing_packages=()
-for package in "${GROUND_ROS_PACKAGES[@]}"; do
+for package in "${ros_packages[@]}"; do
   ros2 pkg prefix "${package}" >/dev/null 2>&1 || missing_packages+=("${package}")
 done
 if ((${#missing_packages[@]} > 0)); then
@@ -97,7 +99,7 @@ if [[ ! -x "${project_root}/.venv/bin/python3" ]]; then
   echo "[ground-setup] creating project Python environment: .venv"
   python3 -m venv --system-site-packages "${project_root}/.venv"
 fi
-"${project_root}/.venv/bin/python3" -m pip install -r "$requirements"
+"${project_root}/.venv/bin/python3" -m pip install -r requirements-gui.txt
 ./scripts/ground/build_free_flight.sh
 # GPU drivers are host-specific; the relay can run with its software fallback.
 echo "[ground-setup] GPU video driver setup: video_service/deploy/GROUND_VIDEO_DEPLOYMENT.md"
@@ -110,18 +112,17 @@ echo "[ground-setup] GPU video driver setup: video_service/deploy/GROUND_VIDEO_D
   --cmake-args -DCMAKE_BUILD_TYPE=Release -DPython3_EXECUTABLE="${project_root}/.venv/bin/python3"
 
 runtime_source_setup "${project_root}/install/setup.bash"
+# 仅判定本轮测试结果，避免读取 build 中其他工作流遗留的报告。
 "${project_root}/.venv/bin/python3" -m colcon test \
   --base-paths src correction_service \
   --packages-select "${GROUND_BUILD_PACKAGES[@]}" \
-  --event-handlers console_direct+
-"${project_root}/.venv/bin/python3" -m colcon test-result --verbose
+  --return-code-on-test-failure --event-handlers console_direct+
 
 # 环境检查会创建 ROS 客户端。仅此进程走仿真域，由 RosSession 清除远端发现地址。
 ROS_DOMAIN_ID=231 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
   "${project_root}/.venv/bin/python3" ground_station.py --check-environment
 "${project_root}/.venv/bin/python3" -m ground_station_core.startup
 if "$with_sitl"; then
-  build_ensure_apt_packages util-linux mount iproute2
   bash visual_simulation/build_sitl.sh --source
   "${project_root}/.venv/bin/python" -m visual_simulation.sitl.versions
 fi

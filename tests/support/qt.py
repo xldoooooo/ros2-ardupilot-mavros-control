@@ -7,6 +7,7 @@ import time
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from unittest.mock import Mock
 
 # 必须在首次导入 Qt 前选择无显示服务平台，保证测试可在 CI/headless 运行。
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -30,6 +31,8 @@ from ground_station_core.models import (  # noqa: E402
 )
 from ground_station_core.process_manager import CleanupReport  # noqa: E402
 from ground_station_core.qt_ui.main_window import GroundStationWindow  # noqa: E402
+from ground_station_core.qt_ui.preview_scene import SceneFrame
+from ground_station_core.qt_ui.preview_tags import PreviewTags
 from ground_station_core.qt_ui.theme import STYLE_SHEET, apply_theme  # noqa: E402
 from ground_station_core.upstream.journal import RawFrameJournal  # noqa: E402
 from ground_station_core.upstream.mapping import (  # noqa: E402
@@ -169,7 +172,6 @@ class _FakeEnvironment:
         self.mode = "none"
         self.last_origin = None
         self.communication_tests = 0
-        self.preview_modes: list[str] = []
         self.cleanup_calls = 0
 
     def initialize_hardware(self, status, done) -> bool:
@@ -191,15 +193,6 @@ class _FakeEnvironment:
         status(LogLevel.INFO, "实机通讯零命令检测")
         done(True, "实机通讯链路检测通过；未发送命令")
         return True
-
-    def ensure_waypoint_preview(self, connection_mode: str) -> str:
-        """模拟仿真复用或实机独立 RViz 窗口。"""
-        self.preview_modes.append(connection_mode)
-        return (
-            "已复用仿真会话中的 RViz 窗口"
-            if connection_mode == "simulation"
-            else "已启动地面端独立实机 RViz 预览窗口"
-        )
 
     @staticmethod
     def cancel_hardware_communication_test() -> bool:
@@ -408,6 +401,15 @@ def _window(
         window.activateWindow()
         assert QTest.qWaitForWindowActive(window)
     return window, ros
+
+
+def _local_preview_sources(frame=None):
+    """隔离场景只消费本地数据。测试中不得创建宿主订阅。"""
+    scene = Mock(odin=None)
+    scene.refresh.return_value = frame or SceneFrame()
+    tags = PreviewTags()
+    tags.refresh = Mock()
+    return {"scene": scene, "tags": tags}
 
 
 def _connect_simulation(window: GroundStationWindow) -> None:

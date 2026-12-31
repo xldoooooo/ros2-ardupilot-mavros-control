@@ -5,23 +5,17 @@
 
 ## 桌面与构建依赖
 
-按 [ROS 2 Jazzy 安装说明](https://docs.ros.org/en/jazzy/Installation/Ubuntu-Install-Debs.html)配置软件源。地面站使用内置预览。需要精简桌面依赖时，可将 `ros-jazzy-desktop` 替换为 `ros-jazzy-ros-base ros-jazzy-cv-bridge ros-jazzy-image-transport`，其余依赖保持不变。
+按 [ROS 2 Jazzy 安装说明](https://docs.ros.org/en/jazzy/Installation/Ubuntu-Install-Debs.html)配置软件源。下列命令安装桌面地面站所需组件，包含内嵌预览。已有 ROS 桌面版也可沿用。
 
 ```bash
 sudo apt update
 sudo apt install -y git build-essential cmake pkg-config \
   python3-colcon-common-extensions python3-venv python3-dev python3-pytest \
   python3-opencv python3-numpy python3-yaml \
-  libopencv-dev libpcl-dev libusb-1.0-0-dev libssl-dev libyaml-cpp-dev \
-  libeigen3-dev nlohmann-json3-dev pybind11-dev libxcb-cursor0 \
-  ffmpeg v4l-utils geographiclib-tools \
-  ros-jazzy-desktop ros-jazzy-mavros ros-jazzy-mavros-extras \
-  ros-jazzy-ament-cmake-gtest ros-jazzy-ament-cmake-pytest \
-  ros-jazzy-eigen3-cmake-module ros-jazzy-pcl-conversions ros-jazzy-pybind11-vendor
-
-sudo /opt/ros/jazzy/lib/mavros/install_geographiclib_datasets.sh
-test -s /usr/share/GeographicLib/geoids/egm96-5.pgm \
-  || test -s /usr/local/share/GeographicLib/geoids/egm96-5.pgm
+  libopencv-dev libeigen3-dev pybind11-dev libxcb-cursor0 ffmpeg v4l-utils \
+  ros-jazzy-ros-base ros-jazzy-ament-cmake-python ros-jazzy-rosidl-default-generators \
+  ros-jazzy-geographic-msgs ros-jazzy-tf2-geometry-msgs ros-jazzy-tf2-ros \
+  ros-jazzy-visualization-msgs ros-jazzy-pybind11-vendor
 ```
 
 按[视频部署说明](../video_service/README.md#地面站视频依赖ubuntu-2404--amd64)安装目标架构的 MediaMTX。随后从项目仓库根目录执行：
@@ -32,14 +26,26 @@ bash scripts/ground/setup_ground_station.sh
 
 默认安装 `ground_station`，无需指定界面版本，也无需 RViz2 和 robot_state_publisher。
 
-安装脚本创建 `.venv`、原生构建基础 ROS 包、执行包级测试并安装桌面菜单入口。`correction_native` 使用 Ubuntu 的 `python3-opencv` 和匹配的开发头文件与动态库。`requirements-gui.txt` 限定 MAVProxy 版本，避免其 PyPI OpenCV 依赖覆盖系统绑定。
+安装脚本创建 `.venv`、构建接口、模型与校准相关的五个 ROS 包，执行包级测试并安装菜单入口。宿主无需构建机载控制器或 Odin 驱动。[GUI 依赖](../requirements-gui.txt)直接声明 `pymavlink`，用于遥测和 BIN 导入。`correction_native` 使用 Ubuntu 的 `python3-opencv` 和匹配的开发头文件与动态库。
 地面站安装同时构建[自由飞行离线预览](free-flight.md)的 C++ 扩展。已有地面站可单独运行 `bash scripts/ground/build_free_flight.sh` 后重开，机载端无需安装。
 
 GitHub 直连不可用时，可在与远端核对过 `main` 的开发机用 `git bundle create project.bundle main` 生成源码包，在目标用 `git clone -b main project.bundle <项目目录>` 安装，并把 `origin` 改回项目的 GitHub URL。构建仍在目标机执行。
 
 ## 媒体与本地仿真
 
-隔离飞行栈是可选组件。先准备本机的 `build/sitl/bin/arducopter` 和 `Tools/autotest/default_params/copter.parm`。在 ROS 2 Jazzy 上首次安装可执行 `bash scripts/ground/setup_ground_station.sh --with-sitl`。不需要旧 GPS 和旧演示启动链时，追加 `--without-mavproxy`，此时使用 [核心依赖](../requirements-gui-core.txt)，不安装 MAVProxy 和它依赖的 future。该选项不会卸载原有软件包。使用桌面右键的「隔离仿真」入口。
+本地仿真另需 ROS 2 Jazzy 和 [ArduPilot SITL](https://ardupilot.org/dev/docs/setting-up-sitl-on-linux.html)。新机可以在 ArduPilot 仓库运行 `./waf configure --board sitl`、`./waf copter`。运行时同一根目录只需 `build/sitl/bin/arducopter` 和 `Tools/autotest/default_params/copter.parm`。在 `config/host.local.env` 中设置 `ARDUPILOT_ROOT`，或使用项目同级的 `ardupilot`、`~/ardupilot`、`~/ArduPilot`、`/opt/ardupilot`、`/usr/local/src/ardupilot`。已有的 `GROUND_STATION_SIM_VEHICLE` 仅用于推导根目录。显式指定的目录缺文件时会报错。
+
+首次安装仿真时补充下面的依赖，然后使用 `--with-sitl` 一次构建地面站和隔离飞行栈。
+
+```bash
+sudo apt install -y nlohmann-json3-dev util-linux mount iproute2 geographiclib-tools \
+  ros-jazzy-ament-cmake-gtest ros-jazzy-libmavconn ros-jazzy-mavros \
+  ros-jazzy-mavros-extras ros-jazzy-mavros-msgs ros-jazzy-tf2 ros-jazzy-tf2-msgs
+sudo /opt/ros/jazzy/lib/mavros/install_geographiclib_datasets.sh
+test -s /usr/share/GeographicLib/geoids/egm96-5.pgm \
+  || test -s /usr/local/share/GeographicLib/geoids/egm96-5.pgm
+bash scripts/ground/setup_ground_station.sh --with-sitl
+```
 
 安装器可在无 Git 的源码目录重复运行。宿主只从 `src` 和 `correction_service` 发现构建包，忽略以往的隔离快照。安装中的 ROS 环境检查仅用域 231 和本机发现，不改现场配置。若最后的诊断只报命名空间权限不足，按[隔离仿真授权](#隔离仿真授权)处理后重跑诊断即可。
 
@@ -72,12 +78,11 @@ runtime_source_environment_file "$PWD/config/host.local.env"
 
 停用并结束隔离会话后可用 `sudo bash visual_simulation/install_sitl_profile.sh --remove` 卸载。升级时若启动器版本不符，先卸载再安装。文件被手工修改时脚本停止，先核实改动。权限不可用只影响隔离仿真，禁止回退至宿主 ROS 图。
 
-### 媒体服务与旧仿真
+### 桌面入口、媒体和可选规划
 
 - 更新本工作区原样生成的应用菜单可执行 `.venv/bin/python -m ground_station_core.startup`。右击图标选择「隔离仿真」，或直接运行 `bash scripts/ground/start_ground_station.sh --isolated-simulation`。用法见[原窗口启动](../visual_simulation/station.md#在原窗口启动)。默认菜单与登录自启仍按原配置启动。
 - 集中媒体接收、HTTP/FTP 与 RTSP 由独立的 `ground-media.service` 提供。运行 `bash video_service/deploy/install_ground_media.sh` 安装并启动。核对新生成的 `config/ground/media.json` 的媒体根与 `public_host`。GPU 准备和实际解码验收见[地面视频部署](../video_service/deploy/GROUND_VIDEO_DEPLOYMENT.md)。
-- 本地仿真需要桌面地面站之外的 [ArduPilot SITL](https://ardupilot.org/dev/docs/setting-up-sitl-on-linux.html)。按上游说明安装依赖并在目标机运行 `./waf configure --board sitl`、`./waf copter`。地面站会查找 `~/ardupilot`、项目同级 `ardupilot` 等目录下的 `Tools/autotest/sim_vehicle.py`，也可在 `config/host.local.env` 指定 `GROUND_STATION_SIM_VEHICLE`。若按上游说明使用独立虚拟环境，可同时用 `GROUND_STATION_MAVPROXY` 指向该环境的 `bin/mavproxy.py`，使仿真使用同一 Python 环境。
-- 仅旧避障演示需要另装独立 CPU 规划器。按[避障构建入口](../src/avoidance_bridge/README.md#构建与启动)准备项目同级 `dyn_small_obs_avoidance-ros2` 后，执行 `bash src/onboard_control/deploy/build_avoidance.sh`。仿真媒体样例目录见[仿真巡检说明](simulation-workflow.md#媒体与配置)。
+- 需要[原生规划](../visual_simulation/station.md#圆柱演示与执行路径)时，按[避障构建入口](../src/avoidance_bridge/README.md#构建与启动)准备同级 CPU 规划器及其依赖，再执行 `VISUAL_SIM_AVOIDANCE=1 bash visual_simulation/build_sitl.sh --source`。无图直线和视觉巡检均可单独运行。媒体样例路径见[仿真巡检说明](simulation-workflow.md#媒体与配置)。
 
 ## 启动与验收
 
@@ -85,4 +90,4 @@ runtime_source_environment_file "$PWD/config/host.local.env"
 
 新机在独立验收时可在 `config/host.local.env` 设置 `UPSTREAM_WS_AUTO_CONNECT=0`，待明确上位机地址与设备编号后再启用；实机自动连接在地面站顶栏设置。现场配置和凭据使用本机文件，入口见[配置索引](../config/README.md)。
 
-确认主窗口实际打开、媒体服务可下载或解码测试样本。隔离安装按[回环验收](simulation-acceptance.md)检查 SITL、MAVROS、机载控制模拟节点和两轮交付。仅安装旧链及独立规划器时另验避障演示。检查内嵌的[航线预览](ground-station-gui-validation.md#操作入口)。自动化回归按[测试说明](../tests/README.md)构建及运行。实机与生产上位机联调单独验收。
+确认主窗口实际打开、媒体服务可下载或解码测试样本。隔离安装按[回环验收](simulation-acceptance.md)检查 SITL、MAVROS、机载控制模拟节点和两轮交付。装有 CPU 规划器时另验[圆柱和执行路径](../visual_simulation/station.md#圆柱演示与执行路径)。检查内嵌的[航线预览](ground-station-gui-validation.md#操作入口)。自动化回归按[测试说明](../tests/README.md)构建及运行。实机与生产上位机联调单独验收。

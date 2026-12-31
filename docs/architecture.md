@@ -24,7 +24,7 @@
 | AprilTag 修正 | 下视图像与原始 Odin 数据配对、Tag 位姿估计、多 Tag 滑窗求解及修正事务 | [correction_service/](../correction_service/)、[correction_native/](../src/correction_native/) |
 | 机载视频 | 相机采集、推流、本地缓存、抓拍及上传队列；消费机载任务事件 | [onboard_video_node.py](../video_service/onboard_video_node.py)、[camera_service.py](../video_service/camera_service.py)、[onboard_media.py](../video_service/onboard_media.py) |
 | 地面媒体 | 接收原始流、去畸变、直播与录像、媒体索引及文件交付；独立于 GUI | [ground_media.py](../video_service/ground_media.py)、[ground_relay.py](../video_service/ground_relay.py)、[media_store.py](../video_service/media_store.py) |
-| SITL 与预览 | 编排本地 ArduPilot SITL、MAVROS、机载控制器与避障演示；RViz 显示模型和轨迹 | [environment.py](../ground_station_core/environment.py)、[guided_sim/](../src/guided_sim/) |
+| SITL 与预览 | 私有进程内启动飞控、MAVROS、机载控制、定位及可选规划。宿主读取本轮快照，保留独立机体模型与 TF | [会话](../visual_simulation/session.py)、[隔离栈](../visual_simulation/sitl/stack.py)、[guided_sim/](../src/guided_sim/) |
 
 ## 主要数据流
 
@@ -118,13 +118,13 @@ FPGA 模块是可移除的另一后端，内部仍包含 CPU 处理，真实求�
 
 机载有四个独立 systemd 服务。飞控服务监督 `MAVROS + Odin + extnav + onboard_control` 四组件；避障服务监督规划器、桥及后端管理器；视频、Tag 修正分别独立运行。独立服务的进程故障不通过 systemd 依赖停止飞控，但控制器会按任务需要处理定位、规划或校准不可用的状态。
 
-地面 GUI、`ground-media.service` 和本地 SITL/RViz 也有各自生命周期。GUI 通过 `environment.py` / `process_manager.py` 管理本地仿真与预览，正式实机连接不负责启动远端机载进程。服务模板见 [system/systemd/](../system/systemd/)，入口见 [scripts/onboard/](../scripts/onboard/)与 [scripts/ground/](../scripts/ground/)。
+地面 GUI、`ground-media.service` 和隔离 SITL 各自管理生命周期。`environment.py` 负责实机连接、检测和维护，`process_manager.py` 只管理本实例启动的进程。地面站通过 [Session](../visual_simulation/session.py) 终止仿真、核对落地并等待记录归档。正式实机连接不启动远端机载进程。服务模板见 [system/systemd/](../system/systemd/)，入口见 [scripts/onboard/](../scripts/onboard/) 和 [scripts/ground/](../scripts/ground/)。
 
 ## 配置、仿真与构建
 
 `config/aircraft.local.env` 选择 `uav001`、`uav002`、`uav003` 或 `simulation`；对应的 `config/aircraft/<编号>/` 保存控制、导航、安装外参、相机和规划参数。本机路径与依赖由 `host.local.env` 提供，地面媒体和上位机连接也使用本机配置。档案代表参数选择，不能据此假定设备装有全部相机或 FPGA；缺少硬件的独立功能可不部署。配置入口见 [配置索引](../config/README.md)。
 
-SITL 在地面机使用 ArduPilot 仿真替代真实 FCU，复用 MAVROS、`onboard_control` 和地面 ROS 客户端；`guided_sim` 提供预览及可选合成点云/避障演示。上位机仿真巡检使用样例媒体，自动校准以保持目标等待代替真实相机采样；它不验证实机视觉或真板求解。默认隔离为 domain 231 / LOCALHOST，实机默认 domain 0 / SUBNET。
+地面站、工作台和后台实验共用[隔离栈](../visual_simulation/sitl/stack.py)。ArduCopter SITL 接收模拟 Odin 和外部定位，复用 MAVROS、`onboard_control` 与地面 ROS 客户端。仿真 ROS 图仅在私有命名空间内使用域 231 / LOCALHOST，实机默认域 0 / SUBNET。上位机巡检使用样例媒体，默认无图、校准点保持 5 秒。视觉模式需虚拟图像与真实校准服务。原生规划按需加载，仿真不验证实机视觉或板卡。
 
 构建分为主 ROS 工作区、`drivers/odin`、外部 CPU 规划器、生产 extnav 工作区和可选 FPGA 工作区。它们通过生成接口与 overlay 连接。跨架构设备各自原生构建。构建入口见 [机载部署](../src/onboard_control/deploy/ONBOARD_DEPLOYMENT.md)，验证选择见 [tests/README.md](../tests/README.md)。
 

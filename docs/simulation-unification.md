@@ -1,6 +1,6 @@
 # 地面站与仿真系统合并方案及开发计划
 
-**P6 默认入口已切到原窗口隔离仿真。** 本文统一维护合并范围、开发顺序和验收条件。分阶段结果见[验收记录](simulation-acceptance.md)，保留项与调用方见[旧链清单](simulation-legacy.md)。当前用法见[巡检协议与媒体](simulation-workflow.md)、[原窗口隔离仿真与巡检](../visual_simulation/station.md)和[综合工作台](../visual_simulation/workbench/README.md)。[早期整合计划](simulation-integration-plan.md)仅供查阅历史验收。
+**P5、P6 已统一原窗口、科研操作与隔离执行栈。** 本文统一维护合并范围、开发顺序和验收条件。分阶段结果见[验收记录](simulation-acceptance.md)，保留项与调用方见[旧链清单](simulation-legacy.md)。当前用法见[巡检协议与媒体](simulation-workflow.md)、[原窗口隔离仿真与巡检](../visual_simulation/station.md)和[综合工作台](../visual_simulation/workbench/README.md)。[早期整合计划](simulation-integration-plan.md)仅供查阅历史验收。
 
 **第一阶段交付 P0～P4。** 操作者在原 `ground_station` 窗口启动一次隔离 SITL，即可手动操纵、编辑并执行航点、接收上位机巡检、连续完成两轮样例交付，最后在原窗口终止会话。默认直线飞行、校准点停留 5 秒、使用样例媒体，无需虚拟相机、GPU、UE、规划器或板卡。
 
@@ -8,7 +8,7 @@
 
 ## 范围与操作方式
 
-原窗的[切换适配](../ground_station_core/qt_ui/simulation_session.py)、[设置预检](../visual_simulation/station_settings.py)和[上位机巡检](../visual_simulation/station.md#原窗口上位机巡检)已接入。普通窗口点「启动仿真」进入设置。桌面右键操作及 `--isolated-simulation` 从启动即隔离现场自动连接。可选[核心安装](ground-station-deployment.md#媒体与本地仿真)不要求 MAVProxy。[科研装配、寻码与扰动](../visual_simulation/station.md#视觉和科研操作)已接入原窗口，CLI `station` 复用同一入口。
+原窗的[切换适配](../ground_station_core/qt_ui/simulation_session.py)、[设置预检](../visual_simulation/station_settings.py)和[上位机巡检](../visual_simulation/station.md#原窗口上位机巡检)已接入。普通窗口点「启动仿真」进入设置。桌面右键操作及 `--isolated-simulation` 从启动即隔离现场自动连接。[安装脚本](ground-station-deployment.md#媒体与本地仿真)通过 `--with-sitl` 增建隔离飞行栈。[科研装配、寻码与扰动](../visual_simulation/station.md#视觉和科研操作)已接入原窗口，CLI `station` 复用同一入口。
 
 | 场景 | 目标行为 |
 | --- | --- |
@@ -23,7 +23,7 @@
 
 ## 架构与职责
 
-现有[轻量入口](../ground_station_core/environment.py)在宿主启动 `sim_vehicle.py`、MAVProxy 和 ROS，具备完整上位机业务。[隔离入口](../visual_simulation/station.py)从 P5 起统一复用原站窗口，提供离线科研与上位机巡检两种运行方式。同为 ROS 域 231 的宿主与私有网络不共享发现，宿主只通过已有本地控制通道访问仿真。
+[实机环境](../ground_station_core/environment.py)负责连接、通讯检测和维护。[原窗口仿真](../visual_simulation/station.py)在同一窗口提供离线科研和上位机巡检。仿真 ROS 图只在私有网络中运行，宿主通过本地控制通道发送冻结请求，读取本会话的状态和记录。后台实验和地面站共用一个[隔离启动器](../visual_simulation/sitl/isolation.py)。
 
 ```text
 ground_station 原窗口 ── 航线编辑、任务编排、上位机与媒体
@@ -146,14 +146,13 @@ P0 后可并行准备 P1 和 P2。P2 可独立验证无图物理链，合入主�
 
 **合并后大刀阔斧删除冗余，清理属于交付范围。** 每次迁移先清点调用方，保留等价测试。替代路径通过验收后，在同一阶段以独立提交删除失去用途的代码、开关、依赖、脚本、测试夹具和说明。P6 核对剩余项。禁止长期保留两套启动器、界面、状态机或自动降级分支。
 
-| 必删对象 | 删除时机与保留边界 |
+| 退役对象 | 替代与保留边界 |
 | --- | --- |
-| 子窗 `_send_waypoints` 临时写入 `Session.tags` 的逻辑、[旧客户端跳过确认代次的分支](../ground_station_core/waypoint_confirmation.py) | 各入口都能随请求传递冻结的航线表和授权代次后，删除旁路。回归覆盖改线、切换客户端和失权重获，缺少必要授权时拒绝执行 |
-| 轻量与综合二选一菜单、隐藏和恢复父窗的 `choose_session`、重复的 `StationWindow` 与 `_Offline` 替身 | 原窗口承接独有功能、禁用规则和离线语义后删除。CLI `station` 保留参数并调用同一窗口，`watch` 仍只读 |
-| [EnvironmentInitializer](../ground_station_core/environment.py) 的宿主 `_simulation_workflow`、专属参数拼装与等待逻辑 | 新链业务及旧依赖方完成迁移后删除。保留实机连接、恢复维护、被动通信检查、取消和共享进程监督 |
-| `_start_simulation_avoidance_demo`、[旧演示启动文件](../src/guided_sim/launch/avoidance_demo.launch.py)及重复扫描 | 第一阶段保留仍有消费者的旧演示。后续将[圆柱触发与手动增删](../src/guided_sim/scripts/simulation_obstacles.py)、遮挡和未知区语义迁入独立场景，验证单一扫描源、显示与碰撞几何后删除重复实现。保留 `guided_sim` 的其他用途 |
-| MAVProxy 查找和专属依赖、旧进程匹配、启动壳清理分支、临时切换开关 | 查清原生 GPS、控制台、UDP、WSL、安装与外部压测脚本的实际使用。迁移必要消费者后连同无引用配置、打包项和文档一起删除 |
-| [旧链验证脚本](../visual_simulation/validate_original.sh)、[旧门控](../visual_simulation/sitl/legacy_gate.py)和[旧避障专项](../tests/flight/sitl_avoidance_scenarios.py)中绑定旧启动器的部分 | 把最小安装、端点归属、控制保护、场景和故障断言迁到新入口，再删失效工具。不得靠删测试消除回归 |
+| 子窗写入 `Session.tags`、跳过确认代次、独立控制窗口与选择菜单 | [航点提交](../ground_station_core/waypoint_submission.py)冻结表与授权。原窗口承担所有操作，`station` 复用该窗口，`watch` 只读 |
+| 宿主飞控、参数拼装和独立等待逻辑 | [隔离栈](../visual_simulation/sitl/stack.py)运行 ArduCopter、模拟 Odin、定位桥和机载控制。实机连接、恢复维护、被动检测、取消与本实例进程监督保留 |
+| 宿主演示、重复射线、障碍话题、静态预览表 | [独立圆柱场景](../visual_simulation/station.md#圆柱演示与执行路径)使用一个扫描源。预览读取会话几何、执行路径与有效算法表。模型、TF 及实机订阅保留 |
+| MAVProxy、专属依赖、旧进程匹配及启动壳兜底清扫 | [外部调用方](simulation-legacy.md)使用原窗口和 CLI 转发。遥测直连，结束时仅回收本次启动的进程 |
+| 旧链验证脚本、旧端点检查和专属测试夹具 | 由[端点归属](../visual_simulation/sitl/isolation.py)、[双轮交付](../tests/runtime/replay_station_inspection.py)、[八个场景](../tests/flight/sitl_avoidance_scenarios.py)及无 Git 安装复测接替 |
 
 - **收尾标准。** 逐项检查源码引用、安装清单、桌面与 CLI 入口、实际进程树。删除前后运行同一验收集。暂留项必须写清唯一用途、具体调用方、替代路径及删除条件。最终日常入口只有一个仿真按钮，自动与手动共用一套启动实现。用最小安装验证无旧启动器、无 MAVProxy 专属依赖也能完成首版验收。
 - **保留范围。** 定时校准、样例媒体、科研回环对端、离线预测、工作台、`batch`、`sample`、旧 `v5` 记录、单廊及多廊布局、BIN 和视频回放都有独立用途。代码清理不删除用户配置、实飞资料、原片或历史记录。
@@ -167,10 +166,10 @@ P0 后可并行准备 P1 和 P2。P2 可独立验证无图物理链，合入主�
 - 先在 NVIDIA 工作站验证，再核对 HP、mini2 无 UE 环境和 HZ WSL 既有流程。统一外部定位替换原生 SITL 定位后，对照同机同场景的启动耗时、待机和飞行资源、写盘量、状态间隔、租约、位置误差和任务结果。记录差异和未覆盖项。串机、漏回执、观察导致控制超时或现场数据被改写均阻止切换。
 - 按[测试指南](../tests/README.md)和[影响映射](../tests/impact.py)覆盖实际消费者，新增契约测试并更新映射。跨模块最终合入前运行全量及上述运行场景。实机边界先用替身、录制快照和 BIN 验证。**实机解锁和起飞只能由用户手动执行，仿真和台架不能替代实飞验收。**
 
-以下两组在评审时分别通过 71 和 45 项，仅覆盖现有组件和部分回环通信，尚未验证合并后的 SITL、UE 或硬件。
+评审时两组历史基线分别通过 71 和 45 项。下列复测命令已换用隔离圆柱测试，数量以当前用例为准。完整飞行和安装验收见[验收记录](simulation-acceptance.md)。
 
 ```bash
-bash tests/run.sh --tests tests/runtime/test_station_workflow.py tests/runtime/test_simulation_avoidance.py \
+bash tests/run.sh --tests tests/runtime/test_station_workflow.py tests/visual_simulation/test_cylinder.py \
   tests/upstream/test_simulation_media.py tests/upstream/test_station_routing.py \
   tests/visual_simulation/test_station.py tests/visual_simulation/test_ue_bridge.py
 bash tests/run.sh --tests tests/visual_simulation/test_sitl.py tests/visual_simulation/test_sitl_cleanup.py \

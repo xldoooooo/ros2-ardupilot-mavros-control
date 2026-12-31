@@ -57,6 +57,7 @@ from tests import run
         ("ground_station_core/waypoint_submission.py", {"ground-gui", "waypoints", "route-upload"}),
         ("ground_station_core/waypoint_coordinates.py", {"ground-gui", "waypoints", "flight"}),
         ("examples/route-with-tags.csv", {"waypoints", "correction"}),
+        ("tests/flight/sitl_avoidance_scenarios.py", {"flight", "visual_simulation"}),
         ("examples/waypoints-example.csv", {"waypoints"}),
         ("ground_station_core/route_tag_upload.py", {"waypoints", "flight", "correction"}),
         ("ground_station_core/qt_ui/waypoint_panel.py", {"waypoint-gui"}),

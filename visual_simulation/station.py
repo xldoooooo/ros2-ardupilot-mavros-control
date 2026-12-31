@@ -105,7 +105,6 @@ class _Tags(PreviewTags):
             return
         try:
             path = self.session.path / "config/correction/tag_pose.csv"
-            self._simulation = True
             if self.source != str(path) or self.modified != path.stat().st_mtime_ns:
                 self.table = _read_tags(path)
                 self.modified = path.stat().st_mtime_ns

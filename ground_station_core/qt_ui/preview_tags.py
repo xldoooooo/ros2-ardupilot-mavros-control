@@ -1,4 +1,4 @@
-"""只读航线预览的实机标记表、仿真示例与坐标依据。独立于校准窗口的编辑草稿。"""
+"""只读航线预览的实机标记表与坐标依据。独立于校准窗口的编辑草稿。"""
 
 from __future__ import annotations
 
@@ -6,14 +6,11 @@ import queue
 import threading
 from typing import TYPE_CHECKING
 
-from ..config import HARDWARE_DOMAIN_ID, PROJECT_ROOT, SIMULATION_DOMAIN_ID
+from ..config import HARDWARE_DOMAIN_ID
 from ..models import VehicleSnapshot
 
 if TYPE_CHECKING:
     from correction_service.config import TagPose
-
-# 仅给 ground_station 的 SITL 画布提供示意点，不写入仿真校准服务或飞机配置。
-_SIMULATION_TAGS = PROJECT_ROOT / "examples" / "sitl-preview-tags.csv"
 
 # extnav 对有效修正的实际水平参考。任务高度仍是 FCU local。
 _TAG_XY = "tag_world_xy_local_z"
@@ -80,7 +77,6 @@ class PreviewTags:
         self.source = ""
         self.reason = "未读取"
         self._client = None
-        self._simulation = False
         self._key = None
         self._error = ""
         self._responses = queue.SimpleQueue()
@@ -94,7 +90,6 @@ class PreviewTags:
         """抛弃回调队列本身，防止相同版本重新读取时收到上次请求的结果。"""
         self.table = {}
         self.source = ""
-        self._simulation = False
         self._key = None
         self._error = ""
         self._responses = queue.SimpleQueue()
@@ -106,38 +101,15 @@ class PreviewTags:
             self._client = None
         self.invalidate()
 
-    def _load_simulation(self) -> None:
-        """仿真只读取一次示例表，可用标记表的刷新按钮重读。"""
-        if self._simulation:
-            return
-        self.close()
-        self._simulation = True
-        try:
-            from correction_service.config import parse_tag_csv
-
-            self.table = parse_tag_csv(_SIMULATION_TAGS.read_text(encoding="utf-8-sig"))
-        except (ImportError, OSError, ValueError) as exc:
-            self.reason = f"SITL 标记表示例不可用 · {exc}"
-            return
-        self.source = str(_SIMULATION_TAGS)
-        self.reason = "未对齐 · SITL 示例"
-
     def refresh(self, snapshot: VehicleSnapshot, mode: str, domain_id: int | None) -> None:
-        """仿真表仅在明确的仿真域与 odom 下显示，实机绝不以示例补齐。"""
-        if mode == "simulation" and domain_id == SIMULATION_DOMAIN_ID and snapshot.navigation_frame == "odom":
-            self._load_simulation()
-            return
-        if self._simulation:
-            self.close()
-        if mode not in ("hardware", "simulation"):
+        """仅在已核对通信域的实机 odom 会话读取服务的有效表。"""
+        if mode != "hardware":
             reason = "需启动仿真或连接实机"
         elif snapshot.navigation_frame != "odom":
             reason = "map 不支持 Tag 校准"
-        elif mode == "simulation":
-            reason = "未核对仿真通信域"
         elif not snapshot.onboard_available or not snapshot.connected or snapshot.endpoint_conflict:
             reason = "飞机连接不可用或冲突"
-        elif domain_id != HARDWARE_DOMAIN_ID:
+        elif type(domain_id) is not int or domain_id != HARDWARE_DOMAIN_ID:
             reason = "未核对通信域"
         else:
             reason = ""

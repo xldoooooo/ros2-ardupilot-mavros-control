@@ -70,36 +70,26 @@ def _select_ui(arguments: list[str]) -> tuple[str, list[str]]:
 
 def main() -> None:
     """自动加载工作空间后创建 Qt 应用和地面站主窗口。"""
+    # 升级前已启动的旧壳在退出时还会调用此参数，不能因此重新开窗或连接现场。
+    if "--cleanup-local-processes" in sys.argv[1:]:
+        return
+
     try:
         ensure_workspace_environment(Path(__file__))
     except WorkspaceBootstrapError as error:
         print(f"[GS] {error}", file=sys.stderr, flush=True)
         raise SystemExit(2) from error
 
-    # 启动脚本的父级兜底入口只扫描并终止本项目本机进程，不创建 Qt/ROS 客户端。
-    if "--cleanup-local-processes" in sys.argv[1:]:
-        from ground_station_core.process_manager import ProcessSupervisor
-
-        report = ProcessSupervisor().terminate_all()
-        if not report.success:
-            print(
-                "[GS] local process cleanup failed: "
-                f"remaining={report.remaining}, errors={report.errors}",
-                file=sys.stderr,
-                flush=True,
-            )
-            raise SystemExit(5)
-        return
-
     # 该只读诊断入口供安装检查和未 source shell 回归使用，不创建窗口。
     if "--check-environment" in sys.argv[1:]:
         import guided_interfaces.msg  # noqa: F401
         import rclpy
 
+        from ground_station_core.config import SIMULATION_DISCOVERY_RANGE, SIMULATION_DOMAIN_ID
         from ground_station_core.ros_controller import GroundStationRosController
 
         controller = GroundStationRosController(source_id="environment-check")
-        controller.start(timeout=5.0)
+        controller.start(timeout=5.0, domain_id=SIMULATION_DOMAIN_ID, discovery_range=SIMULATION_DISCOVERY_RANGE)
         if not controller.ready:
             error = controller.error or "ROS 2 客户端未就绪"
             controller.stop()

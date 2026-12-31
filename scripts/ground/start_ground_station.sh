@@ -51,44 +51,23 @@ fi
 echo "[ground-startup] ROS=${ROS_DISTRO:-unknown}, Python=${preferred_python}"
 echo "[ground-startup] starting ground station on ROS domain ${ROS_DOMAIN_ID}"
 
-# 正常退出由 GUI 收尾。启动壳与它的兜底清理进程共享本轮标记，不接管其他任务。
-read -r ROS2_ARDUPILOT_LAUNCH_ID < /proc/sys/kernel/random/uuid
-export ROS2_ARDUPILOT_LAUNCH_ID
-
-cleanup_local_processes() {
-  local gui_status=$?
-  local cleanup_status=0
-  trap - EXIT
+# 仅通知本次 GUI 一次。由所属会话完成落地、回执结算和归档，不扫描其他进程。
+wait_for_ground_station_shutdown() {
+  local status="$1"
   trap '' HUP INT QUIT TERM
-
-  # 若壳收到信号，通知 GUI 一次。落地、回执结算及归档的超时由所属会话管理。
   if [[ -n "${gui_pid:-}" ]]; then
     kill -TERM "${gui_pid}" 2>/dev/null || true
     wait "${gui_pid}" 2>/dev/null || true
   fi
-
-  "${preferred_python}" \
-    "${project_root}/ground_station.py" --cleanup-local-processes \
-    || cleanup_status=$?
-  if ((gui_status == 0 && cleanup_status != 0)); then
-    gui_status=${cleanup_status}
-  fi
-  exit "${gui_status}"
+  exit "${status}"
 }
 
-trap cleanup_local_processes EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 131' QUIT
-trap 'exit 143' TERM
+trap 'wait_for_ground_station_shutdown 129' HUP
+trap 'wait_for_ground_station_shutdown 130' INT
+trap 'wait_for_ground_station_shutdown 131' QUIT
+trap 'wait_for_ground_station_shutdown 143' TERM
 
 gui_pid=""
 "${preferred_python}" "${project_root}/ground_station.py" "$@" &
 gui_pid=$!
-if wait "${gui_pid}"; then
-  gui_status=0
-else
-  gui_status=$?
-fi
-gui_pid=""
-exit "${gui_status}"
+wait "${gui_pid}"

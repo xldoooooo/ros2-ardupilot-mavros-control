@@ -44,11 +44,11 @@ def host_issues():
                 capture_output=True, text=True, check=False,
             )
             if probe.returncode:
-                missing.append(f"隔离工作进程 {worker} 无法加载 pymavlink，请核对 requirements-gui-core.txt")
+                missing.append(f"隔离工作进程 {worker} 无法加载 pymavlink，请核对 requirements-gui.txt")
         except OSError as exc:
             missing.append(f"隔离工作进程解释器不可用 · {exc}")
     if find_spec("pymavlink") is None:
-        missing.append("宿主缺少 pymavlink，请在地面站 Python 环境安装 requirements-gui-core.txt")
+        missing.append("宿主缺少 pymavlink，请在地面站 Python 环境安装 requirements-gui.txt")
     for tool in ("unshare", "mount", "ip", "ss"):
         if not shutil.which(tool, path="/usr/local/bin:/usr/bin:/bin"):
             missing.append(f"缺少 {tool}，请检查 util-linux、mount 和 iproute2")

@@ -280,6 +280,7 @@ def test_tag_save_accepted_is_not_waypoint_authority(tag_request, tmp_path, boun
 
 @pytest.mark.parametrize(("action", "backend", "grant", "allowed"), [
     ("hide_tags", "opencv", 45, True), ("camera_stop", "opencv", 45, True),
+    ("hide_tags", "ue", 45, False), ("camera_stop", "ue", 45, True),
     ("hide_tags", "none", 45, False), ("camera_stop", "none", 45, False),
     ("odin_outage", "none", 45, True), ("odin_outage", "opencv", 46, False),
 ])
@@ -291,7 +292,7 @@ def test_station_injection_uses_the_authorized_session_and_source_clock(pair, ac
     if backend == "none":
         mission.options.update(correction="off", tag_search=False)
     mission.rec.manifest["experiment"] = mission.options
-    feed.ue = False
+    feed.ue = backend == "ue"
     feed.schedule = Schedule(mission.rec)
     server.next_frame = float("inf")
     ticket = client._send("inject", action=action, duration_s=2)
@@ -301,7 +302,10 @@ def test_station_injection_uses_the_authorized_session_and_source_clock(pair, ac
         server.run()
     server.stop()
     client._accept(packets.receive(client.channel))
-    assert client.wait_for_result(ticket, 0).success is allowed
+    result = client.wait_for_result(ticket, 0)
+    assert result.success is allowed
+    if backend == "ue" and action == "hide_tags":
+        assert "UE" in result.message
     assert not feed.schedule.until
     feed.schedule.tick(25., .5, 0)
     assert feed.schedule.until == ({action: 27.} if allowed else {})

@@ -10,6 +10,7 @@ from xml.etree import ElementTree
 
 import pytest
 import yaml
+from packaging.requirements import Requirement
 
 from ground_station_core.config import PROJECT_ROOT
 from tests.support.stack_processes import stop_stack
@@ -910,8 +911,7 @@ def test_ground_setup_is_checkout_relative_and_never_contacts_hardware() -> None
     assert "runtime_detect_ros_setup" in script
     assert 'project_root}/.venv' in script
     assert '"${GROUND_BUILD_PACKAGES[@]}"' in script
-    assert "guided_interfaces onboard_control guided_sim" in (
-        PROJECT_ROOT / "scripts/lib/build_dependencies.bash").read_text()
+    assert "onboard_workspace.sh" not in script
     assert "--symlink-install" not in script
     assert "ground_station.py --check-environment" in script
     assert "[ground-setup]" in script
@@ -939,8 +939,15 @@ def test_ground_setup_is_checkout_relative_and_never_contacts_hardware() -> None
         assert forbidden not in script
 
 
+def test_ground_station_has_one_standalone_dependency_list() -> None:
+    """隔离飞控遥测及 BIN 回放所用的 pymavlink 必须是显式依赖。"""
+    requirements = (PROJECT_ROOT / "requirements-gui.txt").read_text().splitlines()
+    packages = {Requirement(line).name.lower() for line in requirements if line and not line.startswith("#")}
+    assert packages == {"pyside6", "pymavlink", "websockets", "pyyaml", "av"}
+
+
 def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None:
-    """用隔离命令替身运行完整安装入口，确认无 RViz 环境仍可安装 ground_station。"""
+    """用命令替身区分无 Git 宿主部署和按需构建的隔离飞行栈。"""
     def write_script(relative: str, content: str):
         path = tmp_path / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -954,7 +961,7 @@ def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None
     write_script("scripts/lib/runtime_common.bash", """
         runtime_source_environment_file() { :; }
         runtime_detect_ros_setup() { echo fake; }
-        runtime_source_setup() { export ROS_DISTRO=jazzy; }
+        runtime_source_setup() { export ROS_DISTRO="$DISTRO"; }
         dpkg-query() { echo 'install ok installed'; }
         ros2() {
             echo "$3" >> "$PROBES"
@@ -963,11 +970,7 @@ def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None
     """)
     write_script("scripts/lib/build_dependencies.bash",
                  (PROJECT_ROOT / "scripts/lib/build_dependencies.bash").read_text() + """
-        build_ensure_control_dependencies() { :; }
-        build_ensure_correction_dependencies() { :; }
-    """)
-    write_script("src/onboard_control/deploy/onboard_workspace.sh", """
-        [[ "$1" == deps-check && "$ONBOARD_WORKSPACE" == "$PWD" && "$ONBOARD_ROS_DISTRO" == jazzy ]]
+        build_ensure_apt_packages() { echo "apt $*"; }
     """)
     python = write_script(".venv/bin/python3", """
         set -e
@@ -978,6 +981,9 @@ def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None
         fi
         [[ "$GROUND_STATION_HARDWARE_DOMAIN_ID" == 37 ]]
         echo "$*"
+        if [[ "$*" == "-m colcon test "* && "$*" == *" --return-code-on-test-failure "* ]]; then
+            exit "$TEST_STATUS"
+        fi
     """)
     (python.parent / "python").symlink_to(python)
     write_script("visual_simulation/build_sitl.sh", 'echo "build_sitl.sh $*"')
@@ -992,34 +998,42 @@ def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None
 
     probes = tmp_path / "probes"
 
-    def run_setup(*args: str, missing: str = ""):
+    def run_setup(*args: str, missing: str = "", distro: str = "jazzy", test_status: int = 0):
         probes.write_text("")
         return subprocess.run(
             ["/bin/bash", str(setup), *args], capture_output=True, text=True, check=False,
-            env={"PATH": str(commands), "PROBES": str(probes), "MISSING": missing,
+            env={"PATH": str(commands), "PROBES": str(probes), "MISSING": missing, "DISTRO": distro,
+                 "TEST_STATUS": str(test_status),
                  "ROS_DOMAIN_ID": "37", "ROS_AUTOMATIC_DISCOVERY_RANGE": "SUBNET",
                  "GROUND_STATION_HARDWARE_DOMAIN_ID": "37"},
         )
 
     result = run_setup("--ui", "ground_station", missing="rviz2")
     assert result.returncode == 0, result.stderr
-    assert probes.read_text().splitlines() == ["tf2_ros"]
+    ground = set(probes.read_text().splitlines())
+    assert {"tf2_ros", "tf2_geometry_msgs", "geographic_msgs", "visualization_msgs"} <= ground
+    assert ground.isdisjoint({"rviz2", "pcl_conversions", "mavros", "mavros_extras", "libmavconn"})
+    assert "libeigen3-dev" in result.stdout and "pybind11-dev" in result.stdout
+    assert "nlohmann-json3-dev" not in result.stdout and "iproute2" not in result.stdout
     assert "ground_station.py --check-environment" in result.stdout
-    assert "-m pip install -r requirements-gui.txt" in result.stdout
     assert "build_sitl.sh" not in result.stdout
-    minimal = run_setup("--without-mavproxy")
-    isolated = run_setup("--with-sitl", "--without-mavproxy")
-    for completed in (minimal, isolated):
-        assert completed.returncode == 0, completed.stderr
-        assert "-m pip install -r requirements-gui-core.txt" in completed.stdout
-        assert "-m pip install -r requirements-gui.txt" not in completed.stdout
-    assert "build_sitl.sh" not in minimal.stdout
+    isolated = run_setup("--with-sitl")
+    assert isolated.returncode == 0, isolated.stderr
+    flight = set(probes.read_text().splitlines()) - ground
+    assert {"libmavconn", "mavros", "mavros_extras", "mavros_msgs"} <= flight
+    assert "pcl_conversions" not in flight
+    assert "nlohmann-json3-dev" in isolated.stdout and "iproute2" in isolated.stdout
     assert "build_sitl.sh --source\n-m visual_simulation.sitl.versions\n" in isolated.stdout
+    failed = run_setup("--with-sitl", test_status=1)
+    assert failed.returncode == 1
+    assert "ground_station.py --check-environment" not in failed.stdout and "build_sitl.sh" not in failed.stdout
     assert "start_ground_station.sh" in result.stdout and "v5" not in result.stdout.lower()
+    assert run_setup("--with-sitl", missing="mavros").returncode == 1
+    assert run_setup("--with-sitl", distro="humble").returncode == 1
     assert run_setup("--ui", "v5", missing="tf2_ros").returncode == 1
-    default = run_setup(missing="rviz2")
+    default = run_setup(missing="mavros", distro="humble")
     assert default.returncode == 0, default.stderr
-    assert probes.read_text().splitlines() == ["tf2_ros"]
+    assert set(probes.read_text().splitlines()) == ground
     missing = run_setup(missing="tf2_ros")
     assert missing.returncode == 1
     assert missing.stderr.splitlines() == [
@@ -1029,15 +1043,14 @@ def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None
     assert run_setup("--ui", "legacy").returncode == 2
     assert not probes.read_text()
     selection = ("--base-paths src correction_service "
-                 "--packages-select guided_interfaces onboard_control guided_sim "
-                 "correction_interfaces correction_native correction_service")
-    for completed in (result, default, minimal, isolated):
-        assert completed.returncode == 0, completed.stderr
+                 "--packages-select guided_interfaces correction_interfaces guided_sim "
+                 "correction_native correction_service")
+    for completed in (result, default, isolated):
+        assert "-m pip install -r requirements-gui.txt" in completed.stdout
         assert [line for line in completed.stdout.splitlines() if line.startswith("-m colcon")] == [
             f"-m colcon build {selection} --parallel-workers 6 --cmake-args "
             f"-DCMAKE_BUILD_TYPE=Release -DPython3_EXECUTABLE={tmp_path}/.venv/bin/python3",
-            f"-m colcon test {selection} --event-handlers console_direct+",
-            "-m colcon test-result --verbose",
+            f"-m colcon test {selection} --return-code-on-test-failure --event-handlers console_direct+",
         ]
     assert run_setup("--ui", "unknown").returncode == 2
     assert not probes.read_text()

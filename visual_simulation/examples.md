@@ -32,7 +32,7 @@ d=$v/local/examples/tag13
 
 ## 从本机飞控日志生成轨迹和画面
 
-导入依赖 `pymavlink`，项目 GUI 环境的 MAVProxy 已包含此依赖。仅离线导入可在项目虚拟环境安装 `pymavlink`。用本机 ArduPilot DataFlash BIN，`--list` 只列航次，`--flight 1` 选第一段，`--all` 生成全部可用航次。可将 `tag13` 换成已重建的[现场底图 field](field/README.md)。
+导入依赖 `pymavlink`，[地面站依赖](../requirements-gui.txt)已包含此包。仅离线导入可在项目虚拟环境安装 `pymavlink`。用本机 ArduPilot DataFlash BIN，`--list` 只列航次，`--flight 1` 选第一段，`--all` 生成全部可用航次。可将 `tag13` 换成已重建的[现场底图 field](field/README.md)。
 
 ```bash
 log=/path/to/00000045.BIN

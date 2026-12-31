@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import os
-from dataclasses import replace
-from pathlib import Path
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -16,12 +14,9 @@ from ground_station_core.config import (
     HARDWARE_DISCOVERY_RANGE,
     HARDWARE_DOMAIN_ID,
     INTERFACE_VERSION,
-    PROJECT_ROOT,
-    SIMULATION_DISCOVERY_RANGE,
-    SIMULATION_DOMAIN_ID,
 )
 from ground_station_core.environment import EnvironmentInitializer, _PreflightFailed
-from ground_station_core.event_log import EventLog, LogLevel
+from ground_station_core.event_log import EventLog
 from ground_station_core.models import VehicleSnapshot
 from ground_station_core.process_manager import CleanupReport, ProcessSupervisor
 
@@ -42,7 +37,7 @@ class _TrackingSupervisor:
         return SimpleNamespace(returncode=0, stdout="/tmp/guided_interfaces")
 
     def terminate_all(self) -> CleanupReport:
-        """模拟完整连接前的本地仿真清理。"""
+        """模拟本实例显式托管的进程收尾。"""
         self.terminate_calls += 1
         if self.forbid_process_calls:
             raise AssertionError("通讯检测不得启动或停止任何进程")
@@ -62,43 +57,6 @@ class _BlockingSupervisor(_TrackingSupervisor):
         self.entered.set()
         assert self.release.wait(2.0)
         return CleanupReport(managed_stopped=4)
-
-
-class _SimulationSupervisor(_TrackingSupervisor):
-    """验证仿真依赖并行检查及各受管进程的启动顺序。"""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.package_barrier = threading.Barrier(4)
-        self.packages: list[str] = []
-        self.mavproxy_probes = 0
-        self.start_calls: list[tuple[str, tuple[str, ...]]] = []
-        self.start_kwargs: dict[str, dict[str, object]] = {}
-        self.sequence: list[str] = []
-        self.log_directory = Path("/tmp/task13-simulation-test")
-
-    def run_checked(self, command, **_kwargs) -> object:
-        """四个检查必须同时到达屏障，串行实现会在此测试失败。"""
-        argv = tuple(str(part) for part in command)
-        if Path(argv[0]).name == "mavproxy.py":
-            self.mavproxy_probes += 1
-            return SimpleNamespace(returncode=0, stdout="MAVProxy Version: test")
-        package = argv[-1]
-        self.packages.append(package)
-        self.package_barrier.wait(timeout=2.0)
-        return SimpleNamespace(returncode=0, stdout=f"/tmp/{package}")
-
-    def start(self, name, command, **kwargs) -> object:
-        """记录启动命令并返回始终存活的轻量进程记录。"""
-        argv = tuple(str(part) for part in command)
-        self.start_calls.append((str(name), argv))
-        self.start_kwargs[str(name)] = dict(kwargs)
-        self.sequence.append(f"start:{name}")
-        return SimpleNamespace(
-            name=str(name),
-            running=True,
-            log_path=Path(f"/tmp/{name}.log"),
-        )
 
 
 class _DiagnosticRos:
@@ -170,10 +128,6 @@ class _DiagnosticRos:
     def request_takeoff(*_args) -> int:
         raise AssertionError("通讯检测不得发送起飞指令")
 
-    @staticmethod
-    def mark_environment_stopped() -> None:
-        raise AssertionError("通讯检测不得改变环境状态")
-
 
 class _FullConnectionRos:
     """记录完整实机连接应恢复的租约、维护与原点调用。"""
@@ -218,11 +172,8 @@ class _FullConnectionRos:
         self.calls.append(("release_control", timeout))
         return True
 
-    def mark_environment_stopped(self) -> None:
-        self.calls.append(("mark_environment_stopped", None))
-
     def stop(self) -> None:
-        """记录断开按钮销毁 ROS context，而非留到后续仿真切换。"""
+        """记录断开按钮销毁 ROS context。"""
         self.ready = False
         self.domain_id = None
         self.control_enabled = False
@@ -242,18 +193,6 @@ class _FullConnectionRos:
         """让维护请求立即以终态成功返回。"""
         assert timeout == 0.2
         return SimpleNamespace(success=True, message="ok")
-
-
-class _SimulationRos(_FullConnectionRos):
-    """提供仿真初始化所需的就绪状态与维护结果，不生成真实 ROS 流量。"""
-
-    def __init__(self, events: EventLog) -> None:
-        super().__init__(events)
-        self.domain_id = SIMULATION_DOMAIN_ID
-
-    def request_set_rates(self) -> int:
-        self.calls.append(("set_rates", None))
-        return 201
 
 
 def _connected_snapshot(*, armed: bool = False) -> VehicleSnapshot:
@@ -321,233 +260,6 @@ def test_communication_workflow_starts_ros_lazily(
     assert "通讯链路检测通过" in result
 
 
-def test_same_gui_switches_from_simulation_domain_to_hardware_domain() -> None:
-    """结束仿真后应在同一控制器对象内切回 domain 0，无需重启 GUI。"""
-    events = EventLog()
-    ros = _DiagnosticRos(VehicleSnapshot(), events)
-    initializer = EnvironmentInitializer(
-        ros,
-        supervisor=_TrackingSupervisor(),
-        event_log=events,
-    )
-
-    initializer._ensure_ros_ready(
-        SIMULATION_DOMAIN_ID, SIMULATION_DISCOVERY_RANGE
-    )
-    initializer._ensure_ros_ready(
-        HARDWARE_DOMAIN_ID, HARDWARE_DISCOVERY_RANGE
-    )
-
-    assert ros.start_transports == [
-        (SIMULATION_DOMAIN_ID, SIMULATION_DISCOVERY_RANGE),
-        (HARDWARE_DOMAIN_ID, HARDWARE_DISCOVERY_RANGE),
-    ]
-    assert ros.domain_id == HARDWARE_DOMAIN_ID
-
-
-@pytest.mark.parametrize("failure", ["sitl", "mavproxy", "probe", "apm", "params", "packages", "tcp"])
-def test_simulation_reports_first_failure_before_starting_later_steps(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str,
-) -> None:
-    """ground_station 按既有顺序拒绝缺依赖；只有检查通过后才清理旧环境并等待 SITL。"""
-    import ground_station_core.environment as env
-
-    ros = _SimulationRos(EventLog())
-    supervisor = _SimulationSupervisor()
-    initializer = EnvironmentInitializer(ros, supervisor)
-    vehicle = tmp_path / "sim_vehicle.py"
-    proxy = tmp_path / "mavproxy.py"
-    apm = tmp_path / "apm.yaml"
-    params = tmp_path / "control.yaml"
-    monkeypatch.setattr(env, "find_sim_vehicle", lambda: None if failure == "sitl" else vehicle)
-    monkeypatch.setattr(env, "find_mavproxy", lambda: None if failure in {"sitl", "mavproxy"} else proxy)
-    monkeypatch.setattr(env, "ardupilot_root", lambda _: tmp_path)
-    monkeypatch.setattr(env, "mavros_apm_config", lambda: apm)
-    monkeypatch.setattr(env, "ONBOARD_PARAM_FILE", params)
-    monkeypatch.setattr(env, "ros_setup_files", lambda: ())
-    if failure in {"params", "packages", "tcp"}:
-        apm.touch()
-    if failure in {"packages", "tcp"}:
-        params.touch()
-    if failure == "probe":
-        supervisor.run_checked = Mock(return_value=SimpleNamespace(returncode=1, stdout="bad proxy"))
-    if failure == "packages":
-        # 并行探测同时失败时，仍应报告清单中排在首位的依赖。
-        supervisor.run_checked = Mock(side_effect=lambda argv, **_: SimpleNamespace(
-            returncode=int(argv[-1] != "--version"), stdout="unavailable"))
-    initializer._wait_tcp = Mock(return_value=False)
-    expected = {
-        "sitl": "未找到 sim_vehicle.py，请配置 ArduPilot PATH",
-        "mavproxy": ("未找到 mavproxy.py；请重新执行 scripts/ground/setup_ground_station.sh，"
-                     "或设置 GROUND_STATION_MAVPROXY"),
-        "probe": "MAVProxy 运行检查失败: bad proxy",
-        "apm": f"MAVROS 参数文件不存在: {apm}",
-        "params": f"机载控制参数不存在: {params}",
-        "packages": "ROS 包 mavros 不可用: unavailable",
-        "tcp": "SITL 未开放 TCP 5762；日志: /tmp/sitl.log",
-    }
-    with pytest.raises(RuntimeError if failure == "tcp" else _PreflightFailed) as error:
-        initializer._simulation_workflow(lambda *_: None)
-    assert str(error.value) == expected[failure]
-    assert supervisor.sequence == (["start:sitl"] if failure == "tcp" else [])
-    assert supervisor.terminate_calls == int(failure == "tcp")
-    assert initializer._wait_tcp.call_count == int(failure == "tcp")
-    assert ros.calls == ([
-        ("disable_remote_logs", None), ("release_control", 1.0),
-        ("mark_environment_stopped", None), ("enable_control", None),
-    ] if failure == "tcp" else [])
-
-
-@pytest.mark.parametrize("prebuilt_sitl", [True, False])
-@pytest.mark.parametrize("retry_rates", [False, True], ids=["ready", "retry"])
-@pytest.mark.parametrize("wsl", [False, True], ids=["linux", "wsl"])
-def test_simulation_parallelizes_safe_startup_and_uses_sim_only_fast_param_check(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, prebuilt_sitl: bool,
-    wsl: bool, retry_rates: bool,
-) -> None:
-    """仿真保持并行检查和启动门控，消息频率只在服务尚未就绪时重试。"""
-    if wsl:
-        monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu")
-    else:
-        monkeypatch.delenv("WSL_DISTRO_NAME", raising=False)
-    sim_vehicle = tmp_path / "sim_vehicle.py"
-    sim_vehicle.touch()
-    if prebuilt_sitl:
-        sitl_binary = tmp_path / "build" / "sitl" / "bin" / "arducopter"
-        sitl_binary.parent.mkdir(parents=True)
-        sitl_binary.touch()
-    apm_config = tmp_path / "apm.yaml"
-    apm_config.touch()
-    monkeypatch.setattr(
-        "ground_station_core.environment.find_sim_vehicle", lambda: sim_vehicle
-    )
-    mavproxy = tmp_path / "mavproxy-bin" / "mavproxy.py"
-    mavproxy.parent.mkdir()
-    mavproxy.touch()
-    monkeypatch.setattr(
-        "ground_station_core.environment.find_mavproxy", lambda: mavproxy
-    )
-    monkeypatch.setattr(
-        "ground_station_core.environment.ardupilot_root", lambda _path: tmp_path
-    )
-    monkeypatch.setattr(
-        "ground_station_core.environment.mavros_apm_config", lambda: apm_config
-    )
-
-    events = EventLog()
-    ros = _SimulationRos(events)
-    supervisor = _SimulationSupervisor()
-    initializer = EnvironmentInitializer(ros, supervisor=supervisor, event_log=events)
-    stable_calls: list[tuple[str, float]] = []
-
-    def wait_tcp(_host, _port, _timeout, _process) -> bool:
-        """等待 SITL 端口之前，不能启动 MAVROS 或任何窗口。"""
-        assert supervisor.sequence == ["start:sitl"]
-        supervisor.sequence.append("wait:sitl-tcp")
-        return True
-
-    def wait_stable(process, duration):
-        """记录实际稳定窗，避免让仿真等待额外进程。"""
-        stable_calls.append((process.name, duration))
-
-    initializer._wait_tcp = wait_tcp
-    initializer._wait_process_stable = wait_stable
-    initializer._wait_onboard = lambda *_args: None
-    initializer._wait_connected = lambda *_args: None
-    initializer._wait_thrust_mode = lambda *_args: None
-    initializer._wait_control_authority = lambda *_args: None
-    initializer._wait_local_position = lambda *_args: None
-    if retry_rates:
-        # ground_station 首次配置时 MAVROS 服务还未被发现，重试后就绪。
-        ros.wait_for_result = Mock(
-            side_effect=[
-                None,  # 尚无终态时继续等同一条命令。
-                SimpleNamespace(success=False, message="MAVROS 消息频率服务尚未就绪"),
-                SimpleNamespace(success=True, message="ok"),
-            ]
-        )
-        monkeypatch.setattr(initializer._cancel_event, "wait", lambda _delay: False)
-
-    messages = []
-    # 启动规划服务的具体命令另测，此处确认保留默认避障演示。
-    initializer._start_simulation_avoidance_demo = lambda _status: True
-    result = initializer._simulation_workflow(lambda _level, text: messages.append(text))
-
-    assert sorted(supervisor.packages) == [
-        "guided_interfaces",
-        "guided_sim",
-        "mavros",
-        "onboard_control",
-    ]
-    assert supervisor.mavproxy_probes == 1
-    expected_processes = ["sitl", "mavros_sim", "onboard_control"]
-    assert [name for name, _command in supervisor.start_calls] == expected_processes
-    onboard_command = dict(supervisor.start_calls)["onboard_control"]
-    sitl_command = dict(supervisor.start_calls)["sitl"]
-    assert ("--no-rebuild" in sitl_command) is prebuilt_sitl
-    assert ("--no-wsl2-network" in sitl_command) is wsl
-    sitl_environment = supervisor.start_kwargs["sitl"]["extra_environment"]
-    assert sitl_environment["PATH"].split(os.pathsep)[0] == str(mavproxy.parent)
-    assert "fcu_parameter_check_initial_delay_seconds:=2.0" in onboard_command
-    assert str(PROJECT_ROOT / 'config/aircraft/simulation/control.yaml') in onboard_command
-    assert stable_calls == [("mavros_sim", 1.0)]
-    assert ros.calls.count(("set_rates", None)) == (2 if retry_rates else 1)
-    if retry_rates:
-        assert ros.wait_for_result.call_count == 3
-    assert [event.message for event in events.snapshot() if event.level == LogLevel.WARN] == (
-        ["MAVROS 消息频率服务尚未就绪，仿真启动将自动重试"] if retry_rates else []
-    )
-    assert all(name != "set_gp_origin" for name, _argument in ros.calls)
-    assert supervisor.sequence == [
-        "start:sitl", "wait:sitl-tcp", "start:mavros_sim", "start:onboard_control",
-    ]
-    assert supervisor.terminate_calls == 1
-    assert messages == [
-        "正在释放旧租约并清理本地仿真环境...",
-        "1/5 正在启动 ArduPilot SITL...",
-        "2/5 正在等待 SITL 开放本机端口...",
-        "3/5 正在并行启动仿真 MAVROS 与机载控制服务...",
-        "4/5 正在由机载服务配置消息频率并等待 EKF...",
-        *(["MAVROS 消息频率服务尚未就绪，仿真启动将自动重试"] if retry_rates else []),
-        "5/5 仿真定位已就绪",
-    ]
-    assert result == ("仿真闭环初始化完成：SITL/MAVROS/机载 C++ 控制；"
-                      f"避障演示已就绪；日志目录: {supervisor.log_directory}")
-
-
-def test_simulation_rate_retries_share_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
-    """持续未就绪时，等待结果和两次请求间的暂停都计入原有 25 秒。"""
-    ros = _SimulationRos(EventLog())
-    initializer = EnvironmentInitializer(ros, _SimulationSupervisor())
-    clock = Mock()
-    clock.monotonic.return_value = 0.0
-    monkeypatch.setattr("ground_station_core.environment.time", clock)
-
-    def advance(seconds: float) -> None:
-        clock.monotonic.return_value += seconds
-
-    def not_ready(ticket: int, timeout: float) -> object:
-        advance(timeout)
-        return SimpleNamespace(success=False, message="MAVROS 消息频率服务尚未就绪")
-
-    monkeypatch.setattr(initializer._cancel_event, "wait", advance)
-    ros.wait_for_result = not_ready
-    with pytest.raises(RuntimeError, match="消息频率配置等待超时"):
-        initializer._configure_simulation_rates(lambda *_: None)
-    assert clock.monotonic() == pytest.approx(25.0)
-    assert len(ros.calls) > 1
-
-
-def test_simulation_rate_rejection_is_final() -> None:
-    """拒绝配置等其他错误须原样返回，不能重试。"""
-    ros = _SimulationRos(EventLog())
-    initializer = EnvironmentInitializer(ros, _SimulationSupervisor())
-    ros.wait_for_result = Mock(return_value=SimpleNamespace(success=False, message="配置被拒绝"))
-    with pytest.raises(RuntimeError, match="配置被拒绝"):
-        initializer._configure_simulation_rates(lambda *_: None)
-    assert ros.calls == [("set_rates", None)]
-
-
 def test_repeated_maintenance_leaves_unrelated_processes_untouched() -> None:
     """连接恢复和后续维护都不查看、终止或重启外部窗口，且不得与其他工作流并发。"""
     ros = _FullConnectionRos(EventLog())
@@ -580,9 +292,9 @@ def test_repeated_maintenance_leaves_unrelated_processes_untouched() -> None:
 
 
 def test_wrong_domain_stops_hardware_setup_before_process_access() -> None:
-    """切换 DDS 失败、仍在仿真域时，禁止继续启动实机会话。"""
+    """DDS 域与预期不符时，禁止继续启动实机会话。"""
     ros = _DiagnosticRos(VehicleSnapshot(), EventLog())
-    ros.domain_id = SIMULATION_DOMAIN_ID
+    ros.domain_id = HARDWARE_DOMAIN_ID + 1
     ros.start = Mock()  # 返回成功但未切换 context。
     supervisor = Mock(spec_set=ProcessSupervisor)
     initializer = EnvironmentInitializer(ros, supervisor)
@@ -593,7 +305,7 @@ def test_wrong_domain_stops_hardware_setup_before_process_access() -> None:
 
 
 def test_session_cleanup_stops_dds_context_at_disconnect_boundary() -> None:
-    """断开真机/终止仿真后不得在 IDLE 留下旧 domain participant。"""
+    """断开实机后不得在 IDLE 留下旧 domain participant。"""
     events = EventLog()
     ros = _FullConnectionRos(events)
     initializer = EnvironmentInitializer(
@@ -608,7 +320,7 @@ def test_session_cleanup_stops_dds_context_at_disconnect_boundary() -> None:
     assert not ros.ready
     assert ros.domain_id is None
     assert ros.calls[-1] == ("stop", None)
-    assert events.snapshot()[0].message == "请求断开并清理本地仿真会话进程"
+    assert events.snapshot()[0].message == "请求断开实机连接并释放控制租约"
 
 
 def test_failed_hardware_connection_stops_dds_and_clears_live_telemetry() -> None:
@@ -636,13 +348,50 @@ def test_failed_hardware_connection_stops_dds_and_clears_live_telemetry() -> Non
 
     assert results and not results[0][0]
     assert "接口版本不兼容" in results[0][1]
-    assert "本地 ROS 连接与仿真进程已清理" in results[0][1]
+    assert "本地 ROS 连接已断开" in results[0][1]
     assert not ros.ready
     assert ros.domain_id is None
     assert not ros.control_enabled
     assert not ros.remote_logs_enabled
-    assert supervisor.terminate_calls == 2  # 连接前清理本地仿真，失败后释放会话。
+    assert supervisor.terminate_calls == 1  # 仅失败收尾时释放会话。
     assert ros.calls[-1] == ("stop", None)
+
+
+def test_disconnect_while_checking_packages_cannot_reenable_control():
+    """依赖检查结束时已取消，不能再次开启日志订阅和租约。"""
+    ros = _FullConnectionRos(EventLog())
+    supervisor = _TrackingSupervisor()
+    initializer = EnvironmentInitializer(ros, supervisor)
+    checking = threading.Event()
+
+    def check(command, **_kwargs):
+        assert command == ["ros2", "pkg", "prefix", "guided_interfaces"]
+        checking.set()
+        assert initializer._cancel_event.wait(2)
+        return SimpleNamespace(returncode=0)
+
+    supervisor.run_checked = check
+    done = Mock()
+    assert initializer.initialize_hardware(Mock(), done)
+    assert checking.wait(2)
+    assert initializer.cleanup().success
+    done.assert_called_once_with(False, "实机连接已取消")
+    assert [name for name, _ in ros.calls] == ["disable_remote_logs", "release_control", "stop"]
+    assert supervisor.terminate_calls == 1
+
+
+def test_disconnect_combines_release_process_and_client_errors():
+    """租约释放失败仍要停止受管进程和 DDS 客户端，各项失败保留原始原因。"""
+    ros = _FullConnectionRos(EventLog())
+    ros.release_control = Mock(return_value=False)
+    ros.lease_error = "未收到释放回执"
+    ros.stop = Mock(side_effect=RuntimeError("客户端异常"))
+    supervisor = Mock(spec_set=ProcessSupervisor)
+    supervisor.terminate_all.return_value = CleanupReport(managed_stopped=1, errors=("辅助进程未退出",))
+
+    report = EnvironmentInitializer(ros, supervisor).cleanup()
+    assert not report.success and report.managed_stopped == 1
+    assert report.errors == ("辅助进程未退出", "未收到释放回执", "停止 ROS 客户端异常: 客户端异常")
 
 
 def test_concurrent_cleanup_requests_share_one_bounded_process_cleanup() -> None:
@@ -658,10 +407,10 @@ def test_concurrent_cleanup_requests_share_one_bounded_process_cleanup() -> None
     reports: list[CleanupReport] = []
 
     first = threading.Thread(
-        target=lambda: reports.append(initializer._terminate_local_processes())
+        target=lambda: reports.append(initializer.cleanup())
     )
     second = threading.Thread(
-        target=lambda: reports.append(initializer._terminate_local_processes())
+        target=lambda: reports.append(initializer.cleanup())
     )
     first.start()
     assert supervisor.entered.wait(1.0)
@@ -674,6 +423,7 @@ def test_concurrent_cleanup_requests_share_one_bounded_process_cleanup() -> None
     assert not first.is_alive()
     assert not second.is_alive()
     assert supervisor.terminate_calls == 1
+    assert ros.calls.count(("stop", None)) == 1
     assert reports == [
         CleanupReport(managed_stopped=4),
         CleanupReport(managed_stopped=4),
@@ -746,15 +496,17 @@ def test_communication_rejects_existing_control_session_without_side_effects() -
     events = EventLog()
     ros = _DiagnosticRos(_connected_snapshot(), events)
     ros.control_enabled = True
+    ros.remote_logs_enabled = True
     supervisor = _TrackingSupervisor(forbid_process_calls=True)
     initializer = EnvironmentInitializer(
         ros, supervisor=supervisor, event_log=events
     )
 
-    with pytest.raises(RuntimeError, match="已有控制会话"):
-        initializer._communication_workflow(lambda *_args: None)
-
-    assert not ros.remote_logs_enabled
+    done = Mock()
+    assert initializer.test_hardware_communication(Mock(), done)
+    initializer._workflow_thread.join(timeout=2)
+    assert not done.call_args.args[0] and "已有控制会话" in done.call_args.args[1]
+    assert ros.remote_logs_enabled and ros.control_enabled
     assert supervisor.run_calls == 0
     assert supervisor.terminate_calls == 0
 
@@ -779,7 +531,8 @@ def test_hardware_connection_keeps_control_before_flight_checks(failure) -> None
     assert ("set_rates", None) not in ros.calls
     assert not any(name == "set_gp_origin" for name, _ in ros.calls)
     assert supervisor.run_calls == 1
-    assert supervisor.terminate_calls == 1
+    assert supervisor.terminate_calls == 0
+    assert not any(name == "release_control" for name, _ in ros.calls)
 
 
 @pytest.mark.parametrize("outcome", ["success", "rates_failure", "armed_after_rates"])

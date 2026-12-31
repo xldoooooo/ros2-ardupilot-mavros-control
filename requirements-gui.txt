@@ -1,7 +1,11 @@
--r requirements-gui-core.txt
+# PySide6/Qt 与本地 ArduPilot SITL 运行依赖；ROS 2 Python 包由系统/overlay 提供。
+PySide6>=6.7,<7
+# 隔离飞控遥测、DataFlash BIN 导入和离线复核。
+pymavlink>=2.4,<3
+# 上位机通讯插件延迟导入；缺失时地面站仍可运行，但 WebSocket 功能不可用。
+websockets>=15,<16
+# 本地航线适配配置使用可直接编辑和注释的 YAML。
+PyYAML>=6,<7
 
-# 旧原生 GPS 和演示入口仍需此链。
-# MAVProxy 1.8.75 pulls PyPI OpenCV, which shadows the system binding correction_native links against.
-MAVProxy>=1.8,<1.8.75
-# MAVProxy 1.8.74 运行期仍直接导入 future，但其 wheel 元数据未声明该依赖。
-future>=1,<2
+# 地面视频 CPU 兼容后端：保留源时间戳并进行软件编解码。
+av>=14,<17

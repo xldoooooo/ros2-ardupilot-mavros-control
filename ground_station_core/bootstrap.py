@@ -75,10 +75,7 @@ def ensure_workspace_environment(entrypoint: Path | None = None) -> None:
 
     setup_files = workspace_setup_files()
     missing = [str(path) for path in setup_files if not path.is_file()]
-    build_command = (
-        f"source {ros_setup_file()} && "
-        "colcon build --base-paths src --packages-select guided_interfaces onboard_control guided_sim"
-    )
+    build_command = "bash scripts/ground/setup_ground_station.sh"
     if missing:
         raise WorkspaceBootstrapError(
             "地面站依赖尚未构建或 ROS 2 未安装；缺少: "

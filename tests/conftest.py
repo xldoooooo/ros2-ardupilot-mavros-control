@@ -1,9 +1,9 @@
-"""注册本地包，并隔离测试使用的 ROS、主机状态和进程清理范围。"""
+"""注册本地包，并隔离测试使用的 ROS、主机状态和进程日志。"""
 
 from __future__ import annotations
 
-import sys
 import os
+import sys
 from functools import wraps
 from pathlib import Path
 
@@ -50,17 +50,8 @@ def isolated_host_state(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
-def isolated_process_cleanup(monkeypatch, tmp_path):
-    """保留真实匹配和信号处理，仅允许残留扫描选择本 pytest 的后代。"""
+def isolated_process_logs(monkeypatch, tmp_path):
+    """托管进程仍使用真实日志文件，各用例独立写入测试目录。"""
     from ground_station_core import process_manager
 
-    ProcessSupervisor = process_manager.ProcessSupervisor
     monkeypatch.setattr(process_manager, "LOG_DIRECTORY", tmp_path / "process-logs")
-    original = ProcessSupervisor.find_related_processes
-
-    def find_related(cls):
-        """不把开发者的仿真、RViz 或机载服务当作测试残留。"""
-        descendants = cls._with_descendants({os.getpid()}) - {os.getpid()}
-        return [(pid, command) for pid, command in original() if pid in descendants]
-
-    monkeypatch.setattr(ProcessSupervisor, "find_related_processes", classmethod(find_related))

@@ -15,16 +15,11 @@ from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry, Path
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import PointCloud2, PointField
-from visualization_msgs.msg import Marker, MarkerArray
 
 from ground_station_core.config import HARDWARE_DOMAIN_ID, SIMULATION_DOMAIN_ID
 from ground_station_core.models import VehicleSnapshot
 from ground_station_core.qt_ui import odin_readout, preview_scene
-from ground_station_core.qt_ui.preview_scene import (
-    PreviewScene,
-    SceneFrame,
-    SceneObstacle,
-)
+from ground_station_core.qt_ui.preview_scene import PreviewScene, SceneFrame
 from ground_station_core.ros_controller import task_waypoint_to_local
 from guided_interfaces.msg import AvoidanceResult, ControlStatus
 
@@ -57,14 +52,6 @@ def _path(frame="map", point=(1.0, 2.0, 3.0)):
     return message
 
 
-def _marker(action=Marker.ADD, index=0):
-    item = Marker(ns="simulation_cylinder", id=index, action=action, type=Marker.CYLINDER)
-    item.header.frame_id = "map"
-    item.pose.position.x, item.pose.position.y, item.pose.position.z = 1.5, 0.0, 1.625
-    item.scale.x, item.scale.y, item.scale.z = 0.36, 0.36, 3.75
-    return item
-
-
 def _cloud(frame="map", big=False):
     """非顺序字段、行内填充和非有限样本，用于验证读取偏移。"""
     message = PointCloud2(width=1, height=2, point_step=16, row_step=20, is_bigendian=big)
@@ -78,47 +65,25 @@ def _cloud(frame="map", big=False):
     return message
 
 
-def test_one_listener_per_active_domain_and_no_late_events_after_switch(scene):
+def test_only_explicit_hardware_domain_can_subscribe_and_no_late_events_after_switch(scene):
     reader, started, _ = scene
-    for mode, domain in (("none", None), ("simulation", None), ("hardware", SIMULATION_DOMAIN_ID),
+    for mode, domain in (("none", None), ("hardware", None), ("hardware", False), ("simulation", None),
+                         ("simulation", SIMULATION_DOMAIN_ID), ("hardware", SIMULATION_DOMAIN_ID),
                          ("simulation", HARDWARE_DOMAIN_ID), ("none", HARDWARE_DOMAIN_ID)):
-        assert reader.refresh(_ACTIVE, mode, domain) == SceneFrame()
+        assert reader.refresh(_ACTIVE, mode, domain, cloud=True, odin=True) == SceneFrame()
     assert not started
     for _ in range(20):
-        reader.refresh(_ACTIVE, "simulation", SIMULATION_DOMAIN_ID)
+        reader.refresh(_ACTIVE, "hardware", HARDWARE_DOMAIN_ID)
     assert len(started) == 1
     old = started[0]
     old._on_path(_path())
-    assert reader.refresh(_ACTIVE, "simulation", SIMULATION_DOMAIN_ID).path
-    assert reader.refresh(_ACTIVE, "hardware", HARDWARE_DOMAIN_ID) == SceneFrame()
+    assert reader.refresh(_ACTIVE, "hardware", HARDWARE_DOMAIN_ID).path
+    assert reader.refresh(_ACTIVE, "simulation", SIMULATION_DOMAIN_ID) == SceneFrame()
     assert old.stopping.is_set()
     old._on_path(_path())
     assert not reader.refresh(_ACTIVE, "hardware", HARDWARE_DOMAIN_ID).path
     reader.refresh(_ACTIVE, "none", None)
     assert len(started) == 2 and started[-1].stopping.is_set()
-
-
-def test_simulation_obstacle_identity_dimensions_delete_and_expiry(scene):
-    reader, started, clock = scene
-
-    def frame():
-        return reader.refresh(_ACTIVE, "simulation", SIMULATION_DOMAIN_ID)
-
-    frame()
-    receiver = started[0]
-    receiver._on_markers(MarkerArray(markers=[_marker(), _marker(index=1), _marker(Marker.DELETE)]))
-    assert frame().obstacles == (SceneObstacle((1.5, 0.0, 1.625), 0.18, 3.75),)
-    receiver._on_markers(MarkerArray(markers=[_marker(Marker.DELETEALL)]))
-    assert not frame().obstacles
-    invalid = _marker()
-    invalid.scale.z = -1.0
-    wrong = _marker(index=1)
-    wrong.header.frame_id = "camera"
-    receiver._on_markers(MarkerArray(markers=[invalid, wrong]))
-    assert not frame().obstacles
-    receiver._on_markers(MarkerArray(markers=[_marker()]))
-    clock[0] += 0.81
-    assert not frame().obstacles
 
 
 @pytest.mark.parametrize("state", [
@@ -129,7 +94,7 @@ def test_only_fresh_executing_path_is_visible_and_revocation_is_final(scene, sta
     reader, started, clock = scene
 
     def frame(snapshot=_ACTIVE):
-        return reader.refresh(snapshot, "simulation", SIMULATION_DOMAIN_ID)
+        return reader.refresh(snapshot, "hardware", HARDWARE_DOMAIN_ID)
 
     inactive = replace(_ACTIVE, avoidance_state=state)
     frame(inactive)
@@ -162,7 +127,7 @@ def test_planning_identity_change_clears_every_layer_but_heartbeat_does_not(scen
     reader, started, _ = scene
 
     def frame():
-        return reader.refresh(_ACTIVE, "simulation", SIMULATION_DOMAIN_ID, cloud=True)
+        return reader.refresh(_ACTIVE, "hardware", HARDWARE_DOMAIN_ID, cloud=True)
 
     frame()
     receiver = started[0]
@@ -170,15 +135,14 @@ def test_planning_identity_change_clears_every_layer_but_heartbeat_does_not(scen
                              controller_session="controller")
     receiver._on_result(result)
     receiver._on_path(_path())
-    receiver._on_markers(MarkerArray(markers=[_marker()]))
     receiver._on_cloud(_cloud())
     result.controller_session = ""
     receiver._on_result(result)
     current = frame()
-    assert current.obstacles and current.path and current.cloud
+    assert not current.obstacles and current.path and current.cloud
     setattr(result, field, value)
     receiver._on_result(result)
-    reader.refresh(replace(_ACTIVE, status_age_seconds=0.2), "simulation", SIMULATION_DOMAIN_ID, cloud=True)
+    reader.refresh(replace(_ACTIVE, status_age_seconds=0.2), "hardware", HARDWARE_DOMAIN_ID, cloud=True)
     receiver._on_path(_path())
     current = frame()
     assert not current.obstacles and not current.path and not current.cloud
@@ -319,16 +283,15 @@ def test_dense_cloud_samples_existing_points_without_altering_source():
     message.width, message.height, message.row_step = 10000, 1, 160000
     message.data = b"".join(struct.pack("<fff4x", 2.0, 3.0, float(i)) for i in range(10000))
     points = preview_scene._cloud_points(message)
-    assert len(points) == preview_scene._CLOUD_LIMIT
+    assert len(points) == preview_scene.CLOUD_LIMIT
     assert all(p == (i * 10000 // len(points), 2.0, 3.0) for i, p in enumerate(points))
     assert len(message.data) == 160000
 
 
-@pytest.mark.parametrize("mode,domain", [("simulation", SIMULATION_DOMAIN_ID), ("hardware", HARDWARE_DOMAIN_ID)])
-def test_direct_subscription_qos_and_optional_cloud_lifetime(scene, mode, domain):
+def test_direct_subscription_qos_and_optional_cloud_lifetime(scene):
     """只提供订阅 API，任何发布、控制客户端或额外状态订阅都会导致断言失败。"""
     reader, started, _ = scene
-    reader.refresh(_ACTIVE, mode, domain)
+    reader.refresh(_ACTIVE, "hardware", HARDWARE_DOMAIN_ID)
     receiver = started[0]
     live = {}
     created = []
@@ -345,14 +308,12 @@ def test_direct_subscription_qos_and_optional_cloud_lifetime(scene, mode, domain
         if enabled is None:
             receiver.stopping.set()
         else:
-            reader.refresh(_ACTIVE, mode, domain, cloud=enabled)
+            reader.refresh(_ACTIVE, "hardware", HARDWARE_DOMAIN_ID, cloud=enabled)
 
     removed = []
     node = SimpleNamespace(create_subscription=subscribe, destroy_subscription=lambda name: removed.append(live.pop(name)))
     receiver._listen(node, SimpleNamespace(spin_once=spin_once))
     expected = {"/onboard_control/avoidance_path", "/onboard_control/avoidance_result"}
-    if mode == "simulation":
-        expected.add("/simulation/obstacles")
     assert live.keys() == expected
     assert all(q.depth == 1 and q.reliability == ReliabilityPolicy.RELIABLE
                and q.durability == DurabilityPolicy.VOLATILE for q in live.values())
@@ -366,18 +327,19 @@ def test_fast_exit_after_native_subscriber_starts():
     script = """
 import time
 import rclpy
-from ground_station_core.config import INTERFACE_PREFIX, SIMULATION_DOMAIN_ID
+from ground_station_core.config import HARDWARE_DOMAIN_ID, INTERFACE_PREFIX
 from ground_station_core.models import VehicleSnapshot
 from ground_station_core.qt_ui.preview_scene import PreviewScene
 
-rclpy.init(domain_id=SIMULATION_DOMAIN_ID)
+assert HARDWARE_DOMAIN_ID == 230
+rclpy.init(domain_id=HARDWARE_DOMAIN_ID)
 probe = rclpy.create_node("native_preview_exit_probe")
 scene = PreviewScene()
 try:
     sample = VehicleSnapshot(connected=True, onboard_available=True, local_position_valid=True)
     deadline = time.monotonic() + 5
     while not probe.count_subscribers(f"{INTERFACE_PREFIX}/avoidance_path"):
-        frame = scene.refresh(sample, "simulation", SIMULATION_DOMAIN_ID)
+        frame = scene.refresh(sample, "hardware", HARDWARE_DOMAIN_ID)
         assert not frame.reason and time.monotonic() < deadline, frame.reason
         time.sleep(0.01)
 finally:
@@ -388,5 +350,6 @@ finally:
     subprocess.run(
         [sys.executable, "-c", script], check=True, timeout=15,
         env={**os.environ, "GROUND_STATION_INTERFACE_PREFIX": "/station_preview_exit_probe",
+             "GROUND_STATION_HARDWARE_DOMAIN_ID": "230", "ROS_DOMAIN_ID": "230",
              "ROS_AUTOMATIC_DISCOVERY_RANGE": "LOCALHOST"},
     )

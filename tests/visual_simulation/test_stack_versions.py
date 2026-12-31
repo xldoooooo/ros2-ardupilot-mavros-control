@@ -29,7 +29,8 @@ def test_custom_gui_python_does_not_mask_a_missing_worker_dependency(monkeypatch
     monkeypatch.setattr(versions, "ROOT", tmp_path)
     monkeypatch.setattr(versions, "find_spec", lambda name: object())
     worker = _file(tmp_path / ".venv/bin/python", "#!/bin/sh\nexit 1\n", executable=True)
-    assert any(str(worker) in issue and "pymavlink" in issue for issue in versions.host_issues())
+    assert any(str(worker) in issue and "pymavlink" in issue and "requirements-gui.txt" in issue
+               for issue in versions.host_issues())
 
 
 def test_stale_generated_lease_fields_fail_before_switch_without_imports(monkeypatch, tmp_path):
@@ -141,6 +142,33 @@ def test_station_ardupilot_path_default_parameters_and_explicit_override(monkeyp
     monkeypatch.setenv("ARDUPILOT_ROOT", str(tmp_path / "wrong"))
     base, _, missing = isolation.runtime_paths("none")
     assert base == tmp_path / "wrong" and any("ArduCopter SITL" in row for row in missing)
+
+
+def test_minimal_ardupilot_discovery_requires_one_complete_installation(monkeypatch, tmp_path):
+    """Discover binary-only installations without mixing a vehicle with other defaults."""
+    monkeypatch.delenv("ARDUPILOT_ROOT", raising=False)
+    monkeypatch.delenv("GROUND_STATION_SIM_VEHICLE", raising=False)
+    monkeypatch.setattr(isolation, "ROOT", tmp_path / "station")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    sibling = tmp_path / "ardupilot"
+    home = tmp_path / "home/ardupilot"
+    system = tmp_path / "opt/ardupilot"
+    monkeypatch.setattr(isolation, "_ARDUPILOT_SYSTEM_ROOTS", (system,))
+    _file(sibling / "build/sitl/bin/arducopter", executable=True)
+    _file(home / "Tools/autotest/default_params/copter.parm")
+    base, issues = isolation._ardupilot_installation()
+    assert base == sibling and any("copter.parm" in issue for issue in issues)
+    _file(system / "build/sitl/bin/arducopter", executable=True)
+    _file(system / "Tools/autotest/default_params/copter.parm")
+    assert isolation._ardupilot_installation() == (system, [])
+    binary = _file(home / "build/sitl/bin/arducopter")
+    assert isolation._ardupilot_installation() == (system, [])
+    binary.chmod(0o755)
+    assert isolation._ardupilot_installation() == (home, [])
+    _file(sibling / "Tools/autotest/default_params/copter.parm")
+    assert isolation._ardupilot_installation() == (sibling, [])
+    monkeypatch.setenv("GROUND_STATION_SIM_VEHICLE", "~/ardupilot/Tools/autotest/sim_vehicle.py")
+    assert isolation._ardupilot_installation() == (home, [])
 
 
 @pytest.mark.integration

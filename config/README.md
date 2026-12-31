@@ -35,8 +35,7 @@
 
 在 WSL 镜像网络下用 [ground_station 启动脚本](../scripts/ground/start_ground_station.sh) 时，若开发终端的 Fast DDS 配置只允许回环，
 可在 `host.local.env` 中将 `FASTRTPS_DEFAULT_PROFILES_FILE` 和 `FASTDDS_DEFAULT_PROFILES_FILE` 指向不限定网卡的配置。
-ground_station 在同一窗口按会话切换实机域（默认 0，SUBNET）和仿真域（231，LOCALHOST）。先终止仿真或断开实机，再切换。
-Wi-Fi 按钮只检测通讯。WSL 下本地仿真使用 `sim_vehicle.py --no-wsl2-network`，避免把 MAVProxy 的输出发往局域网网关。
+ground_station 在同一窗口切换会话。实机默认使用域 0 / SUBNET，Wi-Fi 按钮只检测通讯。Linux 和 WSL 的仿真均在私有网络内使用域 231 / LOCALHOST，宿主通过本地控制通道接入。通过 `ARDUPILOT_ROOT` 指定飞控目录，安装见[隔离 SITL](../docs/ground-station-deployment.md#媒体与本地仿真)。
 
 上位机 WebSocket 地址和编号保存在 `~/.config/ros2-ardupilot-ground-station/upstream.json`，
 也可用 `UPSTREAM_CONFIG_PATH` 指定文件。现场地址和凭据不提交 Git。

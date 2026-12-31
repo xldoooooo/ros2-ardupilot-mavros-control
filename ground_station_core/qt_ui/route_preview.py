@@ -24,10 +24,11 @@ from PySide6.QtWidgets import (
     QWidgetAction,
 )
 
+from ..config import HARDWARE_DOMAIN_ID, SIMULATION_DOMAIN_ID
 from ..models import VehicleSnapshot
 from ..waypoint_io import Waypoint
 from .odin_readout import OdinReading
-from .preview_scene import PREVIEW_DOMAINS, PreviewScene, SceneFrame, task_attitude
+from .preview_scene import PreviewScene, SceneFrame, task_attitude
 from .preview_tags import PreviewTags
 from .route_canvas import RouteCanvas
 from .theme import CONTROL_HEIGHT
@@ -566,7 +567,7 @@ class RoutePreview(QFrame):
     def _read_poses(self) -> None:
         """按渲染节奏读取，不跨会话、坐标系或失效区间补画。"""
         session = self._session
-        if not self.pose_source or self._closed or not session or session[0] not in PREVIEW_DOMAINS:
+        if not self.pose_source or self._closed or not session or session[0] == "none":
             return
         samples = self.pose_source(self._last_received)
         if session is not self._session:
@@ -603,11 +604,10 @@ class RoutePreview(QFrame):
         """只画当前连续会话的有效任务位姿；地图切换、失联和端点冲突断开轨迹。"""
         if self._closed:
             return
-        # 环境切换期间，界面模式可能比 ROS context 晚一帧更新。不能混画两个域。
-        if domain_id is not None and domain_id != PREVIEW_DOMAINS.get(connection_mode):
-            connection_mode = "none"
-        if self._isolated and (connection_mode != "simulation" or domain_id is None):
-            connection_mode = "none"
+        # 切换期间界面模式可能晚一帧。来源、模式和域必须同时匹配，禁止跨域回退。
+        expected = ("simulation", SIMULATION_DOMAIN_ID) if self._isolated else ("hardware", HARDWARE_DOMAIN_ID)
+        if type(domain_id) is not int or (connection_mode, domain_id) != expected:
+            connection_mode, domain_id = "none", None
         table, reason = self.tags.table, self.tags.reason
         session = (connection_mode, domain_id, snapshot.navigation_frame, snapshot.navigation_map)
         if self._session != session:
@@ -616,7 +616,7 @@ class RoutePreview(QFrame):
             self._session = session
             self.canvas.set_pose(None)
             self._last_received = 0.0
-        pose = self._pose(snapshot) if connection_mode in ("hardware", "simulation") else None
+        pose = self._pose(snapshot) if connection_mode != "none" else None
         if pose is None:
             self._last_received = 0.0
             self.canvas.set_pose(None)
@@ -630,9 +630,13 @@ class RoutePreview(QFrame):
                 return
             if not self._last_received:
                 self.canvas.set_pose(*pose)
-        frame = None if self._isolated and connection_mode == "none" else self._scene.refresh(
-            snapshot, connection_mode, domain_id, cloud=self.layer_actions["cloud"].isChecked(), odin=odin,
-        )
+        if connection_mode == "none":
+            self._scene.close()
+            frame = None
+        else:
+            frame = self._scene.refresh(
+                snapshot, connection_mode, domain_id, cloud=self.layer_actions["cloud"].isChecked(), odin=odin,
+            )
         self._show_scene(frame)
         self._update_controls()
         if self.tag_layer.isChecked() or self.details_action.isChecked():

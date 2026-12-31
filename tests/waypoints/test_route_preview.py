@@ -2,6 +2,7 @@
 
 import math
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -20,7 +21,7 @@ from ground_station_core.qt_ui import preview_tags, route_canvas
 from ground_station_core.qt_ui.preview_scene import SceneFrame
 from ground_station_core.qt_ui.route_preview import RoutePreview
 from ground_station_core.waypoint_io import Waypoint, load_waypoint_file
-from tests.support.qt import _application
+from tests.support.qt import _application, _local_preview_sources
 
 
 @pytest.fixture
@@ -257,14 +258,14 @@ def test_preview_uses_source_intervals_when_window_misses_a_sample(preview, monk
          replace(sample, task_position=(i / 10, 0, 1)))
         for i, delay in enumerate((0, 0, .01, -.01))
     ]
-    preview.pose_source = lambda after: tuple(s for s in samples if after < s[0] <= now)
-    preview.update_snapshot(sample, "simulation")
+    preview.bind_source(lambda after: tuple(s for s in samples if after < s[0] <= now), **_local_preview_sources())
+    preview.update_snapshot(sample, "simulation", SIMULATION_DOMAIN_ID)
     now = 10.1
-    preview.update_snapshot(samples[1][2], "simulation")
+    preview.update_snapshot(samples[1][2], "simulation", SIMULATION_DOMAIN_ID)
     canvas = preview.canvas
     for now in (10.16, 10.2, 10.22, 10.26, 10.3, 10.36):
         if now == 10.2:
-            preview.update_snapshot(samples[1][2], "simulation")
+            preview.update_snapshot(samples[1][2], "simulation", SIMULATION_DOMAIN_ID)
         canvas._advance_motion()
         assert canvas._display_pose[0] == pytest.approx(now - 10 - route_canvas._PLAYBACK_DELAY)
     assert list(canvas.trace) == [s[2].task_position for s in samples]
@@ -272,11 +273,12 @@ def test_preview_uses_source_intervals_when_window_misses_a_sample(preview, monk
     canvas._advance_motion()
     assert canvas._display_pose[0] == .3 and not canvas._motion.isActive()
     samples.append((now, 1, sample))
-    preview.update_snapshot(sample, "simulation")
+    preview.update_snapshot(sample, "simulation", SIMULATION_DOMAIN_ID)
     assert canvas._display_pose[0] == 0 and not canvas._motion.isActive()
 
 
 def test_trace_breaks_on_connection_position_and_frame_changes(preview):
+    preview.bind_source(None, **_local_preview_sources())
     sample = VehicleSnapshot(
         onboard_available=True, connected=True, local_position_valid=True, armed=True,
         task_position=(1, 0, 1), task_yaw=1.5,
@@ -287,15 +289,15 @@ def test_trace_breaks_on_connection_position_and_frame_changes(preview):
         replace(sample, navigation_ready=False), replace(sample, connected=False),
         replace(sample, local_position_valid=False), replace(sample, task_yaw=float("nan")),
     ):
-        preview.update_snapshot(sample, "simulation")
-        preview.update_snapshot(next_sample, "simulation")
+        preview.update_snapshot(sample, "simulation", SIMULATION_DOMAIN_ID)
+        preview.update_snapshot(next_sample, "simulation", SIMULATION_DOMAIN_ID)
         assert preview.canvas._motion.isActive()
         assert list(preview.canvas.trace) == [sample.task_position, next_sample.task_position]
-        preview.update_snapshot(broken, "simulation")
+        preview.update_snapshot(broken, "simulation", SIMULATION_DOMAIN_ID)
         assert not preview.canvas.trace and preview.canvas.pose is None
         assert not preview.canvas._motion.isActive() and preview.canvas._display_pose is None
-    preview.update_snapshot(sample, "simulation")
-    preview.update_snapshot(replace(sample, navigation_frame="map"), "simulation")
+    preview.update_snapshot(sample, "simulation", SIMULATION_DOMAIN_ID)
+    preview.update_snapshot(replace(sample, navigation_frame="map"), "simulation", SIMULATION_DOMAIN_ID)
     assert len(preview.canvas.trace) == 1
     preview.update_snapshot(next_sample, "none")
     assert not preview.canvas.trace
@@ -338,15 +340,6 @@ _REPLY = {
 }
 
 
-def _local_sources(frame=None):
-    """隔离场景只消费本地数据。测试中不得创建宿主订阅。"""
-    scene = Mock(odin=None)
-    scene.refresh.return_value = frame or SceneFrame()
-    tags = preview_tags.PreviewTags()
-    tags.refresh = Mock()
-    return {"scene": scene, "tags": tags}
-
-
 @pytest.mark.parametrize(("width", "height"), [(320, 158), (610, 540)])
 def test_rebind_clears_pose_overlay_and_pending_tags_even_in_same_domain(preview, client, width, height):
     preview.resize(width, height)
@@ -360,7 +353,7 @@ def test_rebind_clears_pose_overlay_and_pending_tags_even_in_same_domain(preview
     assert preview.canvas.tags
     preview.follow_action.trigger()
     frame = SceneFrame(cloud=((1., 2., 3.),), reason="旧点云")
-    local = _local_sources(frame)
+    local = _local_preview_sources(frame)
     poses = Mock(return_value=((20., 2, sample),))
     preview.bind_source(poses, **local)
     subscriber.stopping.set.assert_called_once()
@@ -375,7 +368,7 @@ def test_rebind_clears_pose_overlay_and_pending_tags_even_in_same_domain(preview
 
     other = replace(sample, task_position=(4., 5., 1.))
     second = Mock(return_value=((1., 2, other),))
-    preview.bind_source(second, **_local_sources())
+    preview.bind_source(second, **_local_preview_sources())
     local["scene"].close.assert_called_once()
     assert not preview.canvas.trace and preview.canvas.pose is None
     assert preview.canvas.scene is None and not preview.scene_status.text()
@@ -399,11 +392,11 @@ def test_rebind_while_polling_cannot_replay_a_previous_sample(preview):
     current = replace(old, task_position=(0., 0., 1.))
 
     def switch(_after):
-        preview.bind_source(None, **_local_sources())
+        preview.bind_source(None, **_local_preview_sources())
         preview.update_snapshot(current, "simulation", SIMULATION_DOMAIN_ID)
         return ((20., 2, old),)
 
-    preview.bind_source(switch, **_local_sources())
+    preview.bind_source(switch, **_local_preview_sources())
     preview.update_snapshot(old, "simulation", SIMULATION_DOMAIN_ID)
     assert list(preview.canvas.trace) == [current.task_position] and preview._last_received == 0.
 
@@ -413,7 +406,7 @@ def test_isolated_layers_do_not_inherit_or_overwrite_hardware(preview, tmp_path)
     hardware = preview._settings
     previous = QSettings(str(tmp_path / "preview-v5.ini"), QSettings.Format.IniFormat)
     previous.setValue("layers/plan", False)
-    preview.bind_source(None, **_local_sources())
+    preview.bind_source(None, **_local_preview_sources())
     assert preview.canvas.layers["grid"] and preview.canvas.layers["plan"]
     preview.layer_actions["cloud"].trigger()
     preview.tag_layer.trigger()
@@ -423,7 +416,7 @@ def test_isolated_layers_do_not_inherit_or_overwrite_hardware(preview, tmp_path)
     assert not preview.canvas.layers["cloud"] and preview.tag_layer.isChecked()
     with pytest.raises(ValueError, match="同时绑定"):
         preview.bind_source(None, scene=Mock())
-    preview.bind_source(None, **_local_sources())
+    preview.bind_source(None, **_local_preview_sources())
     assert preview.canvas.layers["cloud"] and not preview.tag_layer.isChecked()
 
 
@@ -462,8 +455,26 @@ def test_reverse_lookup_unlinked_and_multiple_points_with_same_tag(preview, clie
     assert not preview.canvas._tag_hits
 
 
-def test_sitl_example_is_read_only_and_isolated_from_hardware(preview, client):
-    """SITL 的示例点不启动校准，仿真图层也不能泄漏到实机会话。"""
+@pytest.fixture
+def local_table(preview, tmp_path):
+    """用真实隔离预览读取本轮有效表，测试不启动工作进程和 ROS。"""
+    from visual_simulation.station import _LocalScene, _Tags
+
+    session = SimpleNamespace(ready=True, path=tmp_path, domain_id=SIMULATION_DOMAIN_ID,
+                              options={"native_planner": False}, calibration_mode="multi", truth=None)
+    preview.bind_source(None, scene=_LocalScene(session), tags=_Tags(session))
+    path = session.path / "config/correction/tag_pose.csv"
+    path.parent.mkdir(parents=True)
+    return path
+
+
+def test_isolated_table_is_read_only_and_cannot_fall_back_to_hardware(preview, client, local_table):
+    """标记来自本轮算法缓存；即使 UI 暂时切回实机模式也不能读取宿主服务。"""
+    local_table.write_text(
+        "tag_id,x,y,z,yaw_deg,size_m\n"
+        "0,0.8,1.25,0,0,0.32\n1,2.8,1.15,0,90,0.32\n2,4.7,2.35,0,135,0.32\n"
+        "3,3.65,4.0,0,180,0.32\n4,1,3.6,0,-90,0.32\n"
+    )
     route = load_waypoint_file(PROJECT_ROOT / "examples" / "waypoints-sitl-tags.csv")
     assert len(route) == 6 and not any(p.is_calibration or p.is_inspection for p in route)
     preview.set_waypoints(route)
@@ -479,14 +490,16 @@ def test_sitl_example_is_read_only_and_isolated_from_hardware(preview, client):
     simulate()
     canvas = preview.canvas
     assert preview.summary.isVisible() and preview.table.alternatingRowColors()
-    assert "SITL 示例" in preview.summary.text() and not canvas.tags_aligned
+    assert "仿真算法缓存" in preview.summary.text() and not canvas.tags_aligned
+    assert preview.tags.source == str(local_table)
+    assert [math.degrees(canvas.tags[i].yaw_rad) for i in range(5)] == pytest.approx([0, 90, 135, 180, -90])
     QApplication.processEvents()
     assert preview.title.geometry().right() < preview.summary.x()
     assert preview.summary.geometry().bottom() < canvas.y() and canvas.height() == height
     for width in (324, 285):
         preview.resize(width, 530)
         QApplication.processEvents()
-        assert "未对齐" in preview.summary.text() and "SITL 示例" in preview.summary.toolTip()
+        assert "未对齐" in preview.summary.text() and "仿真算法缓存" in preview.summary.toolTip()
         assert preview.summary.fontMetrics().horizontalAdvance(preview.summary.text()) <= preview.summary.width()
     preview.resize(510, 530)
     QApplication.processEvents()
@@ -502,28 +515,40 @@ def test_sitl_example_is_read_only_and_isolated_from_hardware(preview, client):
     preview.update_snapshot(_SAMPLE, "simulation", None)
     assert not canvas.tags
     simulate()
-    client.start.assert_not_called()
     preview.update_snapshot(_SAMPLE, "hardware", HARDWARE_DOMAIN_ID)
-    assert not canvas.tags and "SITL" not in preview.summary.text()
-    callback = client.request_tags.call_args.kwargs["callback"]
-    simulate()
-    callback(_REPLY, "")
+    assert not canvas.tags and canvas.pose is None
+    client.start.assert_not_called()
     simulate()
     assert set(canvas.tags) == set(range(5))
     preview.tag_layer.setChecked(False)
     assert not canvas.tags
 
 
-def test_sitl_missing_example_can_be_reloaded(preview, monkeypatch, tmp_path):
-    path = tmp_path / "sitl-preview-tags.csv"
-    monkeypatch.setattr(preview_tags, "_SIMULATION_TAGS", path)
+def test_missing_isolated_table_can_be_reloaded(preview, local_table):
     preview.tag_layer.setChecked(True)
     preview.update_snapshot(_SAMPLE, "simulation", SIMULATION_DOMAIN_ID)
     assert not preview.canvas.tags and "不可用" in preview.summary.text()
-    path.write_text(_REPLY["csv"])
+    local_table.write_text(_REPLY["csv"])
     preview.reload_button.click()
     preview.update_snapshot(_SAMPLE, "simulation", SIMULATION_DOMAIN_ID)
     assert set(preview.canvas.tags) == {7, 8} and not preview.canvas.tags_aligned
+    local_table.unlink()
+    preview.update_snapshot(_SAMPLE, "simulation", SIMULATION_DOMAIN_ID)
+    assert not preview.canvas.tags and not preview.tags.source
+
+
+def test_unbound_simulation_and_missing_hardware_domain_cannot_read_any_source(preview, client):
+    preview.pose_source = Mock()
+    preview._scene.refresh = Mock()
+    for mode, domain in (("simulation", SIMULATION_DOMAIN_ID), ("hardware", SIMULATION_DOMAIN_ID),
+                         ("hardware", None), ("hardware", False)):
+        preview.update_snapshot(replace(_SAMPLE, armed=True), mode, domain, odin=True)
+        assert not preview.canvas.tags and preview.canvas.pose is None and preview.canvas.scene is None
+        preview.tags.refresh(_SAMPLE, mode, domain)
+        assert not preview.tags.table
+    preview.pose_source.assert_not_called()
+    preview._scene.refresh.assert_not_called()
+    client.start.assert_not_called()
 
 
 def test_dictionary_preview_checks_all_usable_ids_without_hiding_legacy_rows(client):
@@ -652,13 +677,14 @@ def test_aircraft_attitude_uses_whole_map_rotation_and_rejects_invalid_transform
     assert canvas.pose is None and not canvas.trace
 
 
-def test_layers_persist_without_carrying_follow_session_or_tag_client(preview):
+def test_layers_persist_without_carrying_follow_session_or_tag_client(preview, client):
     """图层偏好允许跨窗口，飞行跟随、客户端和轨迹仅属于本轮。"""
     assert set(preview.layer_actions) == {"grid", "plan", "history", "avoidance", "obstacles", "tags", "cloud"}
     assert {key for key, item in preview.layer_actions.items() if not item.isChecked()} == {"cloud"}
     assert not preview.locate_action.isEnabled() and not preview.follow_action.isEnabled()
     sample = replace(_SAMPLE, roll=0.21, pitch=-0.12, yaw=1.15)
-    preview.update_snapshot(sample, "simulation")
+    preview.update_snapshot(sample, "hardware", HARDWARE_DOMAIN_ID)
+    client.start.assert_called_once()
     assert (preview.canvas.roll, preview.canvas.pitch, preview.canvas.pose[-1]) == (0.21, -0.12, 1.15)
     preview.follow_action.trigger()
     assert preview.canvas.following and preview.title.text() == "跟随飞机"

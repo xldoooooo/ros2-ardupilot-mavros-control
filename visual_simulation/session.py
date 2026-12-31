@@ -617,7 +617,7 @@ class Session:
                 viewer.wait()
 
     def cleanup(self):
-        """Only stop our namespace. Never run the host-wide legacy process cleanup."""
+        """Stop this namespace and drain its final command receipts before waiting for the archive."""
         errors = []
         with self.lock:
             first_request = not self.stopping

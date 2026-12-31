@@ -9,7 +9,7 @@
 
 ## 地面站
 
-按[地面站部署指南](docs/ground-station-deployment.md)安装 ROS 2、MAVROS、编译工具和媒体依赖，然后在仓库根目录执行：
+按[地面站部署指南](docs/ground-station-deployment.md)安装 ROS 2、编译工具和媒体依赖。在仓库根目录运行以下命令即可启动地面站。
 
 ```bash
 ./scripts/ground/setup_ground_station.sh
@@ -18,11 +18,11 @@ bash scripts/ground/start_ground_station.sh
 
 默认地面站为 `ground_station`，也可在应用菜单中按此名称启动。航线预览内嵌在主窗中，地面站和本地 SITL 无需 RViz2。
 
-安装脚本建立项目 `.venv`、构建 ROS 包并执行检查。独立媒体服务和本地 SITL 的安装见部署指南；桌面登录自启和自动连接飞机的配置见[启动与日志](docs/startup-and-logs.md)。
+安装脚本建立项目 `.venv`、构建 ROS 包并执行检查。需要本地 SITL 时再安装 MAVROS，运行安装脚本时加 `--with-sitl`。桌面登录自启和自动连接飞机的配置见[启动与日志](docs/startup-and-logs.md)。
 
 按[隔离 SITL 安装说明](docs/ground-station-deployment.md#媒体与本地仿真)构建后，右击应用菜单的 `ground_station` 选择「隔离仿真」，或运行 `bash scripts/ground/start_ground_station.sh --isolated-simulation`。可在[同一窗口](visual_simulation/station.md#在原窗口启动)手动飞行、编辑航点或连续执行样例巡检。这个入口关闭实机和上位机自动连接，默认无图，每个校准点等待 5 秒。
 
-在普通窗口点击「启动仿真」也会打开同一套设置，可选[上位机巡检](docs/simulation-workflow.md)。本地 SITL 使用 ROS domain 231，实机会话默认使用 domain 0。上位机通过 [WebSocket](docs/websocket/上位机-WebSocket%20对接.md) 发送高层任务，机载控制器负责执行。
+在普通窗口点击「启动仿真」也会打开同一套设置，可选[上位机巡检](docs/simulation-workflow.md)。本地 SITL 仅在私有网络内使用 ROS domain 231，实机会话默认使用 domain 0。可选[视觉校准、科研操作和圆柱场景](visual_simulation/station.md#视觉和科研操作)。上位机通过 [WebSocket](docs/websocket/上位机-WebSocket%20对接.md) 发送高层任务，机载控制器负责执行。
 
 ## 机载部署
 
