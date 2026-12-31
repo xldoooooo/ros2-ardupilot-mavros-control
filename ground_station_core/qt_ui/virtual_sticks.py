@@ -12,8 +12,10 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QWidget
 
 from .theme import COLORS
 
-# 盘面高度不足以单列按键和杆量时，将两者放到方向标签旁。
+# 短屏将杆名、读数放在上下方向提示的两侧。
 _COMPACT_HEIGHT = 210
+# 超过此半径时，两侧已能放下大号键帽与方向文字。
+_LARGE_RADIUS = 92
 # 低于半个百分刻度且不足半个逻辑像素时吸附到目标，静止后停止刷新。
 _SETTLED = 0.003
 
@@ -111,10 +113,15 @@ class _Stick(QWidget):
         self._set_input(QPointF(x, y) * (strength / max(1.0, math.hypot(x, y))))
 
     def _geometry(self) -> tuple[QPointF, float, float]:
-        """命中、偏移与绘制共用圆心、底盘半径和手柄行程，短屏把键位移到方向旁。"""
+        """命中、偏移与绘制共用圆心、底盘半径和手柄行程。"""
         # 与鼠标事件共用整数像素中心，避免按住中点时在短屏上显示偏移。
         center = QPointF(self.rect().center())
-        margin_x, margin_y = (57, 23) if self.height() < _COMPACT_HEIGHT else (46, 58)
+        if self.height() < _COMPACT_HEIGHT:
+            margin_x, margin_y = 60, 27
+        else:
+            # 先给盘面增加行程，再把两侧键位的留白从 64 放宽到 74。
+            margin_x = max(64, min(74, center.x() - _LARGE_RADIUS))
+            margin_y = 64
         radius = min(center.x() - margin_x, center.y() - margin_y, 144.0)
         return center, radius, radius - max(10.0, radius * 0.27)
 
@@ -196,10 +203,9 @@ class _Stick(QWidget):
         p.drawEllipse(knob, size * .49, size * .49)
 
         compact = self.height() < _COMPACT_HEIGHT
-        large = radius >= 106
+        large = radius > _LARGE_RADIUS
         font = p.font()
-        if large:
-            font.setPixelSize(16)
+        font.setPixelSize(15 if large else 13)
 
         def text(x, y, value, color, bold=False):
             font.setBold(bold)
@@ -208,34 +214,44 @@ class _Stick(QWidget):
             p.drawText(QRectF(x - 90, y - 12, 180, 24), Qt.AlignmentFlag.AlignCenter, value)
 
         muted = COLORS["muted"]
-        x = radius + (30 if compact else 25)
-        y = radius + (16 if large else 13)
-        for key, label, (dx, dy) in zip(self.keys, self._labels, ((0, -y), (-x, 0), (0, y), (x, 0))):
+        if compact:
+            cap, padding = 18, 7
+        elif large:
+            cap, padding = 24, 8
+        else:
+            cap, padding = 20, 8
+        label_width = 2 * font.pixelSize()
+        gap = 4
+        edge = radius + padding
+        y = edge + cap / 2
+        for key, label, (dx, dy) in zip(self.keys, self._labels, ((0, -1), (-1, 0), (0, 1), (1, 0))):
             lit = key in self._held or (self._dragging and self.offset.x() * dx + self.offset.y() * dy > 0)
-            text(dx, dy, f"{key} {label}" if compact else label, accent if lit else muted, lit)
+            # 左右两侧键帽朝外，上下两组按键帽和文字的总宽度居中。
+            if dx:
+                label_x = dx * (edge + label_width / 2)
+                key_x = dx * (edge + label_width + gap + cap / 2)
+            else:
+                label_x = (cap + gap) / 2
+                key_x = -(label_width + gap) / 2
+            p.setPen(QPen(QColor(accent if lit else COLORS["border_strong"]), 1))
+            p.setBrush(QColor(accent if lit else "white"))
+            p.drawRoundedRect(QRectF(key_x - cap / 2, dy * y - cap / 2, cap, cap), 4, 4)
+            text(key_x, dy * y, key, "white" if lit else COLORS["text"], True)
+            text(label_x, dy * y, label, accent if lit else muted, lit)
 
         amount = f"{math.hypot(self.offset.x(), self.offset.y()):.0%}"
         raw = f"{math.hypot(self._input.x(), self._input.y()):.0%}"
         if compact:
+            side = min(68, center.x() - 31)
             if self.feel.push:
-                text(68, -y, f"输入 {raw}", muted)
-            text(68, y, f"杆量 {amount}" if self.feel.push else amount, accent, True)
-            text(-65, -y, self.accessibleName(), COLORS["text"], True)
+                text(side, -y, f"输入 {raw}", muted)
+            text(side, y, f"杆量 {amount}" if self.feel.push else amount, accent, True)
+            text(-side, -y, self.accessibleName(), COLORS["text"], True)
             return
-        # 充足高度时把按键排成一行，百分比与盘面分离。
-        header = -radius - 43
-        step = 31 if large else 26
-        text(-2 * step, header, self.accessibleName(), COLORS["text"], True)
-        for i, key in enumerate(self.keys):
-            x = (i - .65) * step
-            lit = key in self._held
-            p.setPen(QPen(QColor(accent if lit else COLORS["border_strong"]), 1))
-            p.setBrush(QColor(accent if lit else "white"))
-            size = step - 4
-            p.drawRoundedRect(QRectF(x - size / 2, header - size / 2, size, size), 4, 4)
-            text(x, header, key, "white" if lit else COLORS["text"], True)
+        caption_y = radius + (53 if large else 47)
+        text(0, -caption_y, self.accessibleName(), COLORS["text"], True)
         readout = f"输入 {raw}    杆量 {amount}" if self.feel.push else f"杆量  {amount}"
-        text(0, radius + 43, readout, accent, True)
+        text(0, caption_y, readout, accent, True)
 
 
 class VirtualSticks(QWidget):
