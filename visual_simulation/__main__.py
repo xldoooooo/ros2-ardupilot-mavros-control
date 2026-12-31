@@ -111,14 +111,28 @@ def _destination():
 
 
 def _from_log(opt, experiment):
-    """Select logged flights by one-based ARM interval, with no vehicle connection."""
-    from .flight import read_flights
+    """Keep one-based historical ARM numbers and EV segments in separate namespaces."""
+    from .flight import intervals, read_flights
     from .recording import sha256
 
     path = opt.log.expanduser().resolve()
+    if opt.intervals:
+        choices = intervals(path)
+        if not choices:
+            raise ValueError("BIN 没有 ARM 开始或 EV 28 离地记录")
+        if opt.output:
+            data = json.dumps(choices, ensure_ascii=False).encode("utf-8")
+            with storage_guard.reserve([(opt.output, len(data))]), opt.output.open("xb") as out:
+                out.write(data)
+        else:
+            for choice in choices:
+                end = choice["end_us"] if choice["end_us"] is not None else "…"
+                print(f"{choice['label']} · {choice['start_us']}～{end} µs")
+        return 0
     if not opt.list:
         print(f"正在读取本机飞控日志 {path.name}", flush=True)
-    flights = read_flights(path)
+    airborne = opt.segment is not None
+    flights = read_flights(path, airborne=True) if airborne else read_flights(path)
     if opt.list:
         for number, flight in enumerate(flights, 1):
             if not flight.ekf:
@@ -129,20 +143,27 @@ def _from_log(opt, experiment):
             print(f"{number} · {summary['duration_s']:.2f} s · X {lo:.2f}～{hi:.2f} m"
                   f" · 峰值 {summary['max_speed_xy_m_s']:.2f} m/s · {summary['samples']} 个位姿")
         return 0
-    if not 1 <= opt.flight <= len(flights):
-        raise ValueError(f"航次编号须在 1～{len(flights)} 之间")
+    selected = opt.segment if airborne else opt.flight
+    unit = "空中片段" if airborne else "航次"
+    if not 1 <= selected <= len(flights):
+        raise ValueError(f"{unit}编号须在 1～{len(flights)} 之间")
     digest = sha256(path)
     output = opt.output or _destination()
     if opt.all:
         output.mkdir(parents=True, exist_ok=False)
     done = 0
     for number, flight in enumerate(flights, 1):
-        if not opt.all and number != opt.flight:
+        if not opt.all and number != selected:
             continue
         if not flight.ekf:
-            print(f"第 {number} 航次缺少主 EKF 数据，已跳过", file=sys.stderr)
+            print(f"第 {number} {unit}缺少主 EKF 数据，已跳过", file=sys.stderr)
             continue
-        source = dict(file=str(path), sha256=digest, number=number, **flight.summary())
+        source = dict(file=str(path), sha256=digest, **flight.summary())
+        if airborne:
+            # For an open segment summary.end_us is the last pose, not a landing.
+            source.update(segment=number, arm_number=flight.arm_number, closed=flight.end_us is not None)
+        else:
+            source.update(number=number)
         folder = output / f"flight-{number:02d}" if opt.all else output
         code = run_experiment("flight", opt.scene, opt.camera, experiment, folder, opt.seed,
                               flight=flight, source=source)
@@ -796,6 +817,9 @@ def main(args=None):
             selection.add_argument("--list", action="store_true", help="列出航次，不生成画面")
             selection.add_argument("--all", action="store_true", help="分别生成全部航次的回放")
             selection.add_argument("--flight", type=int, default=1, help="航次编号，从 1 开始")
+            selection.add_argument("--intervals", action="store_true",
+                                   help="列出 ARM 航次与 EV 空中片段，可用 --output 写入新 JSON 文件")
+            selection.add_argument("--segment", type=int, help="按独立的 EV 空中片段编号回放，从 1 开始")
         if name != "workbench":
             command.add_argument("--experiment")
             if name == "run":

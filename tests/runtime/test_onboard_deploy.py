@@ -939,11 +939,14 @@ def test_ground_setup_is_checkout_relative_and_never_contacts_hardware() -> None
         assert forbidden not in script
 
 
-def test_ground_station_has_one_standalone_dependency_list() -> None:
-    """隔离飞控遥测及 BIN 回放所用的 pymavlink 必须是显式依赖。"""
-    requirements = (PROJECT_ROOT / "requirements-gui.txt").read_text().splitlines()
-    packages = {Requirement(line).name.lower() for line in requirements if line and not line.startswith("#")}
-    assert packages == {"pyside6", "pymavlink", "websockets", "pyyaml", "av"}
+def test_ground_station_separates_sitl_telemetry_dependencies() -> None:
+    """普通地面站和离线回放不安装隔离遥测使用的 pymavlink。"""
+    def packages(path):
+        lines = (PROJECT_ROOT / path).read_text().splitlines()
+        return {Requirement(line).name.lower() for line in lines if line and not line.startswith("#")}
+
+    assert packages("requirements-gui.txt") == {"pyside6", "websockets", "pyyaml", "av"}
+    assert packages("visual_simulation/sitl/requirements.txt") == {"pymavlink"}
 
 
 def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None:
@@ -1017,8 +1020,10 @@ def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None
     assert "nlohmann-json3-dev" not in result.stdout and "iproute2" not in result.stdout
     assert "ground_station.py --check-environment" in result.stdout
     assert "build_sitl.sh" not in result.stdout
+    assert "sitl/requirements.txt" not in result.stdout
     isolated = run_setup("--with-sitl")
     assert isolated.returncode == 0, isolated.stderr
+    assert "-m pip install -r visual_simulation/sitl/requirements.txt" in isolated.stdout
     flight = set(probes.read_text().splitlines()) - ground
     assert {"libmavconn", "mavros", "mavros_extras", "mavros_msgs"} <= flight
     assert "pcl_conversions" not in flight
@@ -1047,6 +1052,7 @@ def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None
                  "correction_native correction_service")
     for completed in (result, default, isolated):
         assert "-m pip install -r requirements-gui.txt" in completed.stdout
+        assert "-m visual_simulation.flight_log.build" in completed.stdout
         assert [line for line in completed.stdout.splitlines() if line.startswith("-m colcon")] == [
             f"-m colcon build {selection} --parallel-workers 6 --cmake-args "
             f"-DCMAKE_BUILD_TYPE=Release -DPython3_EXECUTABLE={tmp_path}/.venv/bin/python3",

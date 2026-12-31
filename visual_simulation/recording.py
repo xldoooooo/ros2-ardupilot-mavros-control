@@ -370,7 +370,10 @@ class Recorder:
             )
         command = [".venv/bin/python", "-m", "visual_simulation"]
         if flight:
-            command.extend(["from-log", flight["file"], "--flight", str(flight["number"])])
+            if "segment" in flight:
+                command.extend(["from-log", flight["file"], "--segment", str(flight["segment"])])
+            else:
+                command.extend(["from-log", flight["file"], "--flight", str(flight["number"])])
         else:
             command.extend(["run", "--mode", mode])
         command.extend(["--seed", str(seed)])

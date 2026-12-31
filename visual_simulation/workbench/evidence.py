@@ -70,7 +70,13 @@ def _status(record, t):
     data = {"时间 s": f"{t:.5f}"}
     flight = record.manifest.get("flight")
     if flight:
-        data["航次"] = flight["number"]
+        if "segment" in flight:
+            data["空中片段"] = flight["segment"]
+            data["所属 ARM 航次"] = flight["arm_number"] or "缺少起点"
+            if not flight["closed"]:
+                data["落地标记"] = "缺少 EV 18"
+        else:
+            data["航次"] = flight["number"]
         data["画面来源"] = "主 EKF 位姿 · 虚拟投影"
         if pose := record.at("ekf", t):
             data["飞控时间 µs"] = pose["source_us"]

@@ -23,6 +23,15 @@ bash scripts/ground/build_free_flight.sh
 # 单个文件或用例沿用统一环境，不附带业务组和 C++
 bash tests/run.sh --tests tests/waypoints/test_waypoint_panel.py
 
+# BIN 测试只需本地合成数据，首次运行用 g++ 构建 C++17 索引器
+bash tests/run.sh --tests tests/visual_simulation/test_dataflash.py
+
+# 显式大文件验收。约 13 GB 峰值内存和 4.30 GB 临时文件，按实际磁盘预检，结束自动释放
+.venv/bin/python -B tests/visual_simulation/dataflash_limits.py
+
+# 仅在运行隔离 SITL 或 MAVLink 参数协议测试前安装
+.venv/bin/python -m pip install -r visual_simulation/sitl/requirements.txt
+
 # Odin 驱动退出回放，需本机 ROS 2 和驱动构建依赖。临时编译替换 USB 探测和 SDK 的驱动
 bash tests/run.sh --tests tests/runtime/replay_odin_shutdown.py
 

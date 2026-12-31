@@ -100,7 +100,13 @@ if [[ ! -x "${project_root}/.venv/bin/python3" ]]; then
   python3 -m venv --system-site-packages "${project_root}/.venv"
 fi
 "${project_root}/.venv/bin/python3" -m pip install -r requirements-gui.txt
+if "$with_sitl"; then
+  "${project_root}/.venv/bin/python3" -m pip install -r visual_simulation/sitl/requirements.txt
+fi
 ./scripts/ground/build_free_flight.sh
+if ! "${project_root}/.venv/bin/python3" -m visual_simulation.flight_log.build; then
+  echo "[ground-setup] BIN 导入不可用，已有回放仍可打开。请重试 .venv/bin/python -m visual_simulation.flight_log.build" >&2
+fi
 # GPU drivers are host-specific; the relay can run with its software fallback.
 echo "[ground-setup] GPU video driver setup: video_service/deploy/GROUND_VIDEO_DEPLOYMENT.md"
 

@@ -33,7 +33,9 @@ def _fingerprint(manifest):
                 layer[key] = assets[layer[key]]
     values = [manifest["mode"], scene, manifest["camera"], experiment, manifest["seed"]]
     if flight := manifest.get("flight"):
-        values.extend([flight["sha256"], flight["number"]])
+        # Preserve historical fingerprints. An EV segment never equals a same-number ARM interval.
+        identity = ["EV", flight["segment"]] if "segment" in flight else flight["number"]
+        values.extend([flight["sha256"], identity])
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 
