@@ -20,7 +20,9 @@ bash scripts/ground/start_ground_station.sh
 
 安装脚本建立项目 `.venv`、构建 ROS 包并执行检查。独立媒体服务和本地 SITL 的安装见部署指南；桌面登录自启和自动连接飞机的配置见[启动与日志](docs/startup-and-logs.md)。
 
-本地仿真由地面站手动初始化，使用独立 ROS domain 231；实机会话默认使用 domain 0。上位机通过 WebSocket 发送高层任务，机载控制器负责实际执行。接入与样例媒体测试见[WebSocket 对接](docs/websocket/上位机-WebSocket%20对接.md)和[仿真巡检](docs/simulation-workflow.md)。
+按[隔离 SITL 安装说明](docs/ground-station-deployment.md#媒体与本地仿真)构建后，右击应用菜单的 `ground_station` 选择「隔离仿真」，或运行 `bash scripts/ground/start_ground_station.sh --isolated-simulation`。可在[同一窗口](visual_simulation/station.md#在原窗口启动)手动飞行、编辑航点或连续执行样例巡检。这个入口关闭实机和上位机自动连接，默认无图，每个校准点等待 5 秒。
+
+普通窗口仍可手动初始化[轻量仿真](docs/simulation-workflow.md)。本地 SITL 使用 ROS domain 231，实机会话默认使用 domain 0。上位机通过 [WebSocket](docs/websocket/上位机-WebSocket%20对接.md) 发送高层任务，机载控制器负责执行。
 
 ## 机载部署
 
