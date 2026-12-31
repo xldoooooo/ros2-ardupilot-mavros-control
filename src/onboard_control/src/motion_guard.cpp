@@ -75,7 +75,7 @@ void MotionGuard::report(MotionGuardState state, const char * detail)
 void MotionGuard::start_window(double station)
 {
   origin_ = station;
-  stalled_time_ = resolution_ = retreat_distance_ = 0.;
+  stalled_time_ = resolution_ = external_travel_ = 0.;
   reverse_in_window_ = false;
 }
 
@@ -90,35 +90,30 @@ bool MotionGuard::stalled(const GuidanceInput & input, double requested, bool ve
     start_window(position);
     return false;
   }
+  const bool sources_live = !waiting && input.local_progressing &&
+    input.external_velocity && input.stationary_seconds && *input.stationary_seconds < kDebounce &&
+    input.position_error && *input.position_error < kReleaseRatio * kMismatch;
   if (!waiting) {
     // Compare travel over the same interval. The latest speed overstates an accelerating start.
     const double dt = observation_time(input.dt);
     stalled_time_ += dt;
     resolution_ += kProgressRatio * std::abs(requested) * dt;
+    external_travel_ = sources_live ?
+      external_travel_ + direction_ * axis_.dot(*input.external_velocity) * dt : 0.;
   }
   const double progress = direction_ * (position - origin_);
   // Re-anchor a real retreat before the aircraft starts moving forward again. Keep
   // the full-window threshold for reverse motion so jitter cannot move both anchors.
   const double retreat = std::max(resolution_, kProgressRatio * std::abs(requested) * kConfirmation);
-  // During drift cancellation the clock is paused. Travel in either direction is
-  // evidence of motion. Otherwise a turn needs support in this same observation window.
-  const bool sources_live = !waiting && input.local_progressing &&
-    input.external_velocity && input.stationary_seconds && *input.stationary_seconds < kDebounce &&
-    input.position_error && *input.position_error < kReleaseRatio * kMismatch;
+  // At a slow turn the FCU speed can change sign before the measured position.
+  // Accept retreat only with signed external travel and a full retreat in position.
   const bool corroborated = sources_live && input.velocity_consistent;
-  // A retreat can cancel the measured return in the same window. Count displacement
-  // from the turn only if the external speed saw the retreat and both speeds now
-  // confirm the return. Never accumulate path length from jitter.
-  const bool speeds_agree = sources_live && input.velocity_error().value_or(0.) <= kVelocityTolerance;
-  const double external = speeds_agree ? direction_ * axis_.dot(*input.external_velocity) : 0.;
-  if (external < 0. && (corroborated || retreat_distance_ > 0.)) {
-    retreat_distance_ = std::max(retreat_distance_, -progress);
-  }
-  const bool returning = external > 0. &&
-    direction_ * axis_.dot(input.measured.velocity.head<2>()) > 0.;
-  const double advance = progress + (returning ? retreat_distance_ : 0.);
-  const bool retreating = settling_ || verified_reverse || (corroborated && reverse_in_window_);
-  if (advance >= resolution_ || (retreating && progress <= -retreat) ||
+  const bool slow_retreat = corroborated && external_travel_ <= -resolution_ &&
+    std::abs(axis_.dot(input.measured.velocity.head<2>())) <= kCaptureSpeed &&
+    input.velocity_error().value_or(0.) <= kVelocityTolerance;
+  const bool retreating = settling_ || verified_reverse || slow_retreat ||
+    (corroborated && reverse_in_window_);
+  if (progress >= resolution_ || (retreating && progress <= -retreat) ||
     std::abs(remaining) <= kCaptureDistance)
   {
     start_window(position);

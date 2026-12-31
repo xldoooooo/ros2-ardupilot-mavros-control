@@ -372,6 +372,32 @@ TEST(MotionGuard, FinalApproachCanResumeWithinTheSameHalfSecondAsARetreat)
   }
 }
 
+TEST(MotionGuard, SmallVelocityBiasNeedsIndependentEvidenceOfActualRetreat)
+{
+  for (const bool supported : {false, true}) {
+    MotionGuard guard;
+    guard.begin(Mode::kEnforce, Method::kPathFollow, Eigen::Vector3d::Zero(), 10. * kAxis, {});
+    GuidanceInput input{kDt};
+    input.position_error = .02;
+    input.stationary_seconds = 0.;
+    input.velocity_consistent = true;
+    input.measured.position = 10.052 * kAxis;
+    ControlReference reference;
+    reference.velocity = -.05 * kAxis;
+    guard.update(input, reference);
+    // Near zero the FCU velocity points toward the goal even while the FCU
+    // position and external speed show travel away. The actual turn comes later.
+    for (int tick = 0; tick < 50; ++tick) {
+      input.measured.position += (tick < 30 ? .0002 : -.00006) * kAxis;
+      input.measured.velocity = (tick < 30 ? -.004 : -.03) * kAxis;
+      const double outward = supported ? .018 : .0001;
+      input.external_velocity = (tick < 20 ? outward : -.01) * kAxis.head<2>();
+      guard.update(input, reference);
+    }
+    EXPECT_EQ(guard.state(), supported ? State::kNormal : State::kBraking);
+  }
+}
+
 TEST(MotionGuard, OneSchedulingGapDoesNotCertifyAConflictOrARecovery)
 {
   MotionGuard guard;

@@ -55,7 +55,7 @@ private:
   Eigen::Vector2d goal_{Eigen::Vector2d::Zero()};
   double cruise_{}, acceleration_{}, deceleration_{};
   double origin_{}, resolution_{}, stalled_time_{}, direction_{};
-  double retreat_distance_{};  // Largest externally supported retreat in this observation window.
+  double external_travel_{};  // Signed speed integral over this window, in the requested direction.
   bool reverse_in_window_{};  // A corroborated velocity reversal can precede the position turn.
   double conflict_time_{}, clear_time_{}, speed_time_{};
   double expected_station_{};  // m along the leg, integrated only during requalification.
