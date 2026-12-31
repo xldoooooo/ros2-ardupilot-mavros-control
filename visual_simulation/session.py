@@ -64,7 +64,6 @@ def decode_snapshot(data):
 class Session:
     """The only command sender. The monitor window has no reference to this object."""
 
-    simulation_only = True
     domain_id = DOMAIN
     discovery_range = "LOCALHOST"
     source_id = "visual-isolated-sitl"
@@ -103,7 +102,7 @@ class Session:
         self.elapsed = 0.0
 
     def initial_points(self):
-        """Translate the frozen scene once for both ground station editors."""
+        """Translate the frozen scene once for the station editor."""
         return tuple(
             Waypoint(
                 point["x"], point["y"], point["z"], math.radians(point.get("yaw_deg", 0)),
@@ -194,7 +193,7 @@ class Session:
             self.path = self.root / self.id
             self.draft = None
             self.revision = 0
-            # StationWindow can reopen this same client. Neither cursor may run backwards.
+            # The station can reopen this same client. Neither cursor may run backwards.
             self._first_request = self.number + 1
             self.truth = None
             self.elapsed = 0.0

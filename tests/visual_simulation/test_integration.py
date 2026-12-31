@@ -269,46 +269,6 @@ def test_recovery_cannot_reuse_delayed_pre_outage_image():
     assert _camera_recovery(streams)[0]["fresh"]
 
 
-def test_ground_station_refuses_busy_owner_and_reopens_original_window(monkeypatch, tmp_path):
-    from tests.support.qt import _close_window, _window
-    from visual_simulation import station
-
-    owner, ros = _window(VehicleSnapshot())
-    started = []
-
-    def approve(dialog):
-        confirm = dialog.findChild(station.QDialogButtonBox).button(station.QDialogButtonBox.StandardButton.Ok)
-        confirm.click()
-        assert "启动" in confirm.text() and not started and not dialog.result()
-        assert owner.isVisible() and owner.isEnabled()
-        confirm.click()
-        return dialog.result()
-
-    monkeypatch.setattr(station.QDialog, "exec", approve)
-    monkeypatch.setattr(station, "resources", lambda _spec, *, manual: [])
-    monkeypatch.setattr(station, "ROOT", tmp_path)
-    monkeypatch.setattr(station.StationWindow, "_initialize_simulation", lambda w: started.append(w.session))
-    try:
-        with pytest.raises(ValueError, match="会话"):
-            station.choose_session(owner)
-        assert owner.isVisible() and not started
-        ros.ready = False
-        owner.auto_connect_checkbox.setChecked(False)
-        station.choose_session(owner)
-        child = owner._inspection_window
-        assert child.isVisible() and not owner.isEnabled() and len(started) == 1
-        assert not child.session.number and not child.session.worker
-        assert child._upstream.snapshot().state == "离线仿真"
-        assert child._upstream._thread is None and not child._auto_connect_timer.isActive()
-        assert owner._upstream.calls[-1] == ("mode", "offline")
-        child._on_shutdown_done(child.finalize_process_exit())
-        assert owner.isVisible() and owner.isEnabled() and owner._inspection_window is None
-        assert owner._upstream.calls[-1] == ("mode", "normal")
-        assert not any(name == "stop" for name, _ in owner._upstream.calls)
-    finally:
-        _close_window(owner)
-
-
 def test_resume_rejects_missing_delivery_even_when_summary_survives(tmp_path):
     plan = tmp_path / "plan.yaml"
     output = tmp_path / "out"

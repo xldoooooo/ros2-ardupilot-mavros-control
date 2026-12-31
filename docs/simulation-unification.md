@@ -23,7 +23,7 @@
 
 ## 架构与职责
 
-现有[轻量入口](../ground_station_core/environment.py)在宿主启动 `sim_vehicle.py`、MAVProxy 和 ROS，具备完整上位机业务。[综合入口](../visual_simulation/station.py)通过 `choose_session` 隐藏主窗、关闭上位机，在子窗控制私有仿真。合并保留原站业务和隔离执行栈。同为 ROS 域 231 的宿主与私有网络不共享发现，宿主只通过已有本地控制通道访问仿真。
+现有[轻量入口](../ground_station_core/environment.py)在宿主启动 `sim_vehicle.py`、MAVProxy 和 ROS，具备完整上位机业务。[隔离入口](../visual_simulation/station.py)从 P5 起统一复用原站窗口，提供离线科研与上位机巡检两种运行方式。同为 ROS 域 231 的宿主与私有网络不共享发现，宿主只通过已有本地控制通道访问仿真。
 
 ```text
 ground_station 原窗口 ── 航线编辑、任务编排、上位机与媒体

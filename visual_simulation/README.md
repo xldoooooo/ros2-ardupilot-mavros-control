@@ -2,7 +2,7 @@
 
 运行 `.venv/bin/python -m visual_simulation workbench` 打开[综合仿真工作台](workbench/README.md#四种模式)。默认选中快速仿真，可按任务切换到高保真仿真、场景探索或后台实验。选择模式后先预检，再显式启动。
 
-**无图直线飞行**按[手动说明](station.md#在原窗口启动)准备隔离构建，用 `bash scripts/ground/start_ground_station.sh --isolated-simulation` 在原窗口启动。首次默认无图定时校准，保留 FDM、Odin、飞控与命令时间线，校准点由机载端等待 5 秒。科研子窗可用 `.venv/bin/python -m visual_simulation station --experiment timed --no-watch`。
+**无图直线飞行**按[手动说明](station.md#在原窗口启动)准备隔离构建，用 `bash scripts/ground/start_ground_station.sh --isolated-simulation` 在原窗口启动。首次默认无图定时校准，保留 FDM、Odin、飞控与命令时间线，校准点由机载端等待 5 秒。命令行在同一窗口启动可用 `.venv/bin/python -m visual_simulation station --experiment timed --no-watch`。
 
 **[十点巡检与无界面批处理](integration.md)** 支持隔离 ground_station 手动飞行、只读三维工作台、本机 02/03 自动巡检、共享下视、原生避障、故障注入及中断续跑。直接运行 `.venv/bin/python -m visual_simulation station` 进入 ground_station 待命。首次飞行先按下文构建。
 

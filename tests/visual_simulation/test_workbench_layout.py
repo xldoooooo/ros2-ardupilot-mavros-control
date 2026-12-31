@@ -15,16 +15,10 @@ import yaml
 from PySide6.QtCore import QSignalBlocker
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
-    QComboBox,
-    QDialog,
-    QLabel,
-    QPushButton,
-    QWidget,
 )
 
 from ground_station_core.config import LINE_FOLLOW_PROTOCOL
-from ground_station_core.models import FlightMode, VehicleSnapshot
+from ground_station_core.models import FlightMode
 from tests.support.qt import _close_window, _operational_snapshot
 from tests.visual_simulation.test_ue_bridge import receive_packet
 from tests.visual_simulation.test_workbench import until
@@ -37,7 +31,7 @@ from visual_simulation.recording import Recorder
 from visual_simulation.scene import load_scene
 from visual_simulation.session import Session, decode_snapshot
 from visual_simulation.sitl import station_link
-from visual_simulation.station import _read_preview, choose_session
+from visual_simulation.station import _read_preview
 from visual_simulation.workbench.editor import LayoutDialog
 from visual_simulation.workbench.unreal import observer_data
 from visual_simulation.workbench.window import LAYOUTS, WorkbenchWindow
@@ -301,101 +295,6 @@ def test_print_wear_is_not_a_calibration_edit(bench):
     assert editor.scene.get("configured_tags") == previous.get("configured_tags")
     editor.select("configured_tags", 0)
     assert "defects" not in editor._items(editor.scene)[0]
-
-
-def test_ground_station_selector_preserves_valid_map_after_bad_import_and_resolves_the_selected_rig(tmp_path, monkeypatch):
-    """Stop before the owner handover. No worker, upstream or network may be opened."""
-    from PySide6.QtWidgets import QPlainTextEdit
-
-    app = QApplication.instance() or QApplication([])
-    owner = QWidget()
-    owner._environment = None
-    owner._ros = SimpleNamespace(snapshot=VehicleSnapshot, ready=False)
-    owner._environment_active = owner._workflow_busy = owner._communication_busy = owner._shutting_down = False
-    owner._pending_commands = owner._upstream_sequence = None
-    owner.auto_connect_checkbox = QCheckBox()
-    source, bad = tmp_path / "private.json", tmp_path / "future.json"
-    custom = dict(load_layout(LAYOUTS / "three.json"), revision=45, layout_id="station-edit")
-    source.write_text(json.dumps(custom))
-    bad.write_text(json.dumps(dict(custom, schema_version=999)))
-    assembly = tmp_path / "camera_rig.json"
-    moved = editable_rig("04")
-    next(m for m in moved["mounts"] if m["mount_id"] == "gimbal2")["T_parent_mount"][0][3] += .003
-    next(c for c in moved["instances"] if c["role"] == "navigation")["output_mode"] = "raw"
-    frozen = save_rig(moved, assembly)
-    choices = iter((source, source, bad, assembly, bad))
-    monkeypatch.setattr("visual_simulation.station.QFileDialog.getOpenFileName", lambda *_a: (str(next(choices)), ""))
-    selected = []
-
-    def check_resources(spec, *, manual):
-        assert manual
-        selected.append(spec)
-        return ["VISUAL_SIM_UE"] if spec["experiment"]["video"]["backend"] == "ue" else []
-
-    def inspect_dialog(dialog):
-        imported = next(b for b in dialog.findChildren(QPushButton) if b.text().startswith("导入布局"))
-        import_rig = next(b for b in dialog.findChildren(QPushButton) if b.text().startswith("导入装配"))
-        confirm = next(b for b in dialog.findChildren(QPushButton) if b.text() == "预检")
-        review = dialog.findChild(QPlainTextEdit)
-        scenes = next(c for c in dialog.findChildren(QComboBox) if c.findData(str(LAYOUTS / "jiande-04.json")) >= 0)
-        current = scenes.findData(str(LAYOUTS / "jiande-04.json"))
-        prior = scenes.findData(str(LAYOUTS / "jiande.json"))
-        assert current < prior and "r2" in scenes.itemText(current) and "r1" in scenes.itemText(prior)
-        rig = next(c for c in dialog.findChildren(QComboBox) if c.findData("04") >= 0)
-        backend = next(c for c in dialog.findChildren(QComboBox) if c.findData("egl") >= 0)
-        observer = next(b for b in dialog.findChildren(QCheckBox) if "只读工作台" in b.text())
-        assert not rig.isEnabled() and not import_rig.isEnabled()
-        imported.click()
-        assert scenes.currentData() == str(source) and backend.currentData() == "egl"
-        assert rig.isEnabled() and rig.currentData() == "04"
-        confirm.click()
-        assert "station-edit r45" in review.toPlainText() and "8333.333" in review.toPlainText()
-        count = scenes.count()
-        source.write_text(json.dumps(dict(custom, revision=46)))
-        imported.click()
-        assert "r46" in scenes.currentText() and scenes.count() == count
-        assert confirm.text() == "预检"
-        confirm.click()
-        assert "station-edit r46" in review.toPlainText()
-        observer.click()
-        assert "启动" in confirm.text() and not dialog.result()
-        backend.setCurrentIndex(backend.findData("ue"))
-        assert confirm.text() == "预检" and review.isHidden()
-        confirm.click()
-        assert "2564.884" in review.toPlainText() and "VISUAL_SIM_UE" in review.toPlainText()
-        assert confirm.text() == "预检" and not dialog.result()
-        backend.setCurrentIndex(backend.findData("egl"))
-        rig.setCurrentIndex(rig.findData("01"))
-        imported.click()
-        assert str(source) == scenes.currentData()
-        assert any("保留当前场景" in label.text() for label in dialog.findChildren(QLabel))
-        confirm.click()
-        assert "启动" in confirm.text() and not dialog.result()
-        import_rig.click()
-        assert confirm.text() == "预检" and rig.currentData() == frozen
-        assembly.unlink()
-        import_rig.click()
-        assert rig.currentData() == frozen
-        assert any("保留当前装配" in label.text() for label in dialog.findChildren(QLabel))
-        backend.setCurrentIndex(backend.findData("ue"))
-        confirm.click()
-        assert "8333.333" in review.toPlainText() and "对照差异" in review.toPlainText()
-        return QDialog.DialogCode.Rejected
-
-    monkeypatch.setattr("visual_simulation.station.resources", check_resources)
-    monkeypatch.setattr(QDialog, "exec", inspect_dialog)
-    try:
-        choose_session(owner)
-        assert selected[3]["experiment"]["camera_rig"]["aircraft_id"] == "01"
-        assert selected[-1]["experiment"]["camera_rig"] == frozen
-        assert not selected[-1]["experiment"]["video"]["rectify"]
-        assert [s["experiment"]["video"]["backend"] for s in selected] == ["egl", "egl", "ue", "egl", "ue"]
-        assert not any(s["experiment"]["inspection"] for s in selected)
-        assert selected[0]["scene"]["layout_hash"] != selected[1]["scene"]["layout_hash"]
-        assert {s["scene"]["layout_hash"] for s in selected[1:]} == {load_scene(source)["layout_hash"]}
-    finally:
-        owner.close()
-        app.processEvents()
 
 
 def test_observer_rejects_stale_physical_binding(tmp_path):
