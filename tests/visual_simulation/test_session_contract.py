@@ -432,6 +432,63 @@ def test_slow_gate_pumps_display_and_allows_takeover_or_stop(pair, action):
     assert not client._pending
 
 
+@pytest.mark.parametrize("change", ["matching", "other_command", "lost_grant", "stop"])
+def test_waypoints_after_hover_require_its_status_before_tag_checks(pair, monkeypatch, change):
+    """A reliable hover result may arrive one status frame before the confirmed takeover."""
+    client, server = pair
+    ctrl = server.ctrl
+    ctrl.snapshot.return_value = replace(
+        ctrl.snapshot(), armed=True, active_mode=FlightMode.KEYBOARD,
+        active_command_source_id=client.source_id, active_command_lease_generation=45, active_command_sequence=21,
+    )
+    hover = client.request_hover(**_CONFIRM)
+    server.tickets[22] = packets.receive(server.channel)
+    ctrl.results_after.return_value = [
+        CommandResult(1, 22, "hover", True, "悬停已接管", source_id=client.source_id, lease_generation=45)
+    ]
+    server._receipts()
+    server._flush()
+    client._accept(packets.receive(client.channel))
+    assert client.wait_for_result(hover, 0).success
+    ctrl.results_after.return_value = []
+    client.request_waypoints((Waypoint(1, 0, 1, 0),), *_PROFILE, **_CONFIRM)
+    confirmed = replace(ctrl.snapshot(), active_mode=FlightMode.HOVER, active_command_sequence=22)
+
+    def next_status(predicate, _timeout, _label):
+        assert not predicate()
+        if change == "stop":
+            client.cleanup()
+            server.mission.poll_control()
+            pytest.fail("STOP did not interrupt the status wait")
+        ctrl.snapshot.return_value = replace(confirmed, lease_generation=46) if change == "lost_grant" else confirmed
+        server.mission.poll_control()
+        assert predicate()
+
+    def check_sockets(*_args):
+        # Without synchronization this is when the hover first becomes visible.
+        ctrl.snapshot.return_value = (
+            replace(confirmed, active_command_sequence=23) if change == "other_command" else confirmed
+        )
+
+    monkeypatch.setattr(link, "verify_sockets", check_sockets)
+    server.mission.wait.side_effect = next_status
+    ctrl.request_waypoints.return_value = 24
+    server.mission.stack.check.side_effect = [None, link._Stop]
+    with pytest.raises(link._Stop):
+        server.run()
+    assert ctrl.request_waypoints.call_count == int(change == "matching")
+    server.mission.wait.assert_called_once()
+    if change == "matching":
+        server._display()
+        while client.snapshot().active_mode != FlightMode.HOVER:
+            client._accept(packets.receive(client.channel))
+        assert client.snapshot().active_command_sequence == hover
+        ctrl.connection_generation += 1
+        server._display()
+        client._accept(packets.receive(client.channel))
+        assert client.snapshot().active_command_sequence == 0
+
+
 def test_same_number_late_receipts_do_not_cross_owner_or_grant(pair):
     client, server = pair
     ticket = client.request_land()

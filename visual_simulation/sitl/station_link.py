@@ -232,10 +232,14 @@ def route_rows(points):
     ]
 
 
+def _grant(command):
+    return tuple(command.get(key) for key in ("client_instance", "connection_generation", "lease_generation"))
+
+
 def _authorized(ctrl, command):
     """A reconnection or a new grant invalidates even an otherwise identical command."""
     snapshot, instance, generation, grant = ctrl.command_context()
-    identity = tuple(command.get(key) for key in ("client_instance", "connection_generation", "lease_generation"))
+    identity = _grant(command)
     if (any(type(value) is not int or value <= 0 for value in identity)
             or identity != (instance, generation, grant)
             or not snapshot.control_authority or snapshot.endpoint_conflict
@@ -384,6 +388,8 @@ class _Link:
         self.active = None
         self.queue = deque()
         self.tickets = {}  # Raw controller ticket to the frozen station request.
+        self.confirmed = None  # A final receipt may precede its active command in ControlStatus.
+        self._manual_pending = False
         self.capture_routes = {}  # An arrival can outlive the final waypoints result.
         self.captures = deque()
         mission.node.station_capture = self.captures.append
@@ -515,6 +521,10 @@ class _Link:
             self._reply(dict(raw, ticket=request["number"]))
             if result.final:
                 del self.tickets[result.ticket]
+                if (result.success and result.command != "clear_abnormal"
+                        and (self.confirmed is None or request["number"] > self.confirmed[1]["number"])):
+                    self.confirmed = result.ticket, request
+                    self._manual_pending = result.command in ("motion", "hover")
                 # STOP may reach the ROS sender before this loop reads the socket.
                 if not remote and (self.guard.stopped or self.hangup.poll(0)):
                     self.cancelled_dispatch = True
@@ -524,6 +534,21 @@ class _Link:
                     self.outcomes.append(dict(raw, number=request["number"]))
                 if result.success and result.command == "land":
                     self.mission.sorties += 1
+
+    def _sync_takeover(self, request):
+        """Start waypoint preflight on the acknowledged manual command, never on its predecessor."""
+        if not self._manual_pending:
+            return
+        ticket, previous = self.confirmed
+        if _grant(previous) != _grant(request):
+            return
+        expected = self.ctrl.source_id, previous["lease_generation"], ticket
+        # Mission.wait continues pumping STOP, takeovers and grant checks between status frames.
+        self.mission.wait(
+            lambda: _authorized(self.ctrl, request).active_command_identity == expected,
+            station_packets.STATUS_TIMEOUT_S, "等待机载状态确认手动接管",
+        )
+        self._manual_pending = False
 
     def _flush(self):
         """Preserve FIFO ordering even when the display consumer stalls."""
@@ -540,11 +565,18 @@ class _Link:
         tickets = {
             (self.ctrl.source_id, request["lease_generation"], ticket): request["number"]
             for ticket, request in self.tickets.items()
+            if _grant(request) == (instance, generation, grant)
         }
+        if self.confirmed:
+            ticket, request = self.confirmed
+            if _grant(request) == (instance, generation, grant):
+                tickets[self.ctrl.source_id, grant, ticket] = request["number"]
         if samples := self.ctrl.preview_samples(self.last_pose):
             self.last_pose, self.stamp_ns, _ = samples[-1]
         feed = self.mission.node.feed
         display = _display_snapshot(snapshot, tickets)
+        if self._manual_pending and display["active_command_sequence"] == self.confirmed[1]["number"]:
+            self._manual_pending = False
         # A reconnect may invalidate a grant just as the snapshot is being sampled.
         if not grant:
             display["control_authority"] = False
@@ -594,6 +626,7 @@ class _Link:
                 route = None
                 if request["op"] == "waypoints":
                     route = CaptureRoute(request["points"], request["photo_nos"], request["point_indexes"])
+                    self._sync_takeover(request)
                 if request["op"] == "inject":
                     _authorized(self.ctrl, request)
                 ticket = _dispatch(mission, request, self.channel)

@@ -38,9 +38,6 @@ from .sitl import station_packets
 from .sitl.isolation import DOMAIN, spawn, worker_result
 from .sitl.station_link import CaptureRoute, check_profile, route_rows, strategies
 
-# Match the production ControlStatus timeout. Result-only packets never extend it.
-_STATUS_STALE_SECONDS = 2.5
-
 
 def decode_snapshot(data):
     """Restore the immutable types expected by the production UI."""
@@ -121,8 +118,10 @@ class Session:
             return self._fresh() and not self.stopping
 
     def _fresh(self):
-        return (self._received_at is not None and self._snapshot.onboard_available
-                and time.monotonic() - self._received_at + self._snapshot.status_age_seconds <= _STATUS_STALE_SECONDS)
+        if self._received_at is None or not self._snapshot.onboard_available:
+            return False
+        age = self._snapshot.status_age_seconds + time.monotonic() - self._received_at
+        return age <= station_packets.STATUS_TIMEOUT_S
 
     def snapshot(self):
         """Account for the time spent on this side of the local channel."""

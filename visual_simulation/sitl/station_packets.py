@@ -3,6 +3,8 @@
 import json
 import socket
 
+# Match ControlStatus freshness on both sides. Receipts never extend this interval.
+STATUS_TIMEOUT_S = 2.5
 # Both ends use recvmsg so an oversized datagram cannot become valid truncated JSON.
 MAX_PACKET = 262_144
 # Linux AF_UNIX limits a packet to the effective SO_SNDBUF less its control overhead.
