@@ -1,18 +1,19 @@
 """Verify shared native planner parameters through all three isolated ROS launch entrances."""
-from contextlib import ExitStack
 import os
-from pathlib import Path
 import runpy
 import signal
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 import time
 import unittest
+import warnings
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-import yaml
 import rclpy
+import yaml
 from rclpy.parameter import parameter_value_to_python
 from rclpy.parameter_client import AsyncParameterClient
 
@@ -27,10 +28,20 @@ class LaunchParameterTest(unittest.TestCase):
         while not client.wait_for_services(timeout_sec=.2):
             self.assertIsNone(process.poll(), log.read_text(encoding='utf-8'))
             self.assertLess(time.monotonic(), deadline, log.read_text(encoding='utf-8'))
-        future = client.get_parameters(names)
-        rclpy.spin_until_future_complete(reader, future, timeout_sec=5.)
-        self.assertTrue(future.done(), log.read_text(encoding='utf-8'))
-        return [parameter_value_to_python(value) for value in future.result().values]
+        # DDS can discover the service before the server can return its first reply.
+        # Allow one more read within the same five seconds, never retry a returned value.
+        deadline = time.monotonic() + 5.
+        for reads_left in (2, 1):
+            future = client.get_parameters(names)
+            timeout = max(0., deadline - time.monotonic()) / reads_left
+            rclpy.spin_until_future_complete(reader, future, timeout_sec=timeout)
+            if future.done():
+                return [parameter_value_to_python(value) for value in future.result().values]
+            future.cancel()
+            self.assertIsNone(process.poll(), log.read_text(encoding='utf-8'))
+            if reads_left == 1 or time.monotonic() >= deadline:
+                self.fail(f'No parameter response from {node}\n{log.read_text(encoding="utf-8")}')
+            warnings.warn(f'No initial parameter response from {node}, repeating the read', stacklevel=2)
 
     def test_shared_defaults_and_cli_precedence(self):
         """Check native defaults, YAML, scalar/directional CLI precedence and bad-file fallback."""
