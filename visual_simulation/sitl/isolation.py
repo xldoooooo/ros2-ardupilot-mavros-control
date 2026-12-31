@@ -154,7 +154,6 @@ def local_env():
         "ROS_AUTOMATIC_DISCOVERY_RANGE": "LOCALHOST",
         "VISUAL_SIM_STACK": str(workspace()),
         "PYTHONUNBUFFERED": "1",
-        "MAVLINK20": "1",
     }
     # In WSL, Mesa's headless EGL device otherwise selects llvmpipe.
     if os.environ.get("GALLIUM_DRIVER") == "d3d12":

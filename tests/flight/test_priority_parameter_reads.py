@@ -2,10 +2,13 @@
 import os
 from pathlib import Path
 import signal
+import struct
 import subprocess
 import time
 
 import pytest
+
+from tests.support.mavlink import frame
 
 pytestmark = pytest.mark.integration
 
@@ -23,8 +26,6 @@ def test_priority_parameter_requests_are_bounded_and_reset_on_disconnect(tmp_pat
     from mavros_msgs.msg import Mavlink, ParamEvent, State
     from guided_interfaces.msg import ControlStatus
     from guided_interfaces.srv import AcquireControl
-    from mavros.mavlink import convert_to_bytes
-    from pymavlink.dialects.v20 import ardupilotmega
 
     domain = 220 + os.getpid() % 8
     context = Context()
@@ -35,9 +36,7 @@ def test_priority_parameter_requests_are_bounded_and_reset_on_disconnect(tmp_pat
     state_pub = node.create_publisher(State, '/priority_fixture/state', 10)
     event_pub = node.create_publisher(ParamEvent, '/priority_fixture/param/event', 20)
     requests, statuses = [], []
-    decoder = ardupilotmega.MAVLink(None)
-    node.create_subscription(Mavlink, '/priority_fixture/sink',
-                             lambda m: requests.append(decoder.decode(convert_to_bytes(m))), qos)
+    node.create_subscription(Mavlink, '/priority_fixture/sink', requests.append, qos)
     node.create_subscription(ControlStatus, '/priority_fixture/control/status', statuses.append, qos)
     lease_client = node.create_client(AcquireControl, "/priority_fixture/control/acquire_control")
     connected, armed = True, True
@@ -82,12 +81,21 @@ def test_priority_parameter_requests_are_bounded_and_reset_on_disconnect(tmp_pat
             assert until(lambda: len(requests) == 8, 5), (len(requests), (tmp_path/'node.log').read_text())
             assert not until(lambda: len(requests) > 8, 1.2), '无回复时必须停止重试'
             assert not statuses[-1].thrust_mode_verified, '发送请求不能替代参数值校验'
-            for message in requests:
-                assert message.get_msgId() == 20
-                assert (message.target_system, message.target_component) == (42, 7)
-                assert message.param_index == -1
-                assert message.param_id in ('GUID_OPTIONS', 'MOT_THST_HOVER')
-            assert len({m.get_seq() for m in requests}) == 8
+            names = []
+            for m in requests:
+                assert m.framing_status == Mavlink.FRAMING_OK and not m.signature
+                assert (m.magic, m.incompat_flags, m.compat_flags) == (0xfd, 0, 0)
+                assert (m.sysid, m.compid, m.msgid) == (255, 190, 20)
+                assert len(m.payload64) == (m.len + 7) // 8
+                payload = struct.pack(f'<{len(m.payload64)}Q', *m.payload64)[:m.len]
+                index, target, component, name = struct.unpack('<hBB16s', payload.ljust(20, b'\0'))
+                assert (index, target, component) == (-1, 42, 7)
+                names.append(name.rstrip(b'\0'))
+                # PARAM_REQUEST_READ 的 CRC_EXTRA 为 214。独立核验截尾长度和校验和。
+                expected = frame(20, 214, payload, seq=m.seq, system=255, component=190)
+                assert (m.len, m.checksum) == (expected[1], int.from_bytes(expected[-2:], 'little'))
+            assert sorted(names) == [b'GUID_OPTIONS'] * 4 + [b'MOT_THST_HOVER'] * 4
+            assert len({m.seq for m in requests}) == 8
             connected = False
             assert until(lambda: not statuses[-1].fcu_connected)
             before = len(requests)

@@ -125,4 +125,4 @@ i5-12600KF、Ubuntu x86-64、Python 3.12.3、NumPy 1.26.4、GCC 13.3 的 C++17 �
 
 [DFReader 2.4.49](https://github.com/ArduPilot/pymavlink/blob/v2.4.49/DFReader.py) 标为 GPLv3 或更高版本。索引与列解码实验按公开格式和实飞文件独立编写。对照进程才加载 DFReader，核对结果用摘要和计数。本调研未复制上游解析实现，也没有把参考库链接进 UE。
 
-当前[默认地面站依赖](../requirements-gui.txt)和离线读取路径均已移除 pymavlink。独立的[隔离 SITL 实时遥测](../visual_simulation/sitl/stack.py)仍使用 [mavutil](https://github.com/ArduPilot/pymavlink/blob/v2.4.49/mavutil.py)，与协议测试共用[可选依赖](../visual_simulation/sitl/requirements.txt)。上述核验只针对离线读取路径。整包分发时仍应按实际包含的软件和许可证单独审查。
+当前项目的运行、安装和测试均无需 pymavlink。[隔离 SITL 实时遥测](../visual_simulation/mavlink_io/README.md)使用 libmavconn，[协议测试](../tests/support/mavlink.py)独立构造报文。上文旧版数据仅用于历史对照。整包分发时仍应按实际包含的软件和许可证单独审查。

@@ -26,7 +26,8 @@ from .isolation import (
     workspace,
 )
 from .parameters import write_configs
-from .stack import Stack, Telemetry
+from .stack import Stack
+from .telemetry import Telemetry
 
 
 def _valid_status(snapshot: VehicleSnapshot) -> bool:

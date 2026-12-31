@@ -164,21 +164,18 @@ def test_environment_fans_and_disk_orientation():
 
 def test_motor_telemetry_follows_fdm_receipt_not_latest_packet():
     from collections import deque
-    from types import SimpleNamespace
 
-    from visual_simulation.sitl.stack import Telemetry
+    from visual_simulation.sitl.telemetry import Telemetry
 
     receiver = Telemetry.__new__(Telemetry)
     receiver.motors = True
     receiver.heartbeat = False
     receiver.pwm = deque([(100, [1600] * 4), (200, [1700] * 4)])
     receiver.esc = deque()
-    values = iter(([0] * 4, [5910] * 4, [0] * 4))
-    for expected in (None, 5910, 0):
-        packet = SimpleNamespace(get_type=lambda: "ESC_TELEMETRY_1_TO_4", rpm=next(values))
-        messages = iter((packet, None))
-        receiver.link = SimpleNamespace(recv_match=lambda blocking, items=messages: next(items))
-        receiver._service()
+    for arrival, rpm, expected in ((160, 0, None), (170, 5910, 5910), (180, 0, 0)):
+        receiver._handle(arrival, "ESC_TELEMETRY_1_TO_4", [rpm] * 4)
         assert (receiver.esc[-1][1][0] if receiver.esc else None) == expected
     assert receiver.motor_sample(150) == {"outputs": [1600] * 4, "outputs_arrival_ns": 100}
+    assert receiver.motor_sample(175)["rpm"] == [5910] * 4
+    assert receiver.motor_sample(180)["rpm"] == [0] * 4
     assert receiver.motor_sample(300_000_000) == {}

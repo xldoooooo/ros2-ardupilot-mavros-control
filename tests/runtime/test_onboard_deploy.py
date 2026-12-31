@@ -940,13 +940,13 @@ def test_ground_setup_is_checkout_relative_and_never_contacts_hardware() -> None
 
 
 def test_ground_station_separates_sitl_telemetry_dependencies() -> None:
-    """普通地面站和离线回放不安装隔离遥测使用的 pymavlink。"""
+    """隔离遥测随 SITL 原生构建，不额外安装 Python 协议库。"""
     def packages(path):
         lines = (PROJECT_ROOT / path).read_text().splitlines()
         return {Requirement(line).name.lower() for line in lines if line and not line.startswith("#")}
 
     assert packages("requirements-gui.txt") == {"pyside6", "websockets", "pyyaml", "av"}
-    assert packages("visual_simulation/sitl/requirements.txt") == {"pymavlink"}
+    assert not (PROJECT_ROOT / "visual_simulation/sitl/requirements.txt").exists()
 
 
 def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None:
@@ -1023,7 +1023,7 @@ def test_ground_setup_only_needs_built_in_preview_dependencies(tmp_path) -> None
     assert "sitl/requirements.txt" not in result.stdout
     isolated = run_setup("--with-sitl")
     assert isolated.returncode == 0, isolated.stderr
-    assert "-m pip install -r visual_simulation/sitl/requirements.txt" in isolated.stdout
+    assert "sitl/requirements.txt" not in isolated.stdout and "pymavlink" not in isolated.stdout
     flight = set(probes.read_text().splitlines()) - ground
     assert {"libmavconn", "mavros", "mavros_extras", "mavros_msgs"} <= flight
     assert "pcl_conversions" not in flight

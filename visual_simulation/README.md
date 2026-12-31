@@ -31,10 +31,10 @@
 - **仅核心**。本机为 Ubuntu 24.04、Python 3.12。使用系统 NumPy、PyYAML 和带 ArUco 的 OpenCV 4.6，可安装 `python3-venv python3-numpy python3-yaml python3-opencv`。仓库没有环境时用 `python3 -m venv --system-site-packages .venv`。核心不会导入 ROS、Qt、PyAV 或 MAVLink。
 - **界面与实拍视频**。执行 `.venv/bin/python -m pip install -r requirements-gui.txt` 安装[依赖](../requirements-gui.txt)。保留系统 OpenCV，以便与生产扩展共用 ABI。对照图另用 `python3-matplotlib fonts-noto-cjk`，缺少时仍导出 JSON 和 CSV。
 - **离线 BIN**。用支持 C++17 的 `g++` 执行 `.venv/bin/python -m visual_simulation.flight_log.build`。地面站安装器会执行这一步。读取和[回放](examples.md#从本机飞控日志生成轨迹和画面)不需要 pymavlink，接口和错误处理见[读取器](flight_log/README.md)。
-- **隔离 SITL 遥测**。另执行 `.venv/bin/python -m pip install -r visual_simulation/sitl/requirements.txt`，使用地面站安装器时选 `--with-sitl` 即可。
+- **隔离 SITL 遥测**。`build_sitl.sh` 使用 Jazzy 的 `ros-jazzy-libmavconn`、`python3-dev` 和 `pybind11-dev` 编译[遥测桥](mavlink_io/README.md)。仅更新遥测桥时执行 `.venv/bin/python -m visual_simulation.mavlink_io.build`。
 - [EGL 显卡直通](egl/README.md#三路纹理直通录像)与 [UE Vulkan 直通](ue/nvenc/README.md)共用 NVENC，保留共享下视、同刻抓拍和逐帧索引。UE 需重编 Linux 运行包，旧包只支持 JPEG。
 - **可选依赖**。主机采样需 `python3-psutil`。无显示工厂双相机需 `g++ python3-dev libegl-dev libgl-dev pybind11-dev` 及支持 EGL 设备的驱动，执行 `bash visual_simulation/egl/build.sh`，同时构建 CPU 植株求解器。三维录像导出使用 `ffmpeg` 和 libx264，可选择 NVENC。只有离线建模和 Cycles 参考图需要 Blender。详见[成像路径](rendering.md)。
-- **闭环构建**。按[开发机依赖](../docs/ground-station-deployment.md)准备 ROS 2 Jazzy、MAVROS、GeographicLib、colcon 及[校准服务的原生依赖](../correction_service/README.md)。安装 `util-linux iproute2`，按[隔离仿真授权](../docs/ground-station-deployment.md#隔离仿真授权)确认启动器能创建用户、网络、挂载、IPC、PID 命名空间。ArduPilot 源码默认为同级 `../ardupilot`，可设 `ARDUPILOT_ROOT`。在该源码目录运行 `./waf configure --board sitl` 和 `./waf copter`。后台闭环无需地面站、媒体服务或设备连接。
+- **闭环构建**。按[开发机依赖](../docs/ground-station-deployment.md)准备 ROS 2 Jazzy、MAVROS、GeographicLib、colcon 及[校准服务的原生依赖](../correction_service/README.md)。安装 `util-linux iproute2`，按[隔离仿真授权](../docs/ground-station-deployment.md#隔离仿真授权)确认启动器能创建用户、网络、挂载、IPC、PID 命名空间。可用 `ARDUPILOT_ROOT` 指向[仅含模拟器和默认参数的目录](../docs/ground-station-deployment.md#媒体与本地仿真)，默认查找同级 `../ardupilot`。后台闭环无需地面站、媒体服务或设备连接。
 - **三维观察**。可选 ROS Jazzy RViz2、`tf2_ros` 和 `visualization_msgs`，只读取记录，在独立图中发布 `visual_world` 下的两套机体 TF 和 Marker。缺少显示会话或 RViz2 时可继续用二维视图。
 
 ## 无窗口样例

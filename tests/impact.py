@@ -403,6 +403,7 @@ RULES = {
     "tests/test_odometry_chain.py": ("odometry-chain",),
     "tests/test_calibration_ownership.py": ("odometry-chain",),
     "tests/support/odometry_chain.py": ("odometry-chain",),
+    "tests/support/mavlink.py": ("flight", "visual_simulation"),
     "tests/support/mavros_param_retry_fixture.py": ("flight",),
     "tests/support/mavros_telemetry_fixture.py": ("flight",),
     "tests/conftest.py": GROUPS,

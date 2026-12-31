@@ -4,7 +4,7 @@
 
 ## 后台跑一轮
 
-按[依赖](README.md#按需安装)准备项目 .venv、Jazzy 和同级 ArduPilot。在[地面站环境](../requirements-gui.txt)中另装[隔离遥测依赖](sitl/requirements.txt)，离线复核 BIN 时构建[索引器](flight_log/README.md)。Linux 需核对[隔离仿真授权](../docs/ground-station-deployment.md#隔离仿真授权)。有 Git 时默认构建 HEAD 或指定提交，验证本地改动时传 `--source`，无 Git 的部署目录默认按本机源码构建。运行器从当前工作目录加载 `visual_simulation`，控制器和 ROS 消息从已核对的隔离栈加载。在仓库根目录执行，首次使用空的批次路径。
+按[依赖](README.md#按需安装)准备项目 .venv、Jazzy 和同级 ArduPilot。[实时遥测桥](mavlink_io/README.md)随隔离栈构建。离线复核 BIN 时构建[索引器](flight_log/README.md)。Linux 需核对[隔离仿真授权](../docs/ground-station-deployment.md#隔离仿真授权)。有 Git 时默认构建 HEAD 或指定提交，验证本地改动时传 `--source`，无 Git 的部署目录默认按本机源码构建。运行器从当前工作目录加载 `visual_simulation`，控制器和 ROS 消息从已核对的隔离栈加载。在仓库根目录执行，首次使用空的批次路径。
 
 ```bash
 v=visual_simulation

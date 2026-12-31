@@ -1,6 +1,6 @@
 # 无界面巡检与云台媒体
 
-本入口在开发机的[隔离 SITL](../README.md#本机隔离闭环)运行。先安装项目 `requirements-gui.txt` 中的 websockets 15 和 PyAV，以及[遥测依赖](../sitl/requirements.txt)，再构建独立副本。无需 Qt、显示服务、物理相机、现场配置或媒体守护进程。建议单机串行执行，避免编译和多套仿真挤占编码资源。下列目录需为空。
+本入口在开发机的[隔离 SITL](../README.md#本机隔离闭环)运行。先安装项目 `requirements-gui.txt` 中的 websockets 15 和 PyAV，再用 `bash visual_simulation/build_sitl.sh` 构建[遥测桥](../mavlink_io/README.md)和独立副本。无需 Qt、显示服务、物理相机、现场配置或媒体守护进程。建议单机串行执行，避免编译和多套仿真挤占编码资源。下列目录需为空。
 
 ```bash
 m=visual_simulation/inspection_media

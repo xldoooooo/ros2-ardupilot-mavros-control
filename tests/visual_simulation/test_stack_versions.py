@@ -27,13 +27,11 @@ def _manifest(root, package, version):
 
 def test_custom_gui_python_does_not_mask_a_missing_worker_dependency(monkeypatch, tmp_path):
     monkeypatch.setattr(versions, "ROOT", tmp_path)
-    monkeypatch.setattr(versions, "find_spec", lambda name: object())
     worker = _file(tmp_path / ".venv/bin/python", "#!/bin/sh\nexit 1\n", executable=True)
-    assert any(str(worker) in issue and "pymavlink" in issue and "sitl/requirements.txt" in issue
+    assert any(str(worker) in issue and "libmavconn" in issue and "mavlink_io.build" in issue
                for issue in versions.host_issues())
     _file(worker, "#!/bin/sh\nexit 0\n", executable=True)
-    monkeypatch.setattr(versions, "find_spec", lambda name: None)
-    assert not any("pymavlink" in issue for issue in versions.host_issues())
+    assert not any("libmavconn" in issue for issue in versions.host_issues())
 
 
 def test_stale_generated_lease_fields_fail_before_switch_without_imports(monkeypatch, tmp_path):
@@ -208,6 +206,8 @@ def test_source_build_in_a_gitless_deployment(tmp_path):
         _file(tmp_path / file)
     (tmp_path / ".venv/bin").mkdir(parents=True)
     (tmp_path / ".venv/bin/python").symlink_to(sys.executable)
+    _file(tmp_path / "visual_simulation/mavlink_io/build.py",
+          "from pathlib import Path\nPath('telemetry-built').touch()\n")
     _file(tmp_path / "visual_simulation/ue/StrawberrySim/Source/storage_guard.py", """
 import sys
 from pathlib import Path
@@ -229,6 +229,7 @@ chmod +x build/test-extnav/install/extnav_bridge/lib/extnav_bridge/extnav_to_vis
     env = {key: os.environ[key] for key in ("HOME", "PATH", "USER")}
     subprocess.run(["bash", str(script)], cwd=tmp_path, env=env, check=True)
     target = tmp_path / "visual_simulation/local/stack"
+    assert (tmp_path / "telemetry-built").is_file()
     assert (target / "revision").read_text().strip() == "source"
     assert len((target / "flight.sha256").read_text().splitlines()) == 2
     assert not (target / "src/pkg/build").exists()

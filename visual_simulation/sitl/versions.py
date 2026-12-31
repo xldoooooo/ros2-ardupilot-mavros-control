@@ -10,7 +10,6 @@ import shutil
 import subprocess
 import sys
 from importlib.machinery import EXTENSION_SUFFIXES
-from importlib.util import find_spec
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -26,6 +25,7 @@ PYTHON_SITE = Path(f"lib/python{sys.version_info.major}.{sys.version_info.minor}
 
 def host_issues():
     """Check obvious host incompatibilities. The worker still verifies its private namespaces."""
+    from ..mavlink_io import BUILD, load
     from .isolation import local_env
 
     missing = []
@@ -40,15 +40,19 @@ def host_issues():
         # GROUND_STATION_PYTHON can select a different UI environment from the worker's.
         try:
             probe = subprocess.run(
-                [worker, "-BP", "-c", "from pymavlink import mavutil"], env=local_env(),
+                [worker, "-B", "-c", "from visual_simulation.mavlink_io import load; load()"],
+                cwd=ROOT, env=local_env(),
                 capture_output=True, text=True, check=False,
             )
             if probe.returncode:
-                missing.append(f"隔离工作进程 {worker} 无法加载 pymavlink，请核对 visual_simulation/sitl/requirements.txt")
+                missing.append(f"隔离工作进程 {worker} 无法加载 libmavconn 遥测桥，请运行 {BUILD}")
         except OSError as exc:
             missing.append(f"隔离工作进程解释器不可用 · {exc}")
-    elif find_spec("pymavlink") is None:
-        missing.append("隔离遥测缺少 pymavlink，请在项目 .venv 安装 visual_simulation/sitl/requirements.txt")
+    else:
+        try:
+            load()
+        except RuntimeError as exc:
+            missing.append(str(exc))
     for tool in ("unshare", "mount", "ip", "ss"):
         if not shutil.which(tool, path="/usr/local/bin:/usr/bin:/bin"):
             missing.append(f"缺少 {tool}，请检查 util-linux、mount 和 iproute2")

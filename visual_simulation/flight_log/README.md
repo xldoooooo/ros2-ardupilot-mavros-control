@@ -40,6 +40,6 @@ with open_log("flight.BIN") as log:
 
 - [_native.py](_native.py) 管理 C ABI 和原生内存。只在建索引期间持有原生句柄。[dataflash.py](dataflash.py) 按[公开的存储编码](https://github.com/ArduPilot/ardupilot/blob/Copter-4.6.3/libraries/AP_Logger/LogStructure.h)和文件自己的 FMT 解码。新增编码时同步补充[独立打包用例](../../tests/visual_simulation/test_dataflash.py)。
 - [flight_rows.py](../flight_rows.py) 检查本地时钟并按偏移合并所需列。[flight.py](../flight.py) 选择主 EKF、转换坐标并分别维护 ARM 航次和 EV 片段。用法见[命令行](../examples.md#从本机飞控日志生成轨迹和画面)和[工作台](../workbench/README.md)。[SITL 真值核验](../sitl/study.py)直接消费列，用整数 RTimeUS 配对。时钟回退时不自动跨启动拼接，也不从 TimeUS 推算 UTC。
-- [open_log](__init__.py) 是文件格式入口。PX4 ULog 仅预留分派位置，选择 `.ulg` 会提示尚未支持。实时 SITL 遥测依赖独立安装，读取器无上游日志解析器回退路径。
+- [open_log](__init__.py) 是文件格式入口。PX4 ULog 仅预留分派位置，选择 `.ulg` 会提示尚未支持。[实时 SITL 遥测](../mavlink_io/README.md)随隔离栈单独构建，读取器无上游日志解析器回退路径。
 
 实测范围和对照方法见[技术路线及验收](../../docs/dataflash-reader-research.md)。

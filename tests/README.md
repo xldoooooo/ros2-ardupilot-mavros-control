@@ -29,8 +29,8 @@ bash tests/run.sh --tests tests/visual_simulation/test_dataflash.py
 # 显式大文件验收。约 13 GB 峰值内存和 4.30 GB 临时文件，按实际磁盘预检，结束自动释放
 .venv/bin/python -B tests/visual_simulation/dataflash_limits.py
 
-# 仅在运行隔离 SITL 或 MAVLink 参数协议测试前安装
-.venv/bin/python -m pip install -r visual_simulation/sitl/requirements.txt
+# 使用 Jazzy 的 libmavconn 测试隔离遥测。首次运行按需编译，TCP 仅使用本机临时端口
+bash tests/run.sh --tests tests/visual_simulation/test_mavlink_io.py tests/flight/test_priority_parameter_reads.py
 
 # Odin 驱动退出回放，需本机 ROS 2 和驱动构建依赖。临时编译替换 USB 探测和 SDK 的驱动
 bash tests/run.sh --tests tests/runtime/replay_odin_shutdown.py

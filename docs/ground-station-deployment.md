@@ -28,14 +28,16 @@ bash scripts/ground/setup_ground_station.sh
 
 安装脚本创建 `.venv`、构建接口、模型与校准相关的五个 ROS 包，执行包级测试并安装菜单入口。宿主无需构建机载控制器或 Odin 驱动。`correction_native` 使用 Ubuntu 的 `python3-opencv` 和匹配的开发头文件与动态库。
 
-默认安装会在本机编译[离线 BIN 索引器](../visual_simulation/flight_log/README.md)。升级后可在项目根目录单独运行 `.venv/bin/python -m visual_simulation.flight_log.build`。构建失败时仍可打开已有记录。[GUI 依赖](../requirements-gui.txt)不含 pymavlink，只有选择 `--with-sitl` 才会安装[隔离遥测依赖](../visual_simulation/sitl/requirements.txt)。
+默认安装会在本机编译[离线 BIN 索引器](../visual_simulation/flight_log/README.md)。升级后可在项目根目录单独运行 `.venv/bin/python -m visual_simulation.flight_log.build`。构建失败时仍可打开已有记录。选择 `--with-sitl` 时，安装器还会使用 Jazzy 的 libmavconn 编译[本机遥测桥](../visual_simulation/mavlink_io/README.md)。两种安装都无需 pymavlink。
 地面站安装同时构建[自由飞行离线预览](free-flight.md)的 C++ 扩展。已有地面站可单独运行 `bash scripts/ground/build_free_flight.sh` 后重开，机载端无需安装。
 
 GitHub 直连不可用时，可在与远端核对过 `main` 的开发机用 `git bundle create project.bundle main` 生成源码包，在目标用 `git clone -b main project.bundle <项目目录>` 安装，并把 `origin` 改回项目的 GitHub URL。构建仍在目标机执行。
 
 ## 媒体与本地仿真
 
-本地仿真另需 ROS 2 Jazzy 和 [ArduPilot SITL](https://ardupilot.org/dev/docs/setting-up-sitl-on-linux.html)。新机可以在 ArduPilot 仓库运行 `./waf configure --board sitl`、`./waf copter`。运行时同一根目录只需 `build/sitl/bin/arducopter` 和 `Tools/autotest/default_params/copter.parm`。在 `config/host.local.env` 中设置 `ARDUPILOT_ROOT`，或使用项目同级的 `ardupilot`、`~/ardupilot`、`~/ArduPilot`、`/opt/ardupilot`、`/usr/local/src/ardupilot`。已有的 `GROUND_STATION_SIM_VEHICLE` 仅用于推导根目录。显式指定的目录缺文件时会报错。
+本地仿真另需 ROS 2 Jazzy 和 [ArduPilot SITL](https://ardupilot.org/dev/docs/setting-up-sitl-on-linux.html)。安装项目时可直接提供编译好的模拟器。同一根目录只需 `build/sitl/bin/arducopter` 和 `Tools/autotest/default_params/copter.parm`。在 `config/host.local.env` 中设置 `ARDUPILOT_ROOT`，或使用项目同级的 `ardupilot`、`~/ardupilot`、`~/ArduPilot`、`/opt/ardupilot`、`/usr/local/src/ardupilot`。已有的 `GROUND_STATION_SIM_VEHICLE` 仅用于推导根目录。显式指定的目录缺文件时会报错。
+
+如需自行编译 ArduPilot，请在它自己的仓库和工具环境中执行 `./waf configure --board sitl`、`./waf copter`。该上游工具链的依赖与项目的 Python 环境分开管理。
 
 首次安装仿真时补充下面的依赖，然后使用 `--with-sitl` 一次构建地面站和隔离飞行栈。
 
@@ -56,12 +58,11 @@ bash scripts/ground/setup_ground_station.sh --with-sitl
 ```bash
 source scripts/lib/runtime_common.bash
 runtime_source_environment_file "$PWD/config/host.local.env"
-.venv/bin/python -m pip install -r visual_simulation/sitl/requirements.txt
 bash visual_simulation/build_sitl.sh --source
 .venv/bin/python -B -m visual_simulation.sitl.versions
 ```
 
-构建命令将本机源码构建到新的 `visual_simulation/local/stack-*`，成功后才切换 `local/stack`。有 Git 时省略 `--source` 使用 HEAD，也可指定版本。无 Git 的部署目录默认使用本地源码。诊断命令只读核对宿主及所选隔离栈的接口、Python 模块、机载程序、原生 extnav 桥、ArduCopter 与默认参数，无需启动 ROS 图。可用 `VISUAL_SIM_STACK` 选择已构建目录，`ARDUPILOT_ROOT` 直接指定 ArduPilot 根目录。Linux 需允许非特权用户创建私有命名空间，详见[仿真依赖](../visual_simulation/README.md#按需安装)。
+构建命令先编译当前工作进程的遥测桥，再把飞行栈构建到新的 `visual_simulation/local/stack-*`，成功后才切换 `local/stack`。有 Git 时省略 `--source` 使用 HEAD，也可指定版本。无 Git 的部署目录默认使用本地源码。诊断命令只读核对宿主及所选隔离栈的接口、Python 模块、机载程序、原生 extnav 桥、ArduCopter 与默认参数，无需启动 ROS 图。可用 `VISUAL_SIM_STACK` 选择已构建目录，`ARDUPILOT_ROOT` 直接指定 ArduPilot 根目录。Linux 需允许非特权用户创建私有命名空间，详见[仿真依赖](../visual_simulation/README.md#按需安装)。
 
 ### 隔离仿真授权
 

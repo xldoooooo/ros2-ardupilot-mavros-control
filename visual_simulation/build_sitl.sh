@@ -18,6 +18,8 @@ fi
 # Peak includes the source snapshot, all concurrent compilations, logs and both installs.
 guard="$project/visual_simulation/ue/StrawberrySim/Source/storage_guard.py"
 python="$project/.venv/bin/python"
+# The isolated worker always runs this checkout's telemetry code, even with an older flight snapshot.
+"$python" -B -m visual_simulation.mavlink_io.build
 token="$(< /proc/sys/kernel/random/uuid)"
 "$python" "$guard" --claim "$token" --pid "$$" --write "$project/visual_simulation/local" 2000000000
 trap '"$python" "$guard" --release "$token"' EXIT
