@@ -180,7 +180,7 @@ def prepare_inspection(
     plan: ExecutionPlan, snapshot: VehicleSnapshot, *, read_local_route: Callable[[], Route] | None,
     calibration_mode: str | None = None,
 ) -> ExecutionPlan:
-    """03 校验实际执行副本；只有本地巡检读取本地表，适配航线沿用机载缓存。"""
+    """03 校验实际执行副本，冻结当前会话下该航线生效的表。"""
     points = validate_waypoint_task(
         plan.waypoints, coordinate_frame=snapshot.navigation_frame, strategy=plan.strategy,
     )

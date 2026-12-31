@@ -14,7 +14,8 @@ import pytest
 
 from ground_station_core.config import INTERFACE_VERSION
 from ground_station_core.models import FlightMode, VehicleSnapshot
-from ground_station_core.waypoint_io import Waypoint
+from ground_station_core.upstream.sequence import ExecutionPlan
+from ground_station_core.waypoint_io import RouteTag, Waypoint
 from visual_simulation import session
 from visual_simulation.sitl import isolation
 from visual_simulation.sitl import station_link as link
@@ -36,6 +37,73 @@ def _snapshot(strategy):
 def _controller(mission):
     mission.ctrl.source_id = session.Session.source_id
     mission.ctrl.command_context.side_effect = lambda: (mission.ctrl.snapshot(), 23, 4, 63)
+
+
+def test_visual_inspection_checks_the_live_cache_before_takeoff(tmp_path, monkeypatch):
+    """An ID-only 03 must use the current service configuration before takeoff."""
+    from correction_service import INTERFACE_VERSION as correction_version
+
+    visual = session.Session(tmp_path)
+    visual.id = "visual"
+    mission = Mock(options=visual.options)
+    _controller(mission)
+    mission.ctrl.snapshot.return_value = replace(_snapshot(0), armed=False, connected=True)
+    mission.ctrl.preview_samples.return_value = []
+    mission.rec.seconds.return_value = 0.
+    mission.node.feed.rig = mission.node.feed.last = mission.node.tag = None
+    mission.node.count_publishers.return_value = 1
+    status = SimpleNamespace(
+        interface_version=correction_version, service_available=True, service_instance_id="sim",
+        config_fingerprint="current", window_size=2, configured_tag_ids=[2], tag_search_protocol=1,
+        application_state_text="none",
+    )
+    point = Waypoint(1, 0, 1.25, 0, is_calibration=True, calibration_tag_id=2)
+    plan = ExecutionPlan(waypoints=(point,), tag_search=True, strategy=link.Strategy.LINE_FOLLOW)
+    local, worker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with local, worker:
+        visual.channel = local
+        server = link._Link(mission, worker, visual.id)
+
+        def display(tag):
+            mission.node.tag = tag
+            server._display()
+            visual._accept(link.station_packets.receive(local, socket.MSG_DONTWAIT))
+
+        display(None)
+        with pytest.raises(ValueError, match="校准服务"):
+            visual.validate_inspection(plan)
+        visual.validate_inspection(ExecutionPlan(waypoints=(Waypoint(1, 0, 1.25, 0),)))
+        display(status)
+        visual.validate_inspection(plan)
+        missing = replace(plan, waypoints=(point._replace(calibration_tag_id=4),))
+        with pytest.raises(ValueError, match="Tag 4"):
+            visual.validate_inspection(missing)
+        visual.validate_inspection(replace(missing, route_tags=((4, RouteTag(0, 0, 0, 0, .2)),)))
+        with pytest.raises(ValueError, match="窗口"):
+            visual.validate_inspection(replace(plan, waypoints=(point, point._replace(continue_window=True))))
+
+        # Display refresh is not a new correction heartbeat.
+        with monkeypatch.context() as clock:
+            clock.setattr(time, "monotonic", Mock(return_value=time.monotonic() + 4.))
+            display(status)
+            with pytest.raises(ValueError, match="超时"):
+                visual.validate_inspection(plan)
+        display(SimpleNamespace(**dict(vars(status), application_state_text="unknown")))
+        with pytest.raises(ValueError, match="结果未知"):
+            visual.validate_inspection(plan)
+        display(SimpleNamespace(**dict(vars(status), tag_search_protocol=0)))
+        with pytest.raises(ValueError, match="寻码"):
+            visual.validate_inspection(plan)
+        display(SimpleNamespace(interface_version=correction_version))
+        with pytest.raises(ValueError, match="缺少必要字段"):
+            visual.validate_inspection(plan)
+        mission.ctrl.snapshot.return_value = replace(_snapshot(0), armed=False, connected=False)
+        display(status)
+        with pytest.raises(ValueError, match="机载状态"):
+            visual.validate_inspection(missing)
+        assert not visual.number and not visual._pending
+        with pytest.raises(BlockingIOError):
+            worker.recv(1, socket.MSG_DONTWAIT)
 
 
 def test_manual_session_records_default_driver_and_recognizes_previous_runs(tmp_path):

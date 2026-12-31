@@ -16,6 +16,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ground_station_core.command_results import CommandResults
+from ground_station_core.config import INTERFACE_VERSION
 from ground_station_core.event_log import EventLog, LogLevel
 from ground_station_core.models import (
     CalibrationConfig,
@@ -28,6 +29,7 @@ from ground_station_core.models import (
 from ground_station_core.process_manager import CleanupReport
 from ground_station_core.upstream.models import SimulationCapture
 from ground_station_core.waypoint_io import Waypoint
+from ground_station_core.waypoint_preflight import inspection_error
 from ground_station_core.waypoint_submission import validate_calibration
 
 from .capacity import capture_line, check_storage, session_storage
@@ -480,9 +482,21 @@ class Session:
         """Reject a known unsendable 03 before takeoff. The worker checks the final grant again."""
         profile = plan.strategy, plan.reference_generator, plan.tracking_controller
         with self.lock:
-            check_profile(profile, self.strategies, self.snapshot())
+            snapshot = self.snapshot()
+            check_profile(profile, self.strategies, snapshot)
+            tags = dict(plan.route_tags)
+            if self.calibration_mode == "multi" and any(point.is_calibration for point in plan.waypoints):
+                # A supplied table replaces the cached IDs, but still needs a live service and its window size.
+                if (not snapshot.onboard_available or not snapshot.connected or snapshot.endpoint_conflict
+                        or snapshot.interface_version != INTERFACE_VERSION):
+                    raise ValueError("隔离机载状态未就绪或接口不兼容，无法核对校准航点")
+                problem = snapshot.calibration_service_error or snapshot.calibration_service_warning
+                if problem or snapshot.calibration_config is None:
+                    raise ValueError(problem or "尚未收到仿真校准服务状态，无法核对标记表")
+                if problem := inspection_error(plan, snapshot, simulation=True, tags=tags, calibration_mode="multi"):
+                    raise ValueError(problem)
             _, data = self._waypoint_data(
-                plan.waypoints, profile, plan.photo_nos, local_coordinates=False, route_tags=dict(plan.route_tags),
+                plan.waypoints, profile, plan.photo_nos, local_coordinates=False, route_tags=tags,
                 tag_search=plan.tag_search, point_indexes=plan.point_indexes, command_id=plan.command_id,
                 staged_command_id=plan.staged_command_id, profile_version=plan.profile_version,
             )

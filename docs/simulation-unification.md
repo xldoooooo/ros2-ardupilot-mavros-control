@@ -8,7 +8,7 @@
 
 ## 范围与操作方式
 
-原窗的[切换适配](../ground_station_core/qt_ui/simulation_session.py)、[设置预检](../visual_simulation/station_settings.py)和[上位机巡检](../visual_simulation/station.md#原窗口上位机巡检)已接入。默认点击保留轻量环境，桌面右键操作及 `--isolated-simulation` 从启动即隔离现场自动连接。可选[核心安装](ground-station-deployment.md#媒体与本地仿真)不要求 MAVProxy。带科研装配、寻码与扰动的旧子窗单独保留。
+原窗的[切换适配](../ground_station_core/qt_ui/simulation_session.py)、[设置预检](../visual_simulation/station_settings.py)和[上位机巡检](../visual_simulation/station.md#原窗口上位机巡检)已接入。默认点击保留轻量环境，桌面右键操作及 `--isolated-simulation` 从启动即隔离现场自动连接。可选[核心安装](ground-station-deployment.md#媒体与本地仿真)不要求 MAVProxy。[科研装配、寻码与扰动](../visual_simulation/station.md#视觉和科研操作)已接入原窗口，CLI `station` 复用同一入口。
 
 | 场景 | 目标行为 |
 | --- | --- |

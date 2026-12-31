@@ -37,7 +37,7 @@ from visual_simulation.recording import Recorder
 from visual_simulation.scene import load_scene
 from visual_simulation.session import Session, decode_snapshot
 from visual_simulation.sitl import station_link
-from visual_simulation.station import StationWindow, _read_preview, choose_session
+from visual_simulation.station import _read_preview, choose_session
 from visual_simulation.workbench.editor import LayoutDialog
 from visual_simulation.workbench.unreal import observer_data
 from visual_simulation.workbench.window import LAYOUTS, WorkbenchWindow
@@ -539,13 +539,11 @@ def test_factory_observer_reconnect_seek_and_gimbal(bench, tmp_path, farm):
         assert not f.read(1)
 
 
-def test_ground_station_uses_local_waypoint_transport_and_renders_locked_progress(tmp_path):
+def test_ground_station_uses_local_waypoint_transport_and_renders_locked_progress(tmp_path, prepared_window):
     """Use the real ground_station buttons and a private socket pair. No simulated flight process starts."""
     app = QApplication.instance() or QApplication([])
     visual = Session(tmp_path, LAYOUTS / "two.json")
-    station = StationWindow(visual, watch=False)
-    station._timer.stop()
-    station.show()
+    station = prepared_window(visual)
     local, stub = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     with local, stub:
         try:
@@ -561,7 +559,6 @@ def test_ground_station_uses_local_waypoint_transport_and_renders_locked_progres
             panel.strategy_combo.setCurrentIndex(3)
             panel.table.selectRow(1)
             station._refresh()
-            station._observe()
             app.processEvents()
             draft, _ = _read_preview(tmp_path, visual.id, 0)
             assert not visual.number and draft["selected"] == 1 and draft["profile"] == [3, 2, 1]

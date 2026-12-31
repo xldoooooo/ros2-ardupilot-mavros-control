@@ -26,8 +26,8 @@ bash tests/run.sh --tests tests/waypoints/test_waypoint_panel.py
 # Odin 驱动退出回放，需本机 ROS 2 和驱动构建依赖。临时编译替换 USB 探测和 SDK 的驱动
 bash tests/run.sh --tests tests/runtime/replay_odin_shutdown.py
 
-# 原窗口真实隔离 SITL 两轮巡检。先构建匹配的 Jazzy 隔离栈，准备 ArduCopter 和默认参数
-# 需要 FFmpeg、MediaMTX、pyftpdlib、websockets、PySide6，仅使用临时回环 WS/RTSP/FTP
+# 原窗口真实隔离 SITL，两轮定时和两轮视觉巡检。先构建匹配的 Jazzy 隔离栈，准备 ArduCopter 和默认参数
+# 视觉组还需 OpenCV。需要 FFmpeg、MediaMTX、pyftpdlib、websockets、PySide6，仅使用临时回环 WS/RTSP/FTP
 bash tests/run.sh --tests tests/runtime/replay_station_inspection.py
 
 # 显式选择一个或多个闭环

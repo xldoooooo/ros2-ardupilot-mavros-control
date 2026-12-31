@@ -194,6 +194,28 @@ def test_motion_compares_truth_at_each_source_time_and_marks_unsampled_gaps(wind
     assert w.trace.records[0][1]["raw_xy"] == [(.01, 0.), (.06, None)]
 
 
+def test_v5_event_only_execution_replays_without_a_live_controller(window, tmp_path):
+    """Early V5 runs saved each submitted route on its event, before manifest.executions."""
+    original = load_scene({"name": "history", "waypoints": [{"x": 0., "y": 0., "z": 1.}]})
+    camera = load_camera("standard")
+    cfg = load_experiment({"sample": {"hold_s": .5}, "video": {"fps": 10}})
+    writer = Recorder(tmp_path, original, camera, camera, cfg, 42, "sitl")
+    writer.update(driver="v5", station_id="history")
+    run(writer)
+    edited = [{"x": 1.25, "y": 0., "z": 1.}]
+    writer.event("submitted", "V5", t=.2, ticket=7, points=edited)
+    writer.close("complete")
+
+    assert window.open_record(tmp_path)
+    assert [route.time for route in window.routes] == [0., .2]
+    assert not window.record.manifest.get("executions")
+    window.transport.seek(.3)
+    assert window.map.scene["waypoints"][0]["x"] == 1.25
+    window.transport.seek(.1)
+    assert window.map.scene["waypoints"][0]["x"] == 0.
+    assert evaluate(window.record)["status"] == "complete"
+
+
 def test_history_opens_at_first_picture_and_can_seek_before_it(window, tmp_path):
     path = sample_at(tmp_path / "delayed")
     timeline = path / "timeline.jsonl"

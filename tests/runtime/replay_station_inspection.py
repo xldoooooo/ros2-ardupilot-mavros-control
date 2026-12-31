@@ -4,13 +4,15 @@ import json
 import time
 
 import pytest
+from PySide6.QtWidgets import QFileDialog
 
 from ground_station_core.event_log import EventLog
 from ground_station_core.qt_ui.main_window import GroundStationWindow
 from tests.support.qt import _application
 from tests.support.simulation_peer import simulation_peer
 from visual_simulation import station_settings
-from visual_simulation.recording import iter_streams
+from visual_simulation.phases import phases
+from visual_simulation.recording import Recording, iter_streams
 
 pytestmark = pytest.mark.integration
 
@@ -25,7 +27,7 @@ def _check_flight(session, runs):
     events = list(iter_streams(path, {"events"}))
     captures = [event for event in events if event["stage"] == "gimbal_capture"]
     waits = [event for event in events if event["stage"] == "calibration" and "等待" in event["detail"]]
-    assert len(captures) == 4 and len(waits) == 8
+    assert len(captures) == 4
     assert len({event["mission_sequence"] for event in captures}) == 2
     for i, (staged, run, profile) in enumerate(runs):
         first, second = captures[2 * i:2 * i + 2]
@@ -33,20 +35,30 @@ def _check_flight(session, runs):
         for event in (first, second):
             assert event["session_id"] == session.id and event["kind"] == 2
             assert (event["staged_command_id"], event["command_id"], event["profile_version"]) == (staged, run, profile)
+        if session.calibration_mode == "multi":
+            continue
+        assert len(waits) == 8
         begin, end, hold, resume = waits[4 * i:4 * i + 4]
         assert end["t"] < first["t"] <= hold["t"] < resume["t"] < second["t"]
         # 两个边沿均从 10 Hz 权威状态采样。
         assert [end["t"] - begin["t"], resume["t"] - hold["t"]] == pytest.approx([5, 5], abs=.2)
+    if session.calibration_mode == "multi":
+        cache = [event for event in events if event["stage"] == "tag_cache"]
+        assert [e["detail"] for e in cache] == ["已核对航线标记表", "采用本会话校准缓存"]
+        jobs = phases(Recording(path, metrics_only=True))["jobs"]
+        assert [job["window"] for job in jobs] == [[0], [0, 2]] * 2
+        assert all(job["times"]["fused"] and job["identity_matched"] for job in jobs)
 
 
-def test_two_inspections_on_one_station(monkeypatch):
+@pytest.mark.parametrize("mode", ["timed", "multi"])
+def test_two_inspections_on_one_station(monkeypatch, mode):
     """仅替代选项弹窗，使用真实预检、控制客户端、命令投递与结算。"""
     app = _application()
     with simulation_peer() as peer:
         for key, value in peer.env.items():
             monkeypatch.setenv(key, value)
         monkeypatch.setenv("UPSTREAM_INSPECTION_STANDBY_DELAY_SECONDS", "1")
-        options = {"scene": "fuyang", "calibration": "timed", "business": True, "media_source": "sample", "seed": 42}
+        options = {"scene": "fuyang", "calibration": mode, "business": True, "media_source": "sample", "seed": 42}
         root = peer.root / "records"
         session = station_settings.prepare_session(root, options)
         monkeypatch.setattr(station_settings, "select_session", lambda *a, **kw: (session, options))
@@ -74,10 +86,12 @@ def test_two_inspections_on_one_station(monkeypatch):
             worker = session.worker
             manifest = json.loads((session.path / "manifest.json").read_text())
             assert manifest["preflight"]["devices"] == ["lo"] and session.domain_id == 231
-            assert window._environment is session and session.calibration_mode == "timed"
+            assert window._environment is session and session.calibration_mode == mode
             assert not window._upstream.snapshot().desired_connected
             window._upstream.connect(peer.url, peer.client)
             wait(peer.connected.is_set)
+            if mode == "multi":
+                wait(lambda: session.snapshot().calibration_config is not None)
             # 编辑后第一次 02 必须保存手动草稿，后续换线不得把上位机点号写入草稿。
             window.operations.takeoff_altitude_input.setValue(1.2)
             window.waypoints.replace_waypoints(((.55, 0., 1.2, 0.),), "仿真草稿")
@@ -95,10 +109,38 @@ def test_two_inspections_on_one_station(monkeypatch):
             wait(lambda: status(oversized, "0D") or session.number)
             assert len(status(oversized, "0D")) == 1 and not session.number
             assert any("数据包过大" in event.message for event in window.event_log.snapshot())
-            for _ in range(2):
+
+            def stage():
+                if mode == "timed":
+                    return peer.send("02")
+                # 富阳实体 Tag 2 位于 5.30 m，和两点定时停留例的距离不同。
+                return peer.send("02", taskPoints=[
+                    {"index": i, "x": x, "y": 0., "z": 1.25, "forwardAngle": 0, "cameraAngle": 0, "photoNo": p}
+                    for i, x, p in ((1, -.6, "plain"), (2, 5.25, "photo-A"), (97, 5.5, "photo-B"))
+                ])
+
+            if mode == "multi":
+                # 02 的原表不含校准。03 须对适配副本核对指定表，缺码不得起飞。
+                table = peer.root / "table.csv"
+                table.write_text("tag_id,x,y,z,yaw_deg,size_m\n0,-0.05,0,0,0,0.15\n")
+                monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(table), ""))
+                initial = stage()
+                wait(lambda: status(initial, "02"))
+                window._simulation.research.import_tags()
+                assert set(window._inspection_route().tags) == {0} and not window._editor_route().tags
+                refused = peer.send("03")
+                wait(lambda: status(refused, "0D") or session.number)
+                assert not session.number and any("缺少 Tag 2" in e.message for e in window.event_log.snapshot())
+                table.write_text(table.read_text() + "2,5.30,0,0,0,0.15\n")
+            for i in range(2):
                 assert session.worker is worker and window._ros is session and worker.poll() is None
-                staged = peer.send("02")
+                staged = stage()
                 wait(lambda staged=staged: status(staged, "02"))
+                if mode == "multi":
+                    assert window._simulation.research.bound_tags is None
+                    if not i:
+                        window._simulation.research.import_tags()
+                        assert set(window._inspection_route().tags) == {0, 2}
                 profile = window._upstream_route.profile_version
                 run = peer.send("03")
                 peer.send("03", id=run)

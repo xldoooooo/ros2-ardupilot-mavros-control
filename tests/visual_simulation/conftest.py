@@ -17,3 +17,33 @@ def simulation_storage(tmp_path, monkeypatch):
     monkeypatch.setattr(storage_guard, "shutil", disk)
     monkeypatch.setattr(storage_guard, "LOCAL", tmp_path)
     monkeypatch.setattr(storage_guard, "DB", tmp_path.parent / (tmp_path.name + ".sqlite3"))
+
+
+@pytest.fixture
+def prepared_window(monkeypatch):
+    """Drive the actual CLI startup through the primary window, without creating a worker."""
+    from tests.support.qt import _application
+    from visual_simulation.station import create_window
+
+    app = _application()
+
+    def create(session, *, watch=False):
+        started = []
+
+        def initialize(_status, done):
+            started.append(done)
+            return True
+
+        monkeypatch.setattr(session, "initialize_simulation", initialize)
+        session.draft, session.revision = None, 0
+        window = create_window(session, watch)
+        window._timer.stop()
+        window.show()
+        app.processEvents()
+        assert len(started) == 1 and window._ros is session
+        assert not session.worker and not window._auto_connect_timer.isActive()
+        assert window._upstream.snapshot().state == "离线仿真" and window._upstream._thread is None
+        started[0](True, "模拟就绪")
+        return window
+
+    return create

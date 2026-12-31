@@ -336,6 +336,177 @@ class StationWindow(GroundStationWindow):
                 self.activity_banner.set_message(f"观察快照写入失败 · {exc}", LogLevel.WARN)
 
 
+class ResearchTools:
+    """Session-scoped research actions. No control or observation survives a source change."""
+
+    def __init__(self, window, session):
+        self.window, self.session = window, session
+        self.revision = 0
+        self.bound_tags = self.bound_route = None
+        self.backend = session.options["video"]["backend"]
+        self.observer_error = ""
+        self.cloud = window.preview.layer_actions["cloud"]
+        self.preview = {"scene": _LocalScene(session, self.cloud), "tags": _Tags(session)}
+
+    def attach(self, menu):
+        """Only the active session may install its actions or observe route edits."""
+        w = self.window
+        self.menu = menu.addMenu("科研操作")
+        self.viewer = self.menu.addAction("打开只读工作台", self.open_workbench)
+        self.cloud_label = self.cloud.text()
+        self.cloud.setText("仿真真值点")
+        self.menu.addAction(self.cloud)
+        self.capture = self.menu.addAction("")
+        self.capture.setEnabled(False)
+        self.capture.setVisible(bool(self.session.options.get("camera_rig")))
+        if self.session.calibration_mode == "multi":
+            self.menu.addSeparator()
+            self.import_csv = self.menu.addAction("为当前航线指定 Tag CSV…", self.import_tags)
+            self.clear_csv = self.menu.addAction("撤销指定，使用航线表或会话缓存", self.clear_tags)
+        self.menu.addSeparator()
+        for action, label in (
+            ("hide_tags", "遮挡 Tag"), ("camera_stop", "暂停下视"),
+            ("odin_freeze", "冻结 Odin"), ("odin_outage", "中断 Odin"),
+        ):
+            item = self.menu.addAction(label + " 2 秒", lambda checked=False, key=action: self.inject(key))
+            if reason := self._unavailable(action):
+                item.setEnabled(False)
+                item.setText(f"{label} · {reason}")
+        w.waypoints.waypoints_changed.connect(self._edited)
+        if self.session.options["tag_search"]:
+            clearance = self.session.options["search_forward_clearance_m"]
+            w.waypoints.tag_search.setToolTip(f"仅本次提交生效，受机载限制。前方净空 {clearance:.2f} m。")
+        else:
+            w.waypoints.tag_search.setToolTip("本轮未启用自动寻码")
+        self.refresh()
+
+    def detach(self):
+        """Remove the menu before the original preview's preferences become active."""
+        self.window.waypoints.waypoints_changed.disconnect(self._edited)
+        self.clear_tags()
+        self.menu.close()
+        self.menu.parentWidget().removeAction(self.menu.menuAction())
+        self.menu.deleteLater()
+        self.cloud.setText(self.cloud_label)
+
+    def _active(self):
+        w = self.window
+        return (w._simulation.session is self.session and w._environment_active
+                and not w._shutting_down and not w._cleanup_thread and self.session.ready)
+
+    def _unavailable(self, action):
+        if action in ("hide_tags", "camera_stop") and self.backend == "none":
+            return "无图模式未启用下视"
+        if action == "hide_tags" and self.backend == "ue":
+            return "UE 直传不支持运行期遮挡"
+        return ""
+
+    def inject(self, action):
+        """Report queuing separately from the isolated worker's acknowledgement."""
+        if not self._active():
+            return
+        try:
+            if reason := self._unavailable(action):
+                raise ValueError(reason)
+            self.session._send("inject", action=action, duration_s=2)
+            self.window._simulation._warn(f"仿真扰动已排队 · {action} 2 秒")
+        except ValueError as exc:
+            self.window._simulation._warn(str(exc))
+
+    def import_tags(self):
+        """Bind a CSV to this edit and the staged 02, including across the file dialog."""
+        w = self.window
+        if not self._active() or self.session.calibration_mode != "multi" or not w._availability.waypoint_edit:
+            return
+        revision, adapted = self.revision, w._upstream_route
+        path, _ = QFileDialog.getOpenFileName(w, "绑定本轮航线的仿真算法表", "", "Tag CSV (*.csv)")
+        if not path or not self._active():
+            return
+        if revision != self.revision or adapted is not w._upstream_route or not w._availability.waypoint_edit:
+            w._simulation._warn("航线或执行状态已改变，未绑定 Tag 表")
+            return
+        try:
+            self.bound_tags = {
+                k: RouteTag(v.x, v.y, v.z, math.degrees(v.yaw_rad), v.size_m)
+                for k, v in _read_tags(Path(path)).items()
+            }
+        except (ImportError, ValueError, OSError) as exc:
+            self.clear_tags()
+            w._simulation._warn(f"未绑定仿真 Tag 表 · {exc}")
+            return
+        self.bound_route = adapted
+        self.menu.setTitle(f"科研操作 · 已指定 {len(self.bound_tags)} 码")
+        self.clear_csv.setEnabled(True)
+        w.activity_banner.set_message(f"仅对当前航线生效 · {path}", LogLevel.INFO)
+
+    def clear_tags(self):
+        self.bound_route = self.bound_tags = None
+        self.menu.setTitle("科研操作")
+
+    def _edited(self):
+        """Even an immediate undo must not revive a simulation-only table."""
+        self.revision += 1
+        if self.bound_tags is not None:
+            self.clear_tags()
+            if not self.window._upstream_setting_route:
+                self.window._simulation._warn("航点已改动，已撤销本轮指定的 Tag 表")
+
+    def route(self, adapted=None):
+        """02 displays raw points. Only its adapted inspection copy may use an explicit override."""
+        route = self.window.waypoints.route
+        if self.session.calibration_mode != "multi":
+            return Route(route.waypoints, {})
+        if self.bound_tags is not None and adapted is self.bound_route:
+            return Route((adapted or route).waypoints, self.bound_tags)
+        return route if adapted is None else Route(adapted.waypoints, {})
+
+    def open_workbench(self):
+        if not self._active():
+            return
+        try:
+            self.session.open_workbench()
+        except OSError as exc:
+            self.window._simulation._warn(f"观察窗未启动，控制会话继续 · {exc}")
+
+    def refresh(self):
+        """Publish a replaceable snapshot. The observer never receives a command socket."""
+        w, session = self.window, self.session
+        panel = w.waypoints
+        active = self._active()
+        self.menu.setEnabled(active)
+        editable = active and w._availability.waypoint_edit
+        panel.tag_search.setEnabled(editable and session.options["tag_search"])
+        if session.calibration_mode == "multi":
+            self.import_csv.setEnabled(editable)
+            self.clear_csv.setEnabled(editable and self.bound_tags is not None)
+        if session.options.get("camera_rig"):
+            self.capture.setText(session.capture or "等待采集状态")
+        if not active:
+            return
+        row = panel.table.currentRow() if panel.table.selectedIndexes() else None
+        profile = (panel.selected_strategy(), panel.selected_reference_generator(), panel.selected_tracking_controller())
+        try:
+            if w._task.inspecting:
+                plan = w._upstream_sequence.plan
+                session.observe(plan.waypoints, row, profile, dict(plan.route_tags), search=plan.tag_search)
+            else:
+                route = self.route()
+                session.observe(route.waypoints, row, profile, route.tags, search=panel.tag_search.isChecked())
+            self.observer_error = ""
+        except (OSError, ValueError) as exc:
+            if self.observer_error != str(exc):
+                self.observer_error = str(exc)
+                w._simulation._warn(f"观察快照写入失败 · {exc}")
+
+
+def create_window(session, watch):
+    """Use the normal station, starting offline with the exact preflighted CLI experiment."""
+    return GroundStationWindow(
+        event_log=EventLog(), simulation_root=session.root, startup_preferences_path=session.root / "station.json",
+        initial_simulation=(session, watch),
+    )
+
+
 def run(root, scene, experiment, seed, watch):
     """Launch exclusively in simulation mode, without bootstrapping real services."""
     session = Session(root, scene, experiment, seed)
@@ -345,9 +516,8 @@ def run(root, scene, experiment, seed, watch):
         raise ValueError("ground_station 预检未通过 · " + " · ".join(missing))
     app = QApplication.instance() or QApplication([])
     apply_theme(app)
-    window = StationWindow(session, watch)
+    window = create_window(session, watch)
     window.show()
-    QTimer.singleShot(0, window._initialize_simulation)
     try:
         return app.exec()
     finally:

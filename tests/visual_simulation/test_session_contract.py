@@ -18,9 +18,11 @@ from ground_station_core.event_log import EventLog
 from ground_station_core.models import CommandResult, FlightMode, VehicleSnapshot
 from ground_station_core.ros_controller import GroundStationRosController
 from ground_station_core.waypoint_io import Waypoint
+from visual_simulation.disturbances import Schedule
 from visual_simulation.session import Session
 from visual_simulation.sitl import station_link as link
 from visual_simulation.sitl import station_packets as packets
+from visual_simulation.sitl.mission import Mission
 
 _PROFILE = (0, 2, 1)
 _CONFIRM = {"confirmed_generation": 3, "confirmed_lease_generation": 45}
@@ -162,22 +164,35 @@ def test_actual_enqueue_receives_original_grant_for_every_command(pair, monkeypa
     assert ctrl.request_waypoints.call_args.args[-1] == ["photo-A"]
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("boundary", ["before_save", "during_readback"])
-def test_tag_transaction_checks_authority_before_save_and_while_waiting(pair, monkeypatch, boundary):
+@pytest.fixture
+def tag_request(pair, tmp_path, monkeypatch):
+    """A single route table sent over the station channel, with the calibration service in memory."""
     client, server = pair
     monkeypatch.setattr(link, "verify_sockets", lambda *_: None)
     ctrl, mission = server.ctrl, server.mission
     ctrl.snapshot.return_value = replace(ctrl.snapshot(), armed=True)
+    mission.rec.path = tmp_path
+    mission.cleaning = False
+    server.next_frame = float("inf")
     mission.node.tag = SimpleNamespace(
         service_available=True, active=False, automatic_owner="", application_state=0, APPLICATION_UNKNOWN=9,
-        service_instance_id="simulation", window_revision=3,
+        service_instance_id="simulation", window_revision=3, configured_tag_ids=[2],
     )
     mission.node.count_services.return_value = 1
     service = mission.node.create_client.return_value
+    service.service_is_ready.return_value = True
     point = Waypoint(1, 0, 1, 0, is_calibration=True, calibration_tag_id=2)
-    client.request_waypoints([point], *_PROFILE, route_tags={2: (1, 0, 0, 0, .15)})
+    client.request_waypoints([point], *_PROFILE, route_tags={2: (1, 0, 0, 6, .15)})
     server.active = packets.receive(server.channel)
+    yield client, server, service
+    mission.node.destroy_client.assert_called_once_with(service)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("boundary", ["before_save", "during_readback"])
+def test_tag_transaction_checks_authority_before_save_and_while_waiting(tag_request, boundary):
+    client, server, service = tag_request
+    ctrl, mission = server.ctrl, server.mission
 
     def waiting(_predicate, _timeout, label):
         if boundary == "before_save":
@@ -190,8 +205,99 @@ def test_tag_transaction_checks_authority_before_save_and_while_waiting(pair, mo
     with pytest.raises(ValueError, match="持权|接管"):
         link._dispatch(mission, server.active, server.channel)
     assert service.call_async.call_count == int(boundary == "during_readback")
-    mission.node.destroy_client.assert_called_once_with(service)
     ctrl.request_waypoints.assert_not_called()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("boundary", ["stop", "takeover", "wrong_table", "wrong_path", "wrong_yaw", "yaw_roundtrip"])
+def test_tag_save_accepted_is_not_waypoint_authority(tag_request, tmp_path, boundary):
+    """An accepted save still requires a matching table and the active operator at status readback."""
+    from correction_service.config import format_tag_csv, parse_tag_csv
+
+    client, server, service = tag_request
+    ctrl, mission = server.ctrl, server.mission
+    node = mission.node
+
+    def save(request):
+        assert request.save and request.source_id == ctrl.source_id
+        assert (request.expected_service_instance_id, request.expected_window_revision) == ("simulation", 3)
+        node.tag = SimpleNamespace(**dict(vars(node.tag), window_revision=4))
+        path = tmp_path / "config/correction/tag_pose.csv"
+        # save_tag_config canonicalizes to disk, then ConfigureTags serializes the loaded table.
+        tags = parse_tag_csv(format_tag_csv(parse_tag_csv(request.csv)))
+        if boundary == "wrong_path":
+            path = tmp_path / "other/tag_pose.csv"
+        if boundary == "wrong_table":
+            tags[2] = replace(tags[2], x=1.01)
+        if boundary == "wrong_yaw":
+            tags[2] = replace(tags[2], yaw_rad=tags[2].yaw_rad + 1e-7)
+        response = SimpleNamespace(accepted=True, service_instance_id=node.tag.service_instance_id,
+                                   window_revision=4, config_path=str(path), csv=format_tag_csv(tags), message="saved")
+        return SimpleNamespace(done=lambda: True, result=lambda: response)
+
+    def wait(predicate, timeout, label):
+        def read():
+            result = predicate()
+            if result and label == "Tag 缓存生效":
+                if boundary == "stop":
+                    client.cleanup()
+                elif boundary == "takeover":
+                    client.request_hover()
+            return result
+
+        return Mission.wait(mission, read, timeout, label)
+
+    service.call_async.side_effect = save
+    mission.wait.side_effect = wait
+    if boundary == "yaw_roundtrip":
+        ctrl.request_waypoints.return_value = 67
+        assert link._dispatch(mission, server.active, server.channel) == 67
+    elif boundary == "stop":
+        with pytest.raises(link._Stop):
+            link._dispatch(mission, server.active, server.channel)
+        assert server.stop()[0] == "cancelled"
+        client._accept(packets.receive(client.channel))
+        assert not client.wait_for_result(server.active["number"], 0).success
+    else:
+        with pytest.raises(ValueError, match="接管" if boundary == "takeover" else "回读不一致"):
+            link._dispatch(mission, server.active, server.channel)
+        if boundary == "takeover":
+            assert [row["op"] for row in server.queue] == ["hover"]
+    assert ctrl.request_waypoints.call_count == int(boundary == "yaw_roundtrip")
+
+
+@pytest.mark.parametrize(("action", "backend", "grant", "allowed"), [
+    ("hide_tags", "opencv", 45, True), ("camera_stop", "opencv", 45, True),
+    ("hide_tags", "none", 45, False), ("camera_stop", "none", 45, False),
+    ("odin_outage", "none", 45, True), ("odin_outage", "opencv", 46, False),
+])
+def test_station_injection_uses_the_authorized_session_and_source_clock(pair, action, backend, grant, allowed):
+    """Only an accepted request can become a disturbance at the next simulated source sample."""
+    client, server = pair
+    mission, feed = server.mission, server.mission.node.feed
+    mission.options["video"]["backend"] = backend
+    if backend == "none":
+        mission.options.update(correction="off", tag_search=False)
+    mission.rec.manifest["experiment"] = mission.options
+    feed.ue = False
+    feed.schedule = Schedule(mission.rec)
+    server.next_frame = float("inf")
+    ticket = client._send("inject", action=action, duration_s=2)
+    server.ctrl.snapshot.return_value = replace(server.ctrl.snapshot(), lease_generation=grant)
+    mission.stack.check.side_effect = lambda: client.cleanup() if mission.stack.check.call_count == 2 else None
+    with pytest.raises(link._Stop):
+        server.run()
+    server.stop()
+    client._accept(packets.receive(client.channel))
+    assert client.wait_for_result(ticket, 0).success is allowed
+    assert not feed.schedule.until
+    feed.schedule.tick(25., .5, 0)
+    assert feed.schedule.until == ({action: 27.} if allowed else {})
+    raw = ({"pose": (1, 2, 3)}, {})
+    assert feed.schedule.odin(raw) == (None if allowed and action == "odin_outage" else raw)
+    feed.schedule.tick(27., .6, 0)
+    assert not feed.schedule.until and feed.schedule.odin(raw) == raw
+    assert sum(c.args[0] == "manual_injection" for c in mission.rec.event.call_args_list) == int(allowed)
 
 
 def _finish(server):

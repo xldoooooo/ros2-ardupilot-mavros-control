@@ -158,7 +158,7 @@ def describe(spec, *, manual=False, output=None, missing=None):
             elif mode != "full":
                 lines.append("仅精简录像镜头在录像期间留存的 JPEG，采样频率、逐帧处理和录像不变。")
         else:
-            lines.append("全部订阅原片 · 无巡检业务")
+            lines.append("全部订阅原片 · 未启用自动巡检驱动")
     else:
         lens = spec["camera"]
         lines.append(f"下视 {lens['name']} · {lens['width']}×{lens['height']} · {options['video']['fps']:g} Hz"

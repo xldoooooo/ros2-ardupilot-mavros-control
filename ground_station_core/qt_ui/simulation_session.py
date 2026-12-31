@@ -85,13 +85,15 @@ class _Draft:
 class IsolatedSimulation:
     """在原飞行页切换隔离执行器。任务编排及所有飞行意图仍走原窗口。"""
 
-    def __init__(self, window, root: Path, preferences: Path, only: bool):
+    def __init__(self, window, root: Path, preferences: Path, only: bool, initial=None):
         self.window, self.root, self.preferences = window, root, preferences
         self.only = self.auto_paused = only
         self.selecting = False
         self.pending = self.session = self.last_record = None
         self.options = {}
         self._drafts = {}
+        self.initial = initial
+        self.research = None
         self._loaded = False
 
     @property
@@ -110,7 +112,11 @@ class IsolatedSimulation:
 
     @property
     def label(self):
-        site = {"fuyang": "富阳", "standard": "标准", "tag13": "13 米"}[self.options["scene"]]
+        names = {"fuyang": "富阳", "standard": "标准", "tag13": "13 米", "aisle": "规划通道"}
+        site = names.get(self.options["scene"], self.session.scene["name"])
+        if layout := self.session.scene.get("world", {}).get("layout"):
+            farm = {"fuyang": "富阳", "jiande": "建德"}.get(layout["farm"], layout["farm"])
+            site = f"{farm} r{layout['revision']} · {len(layout['aisles'])} 廊"
         return f"隔离 · {site}"
 
     def install(self, context):
@@ -125,7 +131,7 @@ class IsolatedSimulation:
         self.info.setProperty("compact", True)
         self.info.setFixedHeight(w.operations.hardware_slot.height())
         menu = QMenu(self.info)
-        self.detail_lines = [menu.addAction("") for _ in range(3)]
+        self.detail_lines = [menu.addAction("") for _ in range(4)]
         for action in self.detail_lines:
             action.setEnabled(False)
         menu.addSeparator()
@@ -162,11 +168,11 @@ class IsolatedSimulation:
 
     def save(self):
         """业务航线的编号归属本轮 02，不能另存为下一轮手动草稿。"""
-        if not self.active:
+        if not self.active or self.options.get("cli"):
             return
         w = self.window
         if w._upstream_route is None and not w._upstream_route_error:
-            scene = self.options["scene"]
+            scene = self._draft_key
             draft = _Draft.current(w)
             # 无图场次只能选直线，不能借此覆盖同一场地下次视觉飞行的选择。
             previous = self._drafts.get(scene)
@@ -212,10 +218,18 @@ class IsolatedSimulation:
         w = self.window
         operation = w._workflow.operation
         try:
-            from visual_simulation.station_settings import select_session
+            if self.initial is None:
+                from visual_simulation.station_settings import select_session
 
-            self._load()
-            choice = select_session(w, self.root, self.options)
+                self._load()
+                choice = select_session(w, self.root, self.options)
+            else:
+                # CLI 已预检。文件实验不读写桌面草稿，初次启动后可手工重选。
+                session, watch = self.initial
+                self.initial = None
+                choice = session, {
+                    "scene": session.scene["name"], "cli": True, "watch": watch, "business": False, "media_source": "off",
+                }
             if not choice or operation is not w._workflow.operation or not self.can_switch():
                 return
             if self._needs_cleanup() and not w._confirm_action(
@@ -233,11 +247,17 @@ class IsolatedSimulation:
     def _switch(self, session, options):
         """准备所有本地对象后，先关闭旧入口和订阅，再异步清理旧控制端。"""
         from visual_simulation.sitl.parameters import HOME
-        from visual_simulation.station import _LocalScene, _Tags
+        from visual_simulation.station import ResearchTools
 
         w = self.window
+        # 自定义布局修订和原生规划不沿用同名普通场地的编辑状态。
+        self._draft_key = options["scene"]
+        if layout_hash := session.scene.get("layout_hash"):
+            self._draft_key += f"@{layout_hash}"
+        if session.options["native_planner"]:
+            self._draft_key += "@native"
         try:
-            draft = _Draft.simulation(session, self._drafts.get(options["scene"]))
+            draft = _Draft.simulation(session, None if options.get("cli") else self._drafts.get(self._draft_key))
         except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as exc:
             self._warn(f"仿真草稿不可用，载入场地航线 · {exc}")
             draft = _Draft.simulation(session, None)
@@ -245,7 +265,7 @@ class IsolatedSimulation:
             strategy = session.strategies[session.options["strategy"]]
             self._warn(f"本轮不支持原草稿策略，已保留航线和标记，本次选择{strategy.label}")
             draft.strategy = strategy.value
-        preview = {"scene": _LocalScene(session, w.preview.layer_actions["cloud"]), "tags": _Tags(session)}
+        research = ResearchTools(w, session)
         self._original = _Draft.current(w)
         self._origin = w.operations.origin()
         self._precision = w.operations.takeoff_altitude_input.decimals()
@@ -256,7 +276,7 @@ class IsolatedSimulation:
         # 旧上位机面板关闭时会保存输入，须在切换偏好文件前完成。
         w._dispose_tools()
         w._upstream.set_session_mode(options["media_source"] if options["business"] else "offline")
-        self.pending = session, options, draft, preview, HOME[:3]
+        self.pending = session, options, draft, research, HOME[:3]
         self.auto_paused = True
         w._auto_connect_timer.stop()
         if self._needs_cleanup():
@@ -268,14 +288,15 @@ class IsolatedSimulation:
     def after_cleanup(self, report=None):
         """清理失败保持空闲，不启动第二套飞控。"""
         w = self.window
-        session, options, draft, preview, origin = self.pending
+        session, options, draft, research, origin = self.pending
         self.pending = None
         if report is not None and not report.success:
             self._resume()
             return False
         try:
-            w._workflow.bind_source(StationSource(session, session), w.preview.bind_source, **preview)
-            self.session, self.options = session, options
+            w._workflow.bind_source(StationSource(session, session), w.preview.bind_source, **research.preview)
+            self.session, self.options, self.research = session, options, research
+            research.attach(self.info.menu())
             w.upstream_panel_button.setEnabled(not self.blocks_commands)
             w._page_buttons["flight"].actions()[0].setChecked(True)
             w._show_flight()
@@ -312,8 +333,14 @@ class IsolatedSimulation:
         """窄窗顶栏仅显示业务模式，完整配置始终保留在仿真详情中。"""
         session = self.session
         mode = {"multi": "视觉多码", "timed": "定时 5 秒", "off": "校准关闭"}[session.calibration_mode]
-        camera = session.options["video"]["backend"] != "none"
-        sensor = "下视 OpenCV" if camera else "无图"
+        cfg = session.options
+        backend = cfg["video"]["backend"]
+        camera = backend != "none"
+        sensor = {"none": "无图", "opencv": "下视 OpenCV", "egl": "下视 EGL", "ue": "UE5 成像"}[backend]
+        if rig := cfg.get("camera_rig"):
+            sensor += " · " + rig["aircraft_id"]
+        if cfg["shared_camera"]:
+            sensor += " · 共享下视" + ("并录制" if cfg["shared_recording"] else "")
         media = "离线手动" if self.blocks_commands else (
             "上位机 · 样例媒体" if self.options["media_source"] == "sample" else "上位机 · 媒体关闭"
         )
@@ -322,6 +349,10 @@ class IsolatedSimulation:
         self.detail_lines[0].setText(title)
         self.detail_lines[1].setText("仅私有回环 · 域 231 · Odin 外部定位")
         self.detail_lines[2].setText("飞行策略 · " + " / ".join(s.label for s in session.strategies.values()))
+        layout = session.scene.get("world", {}).get("layout")
+        self.detail_lines[3].setVisible(bool(layout))
+        if layout:
+            self.detail_lines[3].setText(f"{layout['layout_id']} · 布局摘要 {session.scene['layout_hash']}")
         channel = "离线" if self.blocks_commands else "上位机"
         compact = self.window.station_identity.title.isHidden()
         short_sensor = "下视" if camera else "无图"
@@ -365,9 +396,13 @@ class IsolatedSimulation:
         self.save()
         self.record_outcome()
         w._dispose_tools()
+        self.research.detach()
+        self.research = None
         w._workflow.bind_source(w._primary, w.preview.bind_source)
         # 恢复策略会同步触发刷新。第一帧就要按已绑定的原客户端消费回执。
         self.session = None
+        if self.options.get("cli"):
+            self.options = {}
         w.setWindowTitle(self._title)
         self._strategies()
         w.operations.takeoff_altitude_input.setDecimals(self._precision)
@@ -413,10 +448,10 @@ class IsolatedSimulation:
         if self.active:
             ops.hardware_slot.setCurrentWidget(self.info)
             panel = w.waypoints
-            panel.tag_search.setEnabled(False)
-            panel.tag_search.setToolTip("本轮未启用自动寻码")
+            self.research.refresh()
             panel.backend_combo.setEnabled(False)
-            panel.backend_combo.setToolTip("本轮未启用规划器或 FPGA")
+            panel.backend_combo.setToolTip("原生 CPU 规划器，本轮不切换后端" if self.session.options["native_planner"]
+                                           else "本轮未启用规划器或 FPGA")
 
     def _open_record(self):
         folder = QFileDialog.getExistingDirectory(self.window, "选择含 manifest.json 的记录", str(self.root))

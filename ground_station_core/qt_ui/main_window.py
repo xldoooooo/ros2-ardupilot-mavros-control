@@ -173,6 +173,7 @@ class GroundStationWindow(QMainWindow):
         upstream_service: UpstreamCommunicationService | None = None,
         auto_start: bool = False,
         isolated_start: bool = False,
+        initial_simulation: tuple | None = None,
         simulation_root: Path | None = None,
         startup_preferences_path: Path = PREFERENCES_PATH,
         parent: QWidget | None = None,
@@ -191,9 +192,10 @@ class GroundStationWindow(QMainWindow):
             clock=lambda: time.monotonic(), retry_interval=self._AUTO_CONNECT_INTERVAL_MS / 1000,
             source=self._primary,
         )
+        isolated_start = isolated_start or initial_simulation is not None
         self._simulation = IsolatedSimulation(
             self, simulation_root or PROJECT_ROOT / "visual_simulation/local/station",
-            startup_preferences_path.with_name("isolated-simulation.json"), isolated_start,
+            startup_preferences_path.with_name("isolated-simulation.json"), isolated_start, initial_simulation,
         )
         self._bridge = _ThreadBridge(self)
         self._upstream = upstream_service or UpstreamCommunicationService(
@@ -1440,6 +1442,8 @@ class GroundStationWindow(QMainWindow):
             self._simulation.leave(message)
         self.activity_banner.set_message(message, level)
         self._refresh()
+        if success and self._simulation.active and self._simulation.options.get("watch"):
+            self._simulation.research.open_workbench()
         if connected:
             self._auto_connect_hardware()
 
@@ -1739,14 +1743,25 @@ class GroundStationWindow(QMainWindow):
 
     def _editor_route(self) -> Route:
         """在提交规则要求时才读取编辑表，避免提前复制整条航线。"""
+        if self._simulation.active:
+            return self._simulation.research.route()
         return self.waypoints.route
 
+    def _inspection_route(self) -> Route:
+        """实机适配航线沿用缓存。隔离会话可为当前 02 指定单独的算法表。"""
+        route = self._upstream_route
+        if route is None:
+            return self._editor_route()
+        if self._simulation.active:
+            return self._simulation.research.route(route)
+        return Route(route.waypoints, {})
+
     def _inspection_error(self, plan: ExecutionPlan, snapshot: VehicleSnapshot) -> str:
-        """每次复核都读当时的标记表；适配航线仅使用机载缓存。"""
-        route = self._editor_route() if self._upstream_route is None else None
+        """复核实际执行副本，仿真和实机各自使用生效的标记表。"""
+        route = self._inspection_route()
         return inspection_error(
             plan, snapshot, simulation=self._connection_mode == "simulation",
-            tags=route.tags if route else {}, calibration_mode=getattr(self._ros, "calibration_mode", None),
+            tags=route.tags, calibration_mode=getattr(self._ros, "calibration_mode", None),
         )
 
     def _start_inspection_sequence(
@@ -1780,7 +1795,7 @@ class GroundStationWindow(QMainWindow):
             if reason := self._inspection_error(plan, snapshot):
                 raise ValueError(reason)
             plan = prepare_inspection(
-                plan, snapshot, read_local_route=self._editor_route if route is None else None,
+                plan, snapshot, read_local_route=self._inspection_route,
                 calibration_mode=getattr(self._ros, "calibration_mode", None),
             )
             if self._simulation.active:
@@ -1857,7 +1872,7 @@ class GroundStationWindow(QMainWindow):
             float(snapshot.yaw),
         )
         strategy = self.waypoints.selected_strategy()
-        if self._connection_mode == "simulation" and strategy.requires_avoidance:
+        if self._connection_mode == "simulation" and not self._simulation.active and strategy.requires_avoidance:
             strategy = WaypointFlightStrategy.STRAIGHT
         plan = ExecutionPlan(
             session=session,

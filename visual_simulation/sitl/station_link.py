@@ -24,6 +24,7 @@ from ground_station_core.models import (
 from ground_station_core.models import (
     WaypointTrackingController as Tracker,
 )
+from ground_station_core.vehicle_telemetry import VehicleTelemetry
 from ground_station_core.waypoint_io import Waypoint
 from ground_station_core.waypoint_submission import (
     validate_calibration,
@@ -139,6 +140,18 @@ def _ready(mission, profile, snapshot, *, armed=False, search=False):
             raise ValueError(error)
 
 
+def _same_tag_table(expected, actual):
+    """The service converts yaw between degrees and radians on save and readback."""
+    if expected.keys() != actual.keys():
+        return False
+    for tag_id, tag in expected.items():
+        saved = actual[tag_id]
+        if ((tag.x, tag.y, tag.z, tag.size_m) != (saved.x, saved.y, saved.z, saved.size_m)
+                or not math.isclose(tag.yaw_rad, saved.yaw_rad, rel_tol=1e-14, abs_tol=1e-14)):
+            return False
+    return True
+
+
 def _configure(mission, points, tags, number):
     """Use the simulation service's own save and readback transaction before dispatch."""
     node = mission.node
@@ -198,7 +211,7 @@ def _configure(mission, points, tags, number):
             not result.accepted
             or result.service_instance_id != status.service_instance_id
             or Path(result.config_path) != mission.rec.path / "config/correction/tag_pose.csv"
-            or parse_tag_csv(result.csv) != expected
+            or not _same_tag_table(expected, parse_tag_csv(result.csv))
         ):
             raise ValueError(f"仿真 Tag 保存回读不一致 {result.message}")
         mission.wait(
@@ -390,6 +403,7 @@ class _Link:
         self.tickets = {}  # Raw controller ticket to the frozen station request.
         self.confirmed = None  # A final receipt may precede its active command in ControlStatus.
         self._manual_pending = False
+        self._calibration = self._last_tag = None
         self.capture_routes = {}  # An arrival can outlive the final waypoints result.
         self.captures = deque()
         mission.node.station_capture = self.captures.append
@@ -559,6 +573,31 @@ class _Link:
                 return
             self.replies.popleft()
 
+    def _display_calibration(self, display):
+        """Use the observer's CorrectionStatus without adding a second subscription to the controller."""
+        from correction_service import INTERFACE_VERSION
+
+        if self._calibration is None:
+            self._calibration = VehicleTelemetry(self.ctrl.source_id)
+        node = self.mission.node
+        status = node.tag
+        # Only a new ROS message refreshes the service timeout, never a display tick.
+        if status is not self._last_tag:
+            self._last_tag = status
+            if status is None:
+                self._calibration.update_calibration(None)
+            else:
+                try:
+                    self._calibration.observe_calibration(
+                        status, INTERFACE_VERSION, lambda: node.count_publishers("/correction_service/status"),
+                    )
+                except AttributeError:
+                    self._calibration.update_calibration(None, "仿真校准服务状态缺少必要字段")
+        reading = self._calibration.snapshot()
+        display["calibration_config"] = asdict(reading.calibration_config) if reading.calibration_config else None
+        display["calibration_service_error"] = reading.calibration_service_error
+        display["calibration_service_warning"] = reading.calibration_service_warning
+
     def _display(self):
         """Snapshots are replaceable. Results have their own reliable queue."""
         snapshot, instance, generation, grant = self.ctrl.command_context()
@@ -575,6 +614,8 @@ class _Link:
             self.last_pose, self.stamp_ns, _ = samples[-1]
         feed = self.mission.node.feed
         display = _display_snapshot(snapshot, tickets)
+        if calibration_mode(self.mission.options) == "multi":
+            self._display_calibration(display)
         if self._manual_pending and display["active_command_sequence"] == self.confirmed[1]["number"]:
             self._manual_pending = False
         # A reconnect may invalidate a grant just as the snapshot is being sampled.

@@ -35,6 +35,8 @@ GROUND_GUI = (
     "tests/visual_simulation/test_session_contract.py",
     "tests/visual_simulation/test_station_submission.py",
     "tests/visual_simulation/test_station_settings.py",
+    "tests/visual_simulation/test_station.py",
+    "tests/visual_simulation/test_workbench_layout.py",
     "tests/visual_simulation/test_original_station.py",
     "tests/visual_simulation/test_station_captures.py",
     "tests/upstream/test_session_mode.py",
