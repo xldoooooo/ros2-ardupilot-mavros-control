@@ -1,0 +1,14 @@
+# Isolated, image-free demonstration. Room and pole are relative to the parked FCU.
+version: 1
+name: cylinder
+waypoints:
+  - {x: 3.0, y: 0, z: 1.5, inspection: true}
+world:
+  lidar: {offset: [0, 0, 0], rpy_deg: [0, 0, 0], fov_deg: [110, 70], step_deg: 1, range_m: 12, noise_m: 0, hz: 10}
+  cylinder_demo:
+    lower: [-2.5, -2.5, -0.25]
+    upper: [6, 2.5, 3.5]
+    radius_m: 0.18
+    center_xy: [1.5, 0]
+    automatic: true
+  boxes: []

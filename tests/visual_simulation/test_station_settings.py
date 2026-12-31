@@ -190,6 +190,39 @@ def _select(dialog, name, value):
     combo.setCurrentIndex(index)
 
 
+def test_cylinder_locks_scan_only_inputs_without_changing_aisle(destination):
+    """Both scenes use the native planner. Only the cylinder demo requires no image backend."""
+    app = _application()
+    previous = {"scene": "factory", "backend": "egl", "camera_rig": "04", "calibration": "multi",
+                "shared_camera": True, "shared_recording": True, "tag_search": True}
+    dialog = settings._SettingsDialog(None, destination, previous)
+    dialog.show()
+    try:
+        _select(dialog, "scene", "cylinder")
+        for key in ("backend", "camera_rig", "calibration"):
+            assert not dialog.fields[key].isEnabled()
+        for key in ("shared_camera", "shared_recording", "tag_search"):
+            assert not dialog.flags[key].isEnabled() and not dialog.flags[key].isChecked()
+        assert "圆柱演示" in dialog.review.toPlainText()
+        dialog.check.click()
+        _wait_for(dialog.confirm.isEnabled)
+        session, choice = dialog.selection
+        assert choice["backend"] == "none" and choice["camera_rig"] is None and choice["calibration"] == "off"
+        assert session.options["native_planner"] and session.scene["world"]["cylinder_demo"]["automatic"]
+        assert session.spec["camera"] is session.spec["calibration"] is None
+        assert session.options == settings.prepare_session(destination, {"scene": "cylinder"}).options
+        _select(dialog, "scene", "aisle")
+        assert dialog.fields["backend"].isEnabled() and not dialog.confirm.isEnabled()
+        _select(dialog, "backend", "opencv")
+        assert settings.prepare_session(destination, dialog._current()).spec["camera"] is not None
+    finally:
+        dialog.close()
+        app.processEvents()
+    for incompatible in ({"backend": "opencv"}, {"calibration": "timed"}, {"shared_camera": True}):
+        with pytest.raises(ValueError):
+            settings.prepare_session(destination, dict(incompatible, scene="cylinder"))
+
+
 def test_sensor_capabilities_follow_scene_and_mode(destination):
     app = _application()
     dialog = settings._SettingsDialog(None, destination, {})

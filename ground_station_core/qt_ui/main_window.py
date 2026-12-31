@@ -930,7 +930,9 @@ class GroundStationWindow(QMainWindow):
     def _create_tool(self, key: str) -> QWidget:
         """按需导入与建页。未打开工具时不创建相机、媒体或校准客户端。"""
         if key == "upstream":
-            self._upstream_panel = UpstreamCommunicationPanel(self._upstream, embedded=True)
+            self._upstream_panel = UpstreamCommunicationPanel(
+                self._upstream, embedded=True, simulation=self._simulation.active,
+            )
             return self._upstream_panel
         if key == "camera":
             from video_service.camera_app.panel import CameraPanelWindow
@@ -2159,9 +2161,9 @@ class GroundStationWindow(QMainWindow):
         return reader() if reader is not None else AvoidanceBackendSnapshot()
 
     def _can_switch_avoidance_backend(self, snapshot: VehicleSnapshot) -> bool:
-        """仅完整控制会话的落地待机状态允许切换，保持现有任务不受热切换影响。"""
+        """硬件后端只在实机待机时切换，隔离会话的规划器由本轮预检固定。"""
         return bool(
-            self._environment_active and self._availability.waypoint_configuration
+            not self._simulation.restricted and self._environment_active and self._availability.waypoint_configuration
             and snapshot.onboard_available and snapshot.control_authority
             and snapshot.on_ground and not snapshot.armed and not snapshot.reboot_in_progress
             and not snapshot.controller_active and snapshot.active_mode is FlightMode.IDLE

@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker
+from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMenu, QPushButton
 
 from ..config import MAX_WAYPOINT_COUNT, PROJECT_ROOT
@@ -112,7 +113,8 @@ class IsolatedSimulation:
 
     @property
     def label(self):
-        names = {"fuyang": "富阳", "standard": "标准", "tag13": "13 米", "aisle": "规划通道"}
+        names = {"fuyang": "富阳", "standard": "标准", "tag13": "13 米", "aisle": "规划通道",
+                 "cylinder": "圆柱演示"}
         site = names.get(self.options["scene"], self.session.scene["name"])
         if layout := self.session.scene.get("world", {}).get("layout"):
             farm = {"fuyang": "富阳", "jiande": "建德"}.get(layout["farm"], layout["farm"])
@@ -298,6 +300,10 @@ class IsolatedSimulation:
             self.session, self.options, self.research = session, options, research
             research.attach(self.info.menu())
             w.upstream_panel_button.setEnabled(not self.blocks_commands)
+            if not self.blocks_commands:
+                # 窗口菜单栏的角落按钮在部分桌面无法通过辅助功能访问。
+                w.flight_panel_button.setShortcut(QKeySequence("Alt+1"))
+                w.upstream_panel_button.setShortcut(QKeySequence("Alt+2"))
             w._page_buttons["flight"].actions()[0].setChecked(True)
             w._show_flight()
             w.operations.takeoff_altitude_input.setDecimals(2)
@@ -397,6 +403,8 @@ class IsolatedSimulation:
         self.record_outcome()
         w._dispose_tools()
         self.research.detach()
+        w.flight_panel_button.setShortcut(QKeySequence())
+        w.upstream_panel_button.setShortcut(QKeySequence())
         self.research = None
         w._workflow.bind_source(w._primary, w.preview.bind_source)
         # 恢复策略会同步触发刷新。第一帧就要按已绑定的原客户端消费回执。

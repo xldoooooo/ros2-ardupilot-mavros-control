@@ -179,11 +179,41 @@ def test_only_native_lidar_sessions_may_select_planner_controls(tmp_path):
     mission = Mock(options=visual.options)
     mission.rec.manifest = {"scene": visual.scene, "planner": {"backend": "cpu"}}
     mission.stack.processes = {"planner": object()}
-    mission.node.lidar.previous = None
+    mission.node.lidar.fresh = False
     with pytest.raises(ValueError, match="扫描"):
         link._ready(mission, [1, 2, 1], _snapshot(1))
-    mission.node.lidar.previous = 42
+    mission.node.lidar.fresh = True
     link._ready(mission, [1, 2, 1], _snapshot(1))
+
+
+def test_private_scan_displays_a_confirmed_pole_and_only_the_current_execution(tmp_path):
+    """Task-frame GUI data must disappear on expiry, source changes or missing files."""
+    import numpy as np
+
+    from ground_station_core.qt_ui.preview_scene import CLOUD_LIMIT
+    from visual_simulation.station import _LocalScene
+
+    client = session.Session(tmp_path, "cylinder", {"native_planner": True, "strategy": "avoid"})
+    client.path, client.elapsed, client._received_at = tmp_path, 1., time.monotonic()
+    snapshot = client._snapshot = replace(_snapshot(1), avoidance_state=2, connected=True, status_age_seconds=0.)
+    np.save(tmp_path / "scan.npy", np.ones((5_000, 3), dtype=np.float32))
+    np.save(tmp_path / "path.npy", np.eye(3, dtype=np.float32))
+    client.scan = {
+        "t": 1., "path": "scan.npy", "count": 5_000, "anchor": [0, 0, 0],
+        "execution": {"t": .9, "count": 3, "path": "path.npy"},
+        "cylinder": {"center": [1.5, 0, 1.6], "size": [.36, .36, 3.75]},
+    }
+    scene = _LocalScene(client)
+    frame = scene.refresh(snapshot, "simulation", client.domain_id, cloud=True)
+    assert len(frame.path) == 3 and frame.obstacles[0].radius == .18 and 0 < len(frame.cloud) <= CLOUD_LIMIT
+    waiting = scene.refresh(replace(snapshot, avoidance_state=1), "simulation", client.domain_id)
+    assert not waiting.cloud and not waiting.path and waiting.obstacles == frame.obstacles
+    assert not scene.refresh(snapshot, "hardware", client.domain_id, cloud=True).obstacles
+    (tmp_path / "scan.npy").unlink()
+    assert "读取失败" in scene.refresh(snapshot, "simulation", client.domain_id, cloud=True).reason
+    client.elapsed = 2.
+    expired = scene.refresh(snapshot, "simulation", client.domain_id, cloud=True)
+    assert expired.reason and not expired.cloud and not expired.obstacles and not expired.path
 
 
 def test_visual_waypoints_recheck_search_availability_and_lock(tmp_path, monkeypatch):

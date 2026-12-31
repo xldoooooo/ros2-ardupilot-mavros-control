@@ -300,6 +300,37 @@ def test_station_injection_uses_the_authorized_session_and_source_clock(pair, ac
     assert sum(c.args[0] == "manual_injection" for c in mission.rec.event.call_args_list) == int(allowed)
 
 
+@pytest.mark.parametrize("grant", [45, 46])
+def test_pole_change_acknowledges_only_this_authorized_session_and_waits_for_scan(pair, grant):
+    """Local scene changes cannot manufacture a flight receipt or an applied scan."""
+    client, server = pair
+    mission = server.mission
+    with pytest.raises(ValueError, match="仅圆柱"):
+        client.request_obstacle(True)
+    client.options.update(native_planner=True, correction="off", tag_search=False, strategy="avoid")
+    client.scene["world"] = {"cylinder_demo": {"automatic": True}}
+    lidar = mission.node.lidar
+    lidar.preview = {"t": .3, "revision": 0, "cylinder": None, "path": "scans/0.npy", "count": 25}
+    lidar.set_obstacle.return_value = 1
+    server._display()
+    client._accept(packets.receive(client.channel))
+    assert client.scan == lidar.preview
+    server.next_frame = float("inf")
+    ticket = client.request_obstacle(True, center_xy=(1.5, 0), **_CONFIRM)
+    server.ctrl.snapshot.return_value = replace(server.ctrl.snapshot(), lease_generation=grant)
+    mission.stack.check.side_effect = lambda: client.cleanup() if mission.stack.check.call_count == 2 else None
+    with pytest.raises(link._Stop):
+        server.run()
+    server.stop()
+    client._accept(packets.receive(client.channel))
+    assert client.wait_for_result(ticket, 0).success == (grant == 45)
+    if grant == 45:
+        lidar.set_obstacle.assert_called_once_with(True, center_xy=[1.5, 0])
+    else:
+        lidar.set_obstacle.assert_not_called()
+    assert client.scan["revision"] == 0 and not server.tickets
+
+
 def _finish(server):
     """Drive the same serve loop with the test thread acting as its private operator."""
     return link.serve(server.mission, server.channel.detach(), server.session)

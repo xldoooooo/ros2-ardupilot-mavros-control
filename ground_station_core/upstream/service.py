@@ -83,6 +83,7 @@ class UpstreamCommunicationService:
         self._simulation_config = self._config_path.with_suffix(".simulation.json")
         self._explicit_station = bool(url or client_no or os.getenv("UPSTREAM_WS_URL") or os.getenv("UPSTREAM_CLIENT_NO"))
         self._normal_station: tuple[str, str, bool] | None = None
+        self._station_before_temporary: tuple[str, str] | None = None
         saved = self._load_saved_configuration()
         configured_url = (
             url
@@ -151,13 +152,15 @@ class UpstreamCommunicationService:
         self._outbound: asyncio.Queue[dict[str, Any]] | None = None
         self._terminal_path = self._config_path.with_suffix(".terminals.json")
         self._pending_events = self._load_terminals()
-        # UUID 仅在原地址、编号和模式内去重；交付目的地由任务独立保留。
-        self._seen_commands: set[tuple[CommandOrigin, str]] = set()
-        for url, envelope in self._pending_events:
+        # 临时站共用同一个 writer，待发事件只在本进程内按原站补发。
+        self._temporary_events: list[tuple[str, dict[str, Any]]] = []
+        # 去重时同时记下收件是否来自临时站，断开后的迟到结果仍归原站。
+        self._seen_commands: dict[tuple[CommandOrigin, str], bool] = {}
+        for station_url, envelope in self._pending_events:
             data = envelope["data"]
             if isinstance(data.get("id"), str):
-                origin = CommandOrigin(url, data["clientNo"], data.get("type", 0))
-                self._seen_commands.add((origin, data["id"].lower()))
+                origin = CommandOrigin(station_url, data["clientNo"], data.get("type", 0))
+                self._seen_commands[origin, data["id"].lower()] = False
         self._connection_failures = 0
         self._media_warning: str | None = None
         self._media_failures = 0
@@ -198,7 +201,7 @@ class UpstreamCommunicationService:
         with self._state_lock:
             if self._session_mode == mode:
                 return
-            disconnect = mode == "offline"
+            disconnect = self._end_temporary() or mode == "offline"
             if mode in ("sample", "off"):
                 if self._normal_station is None:
                     self._normal_station = self._url, self._client_no, self._connected
@@ -272,12 +275,50 @@ class UpstreamCommunicationService:
             f"巡检后延时 {policy.inspection_delay_seconds:.1f} s",
         )
 
+    def station_inputs(self) -> tuple[str, str]:
+        """重开仿真面板时，编辑框始终使用临时连接之前的站点。"""
+        with self._state_lock:
+            return self._station_before_temporary or (self._url, self._client_no)
+
+    def _end_temporary(self) -> bool:
+        """在状态锁内恢复原站点，不把临时连接的重试意图带回原站。"""
+        if self._station_before_temporary is None:
+            return False
+        self._url, self._client_no = self._station_before_temporary
+        self._station_before_temporary = None
+        self._desired_connected = self._connected = False
+        self._state, self._detail = "已断开", "临时连接已结束，已恢复原站点"
+        self._connection_failures = 0
+        return True
+
     def connect(self, url: str, client_no: str) -> None:
         """应用面板配置并请求连接；可在地面站会话外独立执行。"""
+        self._request_connection(url, client_no, temporary=False)
+
+    def connect_temporary(self, url: str, client_no: str) -> None:
+        """仅隔离巡检可临时连接本机测试站，断线不重试、不保存。"""
+        self._request_connection(url, client_no, temporary=True)
+
+    def _request_connection(self, url: str, client_no: str, *, temporary: bool) -> None:
         with self._state_lock:
             if self._session_mode == "offline":
                 raise ValueError("离线仿真期间不能连接上位机")
-            self.save_configuration(url, client_no)
+            if temporary:
+                if self._session_mode not in {"sample", "off"}:
+                    raise ValueError("仅隔离仿真巡检支持临时连接")
+                if self._connected or self._desired_connected or self._stopping:
+                    raise ValueError("请先断开当前连接或停止重试")
+                self._validate_configuration(url, client_no)
+                address = url.strip()
+                parsed = urlparse(address)
+                port = f":{parsed.port}" if parsed.port is not None else ""
+                if (parsed.scheme != "ws" or parsed.netloc not in {"127.0.0.1" + port, "[::1]" + port}
+                        or parsed.port == 0 or parsed.fragment or any(c.isspace() for c in address)):
+                    raise ValueError("临时连接只支持 ws://127.0.0.1 或 ws://[::1] 本机回环地址")
+                self._station_before_temporary = self._url, self._client_no
+            else:
+                self.save_configuration(url, client_no)
+                self._station_before_temporary = None
             self._url = url.strip()
             self._client_no = client_no.strip()
             self._desired_connected = True
@@ -295,6 +336,7 @@ class UpstreamCommunicationService:
     def disconnect(self) -> None:
         """只关闭上位机连接，不触碰 ROS、仿真或机载控制租约。"""
         with self._state_lock:
+            self._end_temporary()
             self._desired_connected = False
             self._connected = False
             self._revision += 1
@@ -342,6 +384,7 @@ class UpstreamCommunicationService:
         self._simulation_media.close()
         media_stopped = self._media_reader.stop(timeout=min(2.0, max(0.0, timeout)))
         with self._state_lock:
+            self._end_temporary()
             thread = self._thread
             if thread is None:
                 return media_stopped
@@ -417,14 +460,21 @@ class UpstreamCommunicationService:
             client_no = str(payload.get("clientNo") or self._client_no)
             if self._stopping:
                 return False
+            target = destination or self._url
+            current = (target, client_no) == (self._url, self._client_no)
+            temporary = self._station_before_temporary is not None
+            if temporary and payload.get("type") != 1 and (not destination or not retained):
+                return False
             envelope = publish_envelope(client_no, payload)
             if retained:
-                self._pending_events.append((destination or self._url, envelope))
-                if payload["uavStatus"] in ("08", "0D"):
+                origin = CommandOrigin(target, client_no, payload.get("type", 0))
+                key = origin, str(payload.get("id", "")).lower()
+                transient = self._seen_commands.get(key, temporary and current and origin.flight_type == 1)
+                events = self._temporary_events if transient else self._pending_events
+                events.append((target, envelope))
+                if not transient and payload["uavStatus"] in ("08", "0D"):
                     self._save_terminals()
-            elif (destination or self._url, client_no) != (self._url, self._client_no):
-                return False
-            elif loop is None or queue is None or not self._connected or loop.is_closed():
+            elif not current or loop is None or queue is None or not self._connected or loop.is_closed():
                 return False
         if loop is not None and queue is not None and not loop.is_closed():
             try:
@@ -611,6 +661,7 @@ class UpstreamCommunicationService:
                 self._wake_event = None
                 self._outbound = None
                 self._connected = False
+                self._end_temporary()
 
     @classmethod
     def _next_handshake_timeout(cls, current_seconds: float) -> float:
@@ -693,7 +744,8 @@ class UpstreamCommunicationService:
                         "缺少 websockets 依赖；原地面站继续运行，上位机通讯不可用",
                     )
                     with self._state_lock:
-                        self._desired_connected = False
+                        if self._revision == revision:
+                            self._desired_connected = False
                 except Exception as exc:  # noqa: BLE001 - 网络库异常需统一重连。
                     if handshake_completed.is_set():
                         handshake_timeout_seconds = (
@@ -709,6 +761,9 @@ class UpstreamCommunicationService:
                     handshake_timeout_seconds = self._HANDSHAKE_TIMEOUT_INITIAL_SECONDS
             self._clear_outbound()
             with self._state_lock:
+                # 迟到的断线不能覆盖后来手动应用的站点。
+                if session in done and self._revision == revision and self._end_temporary():
+                    self._revision += 1
                 still_desired = self._desired_connected
                 unchanged = self._revision == revision
             if still_desired and unchanged:
@@ -734,12 +789,15 @@ class UpstreamCommunicationService:
             if not self._desired_connected or (url, client_no) != (self._url, self._client_no):
                 return
             revision = self._revision
+            temporary = self._station_before_temporary is not None
         # 延迟导入保证依赖缺失时原地面站仍能 100% 启动和退出。
         import websockets
 
         websocket = await asyncio.wait_for(
             websockets.connect(
                 url,
+                # 临时模拟站始终直连回环，不读取系统代理。
+                proxy=None if temporary else True,
                 ping_interval=20,
                 ping_timeout=20,
                 close_timeout=2,
@@ -813,15 +871,17 @@ class UpstreamCommunicationService:
             self._set_state("已断开", "WebSocket 会话已关闭", connected=False)
             await websocket.close()
 
-    def _duplicate_command(self, origin: CommandOrigin, data: Mapping) -> bool:
+    def _duplicate_command(self, origin: CommandOrigin, data: Mapping, *, temporary: bool) -> bool:
         """起飞和巡检的 UUID 重传仍确认接收。保留独立降落的重发入口。"""
-        if data["commandNo"] not in ("01", "02", "03") or not data.get("id"):
-            return False
-        key = (origin, data["id"].lower())
+        key = origin, data.get("id", "").lower()
         with self._state_lock:
-            if key in self._seen_commands:
-                return True
-            self._seen_commands.add(key)
+            if data["commandNo"] in ("01", "02", "03"):
+                if key[1] and key in self._seen_commands:
+                    return True
+                self._seen_commands[key] = temporary
+            elif temporary:
+                # 单独降落不去重，只保留迟到 07 的去向。
+                self._seen_commands.setdefault(key, True)
             return False
 
     async def _reader(
@@ -849,6 +909,7 @@ class UpstreamCommunicationService:
                         coordinate_frame = self._coordinate_frame
                         connection_mode = self._connection_mode
                         session = self._flight_session
+                        temporary = self._station_before_temporary is not None
                     if connection_mode not in {"simulation", "hardware"}:
                         continue
                     origin = CommandOrigin(station_url, client_no, int(connection_mode == "simulation"))
@@ -860,7 +921,7 @@ class UpstreamCommunicationService:
                     except InvalidRoute as exc:
                         if data.get("type", 0) == int(connection_mode == "simulation"):
                             self._events.warn("upstream", f"拒绝 02 航线：{exc}")
-                            if not self._duplicate_command(origin, data):
+                            if not self._duplicate_command(origin, data, temporary=temporary):
                                 self.publish_status(make_status(
                                     client_no, "0D", {"reason": "航线数据无效"},
                                     command_id=data.get("id", ""), flight_type=data.get("type", 0),
@@ -880,7 +941,7 @@ class UpstreamCommunicationService:
                                         command_id=command.command_id, flight_type=command.flight_type),
                         )
                     )
-                    if self._duplicate_command(origin, data):
+                    if self._duplicate_command(origin, data, temporary=temporary):
                         continue
                     self._events.info(
                         "upstream",
@@ -916,19 +977,20 @@ class UpstreamCommunicationService:
         with self._state_lock:
             destination = url or self._url
             topic = status_topic(client_no or self._client_no)
+            events = self._temporary_events if self._station_before_temporary is not None else self._pending_events
             if revision is None:
                 revision = self._revision
         while True:
             with self._state_lock:
                 if self._session_mode == "offline" or revision != self._revision:
                     return
-                pending = next((item for item in self._pending_events
+                pending = next((item for item in events
                                 if item[0] == destination and item[1]["topic"] == topic), None)
             if pending is not None:
                 await self._send_json(websocket, pending[1])
                 with self._state_lock:
-                    self._pending_events.remove(pending)
-                    if pending[1]["data"]["uavStatus"] in ("08", "0D"):
+                    events.remove(pending)
+                    if events is self._pending_events and pending[1]["data"]["uavStatus"] in ("08", "0D"):
                         self._save_terminals()
                 continue
             envelope = await queue.get()

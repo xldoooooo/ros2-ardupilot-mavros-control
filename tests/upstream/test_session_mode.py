@@ -26,6 +26,188 @@ def _service(tmp_path):
     return service
 
 
+def test_temporary_panel_restores_inputs_and_retains_both_preferences(tmp_path, monkeypatch):
+    """临时连接生效时关闭、重开面板，编辑区和两个配置文件都须保留原值。"""
+    from PySide6.QtCore import QEvent
+
+    from ground_station_core.qt_ui.upstream_panel import UpstreamCommunicationPanel
+    from tests.support.qt import _application
+
+    app = _application()
+    for key in ("UPSTREAM_WS_URL", "UPSTREAM_CLIENT_NO"):
+        monkeypatch.delenv(key, raising=False)
+    field = tmp_path / "upstream.json"
+    simulation = field.with_suffix(".simulation.json")
+    field.write_text('{"url":"ws://field.invalid","client_no":"FIELD"}')
+    simulation.write_text('{"url":"ws://sim.invalid","client_no":"SIM"}')
+    before = field.read_bytes(), simulation.read_bytes()
+    service = UpstreamCommunicationService(
+        event_log=EventLog(), on_command=Mock(), auto_connect=False, config_path=field,
+    )
+    service.start = Mock()
+    ordinary = UpstreamCommunicationPanel(service, embedded=True)
+    assert not hasattr(ordinary, "temporary_button")
+    ordinary.close()
+    service.set_session_mode("sample")
+    panel = UpstreamCommunicationPanel(service, embedded=True, simulation=True)
+    baseline = ("ws://sim.invalid", "SIM")
+    temporary = ("ws://127.0.0.1:9000/ws", "TEMP")
+    assert panel._connection_draft() == baseline
+    panel.url_input.setText(temporary[0])
+    panel.client_no_input.setText(temporary[1])
+    panel.temporary_button.click()
+    assert (panel.active_url.text(), panel.active_client.text()) == temporary
+    assert panel._connection_draft() == baseline and not panel.temporary_button.isEnabled()
+    panel.close()
+    reopened = UpstreamCommunicationPanel(service, embedded=True, simulation=True)
+    assert reopened._connection_draft() == baseline
+    assert (reopened.active_url.text(), reopened.active_client.text()) == temporary
+    reopened.disconnect_button.click()
+    assert (reopened.active_url.text(), reopened.active_client.text()) == baseline
+    assert reopened.temporary_button.isEnabled() and not service.snapshot().desired_connected
+    reopened.url_input.setText("ws://test.invalid/ws")
+    reopened.temporary_button.click()
+    assert "回环" in reopened.configuration_notice.text()
+    service.set_session_mode("normal")
+    reopened.close()
+    for view in (ordinary, panel, reopened):
+        view.deleteLater()
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+    assert service.snapshot().client_no == "FIELD" and not service.snapshot().desired_connected
+    assert (field.read_bytes(), simulation.read_bytes()) == before
+    service.start.assert_called_once()
+
+
+def test_temporary_station_requires_an_idle_simulation_and_literal_loopback(tmp_path):
+    service = _service(tmp_path)
+    service.start = Mock()
+    local = "ws://[::1]:8901/ws"
+    for mode in ("normal", "offline"):
+        service.set_session_mode(mode)
+        with pytest.raises(ValueError, match="仿真"):
+            service.connect_temporary(local, "TEST")
+    service.set_session_mode("off")
+    for url in ("wss://127.0.0.1", "ws://localhost", "ws://127.0.0.2", "ws://127.0.0.1.test",
+                "ws://127.0.0.1@other", "ws://other@[::1]", "ws://[::1].test", "ws://[::1]:65536"):
+        with pytest.raises(ValueError):
+            service.connect_temporary(url, "TEST")
+    assert not service.snapshot().desired_connected
+    service.connect_temporary(local, "TEST")
+    for online in (False, True):
+        service._set_state("已连接" if online else "连接中", "", connected=online)
+        with pytest.raises(ValueError, match="断开"):
+            service.connect_temporary(local, "NEXT")
+    service.set_session_mode("sample")
+    assert service.snapshot().client_no == "SITL" and not service.snapshot().desired_connected
+    service.connect_temporary(local, "TEST")
+    service.set_session_mode("normal")
+    assert service.snapshot().client_no == "SITL" and not service.snapshot().desired_connected
+    assert not service._config_path.exists() and not service._simulation_config.exists()
+
+
+def test_regular_restart_replaces_the_temporary_station(tmp_path):
+    service = _service(tmp_path)
+    service.start = Mock()
+    service.set_session_mode("sample")
+    service.connect_temporary("ws://127.0.0.1", "TEMP")
+    service.restart("ws://saved.invalid", "SAVED")
+    service.disconnect()
+    assert service.snapshot().client_no == "SAVED"
+    assert json.loads(service._simulation_config.read_text()) == {"url": "ws://saved.invalid", "client_no": "SAVED"}
+    service.connect_temporary("ws://[::1]", "TEMP")
+    assert service.stop()
+    assert service.snapshot().client_no == "SAVED" and not service.snapshot().desired_connected
+
+
+def test_temporary_station_never_shares_fixed_terminals_even_at_same_address(tmp_path):
+    """同址同编号也不能交叉消费。迟到的 03 失败归收件时的临时站。"""
+    service = _service(tmp_path)
+    url = service.snapshot().url
+    for status, identifier, mode in (("08", "field", 0), ("0D", "fixed", 1)):
+        assert service.publish_status(make_status("SITL", status, command_id=identifier, flight_type=mode))
+    previous = service._terminal_path.read_bytes()
+    service = _service(tmp_path)
+    service.start = Mock()
+    service.set_session_mode("sample")
+    service.connect_temporary(url, "SITL")
+    service.observe_vehicle(VehicleSnapshot(connected=True, onboard_available=True), "simulation")
+    service._outbound = asyncio.Queue()
+    identifier = "23bf26d6-f6b1-439f-af0d-81ddb7eb42a9"
+
+    async def incoming():
+        yield json.dumps({
+            "type": "BROADCAST", "topic": command_topic("SITL"),
+            "data": {"commandNo": "03", "type": 1, "clientNo": "SITL", "id": identifier},
+        })
+
+    def drain():
+        sent = []
+
+        async def send(raw):
+            envelope = json.loads(raw)
+            if envelope.get("done"):
+                service.disconnect()
+            else:
+                sent.append(envelope["data"]["id"])
+
+        service._outbound = asyncio.Queue()
+        service._outbound.put_nowait({"done": True})
+        asyncio.run(service._writer(Mock(send=send)))
+        return sent
+
+    asyncio.run(service._reader(incoming(), "SITL"))
+    command = service._on_command.call_args.args[0]
+    assert service.publish_status(make_status("SITL", "08", command_id="temporary", flight_type=1))
+    service.disconnect()
+    assert service.report_inspection_failure(command, "临时连接断开", interrupt=False)
+    assert service._terminal_path.read_bytes() == previous
+    service.connect_temporary(url, "OTHER")
+    assert drain() == []
+    service.connect_temporary(url, "SITL")
+    assert drain() == ["temporary", identifier]
+    assert service._terminal_path.read_bytes() == previous
+    service.connect_temporary(url, "SITL")
+    assert service.publish_status(make_status("SITL", "0D", command_id="next", flight_type=1))
+    service.disconnect()
+    service.connect(url, "SITL")
+    assert drain() == ["field", "fixed"]
+    assert json.loads(service._terminal_path.read_text()) == []
+    service.connect_temporary(url, "SITL")
+    assert drain() == ["next"]
+
+
+@pytest.mark.parametrize("handshake", [True, False])
+def test_temporary_connection_never_retries_after_transport_loss(tmp_path, handshake):
+    """监督器在一次握手失败或已建立的连接中断后停在原站点。"""
+    service = _service(tmp_path)
+    service.set_session_mode("off")
+    idle = threading.Event()
+    set_state = service._set_state
+
+    def observe(state, detail, *, connected):
+        set_state(state, detail, connected=connected)
+        if state == "已断开" and not service.snapshot().desired_connected:
+            idle.set()
+
+    async def session(*args):
+        if handshake:
+            service._set_state("已连接", "", connected=True)
+            return
+        raise ConnectionError("测试站拒绝连接")
+
+    service._set_state = observe
+    service._run_session = AsyncMock(side_effect=session)
+    service.connect_temporary("ws://127.0.0.1/ws", "TEMP")
+    try:
+        assert idle.wait(3)
+        snapshot = service.snapshot()
+        assert snapshot.client_no == "SITL" and not snapshot.connected and not snapshot.desired_connected
+        service._run_session.assert_awaited_once()
+    finally:
+        assert service.stop()
+
+
 def test_business_panel_keeps_its_own_station_and_never_reconnects_the_default(tmp_path, monkeypatch):
     """隔离巡检改地址、关闭面板、再开仿真均不得写回普通面板的偏好。"""
     for name in ("UPSTREAM_WS_URL", "UPSTREAM_CLIENT_NO"):

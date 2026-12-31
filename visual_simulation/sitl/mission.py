@@ -216,14 +216,15 @@ class Mission:
                 f"隔离机载接口读回 {snap.interface_version or '未知'}，需要 {INTERFACE_VERSION}，"
                 "请运行 bash visual_simulation/build_sitl.sh"
             )
-        if not (
-            snap.local_position_valid
-            and snap.control_authority
-            and _valid_status(snap)
-            and snap.thrust_mode_verified
-            and not snap.setpoint_conflict
-        ):
-            raise RuntimeError("本地控制、定位或唯一端点未就绪")
+        checks = (
+            (snap.local_position_valid, "本地定位无效"),
+            (snap.control_authority, "尚未确认控制权"),
+            (_valid_status(snap), "机载状态失效或通信端点冲突"),
+            (snap.thrust_mode_verified, "推力模式未确认"),
+            (not snap.setpoint_conflict, "控制指令发布端冲突"),
+        )
+        if missing := [reason for valid, reason in checks if not valid]:
+            raise RuntimeError("隔离飞行预检拒绝 · " + "、".join(missing))
         if snap.flight_active:
             raise RuntimeError("已有飞行或启动任务，禁止重复起飞")
         if self.node.feed.error or not self.node.ekf_rows or not self.node.bridge_rows:

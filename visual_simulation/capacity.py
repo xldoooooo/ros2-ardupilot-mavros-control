@@ -101,6 +101,14 @@ def _payload(spec, manual):
         rate = _TIMELINE_RATE + _LOG_RATE + (_RIG_RATE if cfg["camera_rig"] else 0)
         rates["."] = rates.get(".", 0) + rate
         size["."] = size.get(".", 0) + seconds * rate
+        if cfg.get("native_planner"):
+            lidar = spec["scene"]["world"]["lidar"]
+            rays = math.prod(math.ceil(fov / lidar["step_deg"]) + 1 for fov in lidar["fov_deg"])
+            # Each scan retains XYZ float32 and a NumPy header, rounded up to filesystem blocks.
+            rates["scans"] = math.ceil((12 * rays + 128) / 4096) * 4096 * lidar["hz"]
+            # Budget a new 60 s path at each 5 Hz refresh (0.1 s samples), even though repeats share files.
+            rates["scans"] += 8192 * 5
+            size["scans"] = seconds * rates["scans"]
     return span, size, rates
 
 
@@ -310,6 +318,8 @@ def storage_summary(spec, output=None, *, manual=False):
     span, volumes, issues = storage_estimate(spec, output, manual=manual)
     cfg = spec["experiment"]
     content = "BIN、日志和时间线" if spec.get("mode") == "sitl" else ""
+    if cfg.get("native_planner"):
+        content += "、点云与执行路径"
     if cfg["video"]["backend"] != "none":
         media = "原片与录像" if cfg["inspection"] or cfg["shared_recording"] else "原片"
         content = f"{content}、{media}" if content else media

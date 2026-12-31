@@ -327,6 +327,22 @@ def _validate_world(world):
         if key not in {"hub_xy_m", "rotor_radius_m", "body_radius_m"}:
             raise ValueError(f"未知包络参数 {key}")
         _number(value, key, positive=True)
+    if "cylinder_demo" in world:
+        demo = world["cylinder_demo"]
+        if (not isinstance(demo, dict) or not isinstance(demo.get("automatic"), bool)
+                or "lidar" not in world or world.get("model") or world.get("crop") or world.get("boxes")):
+            raise ValueError("圆柱演示需要独立扫描房间、world.lidar 和布尔值 automatic")
+        for key in ("lower", "upper"):
+            vector(demo.get(key), f"cylinder_demo.{key}")
+        low, high = demo["lower"], demo["upper"]
+        if any(not a < 0 < b for a, b in zip(low, high, strict=True)):
+            raise ValueError("圆柱房间必须包围初始位置")
+        radius = _number(demo.get("radius_m"), "radius_m", positive=True)
+        xy = demo.get("center_xy")
+        if (not isinstance(xy, list) or len(xy) != 2
+                or any(not low[i] + radius <= _number(v, "center_xy") <= high[i] - radius
+                       for i, v in enumerate(xy))):
+            raise ValueError("圆柱中心需要房间内的 XY 偏移")
     if "lidar" in world:
         lidar = world["lidar"]
         vector(lidar.get("offset"), "lidar.offset")

@@ -38,7 +38,13 @@ from .preflight import describe, prepare
 from .recording import ROOT, write_json
 from .sitl import station_packets
 from .sitl.isolation import DOMAIN, spawn, worker_result
-from .sitl.station_link import CaptureRoute, check_profile, route_rows, strategies
+from .sitl.station_link import (
+    SCENE_COMMANDS,
+    CaptureRoute,
+    check_profile,
+    route_rows,
+    strategies,
+)
 
 
 def decode_snapshot(data):
@@ -98,7 +104,7 @@ class Session:
         self.busy = self.stopping = False
         self.error = self.terminal = self.archive_status = self.capture = ""
         self.landed = None
-        self.truth = None
+        self.truth = self.scan = None
         self.elapsed = 0.0
 
     def initial_points(self):
@@ -156,6 +162,13 @@ class Session:
                 return ()
             return tuple(sample for sample in self._preview if sample[0] > after)
 
+    def scan_frame(self):
+        """Keep sensor time advancing between display updates, including a stalled reader."""
+        with self.lock:
+            if not self.ready:
+                return None, self.elapsed
+            return self.scan, self.elapsed + (time.monotonic() - self._received_at)
+
     def take_captures(self) -> tuple[SimulationCapture, ...]:
         """Drain verified triggers once, independently of command and display cursors."""
         with self.lock:
@@ -195,7 +208,7 @@ class Session:
             self.revision = 0
             # The station can reopen this same client. Neither cursor may run backwards.
             self._first_request = self.number + 1
-            self.truth = None
+            self.truth = self.scan = None
             self.elapsed = 0.0
             self._pending.clear()
             self._capture_routes.clear()
@@ -262,7 +275,7 @@ class Session:
             if not expected or expected[0] != row["command"]:
                 return
             remote = row.get("source_id") or row.get("lease_generation") or (
-                row["success"] and row["final"] and row["command"] != "inject"
+                row["success"] and row["final"] and row["command"] not in SCENE_COMMANDS
             )
             if remote and (row.get("source_id") != self.source_id or row.get("lease_generation") != expected[1]):
                 return
@@ -287,6 +300,7 @@ class Session:
         if not self._preview or not stamp or self._preview[-1][1] != stamp:
             self._preview.append((self._received_at, stamp, snapshot))
         self.truth = frame["truth"]
+        self.scan = frame.get("scan")
         self.elapsed = frame["time"]
         self.capture = capture_line(frame.get("capture_status"))
 
@@ -403,7 +417,7 @@ class Session:
             with self.lock:
                 self._snapshot = VehicleSnapshot()
                 self.client_instance = self.connection_generation = 0
-                self.truth = None
+                self.truth = self.scan = None
                 self.worker = None
                 self.busy = False
             if self.error and (not self.stopping or capacity_stop):
@@ -523,6 +537,12 @@ class Session:
                 self._capture_routes[ticket] = self._pending[ticket][1], route
             return ticket
 
+    def request_obstacle(self, enabled, *, center_xy=None, **confirmed):
+        """Change only this session's demo. A new scan, not the receipt, confirms the geometry."""
+        if not self.options["native_planner"] or not self.scene.get("world", {}).get("cylinder_demo"):
+            raise ValueError("仅圆柱演示可增删障碍")
+        return self._send("obstacle", enabled=enabled, center_xy=center_xy, **confirmed)
+
     def request_land(self, **confirmed):
         return self._send("land", **confirmed)
 
@@ -551,6 +571,7 @@ class Session:
             self.draft = draft
         with self.lock:
             snapshot, truth, elapsed, capture = self._snapshot, self.truth, self.elapsed, self.capture
+            scan, received = self.scan, self._received_at
         write_json(
             self.path / "view.json",
             {
@@ -559,6 +580,9 @@ class Session:
                 "flight_strategy": snapshot.flight_strategy,
                 "search_phase": snapshot.tag_search_phase,
                 "truth": truth,
+                "scan": scan,
+                "received_at": received,
+                "avoidance_state": snapshot.avoidance_state,
                 "time": elapsed,
                 "armed": snapshot.armed,
                 "detail": snapshot.calibration_detail or snapshot.status_message,

@@ -35,8 +35,8 @@ from .layout import LAYOUTS, layout_choices, layout_hash, load_layout
 from .preflight import resources
 from .session import Session
 
-# Named planner examples provision the native stack, independent of the selected image backend.
-_PLANNER_SCENES = {"aisle": "原生规划 · 通道"}
+# The cylinder demo uses the scan alone. The aisle experiment can also record OpenCV imagery.
+_PLANNER_SCENES = {"aisle": "原生规划 · 通道", "cylinder": "原生规划 · 圆柱演示"}
 _CROPS = {"strawberry_jiande": "建德草莓 · 旧单廊", "strawberry_fuyang": "富阳草莓 · 旧单廊"}
 _CHOICES = {
     "scene": ("场地", {"fuyang": "富阳十点", "standard": "标准三标记", "tag13": "13 米直线",
@@ -81,6 +81,8 @@ def _options(values):
             options["calibration"] = "off"
         if options["calibration"] != "off" or options["shared_camera"]:
             raise ValueError("原生规划不支持校准和共享采集")
+        if options["scene"] == "cylinder" and options["backend"] != "none":
+            raise ValueError("圆柱演示仅支持无图模式")
     if options["calibration"] == "multi" and "backend" not in values:
         options["backend"] = "opencv"
     return options
@@ -300,6 +302,9 @@ class _SettingsDialog(QDialog):
         if native:
             self._select("calibration", "off")
         mode.setEnabled(not native)
+        if scene == "cylinder":
+            self._select("backend", "none")
+        backend.setEnabled(scene != "cylinder")
         visual = mode.currentData() == "multi"
         if self.sender() is self.fields["scene"]:
             if multi:
@@ -423,6 +428,8 @@ class _SettingsDialog(QDialog):
             business = "上位机巡检 · 样例推流和文件交付，独立于虚拟成像"
         if selected["scene"] in _PLANNER_SCENES:
             capabilities = "原生规划 · 遇障悬停、自主避障或直线对照，直线不避障\n不支持校准、寻码和共享采集"
+            if selected["scene"] == "cylinder":
+                capabilities += "\n无图圆柱演示 · 稳定悬停后自动插入，手动增删后停止自动插入"
         elif selected["backend"] == "none":
             capabilities = "无图 · 仅直线航点，不启用虚拟相机、寻码和避障"
         else:

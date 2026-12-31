@@ -2,6 +2,7 @@
 
 import json
 import math
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QTimer
@@ -12,32 +13,65 @@ from PySide6.QtWidgets import (
 
 from ground_station_core.event_log import EventLog, LogLevel
 from ground_station_core.qt_ui.main_window import GroundStationWindow
-from ground_station_core.qt_ui.preview_scene import SceneFrame
+from ground_station_core.qt_ui.preview_scene import (
+    AVOIDANCE_EXECUTING,
+    CLOUD_LIMIT,
+    SceneFrame,
+    SceneObstacle,
+)
 from ground_station_core.qt_ui.preview_tags import PreviewTags
 from ground_station_core.qt_ui.theme import apply_theme
 from ground_station_core.waypoint_io import Route, RouteTag
 
+from .geometry import MAX_SCAN_GAP_NS
 from .preflight import resources
 from .scene import line_paths
 from .session import Session
+from .workbench.planning import PlanningReplay
 
 
 class _LocalScene:
-    """Use the inherited telemetry only. Never open a second host DDS subscriber."""
+    """Preview only this private session's geometry and recorded sensor samples."""
 
     odin = None
 
-    def __init__(self, session, show_truth):
+    def __init__(self, session):
         self.session = session
-        self.show_truth = show_truth
+        self.planning = PlanningReplay() if session.options["native_planner"] else None
 
-    def refresh(self, *args, **kwargs):
-        if self.session.ready and self.show_truth.isChecked() and self.session.truth:
-            return SceneFrame(cloud=(tuple(self.session.truth[1][:3]),))
-        return SceneFrame()
+    def refresh(self, snapshot, mode, domain_id, *, cloud=False, odin=False):
+        """Expire old scans while the controller is busy. Display only the active execution."""
+        session = self.session
+        if mode != "simulation" or domain_id != session.domain_id or not session.ready:
+            self.close()
+            return SceneFrame()
+        if self.planning is None:
+            truth = session.truth
+            return SceneFrame(cloud=(tuple(truth[1][:3]),)) if cloud and truth else SceneFrame()
+        scan, clock = session.scan_frame()
+        planning = self.planning
+        try:
+            planning.live(session.path, scan, clock, executing=snapshot.avoidance_state == AVOIDANCE_EXECUTING,
+                          cloud=cloud)
+        except (OSError, ValueError, KeyError, EOFError) as exc:
+            self.close()
+            return SceneFrame(reason=f"隔离扫描读取失败 · {exc}")
+        if not scan:
+            return SceneFrame(reason="等待隔离扫描")
+        obstacles = ()
+        if pole := planning.cylinder:
+            obstacles = (SceneObstacle(tuple(pole["center"]), pole["size"][0] / 2, pole["size"][2]),)
+        path = () if planning.execution is None else tuple(map(tuple, planning.execution.tolist()))
+        points = ()
+        if planning.xyz is not None:
+            # Bound GUI work without modifying the full-resolution input used by the planner.
+            step = max(1, math.ceil(len(planning.xyz) / CLOUD_LIMIT))
+            points = tuple(map(tuple, planning.xyz[::step].tolist()))
+        return SceneFrame(obstacles, path, points, "等待有效扫描" if cloud and not points else "")
 
     def close(self):
-        pass
+        if self.planning is not None:
+            self.planning.clear()
 
 
 def _read_tags(path):
@@ -92,7 +126,7 @@ class ResearchTools:
         self.backend = session.options["video"]["backend"]
         self.observer_error = ""
         self.cloud = window.preview.layer_actions["cloud"]
-        self.preview = {"scene": _LocalScene(session, self.cloud), "tags": _Tags(session)}
+        self.preview = {"scene": _LocalScene(session), "tags": _Tags(session)}
 
     def attach(self, menu):
         """Only the active session may install its actions or observe route edits."""
@@ -100,7 +134,12 @@ class ResearchTools:
         self.menu = menu.addMenu("科研操作")
         self.viewer = self.menu.addAction("打开只读工作台", self.open_workbench)
         self.cloud_label = self.cloud.text()
-        self.cloud.setText("仿真真值点")
+        self.cloud.setText("仿真首回波点云" if self.session.options["native_planner"] else "仿真真值点")
+        if self.session.options["native_planner"] and self.session.scene.get("world", {}).get("cylinder_demo"):
+            self.pole_status = self.menu.addAction("等待圆柱场景扫描")
+            self.pole_status.setEnabled(False)
+            self.menu.addAction("插入圆柱", lambda: self._obstacle(True))
+            self.menu.addAction("撤除圆柱并停用自动插入", lambda: self._obstacle(False))
         self.menu.addAction(self.cloud)
         self.capture = self.menu.addAction("")
         self.capture.setEnabled(False)
@@ -158,6 +197,14 @@ class ResearchTools:
             self.window._simulation._warn(f"仿真扰动已排队 · {action} 2 秒")
         except ValueError as exc:
             self.window._simulation._warn(str(exc))
+
+    def _obstacle(self, enabled):
+        """Leave the displayed geometry unchanged until a new scan confirms the edit."""
+        if self._active():
+            try:
+                self.session.request_obstacle(enabled)
+            except ValueError as exc:
+                self.window._simulation._warn(str(exc))
 
     def import_tags(self):
         """Bind a CSV to this edit and the staged 02, including across the file dialog."""
@@ -225,6 +272,14 @@ class ResearchTools:
         if session.calibration_mode == "multi":
             self.import_csv.setEnabled(editable)
             self.clear_csv.setEnabled(editable and self.bound_tags is not None)
+        if hasattr(self, "pole_status"):
+            scan, clock = session.scan_frame()
+            if not scan or clock - scan["t"] > MAX_SCAN_GAP_NS * 1e-9:
+                self.pole_status.setText("等待有效扫描")
+            else:
+                mode = "自动" if scan["automatic"] else "手动"
+                pole = "有柱" if scan["cylinder"] else "无柱"
+                self.pole_status.setText(f"{mode} · {pole} · 扫描修订 {scan['revision']}")
         if session.options.get("camera_rig"):
             self.capture.setText(session.capture or "等待采集状态")
         if not active:
@@ -334,8 +389,13 @@ def watch(path):
             status = f"{session[:8]} · 草稿 {revision} · {view['detail']}"
             if view.get("capture"):
                 status += " · " + view["capture"]
+            if "scan" in view:
+                age = time.monotonic() - (view.get("received_at") or time.monotonic())
+                window.map.planning.live(path, view["scan"], view["time"] + age,
+                                         executing=view.get("avoidance_state") == AVOIDANCE_EXECUTING)
             window.update_session(scene, pose, selected, status, t=view.get("time", 0))
-        except (KeyError, OSError, ValueError) as exc:
+        except (KeyError, OSError, ValueError, EOFError) as exc:
+            window.map.planning.clear()
             if window.world.unreal:
                 window.world.unreal.stop()
             window.update_session(status=f"观察数据不可用 · {exc}")

@@ -30,6 +30,9 @@ bash tests/run.sh --tests tests/runtime/replay_odin_shutdown.py
 # 视觉组还需 OpenCV。需要 FFmpeg、MediaMTX、pyftpdlib、websockets、PySide6，仅使用临时回环 WS/RTSP/FTP
 bash tests/run.sh --tests tests/runtime/replay_station_inspection.py
 
+# 独立的隔离 SITL 八场景专项，须匹配原生规划构建，逐例运行并核验归档
+.venv/bin/python -B tests/flight/isolated_avoidance_scenarios.py --scenario all
+
 # 显式选择一个或多个闭环
 bash tests/run.sh --group video
 bash tests/run.sh --group flight waypoints

@@ -500,11 +500,15 @@ def evaluate(recording):
                 physical = recording.at("truth", last["t"], MAX_ALIGNMENT_S)
                 metrics["ground_position_m"] = physical["pose"][:3] if physical else None
         world = recording.manifest["scene"].get("world")
-        if world and world.get("boxes") and recording.manifest["status"] != "running":
+        if world and (world.get("boxes") or world.get("cylinder_demo")) and recording.manifest["status"] != "running":
             from .factory.contact import swept_clearance
+            from .geometry import recorded_room
             from .scanner import planned_clearance
 
-            metrics["clearance"] = swept_clearance(recording.manifest["scene"], recording.streams.get("truth"))
+            if demo := world.get("cylinder_demo"):
+                world = dict(world, boxes=recorded_room(demo, recording.streams.get("scans")))
+            scene = dict(recording.manifest["scene"], world=world)
+            metrics["clearance"] = swept_clearance(scene, recording.streams.get("truth"))
             gap = metrics["clearance"]
             if gap and gap["collision"] and world.get("model") == "factory":
                 from .scanner import contact_bounds

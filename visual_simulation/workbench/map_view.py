@@ -9,7 +9,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QMenu, QWidget
 
-from ..geometry import boxes_at
+from ..geometry import boxes_at, room_bounds
 from ..ground import Ground
 from ..line.overlay import virtual_segment
 from ..metrics import truth_xy
@@ -233,7 +233,8 @@ class MapView(QWidget):
     def display(self, t, rows, fov, other_rows=None):
         self.t, self.rows, self.fov = t, rows, fov
         try:
-            self.planning.seek(self.record, t)
+            if not self.read_only:
+                self.planning.seek(self.record, t)
         except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError, EOFError) as exc:
             self.warning.emit(f"点云或规划数据不可用  {exc}")
         self.other_rows = other_rows or {}
@@ -288,6 +289,8 @@ class MapView(QWidget):
             hall = self.layout_data["hall"]
             points.extend(((hall["west_x_m"], hall["south_y_m"]), (hall["east_x_m"], hall["north_y_m"])))
         else:
+            if demo := self.scene.get("world", {}).get("cylinder_demo"):
+                points.extend((demo["lower"][:2], demo["upper"][:2]))
             for layer in ("boxes", "targets"):
                 for item in self.scene.get("world", {}).get(layer, []):
                     center, size = np.array(item["center"][:2]), np.array(item["size"][:2])
@@ -541,6 +544,16 @@ class MapView(QWidget):
                     p.drawEllipse(self.screen(center), 1.6, 1.6)
                 else:
                     p.drawRect(QRectF(self.screen(center - size / 2), self.screen(center + size / 2)).normalized())
+        demo = self.scene.get("world", {}).get("cylinder_demo")
+        if demo and self.visible_layer("boxes"):
+            low, high = room_bounds(demo, self.planning.anchor or (0, 0, 0))
+            p.setPen(QPen(QColor("#677d96"), 2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(QRectF(self.screen(low), self.screen(high)).normalized())
+            if pole := self.planning.cylinder:
+                radius = pole["size"][0] * self.scale / 2
+                p.setBrush(QColor("#dc4935"))
+                p.drawEllipse(self.screen(pole["center"]), radius, radius)
         if self.planning.xyz is not None:
             p.setPen(QPen(QColor("#00abc5"), 2))
             p.drawPoints(QPolygonF([self.screen(point) for point in self.planning.xyz]))

@@ -23,9 +23,9 @@ Point = tuple[float, float, float]
 _TIMEOUT = 0.8
 # 避障桥最多每 0.5 秒下发一次可选点云；不叠加旧扫描，不在 GUI 中重建地图。
 _CLOUD_TIMEOUT = 1.5
-_CLOUD_LIMIT = 1500
+CLOUD_LIMIT = 1500
 # ControlStatus.AVOIDANCE_EXECUTING，对应 VehicleSnapshot.avoidance_state。
-_EXECUTING = 2
+AVOIDANCE_EXECUTING = 2
 PREVIEW_DOMAINS = {"simulation": SIMULATION_DOMAIN_ID, "hardware": HARDWARE_DOMAIN_ID}
 
 
@@ -100,7 +100,7 @@ def _cloud_points(message) -> tuple[Point, ...]:
     x, y, z = (fields[axis] for axis in "xyz")
     read = struct.Struct(">f" if message.is_bigendian else "<f").unpack_from
     total = width * height
-    count = min(total, _CLOUD_LIMIT)
+    count = min(total, CLOUD_LIMIT)
     points = []
     for index in range(count):
         r, c = divmod(index * total // count, width)
@@ -223,7 +223,7 @@ class _Subscriber(threading.Thread):
                 self._cloud = ()
             # 版本切换后的首个刷新仍可能带着上个会话的状态，不能重新启用路径。
             status_at = now - snapshot.status_age_seconds
-            if snapshot.avoidance_state == _EXECUTING and status_at >= self._reset_at:
+            if snapshot.avoidance_state == AVOIDANCE_EXECUTING and status_at >= self._reset_at:
                 self._executing_at = status_at
             else:
                 self._executing_at = -math.inf

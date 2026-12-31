@@ -322,10 +322,13 @@ class WorldPanel(QWidget):
                 self.demo.setChecked(False)
             return
         planning = self.map.planning
-        if self.map.record and self.map.record.streams.get("scans"):
+        if planning.scan or (self.map.record and self.map.record.streams.get("scans")):
             count = "缺测" if planning.xyz is None else f'{len(planning.xyz)} 点 · {planning.scan["t"]:.3f} s'
-            plan = f'#{planning.plan["sequence"]}' if planning.lines is not None else "无有效轨迹"
-            self.plan_info.setText(f"青色 · 估计配准点云 {count}    洋红 · 规划输出 {plan}")
+            if planning.executed:
+                plan = "机载执行路径" if planning.lines is not None else "无执行路径"
+            else:
+                plan = f'规划输出 #{planning.plan["sequence"]}' if planning.lines is not None else "无有效轨迹"
+            self.plan_info.setText(f"青色 · 估计配准点云 {count}    洋红 · {plan}")
             self.plan_info.show()
         else:
             self.plan_info.hide()
@@ -347,8 +350,8 @@ class WorldPanel(QWidget):
                 status = self.world.farm.motion.plants
                 source = {"rpm": "转速", "pwm": "PWM 估算", "estimate": "高度估算", "missing": "缺失"}
                 self.hint.setText(f"电机 {source[status.source]} · {np.mean(status.rpm):.0f} RPM")
-            self.world.planning(clock, self.map.planning.xyz,
-                                self.map.planning.lines)
+            self.world.planning(clock, planning.xyz, planning.lines,
+                                anchor=planning.anchor, cylinder=planning.cylinder)
             self._sync_mounts(preview if preview is not None else pose, -1 if preview is not None else clock)
         if self.unreal:
             self.unreal.present()

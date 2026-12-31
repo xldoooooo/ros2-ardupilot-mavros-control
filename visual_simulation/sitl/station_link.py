@@ -36,6 +36,9 @@ from ..experiment import calibration_mode
 from . import STATION_DRIVER, station_packets
 from .isolation import verify_sockets
 
+# These operations are acknowledged locally, without a ROS flight ticket.
+SCENE_COMMANDS = ("inject", "obstacle")
+
 
 class CaptureRoute:
     """A frozen waypoint-to-photo mapping retained independently of the flight result cursor."""
@@ -129,7 +132,7 @@ def _ready(mission, profile, snapshot, *, armed=False, search=False):
         raise ValueError("机载定时校准读回与本轮选择不符")
     if strategy.requires_avoidance:
         lidar = getattr(mission.node, "lidar", None)
-        if not manifest.get("planner") or "planner" not in mission.stack.processes or not getattr(lidar, "previous", None):
+        if not manifest.get("planner") or "planner" not in mission.stack.processes or not getattr(lidar, "fresh", False):
             raise ValueError("未确认原生规划器和本轮真实扫描输入")
     if strategy == Strategy.LINE_FOLLOW and not manifest.get("line_sources"):
         raise ValueError("仿真巡线视觉未就绪")
@@ -287,6 +290,15 @@ def _dispatch(mission, command, channel):
     if select.select([channel], [], [], 0)[0]:
         mission.poll_control()
     op = command["op"]
+    before = _authorized(ctrl, command)
+    if op == "obstacle":
+        lidar = getattr(node, "lidar", None)
+        if not mission.options["native_planner"] or lidar is None:
+            raise ValueError("当前仿真未启用原生扫描")
+        revision = lidar.set_obstacle(command.get("enabled"), center_xy=command.get("center_xy"))
+        rec.event("obstacle_request", "圆柱设置已排队，等待有效扫描", revision=revision,
+                  enabled=command["enabled"], center_xy=command.get("center_xy"), number=command["number"])
+        return None
     if op == "inject":
         if (command["action"] in ("hide_tags", "camera_stop")
                 and mission.options["video"]["backend"] == "none"):
@@ -295,7 +307,6 @@ def _dispatch(mission, command, channel):
             raise ValueError("UE 当前不支持飞行中隐藏 Tag，未施加扰动")
         node.feed.schedule.inject(command["action"], command["duration_s"])
         return None
-    before = _authorized(ctrl, command)
     confirmed = {
         "confirmed_generation": command["connection_generation"],
         "confirmed_lease_generation": command["lease_generation"],
@@ -479,7 +490,7 @@ class _Link:
                   "message": reason, "final": True}
         self.rec.event("rejected", reason, request=request)
         self._reply(result)
-        if request["op"] not in ("inject", "motion", "hover"):
+        if request["op"] not in (*SCENE_COMMANDS, "motion", "hover"):
             self.outcomes.append(dict(result, ticket=None, number=request["number"]))
 
     def _bind_capture(self, ticket, request, route):
@@ -627,6 +638,9 @@ class _Link:
             "stamp_ns": self.stamp_ns, "capture_status": feed.rig.latest_status if feed.rig else None,
             "truth": feed.last, "time": self.rec.seconds(),
         }
+        if self.mission.options["native_planner"]:
+            # Only references to completed files belong in the control socket.
+            frame["scan"] = self.mission.node.lidar.preview
         packet = station_packets.encode(self.channel, frame, display=True)
         try:
             self.channel.send(packet, socket.MSG_DONTWAIT)
@@ -668,8 +682,6 @@ class _Link:
                 if request["op"] == "waypoints":
                     route = CaptureRoute(request["points"], request["photo_nos"], request["point_indexes"])
                     self._sync_takeover(request)
-                if request["op"] == "inject":
-                    _authorized(self.ctrl, request)
                 ticket = _dispatch(mission, request, self.channel)
             except (ValueError, RuntimeError, TimeoutError) as exc:
                 self._reject(request, str(exc))
@@ -678,9 +690,10 @@ class _Link:
                     self.tickets[ticket] = request
                     if route and route.remaining:
                         self._bind_capture(ticket, request, route)
-                elif request["op"] == "inject":
-                    self._reply({"ticket": request["number"], "command": "inject", "success": True,
-                                 "final": True, "message": "已排入仿真扰动"})
+                elif request["op"] in SCENE_COMMANDS:
+                    detail = "圆柱设置已排队，等待有效扫描" if request["op"] == "obstacle" else "已排入仿真扰动"
+                    self._reply({"ticket": request["number"], "command": request["op"], "success": True,
+                                 "final": True, "message": detail})
                 mapping = {}
                 if request["op"] == "waypoints":
                     mapping = {key: request[key] for key in (

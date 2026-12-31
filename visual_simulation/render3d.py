@@ -6,7 +6,7 @@ dimensions at unit scale. The same conversion applies to FCU-local geometry.
 
 from __future__ import annotations
 
-from itertools import pairwise
+from itertools import pairwise, product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -19,7 +19,7 @@ from PySide6.QtQuickWidgets import QQuickWidget
 
 from .camera import camera_transform
 from .factory import checked_asset, fixed_boxes
-from .geometry import boxes_at
+from .geometry import boxes_at, room_bounds
 from .ground import Ground, tag_extent
 from .inspection_media.gimbal import HEIGHT, WIDTH, _plate
 from .scanner import DEFAULT_BODY
@@ -163,6 +163,19 @@ def _building(boxes):
             yield block
 
 
+def _demo_room(demo, anchor, cylinder):
+    """Draw the inner edges instead of opaque walls that would hide the aircraft."""
+    low, high = room_bounds(demo, anchor or (0, 0, 0))
+    for corner in product(*zip(low, high, strict=True)):
+        for i in range(3):
+            if corner[i] == low[i]:
+                end = list(corner)
+                end[i] = high[i]
+                yield _beam(position(corner), position(end), .018, "#677d96")
+    if cylinder:
+        yield solid(cylinder["center"], cylinder["size"], "#dc4935", shape="#Cylinder")
+
+
 def _structure(item):
     """Simplified visual rack details inside the declared collision bounds."""
     x, y, z = item["center"]
@@ -187,6 +200,8 @@ def _structure(item):
 
 def _bounds(scene):
     points = [[p["x"], p["y"]] for key in ("waypoints", "tags") for p in scene[key]]
+    if demo := scene.get("world", {}).get("cylinder_demo"):
+        points.extend((demo["lower"][:2], demo["upper"][:2]))
     for path in line_paths(scene):
         points.extend(path)
     for item in scene.get("world", {}).get("boxes", []):
@@ -303,7 +318,7 @@ class WorldView(QQuickWidget):
         self.folder = None
         self.dynamic = []
         self.dynamic_time = -1.
-        self.farm = None
+        self.farm = self.demo = None
         self.wind = [_Vertices(QQuick3DGeometry.PrimitiveType.Lines) for _ in range(4)]
         self.setResizeMode(self.ResizeMode.SizeRootObjectToView)
         self.setSource(QUrl.fromLocalFile(str(Path(__file__).with_name("workbench") / "World.qml")))
@@ -349,6 +364,8 @@ class WorldView(QQuickWidget):
             self.warning.emit(f"GLB 不存在，显示简化几何  {asset}")
             asset = None
         static = fixed_boxes(world)
+        self.demo = world.get("cylinder_demo")
+        self._room_state = None
         self.dynamic = [b for b in world.get("boxes", []) if b.get("active_s") or b.get("velocity_m_s")]
         self.dynamic_time = -1.
         self.root.setProperty("moving", list(_building(self.dynamic)))
@@ -405,8 +422,11 @@ class WorldView(QQuickWidget):
         self.root.setProperty("trackA", self.track_a.display(a))
         self.root.setProperty("trackB", self.track_b.display(b))
 
-    def planning(self, t, xyz, lines):
-        if self.dynamic and self.dynamic_time != t:
+    def planning(self, t, xyz, lines, *, anchor=None, cylinder=None):
+        if self.demo and self._room_state != (anchor, cylinder):
+            self._room_state = anchor, cylinder
+            self.root.setProperty("moving", list(_demo_room(self.demo, anchor, cylinder)))
+        elif self.dynamic and self.dynamic_time != t:
             moving = boxes_at(self.dynamic, t) if t >= 0 else self.dynamic
             self.root.setProperty("moving", list(_building(moving)))
             self.dynamic_time = t

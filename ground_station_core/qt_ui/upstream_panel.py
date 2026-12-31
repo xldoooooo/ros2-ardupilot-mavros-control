@@ -69,10 +69,13 @@ def _surface() -> QFrame:
 class UpstreamCommunicationPanel(ShadowWindowChromeMixin, QWidget):
     """主窗口嵌入及单独打开共用四个页面，离开页面不会断开通讯。"""
 
-    def __init__(self, service: UpstreamCommunicationService, *, embedded: bool = False) -> None:
+    def __init__(
+        self, service: UpstreamCommunicationService, *, embedded: bool = False, simulation: bool = False,
+    ) -> None:
         """嵌入时复用主窗装饰，独立运行时按当前屏幕的逻辑可用尺寸初始化。"""
         super().__init__(None, Qt.WindowType.Widget if embedded else Qt.WindowType.Window)
         self._embedded = embedded
+        self._simulation = simulation
         self._service = service
         self.setObjectName("upstreamCommunicationPanel")
         self.setWindowTitle("上位机通讯")
@@ -162,6 +165,16 @@ class UpstreamCommunicationPanel(ShadowWindowChromeMixin, QWidget):
         self.connect_button.setObjectName("upstreamConnectButton")
         self.connect_button.setProperty("role", "primary")
         self.connect_button.clicked.connect(lambda: self._apply_connection(restart=False))
+        if self._simulation:
+            self.disconnect_button.clicked.connect(self._poll)
+            self.temporary_button = compact_button("临时连接")
+            self.temporary_button.setObjectName("upstreamTemporaryButton")
+            self.temporary_button.setToolTip(
+                "仅连接本机回环测试站一次，不保存输入。断开后恢复原站点。"
+                "临时站待发结果仅在本进程内保留，再次临时连接同址同编号可补发。"
+            )
+            self.temporary_button.clicked.connect(lambda: self._apply_connection(restart=False, temporary=True))
+            head.addWidget(self.temporary_button)
         for button in (self.disconnect_button, self.restart_button, self.connect_button):
             head.addWidget(button)
         box.addLayout(head)
@@ -170,12 +183,16 @@ class UpstreamCommunicationPanel(ShadowWindowChromeMixin, QWidget):
         self.configuration_notice.setStyleSheet(f"color: {COLORS['danger']};")
         self.configuration_notice.hide()
         box.addWidget(self.configuration_notice)
-        snapshot = self._service.snapshot()
-        self.url_input = QLineEdit(snapshot.url)
+        if self._simulation:
+            url, client_no = self._service.station_inputs()
+        else:
+            snapshot = self._service.snapshot()
+            url, client_no = snapshot.url, snapshot.client_no
+        self.url_input = QLineEdit(url)
         self.url_input.setObjectName("upstreamUrlInput")
         self.url_input.setAccessibleName("待应用的 WebSocket 地址")
         self.url_input.setPlaceholderText("ws://主机:端口/路径")
-        self.client_no_input = QLineEdit(snapshot.client_no)
+        self.client_no_input = QLineEdit(client_no)
         self.client_no_input.setObjectName("upstreamClientNoInput")
         self.client_no_input.setAccessibleName("待应用的无人机编号")
         self.client_no_input.setPlaceholderText("无人机编号")
@@ -355,17 +372,24 @@ class UpstreamCommunicationPanel(ShadowWindowChromeMixin, QWidget):
         self.json_text.setTextCursor(QTextCursor(block))
         self.json_text.verticalScrollBar().setValue(block.firstLineNumber())
 
-    def _apply_connection(self, *, restart: bool) -> None:
+    def _apply_connection(self, *, restart: bool, temporary: bool = False) -> None:
         """原服务负责参数校验和连接生命周期，草稿不改变生效标识。"""
-        apply = self._service.restart if restart else self._service.connect
         draft = self._connection_draft()
+        if temporary:
+            apply = self._service.connect_temporary
+            # 被拒绝的临时地址也不能在关闭面板时自动保存。
+            self.url_input.setText(self._draft_baseline[0])
+            self.client_no_input.setText(self._draft_baseline[1])
+        else:
+            apply = self._service.restart if restart else self._service.connect
         try:
             apply(*draft)
         except (TypeError, ValueError) as exc:
             self.configuration_notice.setText(f"配置无效 · {exc}")
             self.configuration_notice.show()
         else:
-            self._draft_baseline = draft
+            if not temporary:
+                self._draft_baseline = draft
             self.configuration_notice.hide()
             self._poll()
 
@@ -392,6 +416,8 @@ class UpstreamCommunicationPanel(ShadowWindowChromeMixin, QWidget):
         set_text_if_changed(self.connection_detail, snapshot.detail)
         set_tooltip_if_changed(self.connection_detail, snapshot.detail)
         self.disconnect_button.setEnabled(snapshot.desired_connected or snapshot.connected)
+        if self._simulation:
+            self.temporary_button.setEnabled(not (snapshot.desired_connected or snapshot.connected))
         _show_value(self.active_url, snapshot.url)
         _show_value(self.active_client, snapshot.client_no)
         try:

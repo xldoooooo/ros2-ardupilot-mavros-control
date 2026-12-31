@@ -26,7 +26,7 @@ def rays(horizontal=110, vertical=70, step=1):
 
 
 def first_hits(origin, directions, boxes):
-    """Intersect finite axis-aligned boxes. Parallel rays on a face remain valid."""
+    """Intersect boxes and vertical cylinders. Keep only the nearest positive surface."""
     nearest = np.full(len(directions), np.inf)
     # Use one slab at a time. Repeated Nx3 reductions dominated scans through
     # hundreds of growing bays. Parallel rays must stay valid on the slab edge.
@@ -36,7 +36,20 @@ def first_hits(origin, directions, boxes):
         half = np.asarray(box["size"]) / 2
         delta = np.subtract(box["center"], origin)
         enter, leave = -np.inf, np.inf
-        for axis in range(3):
+        cylinder = box.get("shape") == "cylinder"
+        if cylinder:
+            # Intersect the infinite round wall first. The same Z slab below then
+            # clips it to a capped cylinder, including axial and inside-origin rays.
+            a = np.square(directions[:, :2]).sum(axis=1)
+            b = directions[:, :2] @ delta[:2]
+            c = delta[:2] @ delta[:2] - half[0] ** 2
+            disc = b * b - a * c
+            valid = (a > 1e-24) & (disc >= 0)
+            root = np.sqrt(np.maximum(0, disc))
+            axial_inside = (a <= 1e-24) & (c <= 0)
+            enter = np.divide(b - root, a, where=valid, out=np.where(axial_inside, -np.inf, np.inf))
+            leave = np.divide(b + root, a, where=valid, out=np.where(axial_inside, np.inf, -np.inf))
+        for axis in ((2,) if cylinder else range(3)):
             low, high = delta[axis] - half[axis], delta[axis] + half[axis]
             a, b = low * inverse[axis], high * inverse[axis]
             outside = low > 0 or high < 0
@@ -48,14 +61,24 @@ def first_hits(origin, directions, boxes):
     return nearest
 
 
-def scan(pose, estimate, directions, boxes, mount, rng):
+def scan(pose, estimate, directions, boxes, mount, rng, *, room=None):
     """Cast from truth, then register local returns with the separate estimated pose."""
     local, _ = mount_transform([0, 0, 0, *np.radians(mount["rpy_deg"])], np.eye(4))
     transform = np.eye(4)
     transform[:3, :3] = local
     transform[:3, 3] = mount["offset"]
     rotation, origin = mount_transform(pose, transform)
-    distances = first_hits(origin, directions @ rotation.T, boxes)
+    if room is not None:
+        low, high = room
+        if not np.all((origin > low) & (origin < high)):
+            return np.empty((0, 3), dtype="<f4")  # No observations outside the finite room.
+        # The demonstration scans along fixed world +X, independent of FCU tilt
+        # and yaw. Express those rays in the physical lidar before registration.
+        world = directions @ local.T
+        directions = world @ rotation
+    else:
+        world = directions @ rotation.T
+    distances = first_hits(origin, world, boxes)
     keep = (distances <= mount["range_m"]) & np.isfinite(distances)
     ranges = distances[keep] + rng.normal(0, mount["noise_m"], keep.sum())
     estimated, center = mount_transform(estimate, transform)
@@ -64,21 +87,25 @@ def scan(pose, estimate, directions, boxes, mount, rng):
     return (center + local_hits @ estimated.T).astype("<f4")
 
 
-def _signed(delta, half):
-    outside = np.abs(delta) - half
+def _signed(delta, half, *, cylinder=False):
+    if cylinder:
+        outside = np.stack((np.linalg.norm(delta[..., :2], axis=-1) - half[0],
+                            np.abs(delta[..., 2]) - half[2]), axis=-1)
+    else:
+        outside = np.abs(delta) - half
     return np.linalg.norm(np.maximum(outside, 0), axis=-1) + np.minimum(outside.max(axis=-1), 0)
 
 
 def _minimum(points, box, radius, times):
-    """Minimize segment to box signed distance, pruning via the 1-Lipschitz bound."""
+    """Minimize segment to shape signed distance, pruning via the 1-Lipschitz bound."""
     half = np.asarray(box["size"]) / 2
     delta = points - np.asarray(box["center"])
-    distance = _signed(delta, half)
+    cylinder = box.get("shape") == "cylinder"
+    distance = _signed(delta, half, cylinder=cylinder)
     index = distance.argmin()
     best = distance[index]
     when = times[index]
-    # Distance to a convex box is piecewise quadratic outside, max of six
-    # affine planes inside. Ternary search covers both cases on each chord.
+    # Signed distance to either convex solid is convex along each chord.
     length = np.linalg.norm(np.diff(delta, axis=0), axis=1)
     candidates = np.flatnonzero((np.minimum(distance[1:], distance[:-1]) - length / 2 < best) & (length > 0))
     if candidates.size:
@@ -87,10 +114,11 @@ def _minimum(points, box, radius, times):
         a, b = np.zeros((len(start), 1)), np.ones((len(start), 1))
         for _ in range(32):  # <= (2/3)^32 of each adjacent source interval.
             lo, hi = (2 * a + b) / 3, (a + 2 * b) / 3
-            left = _signed(start + lo * direction, half) <= _signed(start + hi * direction, half)
+            left = (_signed(start + lo * direction, half, cylinder=cylinder)
+                    <= _signed(start + hi * direction, half, cylinder=cylinder))
             a, b = np.where(left[:, None], a, lo), np.where(left[:, None], hi, b)
         u = (a + b) / 2
-        values = _signed(start + u * direction, half)
+        values = _signed(start + u * direction, half, cylinder=cylinder)
         i = values.argmin()
         if values[i] < best:
             j = candidates[i]
@@ -113,7 +141,8 @@ def _tip_witness(box, hubs, times, forward, left, radius):
     reach = math.hypot(TIP[0] * radius, TIP[2])
     delta = origin - centers
     active = (times >= begin) & (times < end) if "active_s" in box else np.ones(len(times), bool)
-    indices = np.flatnonzero(active & (_signed(delta, half) <= reach))
+    cylinder = box.get("shape") == "cylinder"
+    indices = np.flatnonzero(active & (_signed(delta, half, cylinder=cylinder) <= reach))
     # Any point inside is a witness. Sampling cannot rule out contact between
     # angles or poses. Bound the temporary tensor even on long stationary runs.
     angle = np.deg2rad(np.arange(0, 360, 5))[:, None]
@@ -122,7 +151,7 @@ def _tip_witness(box, hubs, times, forward, left, radius):
     for start in range(0, len(indices), 1024):
         sub = indices[start:start + 1024]
         tip = x * forward[sub, None] + y * left[sub, None] + delta[sub, None]
-        signed = _signed(tip, half)
+        signed = _signed(tip, half, cylinder=cylinder)
         count += int(np.count_nonzero(signed.min(axis=1) < 0))
         i, j = np.unravel_index(signed.argmin(), signed.shape)
         if signed[i, j] < 0 and (not best or signed[i, j] < best["signed_m"]):
@@ -209,7 +238,8 @@ def clearance(rows, boxes, model=None):
         return None
     shape = {**DEFAULT_BODY, **(model or {})}
     layout = (any(b.get("generated") == "layout" for b in boxes)
-              and all("active_s" not in b and "velocity_m_s" not in b for b in boxes))
+              and all("active_s" not in b and "velocity_m_s" not in b and b.get("shape") != "cylinder"
+                      for b in boxes))
     if layout:
         result = _static_clearance(rows, boxes, shape)
         if result is not None:
@@ -320,7 +350,7 @@ def planned_clearance(plans, boxes, interval=0.02, *, extrapolate=False):
                         relative = relative[plan["t"] + ahead < box["active_s"][1]]
                         if not len(relative):
                             continue
-                distances = _signed(relative, np.asarray(box["size"]) / 2)
+                distances = _signed(relative, np.asarray(box["size"]) / 2, cylinder=box.get("shape") == "cylinder")
                 i = distances.argmin()
                 if nearest is None or distances[i] < nearest["center_m"]:
                     nearest = {
