@@ -2,6 +2,12 @@
 
 [状态发送端](bridge.py)只在 Ubuntu 的 `127.0.0.1` 监听。UE 主动连接，不接收飞控指令。下文命令从仓库根目录运行。场地名为 `fuyang` 或 `jiande`，两端要一致。使用合成演示或重算记录前先构建[植株求解器](../factory/physics.md)。
 
+## 地面站直接观察
+
+在[飞行页](../../docs/digital-twin-usage.md)点击「数字孪生」，无需手动运行下列回放命令。地面站的 [TwinLink](../../ground_station_core/qt_ui/twin_link.py) 以独立进程和有界本地消息传送显示值。[观察进程](../twin/__main__.py)与工作台共用 [ObserverServer](observer.py)。本机只监听随机回环端口，杭州沿用 18785。一个已交给 TCP 的包写完前，只替换下一份完整快照。
+
+`display_packet` 沿用下文二进制格式，头部增加 `twin.v=1`，包含来源、定位段、有效性、双时钟、姿态插值依据、视角、光学外参和图层，无科研取图项。未连接、失效与停更分别标记。UE 端见 [FarmTwin](StrawberrySim/Plugins/Strawberry/Source/Strawberry/Private/FarmTwin.cpp)。开发验收时 `-TwinCheck` 写出视口时间线，`-TwinCounter` 在左上角绘制逐帧编号，日常关闭。杭州与 Ubuntu 时钟独立，不计算跨机单程延迟。
+
 ## 独立回放
 
 在一个终端选择一条命令，等候接收端连接。默认播放 11 秒合成演示。资料包需要同名的 `.jsonl` 和 `.bin`。原资料包两组样本均为富阳，不能套用建德的器官编号。

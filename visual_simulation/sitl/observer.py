@@ -88,9 +88,12 @@ class Observer(Node):
             self.create_subscription(cls, topic, callback, qos)
         experiment = rec.manifest["experiment"]
         if rec.manifest.get("driver") in STATION_DRIVERS:
-            from guided_interfaces.msg import VideoCapture
+            from guided_interfaces.msg import ControlHeartbeat, VideoCapture
 
             self.station_capture = None
+            # A best-effort monitor measures renewals independently of UI and status refreshes.
+            self.create_subscription(ControlHeartbeat, "/onboard_control/heartbeat",
+                                     self._heartbeat, qos_profile_sensor_data)
             # Match the onboard capture queue. The independent automatic driver has its own subscriber.
             capture_qos = QoSProfile(depth=256, reliability=ReliabilityPolicy.RELIABLE)
             self.create_subscription(VideoCapture, "/video_service/capture", self._station_capture, capture_qos)
@@ -113,6 +116,15 @@ class Observer(Node):
             self.channel = self.create_publisher(AvoidanceResult, "/onboard_control/avoidance_result", 1)
             self.create_subscription(AvoidanceRequest, "/onboard_control/avoidance_request", self._channel, 1)
             self.create_timer(0.5, self._channel)
+
+    def _heartbeat(self, msg):
+        """Keep the publisher stamp and this recorder's arrival, not a presumed FCU receipt."""
+        arrival = time.monotonic_ns()
+        stamp = _stamp(msg)
+        self.rec.append("control_heartbeat", self.rec.seconds(stamp), stamp_ns=stamp,
+                        arrival_ns=time.time_ns(), arrival_mono_ns=arrival, sequence=msg.sequence,
+                        source_id=msg.source_id, lease_generation=msg.lease_generation,
+                        lease_duration_ms=msg.lease_duration_ms)
 
     def _station_capture(self, msg):
         """Pass only the original onboard trigger to the mission thread, never a media result."""
@@ -287,6 +299,7 @@ class Observer(Node):
             lease_owner=m.lease_owner,
             lease_client_instance=m.lease_client_instance,
             lease_generation=m.lease_generation,
+            lease_remaining_ms=m.lease_remaining_ms,
             active_command_source_id=m.active_command_source_id,
             active_command_lease_generation=m.active_command_lease_generation,
             active_command_sequence=m.active_command_sequence,

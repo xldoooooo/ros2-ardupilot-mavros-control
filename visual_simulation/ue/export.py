@@ -170,7 +170,8 @@ def export(farm, output, *, detail=False, sample=False, layout=None, mesh_versio
         path = _geometry(target, hall, crop, shown, prototypes, lights)
         if sample:
             return path
-    metadata = {}
+    # Legacy halls have no organ index file. Do not give them an L1 layout identity.
+    metadata = {"farm": farm, "legacy_hall_hash": signature(world, "hall")}
     if layout is not None:
         metadata = _layout_index(directory, hall, world, parts)
     return _geometry(directory, hall, crop, parts, meshes, _native_lamps(parts, meshes, layout), **metadata)
@@ -260,7 +261,7 @@ def _write_geometry(directory, manifest, meshes):
             manifest["meshes"].append({"offset": stream.tell(), "vertices": len(vertices), "indices": len(indices)})
             stream.write(vertices.astype("<f4", copy=False).tobytes())
             stream.write(indices.astype("<u4", copy=False).tobytes())
-    if "layout_hash" in manifest:
+    if "layout_hash" in manifest or "legacy_hall_hash" in manifest or "model" in manifest:
         with (directory / "geometry.bin").open("rb") as stream:
             manifest["geometry_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
     path = directory / "scene.json"

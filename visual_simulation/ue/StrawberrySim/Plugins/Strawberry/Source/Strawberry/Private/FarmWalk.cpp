@@ -41,6 +41,22 @@ bool Inside(const FBox2D& Box, const FVector2D& P)
 }
 }
 
+FVector FFarmWalk::FreeMove(FVector Eye, FRotator& Look, FVector& Velocity, float Speed, float Dt,
+                            const FVector& Axis, const FVector2D& Mouse, bool Fast)
+{
+    Look.Yaw = FRotator::NormalizeAxis(Look.Yaw + Mouse.X * .17);
+    Look.Pitch = FMath::Clamp(Look.Pitch + Mouse.Y * .17, -88., 88.);
+    const FVector Right = FRotator(0, Look.Yaw, 0).RotateVector(FVector::RightVector);
+    const FVector Direction = Look.Vector() * Axis.X + Right * Axis.Y + FVector::UpVector * Axis.Z;
+    const FVector Goal = Direction.GetSafeNormal() * Speed * (Fast ? 260. : 100.);
+    // Integrate the velocity filter exactly so stopping distance is independent of FPS.
+    constexpr double Response = 16; // per second
+    const double Weight = 1. - FMath::Exp(-Response * Dt);
+    const FVector Dest = Eye + Goal * Dt + (Velocity - Goal) * (Weight / Response);
+    Velocity += (Goal - Velocity) * Weight;
+    return Dest;
+}
+
 double FFarmWalk::FSection::Fraction(double Elapsed) const
 {
     using namespace FarmWalkMath;

@@ -1160,17 +1160,8 @@ void FFarmExplore::FrameAisle(bool ThirdOnEntry)
 
 void FFarmExplore::Move(float Dt, const FVector& Axis, const FVector2D& Mouse, bool Fast)
 {
-    Look.Yaw = FRotator::NormalizeAxis(Look.Yaw + Mouse.X * .17);
-    Look.Pitch = FMath::Clamp(Look.Pitch + Mouse.Y * .17, -88., 88.);
-    const FVector Right = FRotator(0, Look.Yaw, 0).RotateVector(FVector::RightVector);
-    const FVector Direction = Look.Vector() * Axis.X + Right * Axis.Y + FVector::UpVector * Axis.Z;
-    const FVector Goal = Direction.GetSafeNormal() * Speed * (Fast ? 260. : 100.);
-    // Integrate the velocity filter exactly so stopping distance is independent of FPS.
-    constexpr double Response = 16; // per second
-    const double Weight = 1. - FMath::Exp(-Response * Dt);
-    const FVector Dest = Eye + Goal * Dt + (Velocity - Goal) * (Weight / Response);
+    const FVector Dest = FFarmWalk::FreeMove(Eye, Look, Velocity, Speed, Dt, Axis, Mouse, Fast);
     Eye = Site ? Site->Walk.Move(Eye, Dest) : Dest;
-    Velocity += (Goal - Velocity) * Weight;
     // Limit travel to the short bay without adding collisions to research meshes.
     if (Lab) Eye = LabPlan::Inside(Eye);
     else if (!Site) Eye = Eye.BoundToBox(FVector(385, -106, 8), FVector(1015, 106, 320));

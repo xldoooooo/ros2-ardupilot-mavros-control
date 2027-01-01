@@ -1,14 +1,12 @@
 """Opt-in Unreal window. Publish the observer cursor without accepting simulator commands."""
 
-import json
 import os
 from bisect import bisect_right
 from operator import itemgetter
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QProcess, QTimer, Signal
-from PySide6.QtNetwork import QHostAddress, QTcpServer
+from PySide6.QtCore import QProcess, Signal
 
 from ..factory import checked_asset
 from ..factory.rig import Motion, Rig
@@ -20,32 +18,14 @@ from ..ue.bridge import (
     observer_identity,
     state_packet,
 )
+from ..ue.observer import ObserverServer, observer_data
 from .ui import button, combo
 
 # Retire only this notice on reconnect, leaving newer recording errors visible.
 RECONNECT_NOTICE = "UE 观察已断开。请在原端口重连，工作台与仿真继续运行。"
 
 
-def observer_data(data, site, layout_hash, *, world=None, recorded=None):
-    """Validate the exact layer UE will load, including the old unversioned single aisle."""
-    folder = data / site
-    detail = folder / "detail/scene.json"
-    native = folder / "scene.json"
-    for path in (detail, native):
-        if not path.is_file():
-            continue
-        info = json.loads(path.read_text(encoding="utf-8-sig"))
-        if (isinstance(info, dict) and info.get("farm", site) == site
-                and info.get("layout_hash", f"legacy-{site}-v1") == (layout_hash or f"legacy-{site}-v1")):
-            if layout_hash and world:
-                from ..ue.multicam import check_native_geometry
-
-                check_native_geometry(path.parent, info, world=world, recorded=recorded)
-            return path == detail
-    raise ValueError(f"{site} 观察数据缺失或布局版本不符，请按当前布局重新导出到 {data}")
-
-
-class UnrealPreview(QTcpServer):
+class UnrealPreview(ObserverServer):
     """A single observer on loopback, optionally started and stopped with this workbench."""
 
     stopped = Signal()
@@ -66,8 +46,7 @@ class UnrealPreview(QTcpServer):
         self.target.currentIndexChanged.connect(lambda: self.stop())
         self.button = button("UE 重绘", checkable=True, tip="启停只读 UE 重绘，跟随当前时间轴，不采集原片")
         self.button.toggled.connect(self._toggle)
-        self.newConnection.connect(self._connect)
-        self.peer = self.motion = self.pending = self.last = None
+        self.motion = self.last = None
         self.session = uuid4().hex
         self.identity = {}
         self.transport = None
@@ -75,18 +54,8 @@ class UnrealPreview(QTcpServer):
         self.preview_rig = self.preview_rows = None
         self.live_pause = False
         self.live_rig = []
-        self.process = QProcess(self)
-        self.process.setProcessChannelMode(QProcess.ProcessChannelMode.ForwardedChannels)
         self.process.finished.connect(self._finished)
         self.process.errorOccurred.connect(self._error)
-        # Closing TCP normally exits UE. Only our own child gets a fallback signal.
-        # Linux Vulkan cleanup can take tens of seconds after the final state.
-        self.grace = QTimer(self, singleShot=True, interval=60000)
-        self.grace.timeout.connect(self.process.terminate)
-
-    @property
-    def running(self):
-        return self.process.state() != QProcess.ProcessState.NotRunning
 
     def configure(self, world):
         """A different asset requires a new client and a fresh organ table."""
@@ -174,12 +143,8 @@ class UnrealPreview(QTcpServer):
         """Only the local observer owns a UE child. The HZ target serves the state tunnel alone."""
         if not enabled:
             self.clear_warning.emit(RECONNECT_NOTICE)
-            self.close()
-            if self.peer:
-                self.peer.disconnected.disconnect(self._lost)
-                self.peer.disconnectFromHost()
-                self.peer.deleteLater()
-            self.peer = self.motion = self.pending = self.last = None
+            self.close_stream()
+            self.motion = self.last = None
             self.preview_rig = self.preview_rows = None
             self.button.setText("UE 重绘")
             if self.running:
@@ -200,8 +165,7 @@ class UnrealPreview(QTcpServer):
                 raise ValueError("请指定 UE 可执行文件或有效回环端口")
             self.asset = checked_asset(world, "hall")
             self._prepare()
-            if not self.listen(QHostAddress.SpecialAddress.LocalHost, port):
-                raise OSError(self.errorString())
+            self.open_stream(port)
             self.button.setText(f"UE 等待 {self.serverPort()}")
             if target == "local":
                 binary = os.environ["VISUAL_SIM_UE"]
@@ -241,42 +205,18 @@ class UnrealPreview(QTcpServer):
         self.button.setEnabled(True)
         self.stopped.emit()
 
-    def _connect(self):
-        peer = self.nextPendingConnection()
-        if not peer:
-            return
-        if self.peer or not self.isListening():
-            peer.abort()
-            peer.deleteLater()
-            return
-        self.peer = peer
-        peer.setReadBufferSize(1)  # One-way display feed. No commands are read.
-        peer.disconnected.connect(self._lost)
-        peer.bytesWritten.connect(self._flush)
+    def joined(self):
         self.button.setText("UE 已连")
         self.clear_warning.emit(RECONNECT_NOTICE)
         self.present()
 
-    def _lost(self):
-        if self.peer:
-            self.peer.deleteLater()
-        self.peer = self.pending = self.last = None
+    def disconnected(self):
+        self.last = None
         if self.running:
             self.stop("UE 观察连接已断开，其他视图仍可使用。")
         elif self.isListening():
             self.button.setText(f"UE 待重连 {self.serverPort()}")
             self.panel.warning.emit(RECONNECT_NOTICE)
-
-    def _flush(self):
-        """Only coalesce complete display snapshots. Never truncate an in-flight TCP packet."""
-        if self.peer and self.pending and not self.peer.bytesToWrite():
-            packet, self.pending = self.pending, None
-            peer = self.peer
-            if peer.write(packet) != len(packet):
-                # A truncated TCP state cannot be repaired by the next frame.
-                peer.abort()
-                if self.peer is peer:
-                    self._lost()
 
     def present(self):
         """Reuse the 3D solver when active. In 2D, seek through the same source samples."""

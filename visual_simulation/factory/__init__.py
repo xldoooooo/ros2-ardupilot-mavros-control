@@ -39,10 +39,12 @@ def glb_header(path):
         return json.loads(f.read(length))
 
 
-def checked_asset(world, role):
+def checked_asset(world, role, *, prepare_missing=True):
     """Prevent an edited collision layout from silently retaining a stale mesh."""
     path = Path(world["asset"])
     if world.get("layout") and not (path.is_file() and path.with_name("aircraft.glb").is_file()):
+        if not prepare_missing:
+            raise ValueError("缺少当前布局的厂房或机体 GLB，请先安装配套模型")
         from .multihall import prepare
 
         prepare(world)

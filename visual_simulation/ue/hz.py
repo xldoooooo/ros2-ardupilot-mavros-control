@@ -45,7 +45,8 @@ $u='F:\Epic Games\UE_5.9\Engine'
 """
 # Only source roots and generated farm assets participate. Engine files, saved
 # worlds and arbitrary user files never enter the transport.
-SOURCES = ("StrawberrySim.uproject", "Config", "Source", "Content/Farm", "Content/Explore", "Content/Python/farm_material.py",
+SOURCES = ("StrawberrySim.uproject", "Config", "Source", "Shaders", "Content/Farm", "Content/Explore",
+           "Content/Python/farm_material.py",
            "Plugins/Strawberry/Source",
            "Plugins/Strawberry/Strawberry.uplugin", "Plugins/Strawberry/Shaders")
 IGNORED = {"Binaries", "Saved", "Intermediate", "DerivedDataCache", "__pycache__"}
@@ -54,7 +55,7 @@ SOURCE_TYPES = {".uproject", ".uplugin", ".cs", ".ini", ".cpp", ".h", ".ush", ".
 # Only the generated optical layers and metric meshes produced by export.py and bake.py.
 FARM_DATA = re.compile(
     r"fuyang/aircraft/(03|04)/(geometry\.bin|scene\.json)|"
-    r"(fuyang|jiande)/(((?:sample|detail)/)?(geometry\.bin|scene\.json|bounce\.json)|static\.bin|"
+    r"(fuyang|jiande)/(((?:sample|detail)/)?(geometry\.bin|scene\.json|bounce\.json)|static\.bin|organs\.bin|"
     r"(aircraft|hall)\.jpg|(aircraft|hall|berries|slab)-(fine|relief)\.png|slab\.jpg|bracket\.png|(plate|tag|tape)-\d+\.png)"
 )
 

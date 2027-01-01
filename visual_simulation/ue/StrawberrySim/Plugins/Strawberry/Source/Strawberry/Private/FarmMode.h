@@ -18,6 +18,7 @@ struct FFarmRig;
 class FOptics;
 class FFarmLodTrace;
 class FFarmExplore;
+class FFarmTwin;
 
 // Frozen physical output. Intrinsics refer to OpenCV pixel centres at the output size.
 struct FFarmCamera
@@ -81,10 +82,12 @@ public:
 
 private:
     friend class FFarmExplore;
+    friend class FFarmTwin;
     friend class FFarmTour;
     friend class FFarmSite;
     friend class FFarmRigPreview;
     TSharedPtr<FFarmExplore> Explore;
+    TSharedPtr<FFarmTwin> Twin;
     void InitializeScene();
     void WarmupStep();
     void PositionObserver(const FFarmFrame& Frame);
@@ -93,7 +96,7 @@ private:
     void SettleMotion();
     TOptional<int32> SavedBuildBudget;
     bool Import(const FString& Folder);
-    bool InstallAirframe(const FString& Folder, UMaterialInterface* Skin);
+    bool InstallAirframe(const FString& Folder, UMaterialInterface* Skin, const FString& Model = TEXT("01"));
     bool SelectAirframe(const FString& Model);
     FString AircraftFolder;
     FString AirframeId = TEXT("01");

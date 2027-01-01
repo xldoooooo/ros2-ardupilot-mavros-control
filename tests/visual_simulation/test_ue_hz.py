@@ -52,8 +52,13 @@ def test_explore_previews_and_fonts_are_scoped_to_the_menu(tmp_path):
         target.mkdir(parents=True)
         for name in ("aisle.jpg", "Bold.otf", "OFL.txt", "notes.txt", "original.mp4", "demo.bin"):
             (target / name).write_bytes(b"fixture")
+    # Fresh cooks also require the /Project shader path used by FarmDistortion.cpp.
+    shader = tmp_path / "Shaders/Private/FarmRaw.usf"
+    shader.parent.mkdir(parents=True)
+    shader.write_bytes(b"shader")
     assert set(hz.files_at(tmp_path, hz.SOURCES)) == {
-        "Content/Explore/aisle.jpg", "Content/Explore/Bold.otf", "Content/Explore/OFL.txt"
+        "Content/Explore/aisle.jpg", "Content/Explore/Bold.otf", "Content/Explore/OFL.txt",
+        "Shaders/Private/FarmRaw.usf",
     }
 
 
@@ -68,10 +73,10 @@ def test_only_generated_data_is_synced(tmp_path):
     }
     farm = tmp_path / "jiande"
     (farm / "detail").mkdir(parents=True)
-    for name in ("geometry.bin", "detail/scene.json", "hall-relief.png", "private.jpg", "bake.json"):
+    for name in ("geometry.bin", "organs.bin", "detail/scene.json", "hall-relief.png", "private.jpg", "bake.json"):
         (farm / name).write_bytes(b"fixture")
     assert set(hz.files_at(tmp_path, ("jiande",))) == {
-        "jiande/geometry.bin", "jiande/detail/scene.json", "jiande/hall-relief.png"
+        "jiande/geometry.bin", "jiande/organs.bin", "jiande/detail/scene.json", "jiande/hall-relief.png"
     }
     (farm / "slab.jpg").symlink_to(farm / "private.jpg")
     with pytest.raises(ValueError):

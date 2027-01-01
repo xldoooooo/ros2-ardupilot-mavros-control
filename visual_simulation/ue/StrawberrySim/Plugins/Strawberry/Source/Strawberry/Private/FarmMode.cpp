@@ -5,6 +5,7 @@
 #include "Misc/ScopeExit.h"
 #include "Components/StaticMeshComponent.h"
 #include "FarmExplore.h"
+#include "FarmTwin.h"
 #include "FarmProfile.h"
 #include "FarmState.h"
 #include "FarmOptics.h"
@@ -43,6 +44,11 @@ void AFarmMode::StartPlay()
     SetActorHiddenInGame(false);
     SetActorTickEnabled(true);
     const TCHAR* Cmd = FarmArguments();
+    if (Cmd && FParse::Param(Cmd, TEXT("DigitalTwin")))
+    {
+        Twin = MakeShared<FFarmTwin>(*this);
+        if (!Twin->Configure(Cmd)) return Stop(false);
+    }
     if (Cmd && FParse::Param(Cmd, TEXT("Explore")))
     {
         Explore = MakeShared<FFarmExplore>(*this);
@@ -116,7 +122,16 @@ void AFarmMode::InitializeScene()
         if (auto* Var = IConsoleManager::Get().FindConsoleVariable(Key)) Var->Set(Value, ECVF_SetByCode);
     };
     Set(TEXT("r.VSync"), 0);
-    Set(TEXT("t.MaxFPS"), 0);
+    // Keep the observer's lighting work off the independently clocked sensor's budget.
+    const bool Concurrent = Twin && FParse::Param(Cmd, TEXT("TwinShared"));
+    Set(TEXT("t.MaxFPS"), Twin ? Twin->ViewportRate() : 0);
+    if (Concurrent)
+    {
+        Set(TEXT("r.MegaLights.NumSamplesPerPixel"), 1);
+        Set(TEXT("r.AmbientOcclusionLevels"), 0);
+        Set(TEXT("r.TranslucentLightingVolume"), 0);
+        Set(TEXT("r.RayTracing.Geometry.StaticMeshes.WPO.CullingRadius"), 220);
+    }
     if (FParse::Param(Cmd, TEXT("LowQueue"))) Set(TEXT("r.OneFrameThreadLag"), 0);
     Set(TEXT("r.DynamicRes.OperationMode"), 0);
     if (Raster)
@@ -396,7 +411,7 @@ void AFarmMode::InitializeScene()
     if (LayoutHash.IsEmpty()) LayoutHash = TEXT("legacy-") + Farm + TEXT("-v1");
     AircraftFolder = Folder / Farm;
     FString Model;
-    if (!Explore && FParse::Value(Cmd,TEXT("Airframe="),Model) && !SelectAirframe(Model))
+    if (!Explore && !Twin && FParse::Value(Cmd,TEXT("Airframe="),Model) && !SelectAirframe(Model))
     {
         UE_LOG(LogFarm, Error, TEXT("Airframe %s unavailable for this sample"), *Model);
         return Stop(false);
@@ -407,6 +422,14 @@ void AFarmMode::InitializeScene()
 #endif
     Player->bAutoManageActiveCameraTarget = false;
     Player->SetViewTarget(Observer);
+    if (Twin)
+    {
+        // No exposure pipeline, file player, command receiver or sensor replies.
+        SetLens();
+        if (!Twin->Open(Player)) return Stop(false);
+        UGameViewportClient::OnViewportRendered().AddUObject(this, &AFarmMode::CaptureObserver);
+        return;
+    }
 #if WITH_EDITOR
     if (FParse::Param(Cmd, TEXT("PathReference")))
     {
@@ -597,6 +620,7 @@ void AFarmMode::ResetViewHistory()
 void AFarmMode::CaptureObserver(FViewport* Viewport)
 {
     if (Viewport != GetWorld()->GetGameViewport()->Viewport) return;
+    if (Twin) return Twin->Rendered(Viewport->GetSizeXY());
     if (PendingShot != INDEX_NONE)
     {
         ViewportWriter->SaveViewport(Viewport, PendingShot, PendingTime);
@@ -642,6 +666,11 @@ void AFarmMode::Tick(float Delta)
         // rendering its first lens. All other sample views submit here.
         if (!bSampleShadowsReady) SubmitSampleShadows();
     };
+    if (Twin)
+    {
+        Twin->Tick(Delta);
+        return;
+    }
     if (Explore)
     {
         Explore->Update(Delta);
@@ -821,6 +850,12 @@ void AFarmMode::Stop(bool Success)
 void AFarmMode::EndPlay(const EEndPlayReason::Type Reason)
 {
     Lighting.Close();
+    if (Twin)
+    {
+        UGameViewportClient::OnViewportRendered().RemoveAll(this);
+        Twin->Close();
+        Twin.Reset();
+    }
     if (Explore)
     {
         Explore->Close();

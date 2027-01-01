@@ -264,7 +264,7 @@ bool AFarmMode::Apply(const FFarmFrame& Frame, TArrayView<const uint8> Records)
     if (Frame.Count > Organs || Records.Num() != Frame.Count * RecordBytes) return false;
     // V2 live frames carry the original FDM sequence. It advances even between
     // exposures, and alternating lens groups need not have a fixed stride.
-    const bool LiveCapture = Port && Frame.bMulti && !Frame.SessionId.IsEmpty();
+    const bool LiveCapture = Port && (Frame.bMulti || Twin) && !Frame.SessionId.IsEmpty();
     const bool Cut = LastIndex == INDEX_NONE || (LiveCapture
         ? Frame.SessionId != LastCaptureSession || Frame.Time < LastCaptureTime || Frame.Index < LastIndex
         : Frame.Index != LastIndex && Frame.Index != LastIndex + Stride);
@@ -282,6 +282,9 @@ bool AFarmMode::Apply(const FFarmFrame& Frame, TArrayView<const uint8> Records)
     }
     for (auto& Patch : WindPatches)
     {
+        // A twin skips empty uploads after settling. Do not leave ray geometry
+        // in dynamic update mode while the canopy stays at rest.
+        if (Twin && !Frame.Count) Patch.ActiveThrough = -1;
         const bool Active = Step <= Patch.ActiveThrough;
         if (Active != Patch.Deformed)
         {
@@ -299,7 +302,7 @@ bool AFarmMode::Apply(const FFarmFrame& Frame, TArrayView<const uint8> Records)
     LastCaptureSession = Frame.SessionId;
     LastCaptureTime = Frame.Time;
     if (!ApplyBody(Frame)) return false;
-    if (!Explore) PositionObserver(Frame);
+    if (!Explore && !Twin) PositionObserver(Frame);
     return true;
 }
 

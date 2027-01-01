@@ -84,6 +84,25 @@ def _decoder(names):
     return decode
 
 
+class TimelineTail:
+    """Read newly completed lines only. Never consume an unfinished final row."""
+
+    def __init__(self, path, names):
+        self.path = Path(path) / "timeline.jsonl"
+        self.decode = _decoder(names)
+        self.offset = 0
+
+    def read(self):
+        with self.path.open("rb") as stream:
+            stream.seek(self.offset)
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    break
+                self.offset += len(line)
+                if (row := self.decode(line)) is not None:
+                    yield row
+
+
 def iter_streams(path, names):
     """Yield complete timeline rows in file order, including their stream name."""
     path = Path(path).expanduser()

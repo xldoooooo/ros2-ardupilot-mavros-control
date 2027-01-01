@@ -22,7 +22,7 @@ RotorStack 是基于 ROS 2 和 ArduPilot 的旋翼无人机软件平台。实机
 bash scripts/ground/start_ground_station.sh
 ```
 
-默认地面站为 `ground_station`，也可在应用菜单中按此名称启动。航线预览内嵌在主窗中，地面站和本地 SITL 无需 RViz2。
+默认地面站为 `ground_station`，也可在应用菜单中按此名称启动。航线预览内嵌在主窗中，地面站和本地 SITL 无需 RViz2。开发机可选装 [UE5 数字孪生](docs/digital-twin-usage.md)，在飞行页预览场景、观察当前仿真或实机估计，也可离线回放。
 
 安装脚本建立项目 `.venv`、构建 ROS 包并执行检查。需要本地 SITL 时再安装 MAVROS，运行安装脚本时加 `--with-sitl`。桌面登录自启和自动连接飞机的配置见[启动与日志](docs/startup-and-logs.md)。
 

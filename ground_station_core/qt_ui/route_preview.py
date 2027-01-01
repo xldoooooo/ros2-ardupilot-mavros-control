@@ -28,7 +28,7 @@ from ..config import HARDWARE_DOMAIN_ID, SIMULATION_DOMAIN_ID
 from ..models import VehicleSnapshot
 from ..waypoint_io import Waypoint
 from .odin_readout import OdinReading
-from .preview_scene import PreviewScene, SceneFrame, task_attitude
+from .preview_scene import PreviewScene, SceneFrame, task_pose
 from .preview_tags import PreviewTags
 from .route_canvas import RouteCanvas
 from .theme import CONTROL_HEIGHT
@@ -550,19 +550,10 @@ class RoutePreview(QFrame):
     @staticmethod
     def _pose(snapshot: VehicleSnapshot) -> tuple | None:
         """绘制帧与主窗快照共用同一套定位有效性检查。"""
-        valid = (
-            snapshot.onboard_available
-            and snapshot.connected and not snapshot.endpoint_conflict and snapshot.local_position_valid
-            and snapshot.navigation_ready and all(math.isfinite(v) for v in snapshot.task_pose)
-            and (snapshot.navigation_frame == "odom" or (
-                snapshot.navigation_frame == "map" and snapshot.task_position is not None
-                and snapshot.task_yaw is not None
-            ))
-        )
-        if not valid or (attitude := task_attitude(snapshot)) is None:
+        pose = task_pose(snapshot)
+        if pose is None:
             return None
-        roll, pitch, yaw = attitude
-        return (*snapshot.task_pose[:3], yaw), roll, pitch
+        return (*pose[:3], pose[5]), pose[3], pose[4]
 
     def _read_poses(self) -> None:
         """按渲染节奏读取，不跨会话、坐标系或失效区间补画。"""
@@ -599,7 +590,7 @@ class RoutePreview(QFrame):
 
     def update_snapshot(
         self, snapshot: VehicleSnapshot, connection_mode: str = "none", domain_id: int | None = None,
-        *, odin: bool = False,
+        *, odin: bool = False, observer_cloud: bool = False,
     ) -> OdinReading | None:
         """只画当前连续会话的有效任务位姿；地图切换、失联和端点冲突断开轨迹。"""
         if self._closed:
@@ -635,7 +626,8 @@ class RoutePreview(QFrame):
             frame = None
         else:
             frame = self._scene.refresh(
-                snapshot, connection_mode, domain_id, cloud=self.layer_actions["cloud"].isChecked(), odin=odin,
+                snapshot, connection_mode, domain_id, cloud=observer_cloud or self.layer_actions["cloud"].isChecked(),
+                odin=odin,
             )
         self._show_scene(frame)
         self._update_controls()

@@ -130,6 +130,21 @@ def runtime_paths(backend):
     return base, paths, missing
 
 
+def flight_paths(spec, manual):
+    """Allow manual UE imaging from a verified desktop install without changing the host environment."""
+    backend = spec["experiment"]["video"]["backend"]
+    if not manual or backend != "ue" or "VISUAL_SIM_UE" in os.environ or "VISUAL_SIM_UE_DATA" in os.environ:
+        return runtime_paths(backend)
+    base, paths, missing = runtime_paths("none")
+    try:
+        from ..twin.assets import installed_sensor
+
+        paths.update(installed_sensor(spec["scene"]))
+    except (OSError, ImportError, ValueError, KeyError, TypeError) as exc:
+        missing.append(f"UE 成像安装不完整 · {exc}。也可指定 VISUAL_SIM_UE 和 VISUAL_SIM_UE_DATA")
+    return base, paths, missing
+
+
 def _control_lock():
     """Exclude simultaneous automatic and manual hosts even before a worker is ready."""
     import fcntl
@@ -223,7 +238,7 @@ def spawn(spec, *, control=None, _lease=None, register=None):
     if "path" in spec and Path(spec["path"]).resolve().is_relative_to("/dev/shm"):
         raise ValueError("隔离 SITL 拥有私有 /dev/shm，记录目录请放在其他路径")
     env = local_env()
-    base, paths, missing = runtime_paths(spec["experiment"]["video"]["backend"])
+    base, paths, missing = flight_paths(spec, control is not None)
     # Only STOP or a half-close can arrive before the station receives its first grant.
     if control is not None and select.select([control], [], [], 0)[0]:
         return None

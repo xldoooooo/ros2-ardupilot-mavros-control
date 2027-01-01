@@ -19,6 +19,9 @@ struct FFarmWalkShot
 class FFarmWalk
 {
 public:
+    // Free-look velocity and direction. Each scene owns its own navigable bounds.
+    static FVector FreeMove(FVector Eye, FRotator& Look, FVector& Velocity, float Speed, float Dt,
+                            const FVector& Axis, const FVector2D& Mouse, bool Fast);
     // The validated layout is copied into a small set of independent bounds.
     bool Open(const FFarmMap& Map, FString& Error);
     double Duration() const { return Seconds; }

@@ -37,6 +37,7 @@ if ($Capture -or $Game) {
     $Height = if ($Params.ResY) { [long]$Params.ResY } else { 1080 }
     $Images = [math]::Max(1L, [long]$Params.SiteViews)
     if ($Options -contains '-LabCheck') { $Images += 26 }
+    if ($Options -contains '-TwinCheck' -and $Options -notcontains '-TwinNoShots') { $Images += 12 }
     if ($Params.RefBatch) { $Images += @(Get-Content -LiteralPath $Params.RefBatch).Count }
     if ($Params.Shots) { $Images += $Params.Shots.Split('+').Count }
     if ($Params.SaveEvery) {
@@ -271,8 +272,11 @@ if ($Package) {
     # Keep the desktop viewer local by default. Leave capture-only builds alone.
     $LocalViewer = $Package -eq 'Win64' -and $Options -contains '-Explore' -and !$WinDevelopment
     $Config = if ($LinuxShipping -or $WinShipping -or $LocalViewer) { 'Shipping' } else { 'Development' }
+    # UE 5.9 omits its platform subdirectory if ANY path component starts with
+    # the platform name (e.g. linux02). Request the final directory explicitly.
+    $Platform = if ($Package -eq 'Linux') { 'Linux' } else { 'Windows' }
     $Cook = @('BuildCookRun', "-project=$File", '-nop4', "-platform=$Package", "-clientconfig=$Config",
-        '-map=/Engine/Maps/Entry', '-build', '-cook', '-pak', '-stage', '-archive', "-archivedirectory=$Destination",
+        '-map=/Engine/Maps/Entry', '-build', '-cook', '-pak', '-stage', '-archive', "-archivedirectory=$Destination\$Platform",
         '-nodebuginfo', '-unattended', '-utf8output')
     if ($Package -eq 'Win64') { $Cook += '-ubtargs=-CompilerVersion=14.50.35737' }
     & "$Engine\Build\BatchFiles\RunUAT.bat" @Cook > "$Output\package.log"
@@ -334,6 +338,25 @@ if ($Package) {
             $Show.Replace('@RUNS@', $Runs) | Set-Content -Encoding ascii "$Root\Show.cmd"
         }
         $WindowScript | Set-Content -Encoding ascii "$Root\TestWindow.cmd"
+        if ($Config -eq 'Shipping') {
+            $Twin = (Get-Content "$Project\Source\Twin.cmd" -Raw).Replace('@ARCHIVE@', $Name)
+            $Twin.Replace('@SOURCE@', $PSScriptRoot).Replace('@RUNS@', $Runs) |
+                Set-Content -Encoding ascii "$Root\Twin.cmd"
+        }
+    }
+    if ($Config -eq 'Shipping') {
+        # The station must identify the one-way protocol before launching a local package.
+        $Suffix = if ($Package -eq 'Linux') { '' } else { '.exe' }
+        $Bin = "$Destination\$Platform\StrawberrySim\Binaries\$Package"
+        $Program = "$Bin\StrawberrySim-$Package-Shipping$Suffix"
+        $Version = Get-Content "$Engine\Build\Build.version" -Raw | ConvertFrom-Json
+        @{
+            protocol = 1
+            build = $Name
+            engine = "$($Version.MajorVersion).$($Version.MinorVersion).$($Version.PatchVersion)"
+            changelist = $Version.Changelist
+            sha256 = (Get-FileHash -LiteralPath $Program -Algorithm SHA256).Hash.ToLower()
+        } | ConvertTo-Json | Set-Content -Encoding ascii "$Bin\digital-twin.json"
     }
     # Transfer only the staged game. Each architecture uses its native product.
     if ($Package -eq 'Linux') {

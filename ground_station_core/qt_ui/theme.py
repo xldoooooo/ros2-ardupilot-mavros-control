@@ -437,6 +437,24 @@ QPushButton#simulationButton,
 QPushButton#hardwareButton {{
     padding: 0 4px;
 }}
+QToolButton#digitalTwinButton {{
+    color: {COLORS['accent']};
+    background: #edf5fa;
+    font-weight: 600;
+    padding: 0 14px 0 6px;
+    border: 1px solid #b9cfdf;
+    border-radius: {CONTROL_RADIUS}px;
+}}
+QToolButton#digitalTwinButton:hover {{ background: #d7ecfa; }}
+QToolButton#digitalTwinButton:checked {{
+    color: #075c54;
+    background: #dbf4eb;
+    border-color: #7ec7b6;
+}}
+QToolButton#digitalTwinButton::menu-button {{
+    width: 17px;
+    border-left: 1px solid #b9cfdf;
+}}
 QPushButton#originSettingsButton,
 QPushButton#communicationTestButton {{
     padding: 0;

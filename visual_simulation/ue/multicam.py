@@ -184,11 +184,12 @@ def check_native_geometry(folder, meta, *, world=None, recorded=None):
             raise ValueError(f"原生层 {name} 摘要错误")
 
 
-def check_data(site, layout_hash, world=None, *, recorded=None):
+def check_data(site, layout_hash, world=None, *, recorded=None, data=None):
     """Also require the light bake to match the verified scientific geometry."""
-    if not os.getenv("VISUAL_SIM_UE_DATA"):
+    data = data or os.getenv("VISUAL_SIM_UE_DATA")
+    if not data:
         raise ValueError("请指定 VISUAL_SIM_UE_DATA 原生数据目录")
-    folder = Path(os.environ["VISUAL_SIM_UE_DATA"]).expanduser() / site
+    folder = Path(data).expanduser() / site
     meta = json.loads((folder / "scene.json").read_text(encoding="utf-8"))
     if (meta.get("farm", site) != site or meta.get("layout_hash", legacy_layout(site)) != layout_hash):
         raise ValueError(f"{site} 原生层布局不匹配，请按本次冻结布局重新导出并烘焙")

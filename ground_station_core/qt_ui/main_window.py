@@ -107,6 +107,7 @@ from ..waypoint_io import (
 from ..waypoint_preflight import inspection_error, waypoint_errors
 from ..waypoint_submission import SubmissionSettings, prepare_inspection, prepare_waypoints
 from .cached_shadow import CachedShadowEffect
+from .digital_twin import DigitalTwin
 from .flight_checks import FlightCheckPanel
 from .log_panel import LogPanel
 from .module_status import (
@@ -600,6 +601,7 @@ class GroundStationWindow(QMainWindow):
         root.setContentsMargins(12, 5, 12, 3)
         root.setSpacing(4)
         self.operations = OperationsPanel()
+        self.twin = DigitalTwin(self)
 
         # 坐标系与连接控件共用首行，为遥测旁的起降、制动按钮留出宽度。
         self.navigation_switch = NavigationModeSwitch()
@@ -3277,8 +3279,9 @@ class GroundStationWindow(QMainWindow):
             snapshot,
             self._connection_mode if self._environment_active and not self._navigation_restart.target else "none",
             getattr(self._ros, "domain_id", None),
-            odin=details.isVisible(),
+            odin=details.isVisible(), observer_cloud=self.twin.needs_cloud,
         )
+        self.twin.refresh(snapshot)
         details.update_odin(odin, simulation=self._connection_mode == "simulation")
         self.log_panel.poll()
         source_id = getattr(self._ros, "source_id", "--")
@@ -3388,6 +3391,7 @@ class GroundStationWindow(QMainWindow):
             except Exception as exc:
                 self._events.warn("upstream", f"视频状态投影异常：{exc}")
         self.camera_panel_button.set_status(*video_status(video if self._environment_active else None))
+        self.twin.video_hint(video)
 
         results_after = getattr(self._ros, "video_capture_results_after", None)
         observe_capture = getattr(self._upstream, "observe_video_capture", None)
@@ -3820,6 +3824,7 @@ class GroundStationWindow(QMainWindow):
         if self._shutting_down:
             return
         self._shutting_down = True
+        self.twin.shutdown()
         self._cancel_waypoint_confirmation("地面站退出")
         # 先让退出确认、普通确认和倒计时退栈，否则 Qt 会合并同一窗口的重入 close()。
         for dialog in self.findChildren(QMessageBox, options=Qt.FindChildOption.FindDirectChildrenOnly):
@@ -3899,6 +3904,7 @@ class GroundStationWindow(QMainWindow):
 
     def finalize_process_exit(self) -> CleanupReport:
         """Qt 事件循环返回前的同步兜底；正常退出时直接复用已有结果。"""
+        self.twin.shutdown()
         self._dispose_tools()
         if not self._shutting_down:
             self._simulation.save()

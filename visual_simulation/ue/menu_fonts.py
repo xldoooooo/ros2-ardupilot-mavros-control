@@ -14,6 +14,17 @@ from fontTools.ttLib import TTFont
 PROJECT = Path(__file__).resolve().parent / "StrawberrySim"
 SOURCE = PROJECT / "Plugins/Strawberry/Source"
 OUTPUT = PROJECT / "Content/Explore"
+# These labels arrive over the station's display stream, outside C++ literals.
+TWIN_HAN = (
+    "数字孪生地面站未连接预览实机估计实飞原始回放暂停完成等待启动"
+    "模拟仿真值简化场景相对展示未配准示意未知转速云台植株机型选择手动"
+    "还原机载或飞控中断多个状态源冲突超时失效定位就绪任务坐标姿态无效"
+    "同一坐标系的有效样本停更接收时钟异常位姿缺失间隔过长录像记录"
+    "外观下视装配运行视频识别校验轨迹角度航向控制参考延迟不可用"
+    "绑定地图变化版本错误可信误差匹配模板禁止据此判定实际安全"
+    "残差手动锚点多配准相对未核验复核失效原因撤销位置同段独立现场确认"
+    "科研采集排队观察降帧"
+)
 FAMILY = "Bay Sans SC"
 # Keep the previously shipped Chinese repertoire for existing saved presets.
 # A fixed list keeps rebuilds independent of earlier --extra inputs.
@@ -41,7 +52,7 @@ def repertoire(extra):
     # Preserve the original keyboard, unit and navigation symbols even if a menu
     # no longer mentions them literally. Include full-width and CJK punctuation.
     codes = set(range(0x20, 0x7F)) | set(range(0xFF01, 0xFF5F)) | set(range(0x3000, 0x3040))
-    codes.update(map(ord, BASELINE_HAN))
+    codes.update(map(ord, BASELINE_HAN + TWIN_HAN))
     codes.update(map(ord, "\u00a0©®°℃±×÷≈≤≥≠∞㎡㎜㎝²³μµπΔαβγλσΩ·–—―…‘’“”•‧‹›↓↑→←↖↗↘↙↔⇅↕−✓▶◀▼▲△▽⊕⊖★☆●○◆◇■□‥‰"))
     paths = [p for p in SOURCE.rglob("*") if p.suffix.lower() in {".cpp", ".h", ".hpp", ".inl"}]
     if not paths:
@@ -77,6 +88,8 @@ def build(style, codes, local):
         require_glyphs(font, codes, name)
         options = subset.Options()
         options.notdef_outline = True
+        # Older fontTools defaults drop the upstream licence and licence URL.
+        options.name_IDs = sorted(set(options.name_IDs) | {13, 14})
         worker = subset.Subsetter(options=options)
         worker.populate(unicodes=codes)
         worker.subset(font)
@@ -108,7 +121,7 @@ def audit(style, data, codes):
             cff.fontNames != [get(6)] or cff.topDictIndex[0].FamilyName != FAMILY
         ):
             raise ValueError(f"{style}: invalid Bay Sans SC family or style")
-        if "Adobe" not in get(0) or "SIL Open Font License" not in get(13):
+        if "Adobe" not in (get(0) or "") or "SIL Open Font License" not in (get(13) or ""):
             raise ValueError(f"{style}: missing original copyright or licence")
     print(f"{style}: {len(codes)} required characters, {len(data)} bytes, {hashlib.sha256(data).hexdigest()}")
 

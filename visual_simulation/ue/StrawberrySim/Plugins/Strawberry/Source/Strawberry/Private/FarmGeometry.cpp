@@ -3,6 +3,7 @@
 #include "LabRoom.h"
 #include "FarmRaster.h"
 #include "FarmExplore.h"
+#include "FarmTwin.h"
 #include "FarmLibrary.h"
 #include "FarmSite.h"
 #include "FarmProfile.h"
@@ -290,16 +291,17 @@ struct FAircraftNode
     }
 };
 
-// Read only body sections. 01 stays in the original sample. 03 and 04 carry
-// their own airframe and optical pivots and share the original atlas.
+// Read only body sections. A native 01 has solid blades, without the extra
+// shutter geometry of the presentation sample and the 03 / 04 packs.
 bool ReadAircraft(AActor& Owner, const FString& Folder, const FString& Model,
                   UMaterialInterface* Skin, TArray<FAircraftNode>& Result, FVector Studio = FVector::ZeroVector,
                   FFarmTurntable* StudioModel = nullptr,
-                  TMap<FString, TObjectPtr<UStaticMesh>>* Films = nullptr)
+                  TMap<FString, TObjectPtr<UStaticMesh>>* Films = nullptr, bool VerifyTwin = false)
 {
     if (Model != TEXT("01") && Model != TEXT("03") && Model != TEXT("04")) return false;
     const bool Original = Model == TEXT("01");
-    const FString Root = Original ? Folder / TEXT("sample") : Folder / TEXT("aircraft") / Model;
+    const bool Native01 = VerifyTwin && Original;
+    const FString Root = Native01 ? Folder : Original ? Folder / TEXT("sample") : Folder / TEXT("aircraft") / Model;
     TUniquePtr<FArchive> File(IFileManager::Get().CreateFileReader(*(Root / TEXT("geometry.bin"))));
     FString Json;
     TSharedPtr<FJsonObject> Scene;
@@ -307,6 +309,7 @@ bool ReadAircraft(AActor& Owner, const FString& Folder, const FString& Model,
         !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Scene) || !Scene) return false;
     FString Declared;
     if (!Original && (!Scene->TryGetStringField(TEXT("model"), Declared) || Declared != Model)) return false;
+    if (VerifyTwin && !FFarmTwin::VerifyAircraft(*Scene, *File, Original)) return false;
     auto* Optic = LoadObject<UMaterialInterface>(nullptr, Original ?
         TEXT("/Game/Farm/M_Glass.M_Glass") : TEXT("/Game/Farm/M_Optics.M_Optics"));
     if (!Optic || !Skin) return false;
@@ -352,7 +355,7 @@ bool ReadAircraft(AActor& Owner, const FString& Folder, const FString& Model,
         const FString Id = Part.GetStringField(TEXT("name"));
         if (!Expected.Remove(Id)) return false;
         const bool Rotor = Id.StartsWith(TEXT("rotor"));
-        if (Rotor && Films)
+        if (Rotor && Films && !Native01)
         {
             auto* Shutter = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Farm/M_Shutter.M_Shutter"));
             if (!Shutter) return false;
@@ -367,7 +370,7 @@ bool ReadAircraft(AActor& Owner, const FString& Folder, const FString& Model,
             if (!Blur) return false;
             Films->Add(Id, Blur);
         }
-        if (Rotor) Section = Subset(Section, 9);
+        if (Rotor && !Native01) Section = Subset(Section, 9);
         if (StudioModel) StudioModel->CacheTriangles(Id, Section);
         if (Rotor && !Original)
         {
@@ -458,11 +461,12 @@ bool FFarmSite::Airframe(AFarmMode& Owner, UMaterialInterface* Skin)
     return Owner.InstallAirframe(DataRoot / TEXT("fuyang"), Skin);
 }
 
-bool AFarmMode::InstallAirframe(const FString& Folder, UMaterialInterface* Skin)
+bool AFarmMode::InstallAirframe(const FString& Folder, UMaterialInterface* Skin, const FString& Model)
 {
     TArray<FAircraftNode> Nodes;
-    if (!ReadAircraft(*this, Folder, TEXT("01"), Skin, Nodes,
-                      FVector::ZeroVector, nullptr, &Discs)) return false;
+    const bool Native01 = Twin && Model == TEXT("01");
+    if (!ReadAircraft(*this, Folder, Model, Skin, Nodes,
+                      FVector::ZeroVector, nullptr, &Discs, Twin.IsValid())) return false;
     for (const auto& Node : Nodes)
     {
         auto* Part = NewObject<UStaticMeshComponent>(this);
@@ -471,11 +475,12 @@ bool AFarmMode::InstallAirframe(const FString& Folder, UMaterialInterface* Skin)
         if (Node.Id.StartsWith(TEXT("rotor"))) Blades.Add(Node.Id, Node.Mesh);
         else Part->SetMaterial(0, Skin);
         Part->RegisterComponent();
+        Node.MountIndicators(*Part, false);
         Body.Add(Node.Id, Part);
         Pivots.Add(Node.Id, Node.Pivot);
     }
-    AirframeId = TEXT("01");
-    return Discs.Num() == 4 && Body.Num() == 6;
+    AirframeId = Model;
+    return (Native01 || Discs.Num() == 4) && Body.Num() == (Model == TEXT("04") ? 7 : 6);
 }
 
 // Commit stationary and moving geometry, including model-specific hardware, together.
@@ -525,6 +530,7 @@ bool AFarmMode::SelectAirframe(const FString& Model)
 // Load only local simulation assets. All distances are converted once at this boundary.
 bool AFarmMode::Import(const FString& Folder)
 {
+    if (Twin && Twin->IsSketch()) return true; // The first complete packet owns the simplified room.
     if (Explore && Explore->Site) return Explore->Site->Import(*this);
     if (Explore && Explore->Lab)
     {
@@ -550,6 +556,7 @@ bool AFarmMode::Import(const FString& Folder)
         !FFileHelper::LoadFileToArray(Data, *(Geometry / TEXT("geometry.bin")))) return false;
     LayoutHash.Reset();
     Scene->TryGetStringField(TEXT("layout_hash"), LayoutHash);
+    if (Twin && !Twin->BindScene(Folder, Scene, Data)) return false;
     auto MaterialAt = [](const FString& Label)
     {
         return LoadObject<UMaterialInterface>(nullptr, *(TEXT("/Game/Farm/M_") + Label + TEXT(".M_") + Label));
@@ -684,6 +691,7 @@ bool AFarmMode::Import(const FString& Folder)
         const auto& C = Part.GetArrayField(TEXT("center"));
         const FVector Center(C[0]->AsNumber(), -C[1]->AsNumber(), C[2]->AsNumber());
         const bool Aircraft = Part.GetBoolField(TEXT("body"));
+        if (Twin && Aircraft) continue; // The bound model may live in a different export.
         const int32 Begin = Part.GetIntegerField(TEXT("begin"));
         const int32 Count = Part.GetIntegerField(TEXT("count"));
         const int32 Mesh = Part.GetIntegerField(TEXT("mesh"));
@@ -838,6 +846,7 @@ bool AFarmMode::Import(const FString& Folder)
         if (!Rotor) Component->SetMaterial(0, Material);
         Component->SetWorldLocation(100 * Center);
         Component->RegisterComponent();
+        if (Twin) Twin->BindPart(Id, Component);
         if (Aircraft)
         {
             Body.Add(Id, Component);
@@ -854,5 +863,5 @@ bool AFarmMode::Import(const FString& Folder)
     Lighting.Save(Output / TEXT("lighting.csv"));
     UE_LOG(LogFarm, Display, TEXT("Imported %d triangles at LOD0, %d organs, %d blocks, %d aircraft nodes, %d textures"),
            Total, Organs, Blocks, Body.Num(), Textures.Num());
-    return Body.Num() == 6;
+    return Twin || Body.Num() == 6;
 }

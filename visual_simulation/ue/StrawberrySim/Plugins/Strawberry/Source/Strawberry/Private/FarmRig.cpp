@@ -33,9 +33,10 @@ bool Matrix(const FJsonObject& Row, const TCHAR* Field, double (&Out)[N][N])
     }
     return true;
 }
+}
 
-// Reflect ENU Y once. Optical columns are right, down, forward. UE wants forward and up.
-bool OpticalPose(const FJsonObject& Row, const TCHAR* Field, FFarmCapture& Shot)
+// Reflect ENU Y once. Both the read-only observer and the research lens use this convention.
+bool FarmViewer::OpticalPose(const FJsonObject& Row, const TCHAR* Field, FFarmCapture& Shot)
 {
     double M[4][4];
     if (!Matrix(Row, Field, M) || M[3][0] || M[3][1] || M[3][2] || M[3][3] != 1) return false;
@@ -51,6 +52,8 @@ bool OpticalPose(const FJsonObject& Row, const TCHAR* Field, FFarmCapture& Shot)
     return true;
 }
 
+namespace
+{
 bool ExposureSettings(const FJsonObject& Row, FFarmCamera& Lens)
 {
     return Row.TryGetNumberField(TEXT("exposure_us"), Lens.ExposureUs) && Lens.ExposureUs > 0 &&
@@ -77,7 +80,7 @@ bool ReadCamera(const FJsonObject& Row, FFarmCapture& Shot)
         K[0][0] <= 0 || K[1][1] <= 0 || K[0][1] || K[1][0] || K[2][0] || K[2][1] || K[2][2] != 1 ||
         !Numbers(Row, TEXT("D"), Lens.D.GetData(), 5) ||
         !Row.TryGetObjectField(TEXT("physical"), Physical) ||
-        !OpticalPose(**Physical, TEXT("T_fcu_camera"), Shot)) return false;
+        !FarmViewer::OpticalPose(**Physical, TEXT("T_fcu_camera"), Shot)) return false;
     for (double Value : Lens.D)
         if (Lens.OutputMode == TEXT("rectified") && Value != 0.) return false;
     Lens.Fx = K[0][0];
@@ -215,7 +218,7 @@ bool FFarmRig::ReadCaptures(const FJsonObject& Row, FFarmFrame& Frame) const
         if (!Counter(**Data, TEXT("seq"), Shot.Seq) ||
             !Counter(**Data, TEXT("exposure_ns"), Shot.ExposureNs) ||
             !ExposureSettings(**Data, Shot.Camera) ||
-            !OpticalPose(**Data, TEXT("T_world_camera"), Shot)) return false;
+            !FarmViewer::OpticalPose(**Data, TEXT("T_world_camera"), Shot)) return false;
     }
     return true;
 }

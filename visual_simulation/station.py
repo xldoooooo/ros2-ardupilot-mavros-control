@@ -424,27 +424,23 @@ def watch(path):
     # Follow the same append-only simulation samples as playback. Never change
     # station polling, command receipts or the control lease to pace a viewer.
     if physical.get("world", {}).get("crop"):
+        from .recording import TimelineTail
+
         panel = window.world
         panel.live_drive = []
-        cursor = 0
+        tail = TimelineTail(path, ("drive", "rig"))
 
         def animate():
-            nonlocal cursor
             if not timer.isActive():
                 clock.stop()
                 return
             try:
                 size = len(panel.live_drive)
-                with (path / "timeline.jsonl").open("rb") as stream:
-                    stream.seek(cursor)
-                    for line in stream:
-                        if not line.endswith(b"\n"):
-                            break
-                        if line.startswith(b'{"stream":"drive",'):
-                            panel.live_drive.append(json.loads(line))
-                        elif panel.unreal and line.startswith(b'{"stream":"rig",'):
-                            panel.unreal.live_rig.append(json.loads(line))
-                        cursor += len(line)
+                for row in tail.read():
+                    if row["stream"] == "drive":
+                        panel.live_drive.append(row)
+                    elif panel.unreal:
+                        panel.unreal.live_rig.append(row)
                 observing = panel.mode.currentIndex() or (panel.unreal and panel.unreal.peer)
                 if len(panel.live_drive) > size and not window.session_paused() and observing:
                     sample = panel.live_drive[-1]

@@ -104,6 +104,24 @@ QT_SCALE_FACTOR=1 PYTHONHASHSEED=0 bash tests/run.sh --tests tests/ui/replay_sta
 bash tests/run.sh --group gui upstream
 ```
 
+## 数字孪生
+
+`bash tests/run.sh --group ground-gui visual_simulation` 覆盖无 UE 的原窗、样本失效、机型与布局、回放、配准、视频对照和独立航次比较。重建 UE 后按[安装说明](../docs/digital-twin-usage.md)和[实测记录](../docs/digital-twin-acceptance.md)单独复核。普通 pytest 不启动 UE 或飞行。
+
+[twin_acceptance.py](visual_simulation/twin_acceptance.py) 会在**隔离 SITL** 内实际提交起飞、两点航线和降落。仅在开发机使用。它核对唯一来源、独立回环、域 231、无上位机、关闭现场媒体和模拟飞控预检。需要已构建隔离栈、psutil、硬件图形桌面和已安装的观察程序。Qt 测试窗口默认离屏，UE 窗口实际显示。先核对[磁盘预算](../visual_simulation/storage.md)，每轮选未使用的输出名。
+
+```bash
+runner=tests/visual_simulation/twin_acceptance.py
+out=visual_simulation/local/twin-check-$(date +%s)
+export VISUAL_SIM_TWIN_NO_SHOTS=1
+.venv/bin/python -B "$runner" --output "$out" --backend none --case cycle --hold 3 --present --pixels
+.venv/bin/python -B "$runner" --output "$out" --verify
+```
+
+- `--case off` 是关闭组，省略 `--present --pixels`。`on` 打开观察。`cycle` 从未连接预览进入隔离会话并在待机、飞行、落地分别重开。`fault` 仅对已核验的本轮观察 PID 做慢读、恢复和强制退出测试。结果应核对原票终态、租约、心跳、跟踪样本、收尾与异常计数。
+- `--backend opencv|egl|ue` 可加 `--record` 逐帧核验共享录像。指定 `--rig 04` 和匹配场地可检查 EGL 或 UE 的三路装配。原片验收须明确用途、预估写入和回收条件，按实际预留结果决定是否启动。记录保留期间可用 `--verify` 只读重算。
+- `report.json` 汇总测量，`profile.jsonl` 留存进程树及 GPU 采样，`evidence.json` 保留阶段、窗口、时钟和回执。需同时检查 `warnings` 和呈现缺测说明。X11 缺 Present 事件时，可按本轮 PID 读取 XComposite 计数条。区分[窗口像素与真值](visual_simulation/x11_present.py)、UE 视口、科研曝光、物理屏幕扫描和离线图片回放。
+
 ## 改动影响规则
 
 尚未修复的缺陷在各组的 `replay_*.py` 中保留独立断言，显式运行

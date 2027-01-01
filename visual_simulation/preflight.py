@@ -75,12 +75,12 @@ def resources(spec, *, manual=False):
     """Collect missing resources for this choice only, including UE's actual native binding."""
     if spec["mode"] != "sitl":
         return []
-    from .sitl.isolation import planner_available, probe_namespace, runtime_paths
+    from .sitl.isolation import flight_paths, planner_available, probe_namespace
     from .sitl.versions import visual_issues
 
     options = spec["experiment"]
     backend = options["video"]["backend"]
-    _, paths, missing = runtime_paths(backend)
+    _, paths, missing = flight_paths(spec, manual)
     if manual:
         # Desktop and development sessions can have different AppArmor permissions.
         try:
@@ -98,7 +98,8 @@ def resources(spec, *, manual=False):
 
         site = world["crop"]["site"]
         try:
-            check_data(site, spec["scene"].get("layout_hash", legacy_layout(site)), world)
+            check_data(site, spec["scene"].get("layout_hash", legacy_layout(site)), world,
+                       data=paths["VISUAL_SIM_UE_DATA"])
         except (OSError, ValueError, KeyError, TypeError) as exc:
             missing.append(f"UE 场地数据不可用 · {exc}")
     return missing

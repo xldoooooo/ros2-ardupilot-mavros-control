@@ -189,6 +189,23 @@ def state_packet(site, frame, row, motion, *, sensor=None, observer=None):
     return _packet(site, header, changes, sensor)
 
 
+def display_packet(site, frame, row, motion, observer, twin):
+    """Pack one read-only station snapshot, including sources without motor telemetry."""
+    if observer.keys() - OBSERVER_FIELDS:
+        raise ValueError("观察字段不能覆盖物理状态或发送相机请求")
+    if motion is not None:
+        header, changes = state_parts(frame, row, motion)
+    else:
+        # Unknown rotors are stationary. No inferred thrust is sent to a plant model.
+        header = {"frame": frame, "t": row["t"], "pose": row["pose"], "count": 0, "motor_source": "unknown",
+                      "rpm": [0.] * 4, "phase_rad": [0.] * 4, "plant_source_s": 0.}
+        changes = b""
+    if "source_s" in row:
+        header["source_s"] = row["source_s"]
+    header.update(observer, twin=twin)
+    return _packet(site, header, changes, None)
+
+
 def replay_states(path, site, *, geometry=None):
     """Read one legacy file pair or the chronological states of a verified export."""
     path = Path(path)

@@ -271,6 +271,10 @@ class RouteWorkspace(QWidget):
             if index == self._view():
                 self.preview.set_progress(completed, current)
 
+    def matches_route(self, snapshot: VehicleSnapshot) -> bool:
+        """只关联本窗提交且仍与活动列表相同的任务系航线。"""
+        return self._sent is not None and self.panel.matches_task(snapshot)
+
     @property
     def target_status(self) -> str:
         """仅向顶栏提供已关联的实时阶段，历史记录不作为目标。"""

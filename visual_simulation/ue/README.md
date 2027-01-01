@@ -2,6 +2,8 @@
 
 [StrawberrySim](StrawberrySim/StrawberrySim.uproject) 从 GLB 和物理状态构建富阳、建德两个六层厂房。UE 负责场景展示和按装配实例成像。Qt、EGL、OpenCV、无显示实验和机载程序继续独立运行。
 
+地面站用户见[数字孪生操作与 Shipping 安装](../../docs/digital-twin-usage.md)。`-DigitalTwin` 复用[状态流](bridge.md)和原生几何，窗口和 `-Research` 离屏采集各有进程。杭州端双击同一次打包生成的 `Twin.cmd` 连接地面站的只读隧道。
+
 ![富阳厂房，UE 实时渲染](preview.jpg)
 
 构建、录制和交接的磁盘预算见[容量预检](../storage.md)。Windows 运行器传入 `-Preflight` 只查容量，不创建输出或启动 UE。

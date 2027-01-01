@@ -26,6 +26,7 @@ bool ReadHeader(const FString& Line, const FString& Farm, FFarmFrame& Frame, con
 // scene identity checks without altering the research receiver's protocol.
 namespace FarmViewer
 {
+bool OpticalPose(const FJsonObject& Row, const TCHAR* Field, FFarmCapture& Shot);
 bool ReadRecordedHeader(const FString& Line, const FString& Farm, FFarmFrame& Frame, TSharedPtr<FJsonObject>& Row);
 bool Integer(const FJsonObject& Row, const TCHAR* Key, int64& Value);
 bool BindText(const FJsonObject& Row, const TCHAR* Key, FString& Expected, int32 Length = 0);

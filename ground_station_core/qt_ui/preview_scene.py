@@ -7,6 +7,7 @@ from __future__ import annotations
 import math
 import struct
 import threading
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from time import monotonic
@@ -20,7 +21,7 @@ from .odin_readout import OdinFeed, OdinReading
 Point = tuple[float, float, float]
 
 # 与旧预览相同，使用本机接收时钟，不比较机载和地面墙钟。
-_TIMEOUT = 0.8
+PREVIEW_TIMEOUT = 0.8
 # 避障桥最多每 0.5 秒下发一次可选点云；不叠加旧扫描，不在 GUI 中重建地图。
 _CLOUD_TIMEOUT = 1.5
 CLOUD_LIMIT = 1500
@@ -73,15 +74,40 @@ def task_attitude(snapshot: VehicleSnapshot) -> Point | None:
         return None
     norm = math.hypot(x, y, z, w)
     local_to_task = QQuaternion(w / norm, -x / norm, -y / norm, -z / norm)
-    body = (QQuaternion.fromAxisAndAngle(0, 0, 1, math.degrees(snapshot.yaw))
+    return attitude_rpy(local_to_task * body_rotation(roll, pitch, snapshot.yaw))
+
+
+def body_rotation(roll: float, pitch: float, yaw: float) -> QQuaternion:
+    """机体 FLU 到任务系的 ZYX 旋转，输入为弧度。"""
+    return (QQuaternion.fromAxisAndAngle(0, 0, 1, math.degrees(yaw))
             * QQuaternion.fromAxisAndAngle(0, 1, 0, math.degrees(pitch))
             * QQuaternion.fromAxisAndAngle(1, 0, 0, math.degrees(roll)))
-    matrix = (local_to_task * body).toRotationMatrix()
+
+
+def attitude_rpy(rotation: QQuaternion) -> Point:
+    """按机载约定分解，Qt 默认欧拉角的轴顺序与此不同。"""
+    matrix = rotation.toRotationMatrix()
     horizontal = math.hypot(matrix[0, 0], matrix[1, 0])
     pitch = math.atan2(-matrix[2, 0], horizontal)
     if horizontal < 1e-6:  # 机头垂直，合并绕同一轴的滚转和航向。
         return 0.0, pitch, math.atan2(-matrix[0, 1], matrix[1, 1])
     return math.atan2(matrix[2, 1], matrix[2, 2]), pitch, math.atan2(matrix[1, 0], matrix[0, 0])
+
+
+def task_pose(snapshot: VehicleSnapshot) -> tuple | None:
+    """画布与数字孪生共用定位门控，返回任务系 FCU 中心 xyz 和姿态 roll、pitch、yaw。"""
+    valid = (
+        snapshot.onboard_available and snapshot.connected and not snapshot.endpoint_conflict
+        and snapshot.local_position_valid and snapshot.navigation_ready
+        and len(snapshot.task_pose) == 4 and all(map(math.isfinite, snapshot.task_pose))
+        and (snapshot.navigation_frame == "odom" or (
+            snapshot.navigation_frame == "map" and snapshot.task_position is not None
+            and snapshot.task_yaw is not None
+        ))
+    )
+    if not valid or (attitude := task_attitude(snapshot)) is None:
+        return None
+    return (*snapshot.task_pose[:3], *attitude)
 
 
 def _cloud_points(message) -> tuple[Point, ...]:
@@ -110,8 +136,10 @@ def _cloud_points(message) -> tuple[Point, ...]:
     return tuple(points)
 
 
-def _in_task_frame(scene: SceneFrame, transform: tuple[float, ...]) -> SceneFrame:
-    """用当前 task_to_local 的逆变换重投影。平移已含机载原点偏置，不能再叠加外参。"""
+def task_projection(transform: tuple[float, ...]) -> Callable[[Point], Point]:
+    """构造 task_to_local 的逆变换。平移已含机载原点偏置，不能再叠加外参。"""
+    if not _valid_transform(transform):
+        raise ValueError("地图坐标变换无效")
     tx, ty, tz, qx, qy, qz, qw = transform
     norm = math.hypot(qx, qy, qz, qw)
     qx, qy, qz, qw = -qx / norm, -qy / norm, -qz / norm, qw / norm
@@ -128,6 +156,12 @@ def _in_task_frame(scene: SceneFrame, transform: tuple[float, ...]) -> SceneFram
             raise ValueError("地图坐标超出范围")
         return task
 
+    return project
+
+
+def _in_task_frame(scene: SceneFrame, transform: tuple[float, ...]) -> SceneFrame:
+    """整条路径和点云使用同一个地图变换。"""
+    project = task_projection(transform)
     return SceneFrame(path=tuple(map(project, scene.path)), cloud=tuple(map(project, scene.cloud)),
                       reason=scene.reason)
 
@@ -179,7 +213,7 @@ class _Subscriber(threading.Thread):
                     or not all(all(map(math.isfinite, point)) for point in points)):
                 points = ()
         with self._lock:
-            self._path = points if now - self._executing_at <= _TIMEOUT else ()
+            self._path = points if now - self._executing_at <= PREVIEW_TIMEOUT else ()
             self._path_at = now
 
     def _on_cloud(self, message) -> None:
@@ -202,7 +236,7 @@ class _Subscriber(threading.Thread):
                 self._executing_at = status_at
             else:
                 self._executing_at = -math.inf
-            if now - self._executing_at > _TIMEOUT or now - self._path_at > _TIMEOUT:
+            if now - self._executing_at > PREVIEW_TIMEOUT or now - self._path_at > PREVIEW_TIMEOUT:
                 self._path = ()
             if self._error:
                 return SceneFrame(reason=self._error)
@@ -300,7 +334,7 @@ class PreviewScene:
                 or not snapshot.onboard_available
                 or not snapshot.connected or snapshot.endpoint_conflict
                 or snapshot.navigation_frame not in ("map", "odom")
-                or not 0 <= snapshot.status_age_seconds <= _TIMEOUT):
+                or not 0 <= snapshot.status_age_seconds <= PREVIEW_TIMEOUT):
             self.close()
             return SceneFrame()
         # FCU 定位失效时可独立检查 Odin。恢复时换接收器，不能回放失效期间的场景。
@@ -322,7 +356,7 @@ class PreviewScene:
             except RuntimeError as exc:
                 self.close()
                 return SceneFrame(reason=f"场景预览不可用 · {exc}")
-        self.odin = self._subscriber.odin.read(odin, _TIMEOUT)
+        self.odin = self._subscriber.odin.read(odin, PREVIEW_TIMEOUT)
         if not scene_ready:
             return SceneFrame(reason=reason)
         scene = self._subscriber.frame(snapshot, cloud)
